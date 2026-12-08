@@ -957,6 +957,9 @@ final class Station: ObservableObject {
             return tx.isOpen && tx.deviceName == dev ? nil : tx.open(device: dev)
         }
         if tx.isOpen && tx.deviceName == audioOut { return nil }
+        if tx.deviceName == audioOut {
+            log("Tx audio had moved off \(audioOut)" + (tx.strayDeviceName.map { " (to \($0))" } ?? "") + ": opened \(audioOut) again")
+        }
         return tx.open(device: audioOut)
     }
 

@@ -374,8 +374,34 @@ final class TxAudio {
     private(set) var deviceName = ""
     private(set) var sampleRate = 48_000.0
     private var format: AVAudioFormat?
+    private var deviceID = AudioDeviceID(0)
+    private var stale = false                       // the engine reconfigured itself since it was opened
+    private var changeObserver: NSObjectProtocol?
 
-    var isOpen: Bool { engine?.isRunning == true }
+    /// Open, running, and still playing to the device it was opened on. macOS can move an
+    /// AVAudioEngine to a new default output when one appears (AirPods connecting, say): the radio
+    /// would then be keyed with its audio going to the headphones. Checked before every
+    /// transmission; when it's false, the device is opened again.
+    var isOpen: Bool {
+        guard !stale, let e = engine, e.isRunning else { return false }
+        return currentDevice == deviceID
+    }
+
+    /// The device the engine is actually playing to now.
+    private var currentDevice: AudioDeviceID? {
+        guard let unit = engine?.outputNode.audioUnit else { return nil }
+        var cur = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &cur, &size) == noErr
+        else { return nil }
+        return cur
+    }
+
+    /// Where the audio went, when it's no longer on the device it was opened on (for the log).
+    var strayDeviceName: String? {
+        guard engine != nil, let cur = currentDevice, cur != deviceID else { return nil }
+        return AudioDevices.outputs().first { $0.id == cur }?.name
+    }
 
     /// Opens the output device by name. Returns an error message, or nil.
     func open(device: String) -> String? {
@@ -398,13 +424,19 @@ final class TxAudio {
         e.mainMixerNode.outputVolume = 1
         do { try e.start() } catch { return "Couldn't start audio output: \(error.localizedDescription)" }
         engine = e; player = p; format = fmt; sampleRate = hw.sampleRate; deviceName = device
+        deviceID = dev.id; stale = false
+        changeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: e, queue: nil) {
+            [weak self] _ in self?.stale = true
+        }
         return nil
     }
 
     func close() {
+        if let changeObserver { NotificationCenter.default.removeObserver(changeObserver) }
+        changeObserver = nil
         player?.stop()
         engine?.stop()
-        engine = nil; player = nil; format = nil; deviceName = ""
+        engine = nil; player = nil; format = nil; deviceName = ""; deviceID = 0; stale = false
     }
 
     /// Plays `samples` (at `sampleRate`) starting at UTC time `t`, scaled by `gain`.
