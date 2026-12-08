@@ -442,7 +442,11 @@ final class Station: ObservableObject {
     /// Where a station is: its grid if it's been heard sending one (or is in the log), else its
     /// country's location for small countries. `exact` is false for the country guess.
     func location(of call: String) -> (coordinate: CLLocationCoordinate2D, exact: Bool)? {
-        let grid = roster.first { $0.call == call }.map(\.grid).flatMap { $0.isEmpty ? nil : $0 } ?? gridCache[call]
+        location(of: call, rosterGrid: roster.first { $0.call == call }?.grid)
+    }
+
+    private func location(of call: String, rosterGrid: String?) -> (coordinate: CLLocationCoordinate2D, exact: Bool)? {
+        let grid = rosterGrid.flatMap { $0.isEmpty ? nil : $0 } ?? gridCache[call]
         if let grid, let p = Geo.place(call: call, grid: grid) { return (p, true) }
         if let c = CountryFile.shared.approximateLocation(forCall: call) {
             return (CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon), false)
@@ -464,16 +468,20 @@ final class Station: ObservableObject {
         let me = myCall
         var seen = Set<String>()
         var out: [OtherQSO] = []
+        // Runs on every map redraw: look grids up in a table, not the roster one call at a time.
+        let rosterGrids = Dictionary(roster.map { ($0.call, $0.grid) }, uniquingKeysWith: { a, b in a.isEmpty ? b : a })
         for r in roster.sorted(by: { $0.lastHeard > $1.lastHeard }) where r.kind == .other {
             guard let m = QSOEngine.directed(r.message).first, Calls.isCallsign(m.to), Calls.isCallsign(m.from),
                   !m.to.hasPrefix("<"), !m.from.hasPrefix("<"), !Calls.same(m.to, me), !Calls.same(m.from, me) else { continue }
             let key = [Calls.clean(m.to), Calls.clean(m.from)].sorted().joined(separator: "|")
             guard !seen.contains(key) else { continue }
-            guard let a = location(of: r.call), a.exact, let b = location(of: Calls.clean(m.to)) else { continue }
+            let to = Calls.clean(m.to)
+            guard let a = location(of: r.call, rosterGrid: rosterGrids[r.call]), a.exact,
+                  let b = location(of: to, rosterGrid: rosterGrids[to]) else { continue }
             // Same place (a local QSO, or both guessed to one spot): nothing to draw.
             guard abs(a.coordinate.latitude - b.coordinate.latitude) + abs(a.coordinate.longitude - b.coordinate.longitude) > 1.5 else { continue }
             seen.insert(key)
-            out.append(OtherQSO(a: r.call, b: Calls.clean(m.to), aAt: a.coordinate, bAt: b.coordinate, bExact: b.exact, message: r.message))
+            out.append(OtherQSO(a: r.call, b: to, aAt: a.coordinate, bAt: b.coordinate, bExact: b.exact, message: r.message))
         }
         return out
     }
@@ -1358,14 +1366,22 @@ final class Station: ObservableObject {
 
     /// Grids of every station heard before, from QSO Studio's and WSJT-X's ALL.TXT (a CQ or a reply
     /// carrying a grid), so stations heard now without one can still be placed on the map. Only
-    /// fills in calls not heard with a grid this session. A few MB: well under a second.
+    /// fills in calls not heard with a grid this session. Only the last 16 MB of each file is read
+    /// (WSJT-X never trims its ALL.TXT): well under a second.
     private func loadGridHistory() {
         let files = [Self.supportDir.appendingPathComponent("ALL.TXT"),
                      FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WSJT-X/ALL.TXT")]
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var grids: [String: String] = [:]
             for url in files.reversed() {                      // WSJT-X's (older) first: QSO Studio's wins
-                guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                guard let fh = try? FileHandle(forReadingFrom: url) else { continue }
+                defer { try? fh.close() }
+                let size = (try? fh.seekToEnd()) ?? 0
+                let keep: UInt64 = 16 << 20
+                try? fh.seek(toOffset: size > keep ? size - keep : 0)
+                guard var data = try? fh.readToEnd() else { continue }
+                if size > keep, let nl = data.firstIndex(of: 0x0A) { data = data[(nl + 1)...] }   // drop the cut-off first line
+                let text = String(decoding: data, as: UTF8.self)
                 for line in text.split(separator: "\n") {
                     var t = line.split(separator: " ")
                     if let last = t.last, last.count == 2, last.first == "a", last.last?.isNumber == true { t.removeLast() }  // AP mark

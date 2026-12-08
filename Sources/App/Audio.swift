@@ -425,7 +425,7 @@ final class TxAudio {
         do { try e.start() } catch { return "Couldn't start audio output: \(error.localizedDescription)" }
         engine = e; player = p; format = fmt; sampleRate = hw.sampleRate; deviceName = device
         deviceID = dev.id; stale = false
-        changeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: e, queue: nil) {
+        changeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: e, queue: .main) {
             [weak self] _ in self?.stale = true
         }
         return nil
