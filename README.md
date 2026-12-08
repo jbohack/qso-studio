@@ -112,7 +112,7 @@ Switching to Manual while the automation is running lets the current contact fin
 
 | Page | |
 |---|---|
-| **Dashboard** | Controls, map, current contact and activity, waterfall, CQs Now |
+| **Dashboard** | Controls, map (Auto Zoom follows the station you're working), current contact and activity, waterfall, CQs Now |
 | **Band Activity** | Full decode lists (as in WSJT-X), Rx frequency, Tune |
 | **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
 | **Map** | Stations on the air and the grids you've worked |

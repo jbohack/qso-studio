@@ -167,6 +167,7 @@ final class Station: ObservableObject {
     @Published var overviewPosition: MapCameraPosition = .automatic
     @Published var overviewAutoZoom = true { didSet { if overviewAutoZoom && !oldValue { frameOverview(force: true) } } }
     private var lastFrame: (lat: Double, lon: Double, dLat: Double, dLon: Double)?
+    private var framedTarget = ""
     @Published var logScope: LogScope = .all
     @Published var logSearch = ""
     @Published var rosterFilter = "all"           // all, cq, new
@@ -506,6 +507,7 @@ final class Station: ObservableObject {
         let slot = m.slot(at: now)
         let into = now - m.start(ofSlot: slot)
         slotProgress = into / m.period
+        if qsoCall != framedTarget { framedTarget = qsoCall; frameOverview(force: true) }   // new contact: go to them
         if transmitting != radio.transmitting { transmitting = radio.transmitting }
         // Keep the app's idea of "running" in step with the sequencer (it can stop by itself).
         if running && !engine.running && !tuning {
@@ -672,8 +674,8 @@ final class Station: ObservableObject {
     /// Where the station being worked is.
     var targetCoordinate: CLLocationCoordinate2D? {
         guard let t = engine.target else { return nil }
-        let g = !t.grid.isEmpty ? t.grid : (roster.first { $0.call == t.call }?.grid ?? gridCache[t.call] ?? "")
-        return Geo.place(call: t.call, grid: g)
+        if !t.grid.isEmpty, let p = Geo.place(call: t.call, grid: t.grid) { return p }
+        return location(of: t.call)?.coordinate          // a grid heard before, or their country
     }
 
     /// "1,086 mi · 234° SW · EM20 · -12 dB" for the station being worked.
@@ -734,6 +736,22 @@ final class Station: ObservableObject {
     /// map doesn't twitch every period.
     func frameOverview(force: Bool = false) {
         guard overviewAutoZoom, let home = homeCoordinate else { return }
+        // Working someone: frame the path to them, you and them only (close in for a nearby
+        // station, out to the whole arc for DX). Everyone else is framed when nobody is.
+        if let t = targetCoordinate {
+            var dLonT = t.longitude - home.longitude
+            if dLonT > 180 { dLonT -= 360 } else if dLonT < -180 { dLonT += 360 }
+            let la0 = min(home.latitude, t.latitude), la1 = max(home.latitude, t.latitude)
+            let lo0 = min(0, dLonT), lo1 = max(0, dLonT)
+            // The arc bows away from the straight line on long paths: leave room for it either side.
+            let bow = min(25, hypot(la1 - la0, lo1 - lo0) * 0.12)
+            let dLat = min(140, max(9, (la1 - la0) * 1.5 + 5 + bow * 2))
+            let dLon = min(340, max(14, (lo1 - lo0) * 1.4 + 8))
+            let lat = max(-60, min(70, (la0 + la1) / 2))
+            let lon = home.longitude + (lo0 + lo1) / 2
+            setFrame(lat: lat, lon: lon, dLat: dLat, dLon: dLon, force: force)
+            return
+        }
         var pts: [CLLocationCoordinate2D] = [home]
         if let t = targetCoordinate { pts.append(t) }
         pts += roster.compactMap { Geo.coordinate(grid: $0.grid) }
@@ -761,6 +779,10 @@ final class Station: ObservableObject {
         let dLon = min(340, max(30, (lo1 - lo0) * 1.3 + 10))
         let lat = max(-60, min(70, (la0 + la1) / 2))
         let lon = home.longitude + (lo0 + lo1) / 2
+        setFrame(lat: lat, lon: lon, dLat: dLat, dLon: dLon, force: force)
+    }
+
+    private func setFrame(lat: Double, lon: Double, dLat: Double, dLon: Double, force: Bool) {
         if !force, let f = lastFrame,
            abs(f.lat - lat) < f.dLat * 0.15, abs(f.lon - lon) < f.dLon * 0.15,
            abs(f.dLat - dLat) < f.dLat * 0.25, abs(f.dLon - dLon) < f.dLon * 0.25 { return }
