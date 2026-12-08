@@ -1,0 +1,223 @@
+import SwiftUI
+import MapKit
+
+// MARK: - Map of who's on (the Dashboard's map)
+//
+// A clean map of who's on and who you've worked today. It only labels what matters (the station
+// you're working, stations calling you, new countries); everything else is a dot you can hover.
+
+/// A QSO from today's log, placed on the map.
+struct ContactPin: Identifiable {
+    var id: String { call + "|" + band }
+    let call: String
+    let band: String
+    let time: Date
+    let country: String
+    let sent: String
+    let rcvd: String
+    let km: Double?
+    let bearing: Double?
+    let coordinate: CLLocationCoordinate2D
+}
+
+// MARK: Map
+
+struct OverviewMap: View {
+    @EnvironmentObject var c: Station
+    /// The card on the map naming the station you're working (off where the page shows it anyway).
+    var showPathCard = true
+
+    var body: some View {
+        let home = c.homeCoordinate
+        let heard = c.roster.filter { !$0.grid.isEmpty }
+        let target = c.qsoCall
+        let pins = c.todaysContacts
+        let heardCalls = Set(heard.map(\.call))
+        Map(position: $c.overviewPosition) {
+            // Clean style: no labels or borders, the imagery dimmed so the stations stand out.
+            if c.mapClean {
+                MapPolygon(coordinates: OverviewMap.shade)
+                    .foregroundStyle(Color.black.opacity(0.42))
+            }
+            if let home {
+                // Stations calling you: a dashed line to you.
+                ForEach(heard.filter { $0.kind == .toMe && !Calls.same($0.call, target) }) { s in
+                    if let p = Geo.place(call: s.call, grid: s.grid) {
+                        MapPolyline(coordinates: Geo.arc(p, home))
+                            .stroke(Hue.callingMe.opacity(0.85), style: StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: [5, 4]))
+                    }
+                }
+                // The station you're working: a glowing arc.
+                if let dx = c.targetCoordinate {
+                    MapPolyline(coordinates: Geo.arc(home, dx))
+                        .stroke(Color.accentColor.opacity(0.22), style: StrokeStyle(lineWidth: 9, lineCap: .round))
+                    MapPolyline(coordinates: Geo.arc(home, dx))
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                }
+            }
+            // Today's contacts (not on the air right now): small white squares.
+            ForEach(pins.filter { !heardCalls.contains($0.call) && !Calls.same($0.call, target) }) { p in
+                Annotation(p.call, coordinate: p.coordinate, anchor: .center) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color.white.opacity(0.9))
+                        .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(.black.opacity(0.5), lineWidth: 0.5))
+                        .frame(width: 7, height: 7)
+                        .help(pinHelp(p))
+                }
+                .annotationTitles(.hidden)
+            }
+            // On the air now.
+            ForEach(heard) { s in
+                if let p = Geo.place(call: s.call, grid: s.grid) {
+                    Annotation(s.call, coordinate: p, anchor: .center) {
+                        HeardDot(s: s, isTarget: Calls.same(s.call, target), redact: c.privacyMode)
+                            .onTapGesture(count: 2) { c.call(s.decode) }
+                    }
+                    .annotationTitles(.hidden)
+                }
+            }
+            // The station you're working, if it isn't in the roster (e.g. heard a while ago).
+            if let dx = c.targetCoordinate, !heardCalls.contains(target) {
+                Annotation(target, coordinate: dx, anchor: .center) {
+                    MapLabel(text: target, color: .accentColor, bold: true)
+                }
+                .annotationTitles(.hidden)
+            }
+            if let home {
+                Annotation("Me", coordinate: home, anchor: .center) {
+                    Image(systemName: "house.fill")
+                        .font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
+                        .padding(5).background(Color.accentColor, in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.9), lineWidth: 1.5))
+                        .help(c.shownCall)
+                }
+                .annotationTitles(.hidden)
+            }
+        }
+        .mapStyle(c.mapClean ? .imagery(elevation: .flat)
+                  : .standard(elevation: .flat, emphasis: .muted, pointsOfInterest: .excludingAll, showsTraffic: false))
+        .mapControls {
+            MapZoomStepper()
+            MapScaleView()
+        }
+        .overlay(alignment: .topLeading) { if showPathCard { PathCard().padding(10) } }
+        .overlay(alignment: .bottomLeading) { legend.padding(10) }
+        .onChange(of: c.overviewPosition.positionedByUser) { _, byUser in
+            if byUser && c.overviewAutoZoom { c.overviewAutoZoom = false }    // you moved it: leave it there
+        }
+        .onAppear { c.frameOverview(force: true) }
+    }
+
+    static let hhmm: DateFormatter = {
+        let f = DateFormatter(); f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "HH:mm"; return f
+    }()
+
+    /// One polygon over the whole world (no seams), traced in 10° steps so it can't wrap the wrong way.
+    static let shade: [CLLocationCoordinate2D] = {
+        let top = stride(from: -180.0, through: 180, by: 10).map { CLLocationCoordinate2D(latitude: 85, longitude: $0) }
+        let bottom = stride(from: 180.0, through: -180, by: -10).map { CLLocationCoordinate2D(latitude: -85, longitude: $0) }
+        return top + bottom
+    }()
+
+    private func pinHelp(_ p: ContactPin) -> String {
+        var bits = ["\(p.call) · worked \(OverviewMap.hhmm.string(from: p.time)) UTC on \(p.band)"]
+        if !p.country.isEmpty { bits.append(p.country) }
+        if let km = p.km { bits.append(LogPage.distance(km) + (p.bearing.map { " \(Geo.compass($0))" } ?? "")) }
+        bits.append("sent \(p.sent), rcvd \(p.rcvd)")
+        return bits.joined(separator: " · ")
+    }
+
+    private var legend: some View {
+        HStack(spacing: 12) {
+            Picker("Map", selection: $c.mapClean) {
+                Text("Clean").tag(true)
+                Text("Detailed").tag(false)
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
+            key(Circle().fill(Hue.callingMe), "Calling you")
+            key(Circle().fill(Hue.cq), "CQ")
+            key(Circle().fill(Hue.other), "In a QSO")
+            key(RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.9)), "Worked today")
+        }
+        .font(.caption)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+    }
+
+    private func key<S: View>(_ shape: S, _ text: String) -> some View {
+        HStack(spacing: 4) { shape.frame(width: 8, height: 8); Text(text) }
+    }
+}
+
+/// A station on the air. Only the important ones get a name next to the dot.
+struct HeardDot: View {
+    let s: RosterEntry
+    let isTarget: Bool
+    let redact: Bool
+
+    var body: some View {
+        let color = isTarget ? Color.accentColor : Hue.of(s.kind)
+        let labelled = isTarget || s.kind == .toMe || s.newCountry || s.newCountryBand
+        HStack(spacing: 4) {
+            Circle()
+                .fill(s.workedBand ? Color.clear : color)
+                .overlay(Circle().strokeBorder(color, lineWidth: 2))
+                .overlay(Circle().strokeBorder(.white.opacity(0.9), lineWidth: s.tag != nil ? 1.2 : 0).padding(-2.5))
+                .frame(width: isTarget ? 12 : 9, height: isTarget ? 12 : 9)
+            if labelled {
+                MapLabel(text: s.call, color: color, bold: isTarget)
+            }
+        }
+        // Keep the dot itself on the station's spot, with the label hanging off to the right.
+        .offset(x: labelled ? labelWidth / 2 : 0)
+        .help("\(s.call)\(s.country.isEmpty ? "" : " · \(s.country)") · \(s.snr) dB"
+              + (s.km.map { " · \(LogPage.distance($0))" } ?? "") + (s.tag.map { " · \($0)" } ?? "")
+              + (s.workedBand ? " · worked today" : "") + "\n\(s.message)")
+    }
+
+    private var labelWidth: CGFloat { CGFloat(s.call.count) * 6.6 + 14 }
+}
+
+struct MapLabel: View {
+    let text: String
+    let color: Color
+    var bold = false
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: bold ? .bold : .semibold, design: .rounded))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 5).padding(.vertical, 1.5)
+            .background(color.opacity(0.9), in: Capsule())
+            .fixedSize()
+    }
+}
+
+/// Home -> the station you're working: who, where, how far, and the reports.
+struct PathCard: View {
+    @EnvironmentObject var c: Station
+
+    var body: some View {
+        if let t = c.engine.target {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: c.transmitting ? "dot.radiowaves.up.forward" : "arrow.left.arrow.right")
+                        .foregroundStyle(c.transmitting ? .red : Color.accentColor)
+                    Text(t.call).font(.headline)
+                    if let country = CountryFile.shared.entity(forCall: t.call)?.name {
+                        Text(country).foregroundStyle(.secondary)
+                    }
+                }
+                if let line = c.targetPathLine { Text(line).font(.callout).foregroundStyle(.secondary).monospacedDigit() }
+                HStack(spacing: 10) {
+                    Label(t.sent.isEmpty ? "—" : t.sent, systemImage: "arrow.up.right").help("Report sent")
+                    Label(t.rcvd.isEmpty ? "—" : t.rcvd, systemImage: "arrow.down.left").help("Report received")
+                    Text(c.stepText(t.step)).foregroundStyle(.secondary)
+                }
+                .font(.callout.monospacedDigit())
+            }
+            .padding(10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+}

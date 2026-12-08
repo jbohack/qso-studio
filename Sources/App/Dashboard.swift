@@ -1,0 +1,513 @@
+import SwiftUI
+
+// MARK: - Dashboard
+//
+// The one screen for operating: the controls along the top (Automatic or Manual), the map, the
+// contact in progress, the waterfall and spectrum, and the CQs heard now, ready to call.
+//
+//   ┌ controls ─────────────────────────────────────────────┐
+//   │ map                               │ contact + activity │
+//   ├───────────────────────────────────┼────────────────────┤
+//   │ waterfall / spectrum              │ CQs now            │
+//   └───────────────────────────────────┴────────────────────┘
+
+struct DashboardPage: View {
+    @EnvironmentObject var c: Station
+
+    var body: some View {
+        VStack(spacing: 10) {
+            DashboardNotices()
+            ControlBar()
+            GeometryReader { g in
+                let side = min(440, max(340, g.size.width * 0.32))
+                let topH = max(260, g.size.height * 0.56)
+                VStack(spacing: 10) {
+                    HStack(spacing: 10) {
+                        OverviewMap(showPathCard: false)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.separator.opacity(0.6)))
+                        ContactPanel().frame(width: side)
+                    }
+                    .frame(height: topH)
+                    HStack(spacing: 10) {
+                        WaterfallPanel()
+                        CQPanel().frame(width: side)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .toolbar {
+            ToolbarItem {
+                Toggle(isOn: $c.overviewAutoZoom) {
+                    Label("Auto Zoom", systemImage: "scope")
+                }
+                .toggleStyle(.button)
+                .labelStyle(.titleAndIcon)
+                .help(c.overviewAutoZoom ? "The map follows the action. Moving the map turns this off."
+                                         : "Frame the map on what's happening again")
+            }
+        }
+    }
+}
+
+/// Problems that need you (radio, audio, a failed transmission), above everything else.
+struct DashboardNotices: View {
+    @EnvironmentObject var c: Station
+    @EnvironmentObject var radio: Radio
+    @EnvironmentObject var rx: RxAudio
+
+    var body: some View {
+        if let n = c.notice {
+            Notice(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Heads up", text: n) {
+                Button("Dismiss") { c.clearNotice() }
+            }
+        }
+        if case .denied = rx.state {
+            Notice(symbol: "mic.slash.fill", tint: .red, title: "Microphone access is off",
+                   text: "QSO Studio reads the radio's audio to decode. Allow it in System Settings › Privacy & Security › Microphone.") {
+                Button("Open Settings…") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
+                }
+            }
+        }
+        if case .failed(let why) = radio.state {
+            Notice(symbol: "cable.connector.slash", tint: .red, title: "Radio", text: why) {
+                Button("Settings…") { c.page = .settings }
+            }
+        }
+    }
+}
+
+// MARK: Controls
+
+/// Status, Automatic / Manual, and the controls that go with each; mode, band and Tx frequency.
+struct ControlBar: View {
+    @EnvironmentObject var c: Station
+    @EnvironmentObject var radio: Radio
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 14) {
+                status
+                Spacer(minLength: 8)
+                Picker("Control", selection: $c.manualControl) {
+                    Label("Automatic", systemImage: "wand.and.stars").tag(false)
+                    Label("Manual", systemImage: "hand.point.up.left").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                .help("Automatic: Start works stations by itself. Manual: you pick each station (or Call CQ); one QSO at a time.")
+                Divider().frame(height: 22)
+                if c.manualControl { manualControls } else { automaticControls }
+            }
+            HStack(spacing: 14) {
+                Picker("Mode", selection: Binding(get: { c.mode }, set: { c.setMode($0) })) {
+                    ForEach(FTXMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                .disabled(c.wsjtxDialHz > 0 && !radio.state.isConnected)
+                Picker("Band", selection: Binding(get: { c.band }, set: { c.setBand($0) })) {
+                    if Bands.band(c.dialHz) == nil { Text("—").tag(c.band) }
+                    ForEach(Bands.all) { b in Text(b.name).tag(b.name) }
+                }
+                .labelsHidden().fixedSize()
+                .disabled(c.wsjtxDialHz > 0 && !radio.state.isConnected)
+                Stepper(value: $c.txFreq, in: 200...2900, step: 10) {
+                    Text(verbatim: "Tx \(c.txFreq) Hz").monospacedDigit()
+                }
+                .fixedSize()
+                .help("Your transmit audio frequency. Click the waterfall to set it.")
+                Button("Clear Spot") { if let f = c.clearFrequency() { c.txFreq = f } }
+                    .help("Move Tx to a quiet spot (⇧⌘F)")
+                Spacer(minLength: 8)
+                Text(meters).font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                Text("Today \(c.stats.today) · Session \(c.qsos.count) · Last hour \(c.lastHourQSOs)")
+                    .font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            }
+            .controlSize(.small)
+            PeriodBar()
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.separator.opacity(0.6)))
+    }
+
+    private var status: some View {
+        HStack(spacing: 10) {
+            Image(systemName: c.transmitting ? "dot.radiowaves.up.forward" : c.running ? "antenna.radiowaves.left.and.right" : "ear")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(c.transmitting ? .red : c.running ? Color.accentColor : .secondary)
+                .symbolEffect(.pulse, isActive: c.transmitting)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(headline).font(.headline).lineLimit(1).truncationMode(.tail)
+                HStack(spacing: 6) {
+                    if c.transmitting || (c.running && !c.txText.isEmpty) {
+                        Text(c.transmitting ? "Sending" : "Next").foregroundStyle(.secondary)
+                        Text(c.redact(c.txText)).font(.system(.caption, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(c.transmitting ? .red : .primary)
+                    } else {
+                        Text(subline).foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption).lineLimit(1)
+            }
+        }
+        .frame(minWidth: 220, alignment: .leading)
+    }
+
+    private var headline: String {
+        if c.running { return c.redact(c.phase) }
+        if !radio.state.isConnected { return c.sourceLine }
+        return c.manualControl ? "Manual · pick a station to call" : "Ready"
+    }
+
+    private var subline: String {
+        var bits = [c.mode.rawValue, c.band, String(format: "%.3f MHz", Double(c.dialHz) / 1e6)]
+        if let p = radio.powerW, radio.state.isConnected { bits.append("\(p) W") }
+        return bits.joined(separator: " · ")
+    }
+
+    private var meters: String {
+        if radio.transmitting {
+            var bits: [String] = []
+            if let po = radio.poMeter { bits.append("PO \(po)%") }
+            if let alc = radio.alcMeter { bits.append("ALC \(alc)%") }
+            if let s = radio.swr { bits.append(String(format: "SWR %.1f", s)) }
+            return bits.joined(separator: " · ")
+        }
+        return c.lastTxReport
+    }
+
+    @ViewBuilder private var automaticControls: some View {
+        Picker("Strategy", selection: $c.opMode) {
+            ForEach(OpMode.allCases) { Text($0.label).tag($0) }
+        }
+        .pickerStyle(.segmented).labelsHidden().fixedSize()
+        .help(c.opMode.detail)
+        if c.running {
+            Button { c.stop() } label: { Label("Stop", systemImage: "pause.fill").frame(minWidth: 70) }
+                .controlSize(.large)
+                .help("Stop the automation. A transmission on the air finishes. ⌘↩")
+        } else {
+            Button { c.start() } label: { Label("Start", systemImage: "play.fill").frame(minWidth: 70) }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .disabled(!c.canStart)
+                .help(c.canStart ? "Start \(c.opMode.label). ⌘↩"
+                      : radio.state.isConnected ? "Set your callsign and grid in Settings" : "Connect the radio in Settings to transmit")
+        }
+    }
+
+    @ViewBuilder private var manualControls: some View {
+        if c.running {
+            Button { c.stop() } label: { Label("Stop", systemImage: "pause.fill").frame(minWidth: 70) }
+                .controlSize(.large)
+                .help("Stop this contact (a transmission on the air finishes). ⌘↩")
+        } else {
+            Button { c.callCQOnce() } label: { Label("Call CQ", systemImage: "megaphone.fill").frame(minWidth: 70) }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .disabled(!c.canStart)
+                .help(c.canStart ? "Call CQ until someone answers, work them, then stop"
+                      : radio.state.isConnected ? "Set your callsign and grid in Settings" : "Connect the radio in Settings to transmit")
+        }
+    }
+}
+
+// MARK: Period bar
+
+/// The current period, drawn from the clock every frame (no animation lag, no backward sweep at
+/// the period start): red for a period we transmit in, green for one we listen in, the stretch the
+/// signal is on the air (0.5 s in, 12.64 s FT8 / 5.04 s FT4), the decode point, and what's next.
+struct PeriodBar: View {
+    @EnvironmentObject var c: Station
+    static let txColor = Color(red: 0.95, green: 0.25, blue: 0.22)
+    static let rxColor = Color(red: 0.2, green: 0.75, blue: 0.35)
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { tl in
+            let m = c.mode
+            let now = tl.date.timeIntervalSince1970
+            let slot = m.slot(at: now)
+            let into = now - m.start(ofSlot: slot)
+            let tx = c.tuning || c.isTxSlot(slot)
+            let nextTx = c.isTxSlot(slot + 1)
+            let color = tx ? Self.txColor : Self.rxColor
+            HStack(spacing: 10) {
+                Text(tx ? (c.tuning ? "TUNE" : "TX") : "RX")
+                    .font(.caption.weight(.heavy)).foregroundStyle(.white)
+                    .frame(width: 40)
+                    .padding(.vertical, 2)
+                    .background(color, in: Capsule())
+                Canvas { ctx, size in
+                    let w = size.width, h = size.height
+                    let x = { (t: Double) in CGFloat(t / m.period) * w }
+                    let track = Path(roundedRect: CGRect(x: 0, y: 0, width: w, height: h), cornerRadius: h / 2)
+                    ctx.fill(track, with: .color(.secondary.opacity(0.18)))
+                    // Where a signal is on the air in this period.
+                    let sig = CGRect(x: x(FTXMode.txStart), y: 0, width: x(m.txDuration), height: h)
+                    ctx.fill(Path(sig), with: .color(color.opacity(0.16)))
+                    // Elapsed.
+                    var c2 = ctx
+                    c2.clip(to: track)
+                    c2.fill(Path(CGRect(x: 0, y: 0, width: x(into), height: h)), with: .color(color.opacity(0.9)))
+                    // Decode point (listening periods).
+                    if !tx {
+                        var d = Path()
+                        d.move(to: CGPoint(x: x(m.decodeAt), y: -2)); d.addLine(to: CGPoint(x: x(m.decodeAt), y: h + 2))
+                        ctx.stroke(d, with: .color(.primary.opacity(0.55)), lineWidth: 1.5)
+                    }
+                }
+                .frame(height: 8)
+                .help(tx ? "Transmitting this period (the shaded part is the signal on the air)"
+                         : "Listening this period; it's decoded at the mark (\(String(format: "%.1f", m.decodeAt)) s)")
+                Text(String(format: "%4.1f s", max(0, m.period - into)))
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .frame(width: 44, alignment: .trailing)
+                Text("Next: \(nextTx ? "Tx" : "Rx")")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(nextTx ? Self.txColor : .secondary)
+                    .frame(width: 58, alignment: .leading)
+            }
+        }
+    }
+}
+
+// MARK: Contact
+
+/// The station being worked (or the last one): who, where, the reports, every message sent and
+/// received; then what the station has been doing.
+struct ContactPanel: View {
+    @EnvironmentObject var c: Station
+
+    var body: some View {
+        let t = c.engine.target
+        let call = t?.call ?? c.qsos.first?.call ?? ""
+        Panel(title: t != nil ? "Working" : (call.isEmpty ? "Contact" : "Last contact"),
+              trailing: AnyView(trailing)) {
+            VStack(alignment: .leading, spacing: 0) {
+                if call.isEmpty {
+                    Text(c.manualControl ? "Click Call next to a CQ (or double-click any decode) to work that station."
+                                         : "Press Start: the contact in progress shows here.")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    header(call: call, target: t)
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                    Divider()
+                    exchange(call: call)
+                        .frame(minHeight: 90, maxHeight: .infinity)
+                }
+                Divider()
+                activity
+                    .frame(height: 112)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .frame(maxHeight: .infinity)
+    }
+
+    @ViewBuilder private var trailing: some View {
+        if let t = c.engine.target {
+            HStack(spacing: 8) {
+                Text("\(t.tries) \(t.tries == 1 ? "try" : "tries")").font(.caption).foregroundStyle(.secondary)
+                Button { c.skip() } label: { Label("Skip", systemImage: "forward.fill") }
+                    .controlSize(.small)
+                    .help("Drop \(t.call) now and move on. Not answered again for 10 minutes. ⌘⇧K")
+            }
+        }
+    }
+
+    private func header(call: String, target t: QSOEngine.Target?) -> some View {
+        let country = CountryFile.shared.entity(forCall: call)?.name
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(call).font(.title2.weight(.bold))
+                if let country { Text(country).foregroundStyle(.secondary).lineLimit(1) }
+                Spacer()
+                if let t { Text(c.stepText(t.step)).font(.callout.weight(.medium)).foregroundStyle(Color.accentColor) }
+            }
+            if t != nil, let line = c.targetPathLine {
+                Text(line).font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            }
+            if let t {
+                HStack(spacing: 14) {
+                    Label(t.sent.isEmpty ? "—" : t.sent, systemImage: "arrow.up.right").help("Report sent")
+                    Label(t.rcvd.isEmpty ? "—" : t.rcvd, systemImage: "arrow.down.left").help("Report received")
+                    if t.manual { Text("picked by you").foregroundStyle(.secondary) }
+                }
+                .font(.callout.monospacedDigit())
+            }
+        }
+    }
+
+    private func exchange(call: String) -> some View {
+        let me = c.myCall.uppercased()
+        let lines = c.rows.filter { r in
+            let t = r.decode?.tokens ?? Calls.tokens(r.message)
+            if r.kind == .mine { return t.first.map { Calls.same($0, call) } ?? false }
+            return Calls.same(r.call, call) && (t.first.map { Calls.same($0, me) } ?? false)
+        }.suffix(12)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 3) {
+                if lines.isEmpty {
+                    Text("Nothing sent or received yet").font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(Array(lines)) { r in
+                    let sent = r.kind == .mine
+                    HStack(spacing: 8) {
+                        Image(systemName: sent ? "arrow.up.right" : "arrow.down.left")
+                            .foregroundStyle(sent ? Color.accentColor : Hue.callingMe)
+                            .frame(width: 14)
+                        Text(r.utc).foregroundStyle(.secondary)
+                        Text(c.redact(r.message)).fontWeight(.semibold).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(sent ? "sent" : r.snr.map { String(format: "%+d dB", $0) } ?? "").foregroundStyle(.secondary)
+                    }
+                    .font(.system(.callout, design: .monospaced))
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .defaultScrollAnchor(.bottom)
+    }
+
+    private var activity: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(c.events.prefix(20)) { e in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(e.time, format: .dateTime.hour().minute())
+                            .foregroundStyle(.tertiary).monospacedDigit()
+                        Text(c.redact(e.text)).lineLimit(2).foregroundStyle(.secondary)
+                    }
+                    .font(.caption)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+// MARK: CQs now
+
+/// Everyone calling CQ in the last two periods, best first (new countries, new on this band, new
+/// grids, then signal). Call (or double-click) works that station.
+struct CQPanel: View {
+    @EnvironmentObject var c: Station
+
+    var body: some View {
+        let cqs = c.newCQs
+        let callers = c.callingMe
+        let fresh = cqs.filter { $0.newCountry || $0.newCountryBand }.count
+        Panel(title: callers.isEmpty ? "CQs Now" : "Calling You · CQs Now", trailing: AnyView(
+            Text(fresh > 0 ? "\(cqs.count) · \(fresh) new" : "\(cqs.count)")
+                .font(.caption).foregroundStyle(fresh > 0 ? Color.pink : .secondary).monospacedDigit())) {
+            if cqs.isEmpty && callers.isEmpty {
+                Text("Stations calling CQ appear here after each period.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(callers) { r in
+                            callerRow(r)
+                            Divider().padding(.leading, 12)
+                        }
+                        ForEach(cqs) { r in
+                            row(r)
+                            Divider().padding(.leading, 12)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func row(_ r: DecodeRow) -> some View {
+        let working = Calls.same(r.call, c.qsoCall)
+        let directed = CQInfo.parse(r.message)?.directed
+        return HStack(spacing: 8) {
+            Text(r.snr.map { String(format: "%+d", $0) } ?? "").font(.system(.callout, design: .monospaced))
+                .foregroundStyle(.secondary).frame(width: 32, alignment: .trailing)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(r.call).font(.callout.weight(.semibold))
+                        .foregroundStyle(r.workedBand ? .secondary : .primary)
+                    if let tag = badge(r) {
+                        Text(tag.0).font(.caption2.weight(.bold)).foregroundStyle(.white)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(tag.1, in: Capsule())
+                    }
+                    if let directed {
+                        Text(directed).font(.caption2.weight(.semibold)).foregroundStyle(Hue.cq)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .overlay(Capsule().strokeBorder(Hue.cq.opacity(0.7)))
+                    }
+                }
+                Text([r.country, r.workedBand ? "worked today" : ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if working {
+                Text("Working").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
+            } else {
+                Button("Call") { if let d = r.decode { c.call(d) } }
+                    .controlSize(.small)
+                    .disabled(!c.canStart)
+                    .help(c.canStart ? "Call \(r.call)" + (c.running ? " now (instead of the current station)" : " (one QSO)") : "Connect the radio to call")
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .background(working ? Color.accentColor.opacity(0.12) : .clear)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { if let d = r.decode { c.call(d) } }
+        .help(r.message)
+    }
+
+    /// Someone calling you: on top, in the "calling you" colour, with Answer. (Automatic answers
+    /// them by itself; in Manual it's your call.)
+    private func callerRow(_ r: DecodeRow) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.left").foregroundStyle(Hue.callingMe).frame(width: 32, alignment: .trailing)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(r.call).font(.callout.weight(.bold))
+                    if let tag = badge(r) {
+                        Text(tag.0).font(.caption2.weight(.bold)).foregroundStyle(.white)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(tag.1, in: Capsule())
+                    }
+                    Text(r.snr.map { String(format: "%+d dB", $0) } ?? "").font(.caption).foregroundStyle(.secondary)
+                }
+                Text(c.redact(r.message)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button("Answer") { if let d = r.decode { c.call(d) } }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(Hue.callingMe)
+                .disabled(!c.canStart)
+                .help(c.canStart ? "Answer \(r.call)" : "Connect the radio to answer")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Hue.callingMe.opacity(0.16))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { if let d = r.decode { c.call(d) } }
+        .help("\(r.call) is calling you: \(r.message)")
+    }
+
+    private func badge(_ r: DecodeRow) -> (String, Color)? {
+        if r.newCountry { return ("NEW", .pink) }
+        if r.newCountryBand { return ("BAND", .purple) }
+        if r.newGrid { return ("GRID", .teal) }
+        return nil
+    }
+}

@@ -1,0 +1,146 @@
+import Foundation
+
+/// Callsign -> DXCC entity and continent, from the cty.dat file WSJT-X ships
+/// (Big CTY format: an entity line, then its prefixes, `=CALL` for exact calls).
+struct Entity: Equatable {
+    let name: String
+    let continent: String        // NA, SA, EU, AF, AS, OC, AN
+}
+
+final class CountryFile {
+    static let shared = CountryFile()
+
+    private var exact: [String: Entity] = [:]
+    private var prefixes: [String: Entity] = [:]
+    private var maxPrefix = 0
+    private(set) var loadedFrom: String?
+
+    private init() {
+        for path in Self.candidates where FileManager.default.fileExists(atPath: path) {
+            if let text = try? String(contentsOfFile: path, encoding: .isoLatin1), load(text) {
+                loadedFrom = path
+                break
+            }
+        }
+    }
+
+    private static var candidates: [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            "\(home)/Library/Application Support/QSO Studio/cty.dat",       // a newer copy, if you drop one in
+            Bundle.main.path(forResource: "cty", ofType: "dat") ?? "",         // shipped with the app
+            "\(home)/Library/Application Support/WSJT-X/cty.dat",
+            "/Applications/wsjtx.app/Contents/Resources/wsjtx/cty.dat",
+            "\(home)/Applications/wsjtx.app/Contents/Resources/wsjtx/cty.dat",
+        ]
+    }
+
+    @discardableResult
+    func load(_ text: String) -> Bool {
+        var current: (name: String, cont: String)?
+        var pending = ""
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = String(raw)
+            if !line.hasPrefix(" ") && !line.hasPrefix("\t") {
+                let f = line.split(separator: ":", omittingEmptySubsequences: false)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                guard f.count >= 8 else { continue }
+                current = (f[0], f[3])
+                // The entity's primary prefix (field 8) may carry a "*" (WAE-only entity).
+                let primary = f[7].replacingOccurrences(of: "*", with: "")
+                if !primary.isEmpty { add(primary, Entity(name: f[0], continent: f[3])) }
+                pending = ""
+                continue
+            }
+            guard let cur = current else { continue }
+            pending += line.trimmingCharacters(in: .whitespaces)
+            let done = pending.hasSuffix(";")
+            for item in pending.trimmingCharacters(in: CharacterSet(charactersIn: ";")).split(separator: ",") {
+                if item.isEmpty { continue }
+                parse(String(item), cur)
+            }
+            pending = ""
+            if done { current = nil }
+        }
+        return !prefixes.isEmpty
+    }
+
+    private func parse(_ item: String, _ cur: (name: String, cont: String)) {
+        var s = item.trimmingCharacters(in: .whitespaces)
+        let isExact = s.hasPrefix("=")
+        if isExact { s.removeFirst() }
+        var cont = cur.cont
+        if let o = s.firstIndex(of: "{"), let c = s[o...].firstIndex(of: "}") {
+            cont = String(s[s.index(after: o)..<c])
+        }
+        let end = s.firstIndex(where: { "([{<~".contains($0) }) ?? s.endIndex
+        let key = String(s[..<end]).uppercased()
+        guard !key.isEmpty else { return }
+        let e = Entity(name: cur.name, continent: cont)
+        if isExact { exact[key] = e } else { add(key, e) }
+    }
+
+    private func add(_ prefix: String, _ e: Entity) {
+        prefixes[prefix] = e
+        maxPrefix = max(maxPrefix, prefix.count)
+    }
+
+    /// True if `word` is itself a listed prefix (e.g. "JA", "VK", "W"), and that prefix's entity.
+    func entity(forPrefix word: String) -> Entity? { prefixes[word.uppercased()] }
+
+    /// The entity of a callsign, handling portable forms (K1ABC/P, VP2E/K1ABC, K1ABC/KH6).
+    func entity(forCall raw: String) -> Entity? {
+        let call = raw.uppercased().trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+        if let e = exact[call] { return e }
+        let parts = call.split(separator: "/").map(String.init)
+        let ignored: Set<String> = ["P", "M", "QRP", "R", "A", "LH", "B"]
+        if parts.contains("MM") || parts.contains("AM") { return nil }           // maritime / aeronautical
+        let kept = parts.filter { !ignored.contains($0) && !($0.count == 1 && $0.first!.isNumber) }
+        var base: String
+        if kept.count >= 2 {
+            base = kept.min(by: { $0.count < $1.count })!                        // the prefix part
+            if let e = prefixes[base] { return e }
+        } else {
+            base = kept.first ?? call
+        }
+        if let e = exact[base] { return e }
+        var n = min(base.count, maxPrefix)
+        while n > 0 {
+            if let e = prefixes[String(base.prefix(n))] { return e }
+            n -= 1
+        }
+        return nil
+    }
+}
+
+extension CQInfo {
+    /// Activators anyone may call.
+    static let activityWords: Set<String> = ["POTA", "SOTA", "WWFF", "IOTA", "BOTA", "LOTA", "GMA", "WCA", "COTA"]
+    static let continents: Set<String> = ["NA", "SA", "EU", "AF", "AS", "OC", "AN"]
+    /// US state / Canadian province codes: "CQ VA" could mean Virginia or Canada (VA prefix),
+    /// and we don't know the operator's state, so these are never answered.
+    static let regionWords: Set<String> = [
+        "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS",
+        "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC",
+        "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
+        "BC", "AB", "SK", "MB", "ON", "QC", "NB", "NS", "PE", "NL", "YT", "NT", "NU",
+    ]
+
+    /// Whether a directed CQ ("CQ <word> CALL") is meant for us.
+    static func isFor(me: String, word: String, caller: String, cty: CountryFile = .shared) -> Bool {
+        let w = word.uppercased()
+        if contestWords.contains(w) { return false }
+        if activityWords.contains(w) { return true }
+        if regionWords.contains(w) { return false }
+        guard let mine = cty.entity(forCall: me) else { return false }
+        if continents.contains(w) { return mine.continent == w }
+        if w == "DX" {
+            // DX: another continent. (Same-continent "DX" is ambiguous, so it's skipped.)
+            guard let theirs = cty.entity(forCall: caller) else { return false }
+            return theirs.continent != mine.continent
+        }
+        if w == "USA" || w == "US" { return mine.name == "United States" }
+        if let target = cty.entity(forPrefix: w) { return target == mine }    // CQ JA, CQ VK, CQ W...
+        return false
+    }
+}

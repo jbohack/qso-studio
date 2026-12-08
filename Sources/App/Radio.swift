@@ -1,0 +1,317 @@
+import Foundation
+import AppKit
+
+/// The last open CAT port, so a crash or a kill can still unkey the radio.
+private var catFD: Int32 = -1
+
+/// "TX0;" in a fixed buffer: a signal handler mustn't allocate (the crash may be inside malloc).
+private var unkeyBytes: (UInt8, UInt8, UInt8, UInt8) = (0x54, 0x58, 0x30, 0x3B)
+
+private func writeUnkey() {
+    guard catFD >= 0 else { return }
+    _ = withUnsafePointer(to: &unkeyBytes) { write(catFD, $0, 4) }
+    tcdrain(catFD)
+}
+
+private func unkeyAndExit(_ sig: Int32) {
+    writeUnkey()
+    signal(sig, SIG_DFL)
+    raise(sig)
+}
+
+/// Yaesu FT-991 / FT-991A (and most newer Yaesu rigs: FT-710, FTdx10, FTdx101) over CAT.
+/// Never connects by itself: the port is opened only when you press Connect, and not while
+/// WSJT-X is running (it owns the radio then).
+final class Radio: ObservableObject {
+    enum State: Equatable {
+        case disconnected, connected(String), failed(String)
+        var isConnected: Bool { if case .connected = self { true } else { false } }
+    }
+
+    @Published private(set) var state: State = .disconnected
+    @Published private(set) var dialHz: UInt64 = 0
+    @Published private(set) var transmitting = false
+    @Published private(set) var powerW: Int?
+    @Published private(set) var swr: Double?
+    /// The radio's power-output and ALC meters while transmitting, 0-100 % of the meter scale.
+    @Published private(set) var poMeter: Int?
+    @Published private(set) var alcMeter: Int?
+    /// The highest readings during the current (or last) transmission.
+    struct TxPeaks { var po = 0, alc = 0; var swr: Double?; var readings = 0 }
+    private(set) var txPeaks = TxPeaks()
+    @Published private(set) var rigID = ""
+
+    private let queue = DispatchQueue(label: "qsostudio.cat", qos: .userInteractive)
+    /// Test mode: no serial port at all; "PTT" only flips `transmitting`.
+    private(set) var simulated = false
+    private var fd: Int32 = -1
+    private var poll: DispatchSourceTimer?
+    /// Guards serial writes and the PTT line state, which any thread may touch.
+    private let io = NSLock()
+    private var lineKeyed = false                   // guarded by io
+    private var lineDeadline: Date?                 // guarded by io
+    private static var handlersInstalled = false
+
+    static func ports() -> [String] {
+        let dev = (try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? []
+        return dev.filter { $0.hasPrefix("cu.") && !$0.contains("Bluetooth") && !$0.contains("debug-console") }
+            .map { "/dev/" + $0 }.sorted()
+    }
+
+    static var wsjtxRunning: Bool {
+        NSWorkspace.shared.runningApplications.contains {
+            $0.bundleIdentifier == "org.k1jt.wsjtx" || ($0.localizedName ?? "").lowercased() == "wsjtx"
+                || $0.executableURL?.lastPathComponent == "wsjtx"
+        }
+    }
+
+    // MARK: Connect
+
+    /// For dry runs (QSOSTUDIO_SIMULATE=1): behaves as connected, never touches a port.
+    func simulate(dialHz: UInt64) {
+        simulated = true
+        self.dialHz = dialHz
+        rigID = "Simulated radio"
+        state = .connected(rigID)
+    }
+
+    func connect(port: String, baud: Int) {
+        guard !Self.wsjtxRunning else {
+            state = .failed("WSJT-X is running and owns the radio. Quit WSJT-X first.")
+            return
+        }
+        Self.installSafetyHandlers()
+        queue.async { [weak self] in
+            guard let self else { return }
+            let result = self.open(port: port, baud: baud)
+            let id = result == nil ? self.command("ID;") : nil
+            DispatchQueue.main.async {
+                if let err = result {
+                    self.state = .failed(err)
+                } else if id == nil {
+                    self.queue.async { self.closePort() }
+                    self.state = .failed("No answer from the radio on \(URL(fileURLWithPath: port).lastPathComponent) at \(baud) baud")
+                } else {
+                    self.rigID = Self.model(id ?? "")
+                    self.state = .connected(self.rigID)
+                    self.startPolling()
+                }
+            }
+        }
+    }
+
+    func disconnect() {
+        if simulated { simulated = false; state = .disconnected; return }
+        poll?.cancel(); poll = nil
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.fd >= 0 { _ = self.send("TX0;") }
+            self.closePort()
+        }
+        state = .disconnected
+        transmitting = false
+        dialHz = 0
+    }
+
+    // MARK: Commands
+
+    func setDial(_ hz: UInt64) {
+        guard state.isConnected else { return }
+        if simulated { dialHz = hz; return }
+        queue.async { [weak self] in
+            _ = self?.send(String(format: "FA%09llu;", hz))
+            _ = self?.send("MD0C;")                       // DATA-USB
+            let fa = self?.command("FA;")
+            DispatchQueue.main.async { if let fa, let v = Self.number(fa, "FA") { self?.dialHz = v } }
+        }
+    }
+
+    /// Keys or unkeys the transmitter. `maxSeconds` is a hard limit: the radio is unkeyed then
+    /// even if nothing else does it.
+    func ptt(_ on: Bool, maxSeconds: Double = 16) {
+        guard state.isConnected || !on else { return }
+        keyLine(on, maxSeconds: maxSeconds)
+    }
+
+    /// Keys or unkeys right now, from any thread. The command goes straight to the radio rather
+    /// than waiting behind polling (a poll can wait up to 0.4 s for an answer), so the transmitter
+    /// is keyed when the audio starts, as WSJT-X does.
+    func keyLine(_ on: Bool, maxSeconds: Double = 16) {
+        // State and command together under one lock, so two threads keying and unkeying at once
+        // can't leave the radio keyed with no watchdog deadline.
+        io.lock()
+        lineKeyed = on
+        lineDeadline = on ? Date().addingTimeInterval(maxSeconds) : nil
+        if !simulated { _ = sendLocked(on ? "TX1;" : "TX0;") }
+        io.unlock()
+        let update = { [weak self] in
+            guard let self else { return }
+            if on && !self.transmitting { self.txPeaks = TxPeaks() }
+            self.transmitting = on
+        }
+        if Thread.isMainThread { update() } else { DispatchQueue.main.async(execute: update) }
+    }
+
+    /// Starts the radio's automatic antenna tuner (it transmits briefly to tune).
+    func autoTune() {
+        guard state.isConnected, !simulated else { return }
+        queue.async { [weak self] in _ = self?.send("AC002;") }
+    }
+
+    // MARK: Polling
+
+    private func startPolling() {
+        poll?.cancel()                              // never two pollers (and two watchdogs)
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.2, repeating: 1.0)
+        var n = 0
+        t.setEventHandler { [weak self] in
+            guard let self, self.fd >= 0 else { return }
+            n += 1
+            // PTT watchdog.
+            self.io.lock()
+            let expired = self.lineDeadline.map { Date() > $0 } ?? false
+            if expired { self.lineKeyed = false; self.lineDeadline = nil; _ = self.sendLocked("TX0;") }
+            let keyed = self.lineKeyed
+            self.io.unlock()
+            if expired { DispatchQueue.main.async { self.transmitting = false } }
+            let fa = self.command("FA;").flatMap { Self.number($0, "FA") }
+            var pc: Int?
+            var swr: Double?
+            if n % 5 == 1 { pc = self.command("PC;").flatMap { Self.number($0, "PC") }.map { Int($0) } }
+            var po: Int?, alc: Int?
+            if keyed, let rm = self.command("RM6;").flatMap({ Self.number($0, "RM6") }) {
+                // RM6 meter 0-255: 0 = 1.0, ~ 128 = 3.0 (FT-991 scale, approximate).
+                swr = 1 + Double(rm) / 64
+            }
+            if keyed {
+                // RM5 power out, RM4 ALC: 0-255 meter readings.
+                po = self.command("RM5;").flatMap { Self.number($0, "RM5") }.map { Int($0) * 100 / 255 }
+                alc = self.command("RM4;").flatMap { Self.number($0, "RM4") }.map { Int($0) * 100 / 255 }
+            }
+            if fa == nil && n > 3 {
+                // Several polls with no answer: the radio was turned off or unplugged.
+                if self.command("ID;") == nil {
+                    DispatchQueue.main.async { self.lost() }
+                    return
+                }
+            }
+            DispatchQueue.main.async {
+                if let fa, fa != self.dialHz { self.dialHz = fa }
+                if let pc { self.powerW = pc }
+                if let swr { self.swr = swr } else if !self.transmitting { self.swr = nil }
+                self.poMeter = keyed ? po : nil
+                self.alcMeter = keyed ? alc : nil
+                if keyed, po != nil || alc != nil {
+                    self.txPeaks.po = max(self.txPeaks.po, po ?? 0)
+                    self.txPeaks.alc = max(self.txPeaks.alc, alc ?? 0)
+                    if let swr { self.txPeaks.swr = max(self.txPeaks.swr ?? 0, swr) }
+                    self.txPeaks.readings += 1
+                }
+            }
+        }
+        poll = t
+        t.resume()
+    }
+
+    private func lost() {
+        poll?.cancel(); poll = nil
+        queue.async { self.closePort() }
+        state = .failed("Lost contact with the radio")
+        transmitting = false
+    }
+
+    // MARK: Serial port (CAT queue only)
+
+    private func open(port: String, baud: Int) -> String? {
+        closePort()
+        let f = Darwin.open(port, O_RDWR | O_NOCTTY | O_NONBLOCK)
+        guard f >= 0 else { return "Couldn't open \(port): \(String(cString: strerror(errno)))" }
+        if ioctl(f, TIOCEXCL) != 0 { Darwin.close(f); return "\(port) is in use by another app" }
+        _ = fcntl(f, F_SETFL, 0)
+        var t = termios()
+        tcgetattr(f, &t)
+        cfmakeraw(&t)
+        cfsetspeed(&t, speed_t(baud))
+        t.c_cflag |= tcflag_t(CS8 | CLOCAL | CREAD | CSTOPB)
+        t.c_cflag &= ~tcflag_t(PARENB | CRTSCTS)
+        // VMIN 0, VTIME 1: reads return after 0.1 s without data.
+        withUnsafeMutableBytes(of: &t.c_cc) { cc in
+            cc[Int(VMIN)] = 0
+            cc[Int(VTIME)] = 1
+        }
+        guard tcsetattr(f, TCSANOW, &t) == 0 else { Darwin.close(f); return "Couldn't configure \(port)" }
+        tcflush(f, TCIOFLUSH)
+        fd = f
+        catFD = f
+        return nil
+    }
+
+    private func closePort() {
+        io.lock()
+        defer { io.unlock() }
+        if fd >= 0 { Darwin.close(fd) }
+        fd = -1
+        catFD = -1
+    }
+
+    @discardableResult
+    private func send(_ s: String) -> Bool {
+        io.lock()
+        defer { io.unlock() }
+        return sendLocked(s)
+    }
+
+    /// Writes a command; the caller holds `io`.
+    private func sendLocked(_ s: String) -> Bool {
+        guard fd >= 0 else { return false }
+        let b = Array(s.utf8)
+        return b.withUnsafeBufferPointer { write(fd, $0.baseAddress, $0.count) } == b.count
+    }
+
+    /// Sends a query and reads the answer up to ";" (nil after ~0.4 s of silence or "?;").
+    private func command(_ q: String) -> String? {
+        guard fd >= 0 else { return nil }
+        tcflush(fd, TCIFLUSH)
+        guard send(q) else { return nil }
+        var out = [UInt8]()
+        var buf = [UInt8](repeating: 0, count: 64)
+        let deadline = Date().addingTimeInterval(0.4)
+        while Date() < deadline {
+            let n = read(fd, &buf, buf.count)
+            if n > 0 {
+                out += buf[0..<n]
+                if out.last == UInt8(ascii: ";") { break }
+            }
+        }
+        let s = String(decoding: out, as: UTF8.self)
+        guard s.hasSuffix(";"), s != "?;" else { return nil }
+        return s
+    }
+
+    private static func number(_ reply: String, _ prefix: String) -> UInt64? {
+        guard reply.hasPrefix(prefix) else { return nil }
+        return UInt64(reply.dropFirst(prefix.count).dropLast())
+    }
+
+    private static func model(_ id: String) -> String {
+        switch id {
+        case "ID0570;": "FT-991A"       // the FT-991 and FT-991A both answer 0570
+        case "ID0650;": "FT-891"
+        case "ID0800;": "FT-710"
+        case "ID0761;": "FTdx10"
+        case "ID0681;", "ID0682;": "FTdx101"
+        default: "Yaesu \(id.dropFirst(2).dropLast())"
+        }
+    }
+
+    private static func installSafetyHandlers() {
+        guard !handlersInstalled else { return }
+        handlersInstalled = true
+        // SIGTRAP: Swift runtime traps (force-unwrap of nil, bad index, overflow) on Apple silicon.
+        for s in [SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGSYS] {
+            signal(s, unkeyAndExit)
+        }
+        atexit { writeUnkey() }
+    }
+}

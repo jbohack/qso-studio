@@ -1,0 +1,4 @@
+jt9 (the FT8/FT4 decoder) and the FFTW libraries it uses are from WSJT-X
+(https://wsjt.sourceforge.io), copyright Joe Taylor K1JT and the WSJT Development Group,
+licensed under the GNU General Public License v3. FFTW is GPL-licensed as well.
+QSO Studio runs jt9 as a separate program to decode each period.

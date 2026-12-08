@@ -1,0 +1,10 @@
+# Build output
+/build/
+*.o
+*.app/
+
+# ft8_lib upstream checkout (the parts QSO Studio uses are in Sources/FTX)
+/vendor/
+
+# macOS
+.DS_Store

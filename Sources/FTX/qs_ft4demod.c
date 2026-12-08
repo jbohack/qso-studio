@@ -1,0 +1,359 @@
+// QSO Studio: FT4 demodulation the way WSJT-X's ft4_decode does it, for each candidate the
+// waterfall search finds:
+//   1. Downsample (ft4_downsample): the slot's spectrum is cut to tones 0-3 (plus margins) around
+//      the candidate and brought back to the time domain at 666.7 samples/s (32 per symbol).
+//   2. Fine sync (sync4d): time (1.5 ms steps) and frequency (0.5 Hz steps) that best match the
+//      four Costas arrays, each correlated coherently over its 4 symbols.
+//   3. Symbol spectra: an exact 32-point DFT, tones 0-3, for each of the 103 symbols.
+//   4. Soft bits (get_ft4_bitmetrics) from single symbols and from 2 and 4 symbols combined
+//      coherently; each is tried with LDPC in turn.
+// ft8_lib's own FT4 decoder reads tone power off a 10 Hz waterfall grid and misses even very
+// strong signals that are off the grid or fading; this is what WSJT-X decodes them with.
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fft/kiss_fft.h>
+#include <fft/kiss_fftr.h>
+#include <ft8/constants.h>
+#include <ft8/crc.h>
+#include <ft8/ldpc.h>
+#include <ft8/message.h>
+#include "qs_osd.h"
+#include "qs_ft4demod.h"
+
+// 6.6 s of audio (what the app decodes: DT up to about +1 s) at 12 kHz; downsampled by 18 to 666.7 Hz.
+enum { NFFT1 = 79200, NDOWN = 18, NFFT2 = NFFT1 / NDOWN, NSS = 32, NN = 103, NF = 25 };
+static const double FS2 = 12000.0 / NDOWN;              // 666.67 samples/s
+static const double BAUD = 12000.0 / 576;               // 20.833 Hz
+
+static const int kCostas4[4][4] = { { 0, 1, 3, 2 }, { 1, 0, 2, 3 }, { 2, 3, 1, 0 }, { 3, 2, 0, 1 } };
+static const int kSyncAt[4] = { 0, 33, 66, 99 };        // first symbol of each Costas array
+static const int kGray4[4] = { 0, 1, 3, 2 };
+
+struct qs_ft4demod {
+    const struct qs_ft4demod* parent; // a worker: uses the parent's slot spectrum
+    kiss_fftr_cfg fwd;
+    kiss_fft_cfg inv;
+    float* in;
+    kiss_fft_cpx* X;              // spectrum of the slot, NFFT1/2+1 bins
+    kiss_fft_cpx* c1;             // NFFT2 scratch
+    kiss_fft_cpx* cd;             // downsampled signal, NFFT2 samples at 666.7 Hz
+    float window[NFFT2];          // ft4_downsample's pass band, by c1 index
+    float bmet[3][FTX_LDPC_N];
+    double f1, t1;
+    kiss_fft_cpx tone[4][NSS];    // e^(+2 pi i t j / 32): tone t over one symbol
+    kiss_fft_cpx twk[NF][4 * NSS];// frequency tweaks, -6..6 Hz in 0.5 Hz steps, over 4 symbols
+};
+
+static qs_ft4demod_t* make(const qs_ft4demod_t* parent)
+{
+    qs_ft4demod_t* d = calloc(1, sizeof(*d));
+    if (!d) return NULL;
+    d->parent = parent;
+    if (!parent) {
+        d->fwd = kiss_fftr_alloc(NFFT1, 0, NULL, NULL);
+        d->in = malloc(sizeof(float) * NFFT1);
+        d->X = malloc(sizeof(kiss_fft_cpx) * (NFFT1 / 2 + 1));
+    }
+    d->inv = kiss_fft_alloc(NFFT2, 1, NULL, NULL);
+    d->c1 = malloc(sizeof(kiss_fft_cpx) * NFFT2);
+    d->cd = malloc(sizeof(kiss_fft_cpx) * NFFT2);
+    if ((!parent && (!d->fwd || !d->in || !d->X)) || !d->inv || !d->c1 || !d->cd) { qs_ft4demod_free(d); return NULL; }
+    // Pass band: flat from -0.5 to 3.5 tone spacings, raised-cosine edges half a spacing wide.
+    const double df = 12000.0 / NFFT1;
+    for (int i = 0; i < NFFT2; ++i) {
+        double f = (i <= NFFT2 / 2 ? i : i - NFFT2) * df / BAUD;   // in tone spacings from tone 0
+        double w;
+        if (f < -1.0 || f > 4.0) w = 0;
+        else if (f < -0.5) w = 0.5 * (1 - cos(M_PI * (f + 1.0) / 0.5));
+        else if (f <= 3.5) w = 1;
+        else w = 0.5 * (1 + cos(M_PI * (f - 3.5) / 0.5));
+        d->window[i] = (float)w;
+    }
+    for (int t = 0; t < 4; ++t)
+        for (int j = 0; j < NSS; ++j) {
+            double a = 2 * M_PI * t * j / NSS;
+            d->tone[t][j].r = (float)cos(a); d->tone[t][j].i = (float)sin(a);
+        }
+    for (int f = 0; f < NF; ++f)
+        for (int k = 0; k < 4 * NSS; ++k) {
+            double a = 2 * M_PI * (f - (NF - 1) / 2) * 0.5 / FS2 * k;
+            d->twk[f][k].r = (float)cos(a); d->twk[f][k].i = (float)sin(a);
+        }
+    return d;
+}
+
+qs_ft4demod_t* qs_ft4demod_new(void) { return make(NULL); }
+
+qs_ft4demod_t* qs_ft4demod_new_worker(const qs_ft4demod_t* parent) { return parent ? make(parent) : NULL; }
+
+void qs_ft4demod_free(qs_ft4demod_t* d)
+{
+    if (!d) return;
+    if (d->fwd) kiss_fftr_free(d->fwd);
+    if (d->inv) kiss_fft_free(d->inv);
+    free(d->in); free(d->X); free(d->c1); free(d->cd);
+    free(d);
+}
+
+void qs_ft4demod_load(qs_ft4demod_t* d, const float* x, int n)
+{
+    if (d->parent) return;
+    if (n > NFFT1) n = NFFT1;
+    memcpy(d->in, x, sizeof(float) * n);
+    memset(d->in + n, 0, sizeof(float) * (NFFT1 - n));
+    kiss_fftr(d->fwd, d->in, d->X);
+}
+
+/// The band around tone 0 at f0, at 666.7 samples/s, tone 0 at DC.
+static void downsample(qs_ft4demod_t* d, double f0)
+{
+    const double df = 12000.0 / NFFT1;
+    const kiss_fft_cpx* X = d->parent ? d->parent->X : d->X;
+    int i0 = (int)lround(f0 / df);
+    memset(d->c1, 0, sizeof(kiss_fft_cpx) * NFFT2);
+    for (int i = 0; i <= NFFT2 / 2; ++i) {
+        if (i0 + i <= NFFT1 / 2 && i0 + i >= 0) d->c1[i] = X[i0 + i];
+        if (i > 0 && i0 - i >= 0 && i0 - i <= NFFT1 / 2) d->c1[NFFT2 - i] = X[i0 - i];
+    }
+    for (int i = 0; i < NFFT2; ++i) { d->c1[i].r *= d->window[i]; d->c1[i].i *= d->window[i]; }
+    kiss_fft(d->inv, d->c1, d->cd);
+    const float fac = 1.0f / sqrtf((float)NFFT1 * NFFT2);
+    for (int i = 0; i < NFFT2; ++i) { d->cd[i].r *= fac; d->cd[i].i *= fac; }
+}
+
+/// One symbol of tone t at sample i, correlated: |sum cd * conj(tone)|.
+static inline void sym_corr(const qs_ft4demod_t* d, int i, int t, const kiss_fft_cpx* tw, float* zr_out, float* zi_out)
+{
+    float zr = 0, zi = 0;
+    for (int j = 0; j < NSS; ++j) {
+        kiss_fft_cpx a = d->tone[t][j];
+        if (tw) { float r = a.r * tw[j].r - a.i * tw[j].i, im = a.r * tw[j].i + a.i * tw[j].r; a.r = r; a.i = im; }
+        const kiss_fft_cpx c = d->cd[i + j];
+        zr += c.r * a.r + c.i * a.i;
+        zi += c.i * a.r - c.r * a.i;
+    }
+    *zr_out = zr; *zi_out = zi;
+}
+
+/// Sync at sample i0 (start of the first Costas symbol). f < 0: per symbol, magnitudes summed
+/// (tolerates a frequency error); else coherent over each 4-symbol array with tweak f.
+static float sync4d(const qs_ft4demod_t* d, int i0, int f)
+{
+    float sync = 0;
+    for (int m = 0; m < 4; ++m) {
+        int start = i0 + kSyncAt[m] * NSS;
+        if (start < 0 || start + 4 * NSS > NFFT2) continue;
+        float br = 0, bi = 0;
+        for (int s = 0; s < 4; ++s) {
+            float zr, zi;
+            sym_corr(d, start + s * NSS, kCostas4[m][s], f >= 0 ? d->twk[f] + s * NSS : NULL, &zr, &zi);
+            if (f < 0) sync += sqrtf(zr * zr + zi * zi);
+            else { br += zr; bi += zi; }
+        }
+        if (f >= 0) sync += sqrtf(br * br + bi * bi);
+    }
+    return sync;
+}
+
+static void normalize(float* b, int n)
+{
+    double s = 0, s2 = 0;
+    for (int i = 0; i < n; ++i) { s += b[i]; s2 += (double)b[i] * b[i]; }
+    s /= n; s2 /= n;
+    double var = s2 - s * s;
+    double sig = var > 0 ? sqrt(var) : sqrt(s2);
+    if (sig <= 0) return;
+    for (int i = 0; i < n; ++i) b[i] = (float)(b[i] / sig);
+}
+
+static inline int xor_bit(int i) { return (kFT4_XOR_sequence[i / 8] >> (7 - i % 8)) & 1; }
+
+static int try_ldpc(const float* llr_in, int iters, const uint8_t* ap_bits, const uint8_t* ap_mask,
+                    ftx_message_t* msg, int* hard_errors)
+{
+    float llr[FTX_LDPC_N];
+    memcpy(llr, llr_in, sizeof(llr));
+    if (ap_bits && ap_mask) {
+        float apmag = 0;
+        for (int i = 0; i < FTX_LDPC_N; ++i) apmag = fmaxf(apmag, fabsf(llr[i]));
+        apmag *= 1.01f;
+        // The known payload bits as sent: FT4 XORs the payload with a fixed sequence.
+        for (int i = 0; i < 77; ++i) if (ap_mask[i]) llr[i] = (ap_bits[i] ^ xor_bit(i)) ? apmag : -apmag;
+    }
+    uint8_t plain[FTX_LDPC_N];
+    int errors = 0;
+    bp_decode(llr, iters, plain, &errors);
+    if (errors > 0) return 0;
+    uint8_t a91[FTX_LDPC_K_BYTES];
+    memset(a91, 0, sizeof(a91));
+    for (int i = 0; i < FTX_LDPC_K; ++i) if (plain[i]) a91[i / 8] |= (uint8_t)(0x80u >> (i % 8));
+    uint16_t crc_rx = ftx_extract_crc(a91);
+    a91[9] &= 0xF8;
+    a91[10] = 0;
+    if (crc_rx != ftx_compute_crc(a91, 96 - 14)) return 0;
+    int nz = 0;                                          // all-zero codeword: the classic false decode
+    for (int i = 0; i < 10; ++i) nz |= a91[i];
+    if (!nz) return 0;
+    msg->hash = crc_rx;
+    for (int i = 0; i < 10; ++i) msg->payload[i] = a91[i] ^ kFT4_XOR_sequence[i];
+    if (hard_errors) {
+        int e = 0;
+        for (int i = 0; i < FTX_LDPC_N; ++i) {
+            if (ap_mask && i < 77 && ap_mask[i]) continue;
+            if ((llr_in[i] > 0) != (plain[i] != 0)) ++e;
+        }
+        *hard_errors = e;
+    }
+    return 1;
+}
+
+int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
+{
+    // 1. Downsample; find the start (from t0 - 0.25 s to t0 + 0.15 s), then the frequency
+    //    (±6 Hz), then the start again, finely.
+    downsample(d, f0);
+    int ic = (int)lround(t0 * FS2) + NSS;             // t0: start of the ramp symbol before sync
+    int ibest = ic;
+    float smax = -1;
+    for (int i = ic - 166; i <= ic + 100; i += 2) {
+        float s = sync4d(d, i, -1);
+        if (s > smax) { smax = s; ibest = i; }
+    }
+    for (int i = ibest - 1; i <= ibest + 1; i += 2) {
+        float s = sync4d(d, i, -1);
+        if (s > smax) { smax = s; ibest = i; }
+    }
+    double delbest = 0;
+    smax = -1;
+    for (int k = 0; k < NF; ++k) {
+        float s = sync4d(d, ibest, k);
+        if (s > smax) { smax = s; delbest = (k - (NF - 1) / 2) * 0.5; }
+    }
+    double f1 = f0 + delbest;
+    if (delbest != 0) downsample(d, f1);
+    smax = -1;
+    int i2 = ibest;
+    for (int i = ibest - 6; i <= ibest + 6; ++i) {
+        float s = sync4d(d, i, (NF - 1) / 2);
+        if (s > smax) { smax = s; i2 = i; }
+    }
+    ibest = i2;
+
+    // 2. Symbol spectra.
+    static __thread kiss_fft_cpx cs[NN][4];
+    for (int k = 0; k < NN; ++k) {
+        int i1 = ibest + k * NSS;
+        for (int t = 0; t < 4; ++t) {
+            float zr = 0, zi = 0;
+            if (i1 >= 0 && i1 + NSS <= NFFT2) sym_corr(d, i1, t, NULL, &zr, &zi);
+            cs[k][t].r = zr; cs[k][t].i = zi;
+        }
+    }
+    // Sync quality: how many of the 16 Costas symbols are the strongest tone (WSJT-X: >= 8).
+    int nsync = 0;
+    for (int m = 0; m < 4; ++m)
+        for (int s = 0; s < 4; ++s) {
+            int k = kSyncAt[m] + s, best = 0;
+            float pb = -1;
+            for (int t = 0; t < 4; ++t) {
+                float p = cs[k][t].r * cs[k][t].r + cs[k][t].i * cs[k][t].i;
+                if (p > pb) { pb = p; best = t; }
+            }
+            if (best == kCostas4[m][s]) nsync++;
+        }
+    if (nsync < 8) return 0;
+
+    // 3. Soft bits for all 103 symbols (206 bits), from 1, 2 and 4 symbols at a time, as
+    //    get_ft4_bitmetrics; the data bits are then taken out between the Costas arrays.
+    static __thread float bm[3][2 * NN];
+    static __thread float s2[256];
+    memset(bm, 0, sizeof bm);
+    for (int seq = 0; seq < 3; ++seq) {
+        int nsym = seq == 0 ? 1 : seq == 1 ? 2 : 4;
+        int nt = 1 << (2 * nsym);
+        int ibmax = 2 * nsym - 1;
+        for (int ks = 0; ks + nsym <= NN; ks += nsym) {
+            for (int i = 0; i < nt; ++i) {
+                double r = 0, im = 0;
+                for (int s = 0; s < nsym; ++s) {
+                    int t = kGray4[(i >> (2 * (nsym - 1 - s))) & 3];
+                    r += cs[ks + s][t].r; im += cs[ks + s][t].i;
+                }
+                s2[i] = (float)sqrt(r * r + im * im);
+            }
+            int ipt = 2 * ks;
+            for (int ib = 0; ib <= ibmax; ++ib) {
+                if (ipt + ib >= 2 * NN) continue;
+                int bit = ibmax - ib;
+                float m1 = -1e30f, m0 = -1e30f;
+                for (int i = 0; i < nt; ++i) {
+                    if ((i >> bit) & 1) { if (s2[i] > m1) m1 = s2[i]; }
+                    else if (s2[i] > m0) m0 = s2[i];
+                }
+                bm[seq][ipt + ib] = m1 - m0;
+            }
+        }
+    }
+    // The last symbols don't fill a group of 2 or 4: single-symbol (and 2-symbol) values there.
+    bm[1][204] = bm[0][204]; bm[1][205] = bm[0][205];
+    for (int i = 200; i < 204; ++i) bm[2][i] = bm[1][i];
+    bm[2][204] = bm[0][204]; bm[2][205] = bm[0][205];
+    const float scalefac = 2.83f;
+    for (int seq = 0; seq < 3; ++seq) {
+        normalize(bm[seq], 2 * NN);
+        float* out = d->bmet[seq];
+        // Data symbols 4-32, 37-65, 70-98 (0-based): bits 8-65, 74-131, 140-197.
+        for (int i = 0; i < 58; ++i) {
+            out[i] = scalefac * bm[seq][8 + i];
+            out[58 + i] = scalefac * bm[seq][74 + i];
+            out[116 + i] = scalefac * bm[seq][140 + i];
+        }
+    }
+    d->f1 = f1;
+    d->t1 = (ibest - NSS) / FS2;                      // start of the transmission (ramp symbol)
+    return 1;
+}
+
+int qs_ft4demod_try(qs_ft4demod_t* d, int iters, const uint8_t* ap_bits, const uint8_t* ap_mask,
+                    ftx_message_t* msg, int* hard_errors, double* f_out, double* t_out)
+{
+    for (int j = 0; j < 3; ++j) {
+        if (try_ldpc(d->bmet[j], iters, ap_bits, ap_mask, msg, hard_errors)) {
+            if (f_out) *f_out = d->f1;
+            if (t_out) *t_out = d->t1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/// OSD on soft bits that BP couldn't decode (deep decoding). Same results as try.
+int qs_ft4demod_try_osd(qs_ft4demod_t* d, int order2, const uint8_t* ap_bits, const uint8_t* ap_mask,
+                    ftx_message_t* msg, int* hard_errors, float* dmin)
+{
+    for (int j = 0; j < 2; ++j) {
+        float llr[FTX_LDPC_N];
+        memcpy(llr, d->bmet[j == 0 ? 0 : 2], sizeof llr);
+        if (ap_bits && ap_mask) {
+            float apmag = 0;
+            for (int i = 0; i < FTX_LDPC_N; ++i) apmag = fmaxf(apmag, fabsf(llr[i]));
+            apmag *= 1.01f;
+            for (int i = 0; i < 77; ++i) if (ap_mask[i]) llr[i] = (ap_bits[i] ^ xor_bit(i)) ? apmag : -apmag;
+        }
+        uint8_t cw[FTX_LDPC_N];
+        int herr = 0;
+        float dm = 0;
+        if (!qs_osd174(llr, ap_bits ? ap_mask : NULL, order2, cw, &herr, &dm)) continue;
+        uint8_t a91[FTX_LDPC_K_BYTES];
+        memset(a91, 0, sizeof a91);
+        for (int i = 0; i < FTX_LDPC_K; ++i) if (cw[i]) a91[i / 8] |= (uint8_t)(0x80u >> (i % 8));
+        msg->hash = ftx_extract_crc(a91);
+        a91[9] &= 0xF8;
+        for (int i = 0; i < 10; ++i) msg->payload[i] = a91[i] ^ kFT4_XOR_sequence[i];
+        if (hard_errors) *hard_errors = herr;
+        if (dmin) *dmin = dm;
+        return 1;
+    }
+    return 0;
+}

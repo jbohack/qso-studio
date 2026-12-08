@@ -1,0 +1,221 @@
+# QSO Studio
+
+A native macOS app for FT8 and FT4. It decodes, works stations automatically or by hand, keys the
+radio over CAT, logs, and uploads to LoTW. It does the work of WSJT-X, an auto-sequencer and
+GridTracker in one window.
+
+![Dashboard](docs/dashboard.png)
+
+## Features
+
+- **One-screen Dashboard**: the map, the contact in progress, the waterfall and spectrum, and
+  every CQ heard, ranked and ready to call.
+- **Automatic or Manual**: let it run (Auto, Hunt or Run), or pick each station yourself.
+- **WSJT-X's own decoder**: `jt9` is bundled, plus a second decoder of its own that fills in
+  hashed calls and catches the odd weak signal `jt9` misses.
+- **Smart sequencing**:
+  - new countries first;
+  - no duplicate contacts on the same day;
+  - moves on from stations that are busy or not answering;
+  - answers stations calling you first.
+- **CAT control** for Yaesu radios, with PTT that is timed precisely and several layers of
+  protection against getting stuck transmitting.
+- **Logging and LoTW**: ADIF log, and each contact is uploaded through TQSL as soon as it's logged.
+- **Web page** on your network to watch it, and run it, from a phone or tablet.
+- **Standalone**: WSJT-X doesn't need to be running. If it is, QSO Studio listens alongside it.
+
+## Requirements
+
+- macOS 14 or later (Apple silicon or Intel)
+- Xcode Command Line Tools (`xcode-select --install`); Xcode isn't needed
+- WSJT-X installed once at build time, to bundle its `jt9` decoder. Without it, QSO Studio uses
+  its own decoder.
+- A Yaesu radio with CAT over USB: FT-991/991A, FT-891, FT-710, FTdx10 or FTdx101
+- ARRL TQSL, for LoTW uploads (optional)
+
+## Install
+
+```sh
+./build.sh
+```
+
+This builds and signs `~/Applications/QSO Studio.app`, then opens it. If QSO Studio is operating,
+the build waits until you press Stop before replacing it (`FORCE_INSTALL=1` skips the wait).
+
+On first launch it imports your call, grid, serial port, audio devices and Tx settings from WSJT-X.
+Check them in **Settings**.
+
+> **FT-991/991A:** set menu **062 DATA MODE** to **OTHERS**. With PSK, the radio reads 1 kHz
+> high in DATA-USB: transmissions land 1 kHz below where you think, and the top of the band isn't
+> received.
+
+## Operating
+
+### Automatic
+
+Pick a strategy and press **Start** (⌘↩):
+
+| Strategy | What it does |
+|---|---|
+| **Hunt** | Answers CQs, best first |
+| **Run** | Calls CQ and works whoever answers |
+| **Auto** | Hunts when there's something worth answering; calls CQ when the band is quiet |
+
+### Manual
+
+Nothing is transmitted until you choose to:
+
+- **Call** next to a CQ, **Answer** next to a station calling you, or double-click any decode.
+  That works one contact, then stops.
+- **Call CQ** calls until someone answers, works them, then stops.
+
+Switching to Manual while the automation is running lets the current contact finish first.
+
+### How stations are chosen
+
+- **Priority**:
+  1. stations calling you;
+  2. new countries;
+  3. countries new on this band;
+  4. new grids;
+  5. then the strongest signal.
+- **Skipped**: stations already worked on this band today (UTC), contest CQs, and CQs directed
+  somewhere you're not (`CQ DX`, `CQ JA` and so on).
+- **Gives up** after 2 unanswered calls (configurable), or 4 repeats once a contact is under way,
+  then leaves that station alone for 10 minutes.
+  - Based on WSJT-X history: a third call was answered 4–7% of the time, a fourth almost never.
+- **Moves on** as soon as the station it's calling is heard working someone else. The exceptions:
+  - new countries are kept through their pileup (up to 8 periods);
+  - so are stations you picked yourself.
+- **Late answers are still taken.** Giving up only stops the calling: if the station answers a
+  period or two later, the contact goes ahead.
+- **Logged** when RR73 is sent (Run), or when RR73, RRR or 73 is received (Hunt).
+
+### Keyboard shortcuts
+
+| Keys | Action |
+|---|---|
+| ⌘↩ | Start / Stop (Manual: Call CQ) |
+| ⇧⌘M | Switch Automatic / Manual |
+| ⌘. | Halt Tx, immediately |
+| ⇧⌘K | Skip the current contact |
+| ⇧⌘F | Move Tx to a clear frequency |
+| ⇧⌘P | Privacy mode (hides your call and grid) |
+
+### Pages
+
+| Page | |
+|---|---|
+| **Dashboard** | Controls, map, current contact and activity, waterfall, CQs Now |
+| **Band Activity** | Full decode lists (as in WSJT-X), Rx frequency, Tune |
+| **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
+| **Map** | Stations on the air and the grids you've worked |
+| **Propagation** | Band conditions |
+| **Log** | Your log |
+| **Statistics** | Contact counts and other figures |
+| **Activity** | What the app did, and why |
+| **Settings** | Station, radio, audio, operating, LoTW, web page |
+
+## Radio and safety
+
+- **Connecting only reads the radio.** Nothing is transmitted until you press Start or Call.
+  Operating never starts by itself.
+- **The radio is unkeyed** on:
+  - Halt Tx;
+  - quit;
+  - a crash or kill (signal handlers send `TX0;`);
+  - a transmission that runs past its time (a watchdog in the CAT poll).
+- **Tx watchdog:** stops after 20 minutes of transmitting with no answers. Time spent only
+  listening doesn't count.
+- **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the
+  period. A strict timer off the main thread keeps PTT within about 1 ms, and the display can't
+  delay it.
+- **Sharing with WSJT-X:** while WSJT-X has the radio, QSO Studio leaves CAT alone, listens on the
+  shared audio input, and follows WSJT-X's band and mode.
+
+## Decoding
+
+At the end of each period (13.9 s into FT8, 6.6 s into FT4), the audio is decoded two ways at once.
+
+- **WSJT-X's `jt9`** runs with the same a-priori context WSJT-X gives it:
+  - your call and grid;
+  - the station you're working;
+  - your Rx frequency;
+  - how far the contact has progressed.
+
+  A busy FT8 period takes 0.3–0.6 s. If `jt9` fails or runs late, that period's decodes come from
+  QSO Studio's own decoder.
+- **QSO Studio's own decoder** (`Sources/FTX`) is [ft8_lib](https://github.com/kgoba/ft8_lib)
+  extended to work the way WSJT-X does:
+  - coherent demodulation over 1, 2 and 3 symbols (1, 2 and 4 for FT4);
+  - a-priori decoding;
+  - multi-pass signal subtraction;
+  - WSJT-X-style SNR.
+
+  It finds about 85% of what WSJT-X does on live band recordings, with no false decodes. It also
+  remembers calls between periods, which fills in the hashed calls `jt9` shows as `<...>`.
+
+Every decode and transmission is also written to `ALL.TXT` in WSJT-X's format, for comparison.
+
+## LoTW
+
+Each contact is signed and uploaded with TQSL as soon as it's logged. If TQSL or the internet is
+unavailable, uploads are queued, survive restarts, and are retried every 5 minutes. Pick the TQSL
+station location in **Settings › LoTW**.
+
+## Files
+
+All in `~/Library/Application Support/QSO Studio/`:
+
+| File | |
+|---|---|
+| `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
+| `ALL.TXT` | Every decode and transmission |
+| `lotw_queue.json` | Contacts waiting to upload |
+
+## Development
+
+```sh
+Tests/run.sh        # QSO engine tests (seconds)
+Tests/run.sh all    # plus the over-the-air loopback (a few minutes; needs jt9)
+```
+
+- **Engine tests** (`Tests/sim/EngineTests.swift`) run the sequencer through each scenario:
+  - full contacts in each mode;
+  - give-ups and busy stations;
+  - new-country priority;
+  - Manual and one-shot behaviour.
+- **Over-the-air loopback** (`Tests/sim/OTALoopback.swift`) tests calling and decoding end to end
+  with no radio:
+  1. it synthesizes a busy band, with noise and a DX station at a set SNR and clock offset;
+  2. that audio goes through the app's decode path into the engine;
+  3. each transmission is decoded by `jt9` at the DX end, and the DX answers as a WSJT-X
+     operator would.
+- **Dry run:** a simulated radio and silent audio, with a separate log. It never touches the
+  serial port:
+
+  ```sh
+  QSOSTUDIO_SIMULATE=1 QSOSTUDIO_SIM_LOG=/tmp/dry.adi \
+    ~/Applications/QSO\ Studio.app/Contents/MacOS/QSOStudio
+  ```
+
+### Layout
+
+```
+Sources/App/       SwiftUI app
+  QSOEngine.swift    the sequencer (pure logic, tested)
+  Station.swift      app state: audio, decoding, Tx scheduling, logging
+  Radio.swift        Yaesu CAT
+  Dashboard.swift    the main screen
+Sources/FTX/       FT8/FT4 encoder and decoder (C)
+Resources/         icon, country file (cty.dat), jt9 notice
+Tests/             engine tests, loopback, sample recordings
+```
+
+## Credits and licenses
+
+- [ft8_lib](https://github.com/kgoba/ft8_lib) by Kārlis Goba: MIT (`Sources/FTX/LICENSE-ft8_lib.txt`)
+- `jt9` from [WSJT-X](https://wsjt.sourceforge.io) by Joe Taylor K1JT and the WSJT Development
+  Group, and FFTW: GPLv3, bundled at build time and run as a separate program
+  (`Resources/JT9-NOTICE.txt`)
+- Country file `cty.dat` by AD1C ([country-files.com](https://www.country-files.com))

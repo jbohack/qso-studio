@@ -1,0 +1,13 @@
+// QSO Studio: ordered-statistics decoding of the FT8/FT4 LDPC code (see qs_osd.c).
+#ifndef QS_OSD_H
+#define QS_OSD_H
+
+#include <stdint.h>
+
+/// Decodes 174 log-likelihoods (positive: bit 1) by OSD: order 1 over all 91 information bits,
+/// order 2 over the `order2` least reliable. ap_mask (77 bits, may be NULL) marks AP-forced bits,
+/// never flipped. On success writes the codeword (174 bits, 0/1), the hard errors among the
+/// non-AP bits and the weighted distance, and returns 1. Only CRC-valid codewords are returned.
+int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw, int* hard_errors, float* dmin);
+
+#endif
