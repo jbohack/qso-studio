@@ -33,11 +33,30 @@ struct OverviewMap: View {
         let target = c.qsoCall
         let pins = c.todaysContacts
         let heardCalls = Set(heard.map(\.call))
+        let others = c.mapShowQSOs ? c.otherQSOs : []
         Map(position: $c.overviewPosition) {
             // Clean style: no labels or borders, the imagery dimmed so the stations stand out.
             if c.mapClean {
                 MapPolygon(coordinates: OverviewMap.shade)
                     .foregroundStyle(Color.black.opacity(0.42))
+            }
+            // Other stations working each other: a thin line between them, and a ring for the
+            // partner when it isn't heard here (a dashed ring: placed by its country, not its grid).
+            if c.mapShowQSOs {
+                ForEach(others) { q in
+                    MapPolyline(coordinates: Geo.arc(q.aAt, q.bAt, bow: 0.12, steps: 40))
+                        .stroke(Hue.other.opacity(0.55), style: StrokeStyle(lineWidth: 1.3, lineCap: .round))
+                }
+                ForEach(others.filter { !heardCalls.contains($0.b) && !Calls.same($0.b, target) }) { q in
+                    Annotation(q.b, coordinate: q.bAt, anchor: .center) {
+                        Circle()
+                            .strokeBorder(Hue.other.opacity(0.9), style: StrokeStyle(lineWidth: 1.5, dash: q.bExact ? [] : [2, 2]))
+                            .frame(width: 8, height: 8)
+                            .help("\(q.b) · working \(q.a)" + (q.bExact ? "" : " · placed by country (grid not heard)")
+                                  + "\n\(c.redact(q.message))")
+                    }
+                    .annotationTitles(.hidden)
+                }
             }
             if let home {
                 // Stations calling you: a dashed line to you.
@@ -136,6 +155,14 @@ struct OverviewMap: View {
             .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
             key(Circle().fill(Hue.callingMe), "Calling you")
             key(Circle().fill(Hue.cq), "CQ")
+            Toggle(isOn: $c.mapShowQSOs) {
+                HStack(spacing: 4) {
+                    Capsule().fill(Hue.other).frame(width: 12, height: 2.5)
+                    Text("QSOs")
+                }
+            }
+            .toggleStyle(.checkbox)
+            .help("Lines between other stations working each other")
             key(Circle().fill(Hue.other), "In a QSO")
             key(RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.9)), "Worked today")
         }

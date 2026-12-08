@@ -159,6 +159,7 @@ final class Station: ObservableObject {
     @Published var lotwLocation: String { didSet { save("lotwLocation", lotwLocation) } }
     @Published var connectAtLaunch: Bool { didSet { save("connectAtLaunch", connectAtLaunch) } }
     @Published var mapClean: Bool { didSet { save("mapClean", mapClean) } }
+    @Published var mapShowQSOs: Bool { didSet { save("mapShowQSOs", mapShowQSOs) } }
 
     // MARK: Live state
 
@@ -268,7 +269,7 @@ final class Station: ObservableObject {
             "mode": "FT8", "opMode": "auto", "cqWord": "", "txFirst": true, "maxCalls": 2, "maxCallsFT4": 2,
             "skipWorked": true, "watchdogMinutes": 20, "depth": 3, "writeWSJTXLog": true, "autoClearFreq": true,
             "alertNewCountry": true, "soundOnLog": true, "logSound": "Hero", "manualBand": "20m", "webEnabled": true, "privacyMode": false, "rosterMinutes": 3,
-            "lotwUpload": true, "connectAtLaunch": true, "mapClean": true, "manualControl": false,
+            "lotwUpload": true, "connectAtLaunch": true, "mapClean": true, "mapShowQSOs": true, "manualControl": false,
             "lotwLocation": defaultLocation,
         ])
         myCall = defaults.string(forKey: "myCall") ?? ""
@@ -305,6 +306,7 @@ final class Station: ObservableObject {
         lotwLocation = defaults.string(forKey: "lotwLocation") ?? ""
         connectAtLaunch = defaults.bool(forKey: "connectAtLaunch")
         mapClean = defaults.bool(forKey: "mapClean")
+        mapShowQSOs = defaults.bool(forKey: "mapShowQSOs")
 
         engine.setMode(opMode)
         syncEngine()
@@ -321,6 +323,7 @@ final class Station: ObservableObject {
         if Self.simulate { radio.simulate(dialHz: Bands.dial(manualBand, mode: mode) ?? 7_074_000); log("DRY RUN: simulated radio, silent audio") }
         importLogOnce()
         reloadLog()
+        loadGridHistory()
         loadLoTW()
         restartAudio()
         processedMode = mode
@@ -433,6 +436,45 @@ final class Station: ObservableObject {
 
     var canStart: Bool { radioConnected && !myCall.isEmpty && myGrid.count >= 4 && !tuning }
     var homeCoordinate: CLLocationCoordinate2D? { Geo.coordinate(grid: myGrid) }
+
+    /// Where a station is: its grid if it's been heard sending one (or is in the log), else its
+    /// country's location for small countries. `exact` is false for the country guess.
+    func location(of call: String) -> (coordinate: CLLocationCoordinate2D, exact: Bool)? {
+        let grid = roster.first { $0.call == call }.map(\.grid).flatMap { $0.isEmpty ? nil : $0 } ?? gridCache[call]
+        if let grid, let p = Geo.place(call: call, grid: grid) { return (p, true) }
+        if let c = CountryFile.shared.approximateLocation(forCall: call) {
+            return (CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon), false)
+        }
+        return nil
+    }
+
+    /// Two other stations in a QSO with each other, heard in the last few minutes (the roster's
+    /// window), for the map.
+    struct OtherQSO: Identifiable {
+        var id: String { a + "|" + b }
+        let a: String, b: String                 // a: the one heard (sending), b: who they're working
+        let aAt: CLLocationCoordinate2D, bAt: CLLocationCoordinate2D
+        let bExact: Bool
+        let message: String
+    }
+
+    var otherQSOs: [OtherQSO] {
+        let me = myCall
+        var seen = Set<String>()
+        var out: [OtherQSO] = []
+        for r in roster.sorted(by: { $0.lastHeard > $1.lastHeard }) where r.kind == .other {
+            guard let m = QSOEngine.directed(r.message).first, Calls.isCallsign(m.to), Calls.isCallsign(m.from),
+                  !m.to.hasPrefix("<"), !m.from.hasPrefix("<"), !Calls.same(m.to, me), !Calls.same(m.from, me) else { continue }
+            let key = [Calls.clean(m.to), Calls.clean(m.from)].sorted().joined(separator: "|")
+            guard !seen.contains(key) else { continue }
+            guard let a = location(of: r.call), a.exact, let b = location(of: Calls.clean(m.to)) else { continue }
+            // Same place (a local QSO, or both guessed to one spot): nothing to draw.
+            guard abs(a.coordinate.latitude - b.coordinate.latitude) + abs(a.coordinate.longitude - b.coordinate.longitude) > 1.5 else { continue }
+            seen.insert(key)
+            out.append(OtherQSO(a: r.call, b: Calls.clean(m.to), aAt: a.coordinate, bAt: b.coordinate, bExact: b.exact, message: r.message))
+        }
+        return out
+    }
     var latitude: Double { homeCoordinate?.latitude ?? 0 }
     var longitude: Double { homeCoordinate?.longitude ?? 0 }
     var shownCall: String { privacyMode ? "••••••" : myCall }
@@ -1285,6 +1327,32 @@ final class Station: ObservableObject {
             if roster[i].kind == .toMe { roster[i].kind = .other }
         }
         reloadLog()
+    }
+
+    /// Grids of every station heard before, from QSO Studio's and WSJT-X's ALL.TXT (a CQ or a reply
+    /// carrying a grid), so stations heard now without one can still be placed on the map. Only
+    /// fills in calls not heard with a grid this session. A few MB: well under a second.
+    private func loadGridHistory() {
+        let files = [Self.supportDir.appendingPathComponent("ALL.TXT"),
+                     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WSJT-X/ALL.TXT")]
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var grids: [String: String] = [:]
+            for url in files.reversed() {                      // WSJT-X's (older) first: QSO Studio's wins
+                guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                for line in text.split(separator: "\n") {
+                    var t = line.split(separator: " ")
+                    if let last = t.last, last.count == 2, last.first == "a", last.last?.isNumber == true { t.removeLast() }  // AP mark
+                    guard t.count >= 3, let g = t.last, g.count == 4, Geo.isGrid(String(g)) else { continue }
+                    let call = String(t[t.count - 2])
+                    guard !call.hasPrefix("<"), Calls.isCallsign(call) else { continue }
+                    grids[Calls.clean(call)] = String(g)
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                for (k, v) in grids where self.gridCache[k] == nil { self.gridCache[k] = v }
+            }
+        }
     }
 
     func reloadLog() {

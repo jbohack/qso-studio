@@ -11,6 +11,8 @@ final class CountryFile {
     static let shared = CountryFile()
 
     private var exact: [String: Entity] = [:]
+    /// Each entity's location in cty.dat (latitude, longitude east), by name.
+    private var centers: [String: (lat: Double, lon: Double)] = [:]
     private var prefixes: [String: Entity] = [:]
     private var maxPrefix = 0
     private(set) var loadedFrom: String?
@@ -23,6 +25,24 @@ final class CountryFile {
             }
         }
     }
+
+    /// Where a station probably is when only its country is known: the country's location, for
+    /// countries small enough that it means something (not the US, Russia, Brazil and the like).
+    func approximateLocation(forCall call: String) -> (lat: Double, lon: Double)? {
+        guard let e = entity(forCall: call), !Self.tooBig.contains(e.name) else { return nil }
+        return centers[e.name]
+    }
+
+    private static let tooBig: Set<String> = [
+        "United States", "Canada", "Alaska", "European Russia", "Asiatic Russia", "Brazil", "Australia",
+        "China", "Argentina", "Kazakhstan", "India", "Mexico", "Indonesia", "Chile", "Greenland",
+        "Antarctica", "South Africa", "Peru", "Colombia", "Bolivia", "Venezuela", "Algeria",
+        "Saudi Arabia", "Iran", "Mongolia", "Libya", "Egypt", "Sudan", "Dem. Rep. of the Congo",
+        "Japan", "Norway", "Sweden", "Ukraine", "Asiatic Turkey", "Philippines", "Niger", "Mali", "Chad",
+        "Angola", "Ethiopia", "Mauritania", "Namibia", "Tanzania", "Nigeria", "Pakistan", "Afghanistan",
+        "Myanmar", "Thailand", "Zambia", "Somalia", "Madagascar", "Kenya", "Botswana", "Mozambique",
+        "Turkmenistan", "Uzbekistan", "Papua New Guinea", "New Zealand", "Finland", "Vietnam",
+    ]
 
     private static var candidates: [String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -46,6 +66,7 @@ final class CountryFile {
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                 guard f.count >= 8 else { continue }
                 current = (f[0], f[3])
+                if let lat = Double(f[4]), let lonW = Double(f[5]) { centers[f[0]] = (lat, -lonW) }   // cty.dat: + is west
                 // The entity's primary prefix (field 8) may carry a "*" (WAE-only entity).
                 let primary = f[7].replacingOccurrences(of: "*", with: "")
                 if !primary.isEmpty { add(primary, Entity(name: f[0], continent: f[3])) }

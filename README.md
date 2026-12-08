@@ -10,6 +10,11 @@ GridTracker in one window.
 
 - **One-screen Dashboard**: the map, the contact in progress, the waterfall and spectrum, and
   every CQ heard, ranked and ready to call.
+- **Live map**:
+  - who's on the air, who's calling you, and today's contacts;
+  - lines between other stations working each other (the QSOs checkbox turns them off);
+  - stations placed by grid, remembered from everything in your ALL.TXT history, or by country
+    for small countries when the grid has never been heard.
 - **Automatic or Manual**: let it run (Auto, Hunt or Run), or pick each station yourself.
 - **WSJT-X's own decoder**: `jt9` is bundled, plus a second decoder of its own that fills in
   hashed calls and catches the odd weak signal `jt9` misses.
