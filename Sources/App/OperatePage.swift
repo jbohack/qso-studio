@@ -235,13 +235,48 @@ struct WaterfallPanel: View {
 
     private var graph: some View {
         GeometryReader { g in
+            let stripH: CGFloat = 22
             let scaleH: CGFloat = 20
-            let specH = max(60, (g.size.height - scaleH) * 0.3)
-            let fallH = g.size.height - scaleH - specH
+            let specH = max(60, (g.size.height - stripH - scaleH) * 0.3)
+            let fallH = g.size.height - stripH - scaleH - specH
             let w = g.size.width
             let bw = Double(c.mode.bandwidth)
             let rx = Double(c.rxFreq), tx = Double(c.txFreq)
             let x: (Double) -> CGFloat = { hz in CGFloat(hz / RxAudio.maxHz) * w }
+            // What to watch now: while you transmit, your Tx passband; while you listen for a
+            // reply, the station you're working (Rx follows them). The one that matters this
+            // period is shaded and bold, and its label (in the strip above, clear of the
+            // waterfall) is solid; the other is faint.
+            let slot = c.mode.slot(at: Date().timeIntervalSince1970)
+            let txNow = c.transmitting || c.tuning || c.isTxSlot(slot)
+            let target = c.engine.target
+            let awaiting = !txNow && target != nil
+
+            VStack(spacing: 0) {
+            Canvas { ctx, size in
+                func tag(_ text: String, at hz: Double, _ color: Color, active: Bool, avoid: CGRect?) -> CGRect {
+                    let t = ctx.resolve(Text(verbatim: text).font(.system(size: 11, weight: .bold)).foregroundStyle(.white))
+                    let sz = t.measure(in: CGSize(width: 400, height: 40))
+                    let w0 = sz.width + 12
+                    var x0 = min(size.width - w0 - 2, max(2, x(hz)))
+                    if let a = avoid, x0 < a.maxX + 4, x0 + w0 > a.minX - 4 {      // don't cover the other label
+                        x0 = a.maxX + 4 + w0 <= size.width ? a.maxX + 4 : max(2, a.minX - 4 - w0)
+                    }
+                    let r = CGRect(x: x0, y: (size.height - sz.height - 4) / 2, width: w0, height: sz.height + 4)
+                    ctx.fill(Path(roundedRect: r, cornerRadius: r.height / 2), with: .color(color.opacity(active ? 0.95 : 0.35)))
+                    ctx.draw(t, at: CGPoint(x: r.midX, y: r.midY), anchor: .center)
+                    return r
+                }
+                let onTarget = target.map { abs(Double($0.freq) - rx) <= 10 } ?? false
+                let rxText = target != nil && onTarget
+                    ? (awaiting ? "Listening for \(target!.call) · \(Int(rx))" : "RX \(target!.call) · \(Int(rx))")
+                    : "RX \(Int(rx))"
+                let txText = txNow ? (c.tuning ? "TUNE \(Int(tx))" : "TX \(Int(tx)) · sending") : "TX \(Int(tx))"
+                let tr = tag(txText, at: tx, Self.txColor, active: txNow, avoid: nil)
+                _ = tag(rxText, at: rx, Self.rxColor, active: awaiting, avoid: tr)
+            }
+            .frame(height: stripH)
+            .background(Color(white: 0.09))
 
             ZStack(alignment: .topLeading) {
                 Canvas { ctx, size in
@@ -310,17 +345,10 @@ struct WaterfallPanel: View {
                         ctx.stroke(path, with: .color(Self.trace), lineWidth: 1.2)
                     }
 
-                    // What to watch now: while you transmit, your Tx passband; while you listen
-                    // for a reply, the station you're working (Rx follows them). The one that
-                    // matters this period is shaded, drawn bold and named; the other is faint.
-                    let slot = c.mode.slot(at: Date().timeIntervalSince1970)
-                    let txNow = c.transmitting || c.tuning || c.isTxSlot(slot)
-                    let target = c.engine.target
-                    let awaiting = !txNow && target != nil
                     func lines(_ hz: Double, _ color: Color, active: Bool) {
                         if active {
                             ctx.fill(Path(CGRect(x: x(hz), y: scaleH, width: x(hz + bw) - x(hz), height: size.height - scaleH)),
-                                     with: .color(color.opacity(0.13)))
+                                     with: .color(color.opacity(0.08)))
                         }
                         var l = Path()
                         for e in [hz, hz + bw] {
@@ -328,25 +356,8 @@ struct WaterfallPanel: View {
                         }
                         ctx.stroke(l, with: .color(color.opacity(active ? 1 : 0.45)), lineWidth: active ? 2 : 1)
                     }
-                    func tag(_ text: String, at hz: Double, row: Int, _ color: Color, active: Bool) {
-                        let t = ctx.resolve(Text(verbatim: text).font(.system(size: 11, weight: .bold)).foregroundStyle(.white))
-                        let sz = t.measure(in: CGSize(width: 400, height: 40))
-                        let w0 = sz.width + 10
-                        let x0 = min(size.width - w0 - 2, max(2, x(hz)))
-                        let r = CGRect(x: x0, y: scaleH + 4 + CGFloat(row) * 20, width: w0, height: sz.height + 4)
-                        ctx.fill(Path(roundedRect: r, cornerRadius: r.height / 2), with: .color(color.opacity(active ? 0.95 : 0.5)))
-                        ctx.draw(t, at: CGPoint(x: r.midX, y: r.midY), anchor: .center)
-                    }
                     lines(rx, Self.rxColor, active: awaiting)
                     lines(tx, Self.txColor, active: txNow)
-                    let onTarget = target.map { abs(Double($0.freq) - rx) <= 10 } ?? false
-                    let rxText = target != nil && onTarget
-                        ? (awaiting ? "Listening for \(target!.call) · \(Int(rx))" : "RX \(target!.call) · \(Int(rx))")
-                        : "RX \(Int(rx))"
-                    let txText = txNow ? (c.tuning ? "TUNE \(Int(tx))" : "TX \(Int(tx)) · sending") : "TX \(Int(tx))"
-                    let close = abs(rx - tx) < bw * 3
-                    tag(txText, at: tx, row: 0, Self.txColor, active: txNow)
-                    tag(rxText, at: rx, row: close ? 1 : 0, Self.rxColor, active: awaiting)
 
                     if let h = c.freqHover {
                         var l = Path()
@@ -370,6 +381,7 @@ struct WaterfallPanel: View {
                 let f = max(200, min(2900, hz))
                 if NSEvent.modifierFlags.contains(.option) { c.rxFreq = f } else { c.txFreq = f }
             })
+            }
         }
     }
 
