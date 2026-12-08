@@ -20,7 +20,8 @@ GridTracker in one window.
   - answers stations calling you first.
 - **CAT control** for Yaesu radios, with PTT that is timed precisely and several layers of
   protection against getting stuck transmitting.
-- **Logging and LoTW**: ADIF log, and each contact is uploaded through TQSL as soon as it's logged.
+- **Logging and LoTW**: ADIF log, an optional sound for each logged contact, and each contact
+  is uploaded through TQSL as soon as it's logged.
 - **Web page** on your network to watch it, and run it, from a phone or tablet.
 - **Standalone**: WSJT-X doesn't need to be running. If it is, QSO Studio listens alongside it.
 

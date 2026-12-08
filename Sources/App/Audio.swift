@@ -12,6 +12,16 @@ enum AudioDevices {
             .devices.map(\.localizedName)
     }
 
+    /// The name of the Mac's default output (where system sounds play).
+    static func defaultOutputName() -> String? {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &id) == noErr else { return nil }
+        return outputs().first { $0.id == id }?.name
+    }
+
     /// Core Audio devices with output channels.
     static func outputs() -> [(id: AudioDeviceID, name: String)] {
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,

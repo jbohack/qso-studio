@@ -288,6 +288,19 @@ struct SettingsPage: View {
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Station.logURL]) }
                 }
                 Toggle("Also add QSOs to WSJT-X's log (wsjtx_log.adi), if WSJT-X is installed", isOn: $c.writeWSJTXLog)
+                HStack {
+                    Toggle("Play a sound when a QSO is logged", isOn: $c.soundOnLog)
+                    Spacer()
+                    Picker("Sound", selection: Binding(get: { c.logSound }, set: { c.logSound = $0; c.playLogSound() })) {
+                        ForEach(Station.systemSounds, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden().fixedSize()
+                    .disabled(!c.soundOnLog)
+                    Button { c.playLogSound() } label: { Image(systemName: "speaker.wave.2.fill") }
+                        .buttonStyle(.borderless)
+                        .disabled(!c.soundOnLog)
+                        .help("Play it")
+                }
                 Text("Every QSO goes into QSO Studio's own log. Worked-before (new country, band, grid) also counts anything in WSJT-X's log.")
                     .font(.caption).foregroundStyle(.secondary)
             }

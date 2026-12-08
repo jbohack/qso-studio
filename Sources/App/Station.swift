@@ -146,6 +146,11 @@ final class Station: ObservableObject {
     @Published var writeWSJTXLog: Bool { didSet { save("writeWSJTXLog", writeWSJTXLog) } }
     @Published var autoClearFreq: Bool { didSet { save("autoClearFreq", autoClearFreq) } }
     @Published var alertNewCountry: Bool { didSet { save("alertNewCountry", alertNewCountry) } }
+    @Published var soundOnLog: Bool { didSet { save("soundOnLog", soundOnLog) } }
+    @Published var logSound: String { didSet { save("logSound", logSound) } }
+    /// The macOS alert sounds (System Settings › Sound), for the logged-QSO sound.
+    static let systemSounds = ["Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse",
+                               "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink"]
     @Published var manualBand: String { didSet { save("manualBand", manualBand) } }
     @Published var webEnabled: Bool { didSet { save("webEnabled", webEnabled); updateWeb() } }
     @Published var privacyMode: Bool { didSet { save("privacyMode", privacyMode) } }
@@ -262,7 +267,7 @@ final class Station: ObservableObject {
             "serialPort": "", "baud": 38_400, "txFreq": 1500, "rxFreq": 1500, "attenuation": 0.0, "txDelay": 0.2,
             "mode": "FT8", "opMode": "auto", "cqWord": "", "txFirst": true, "maxCalls": 2, "maxCallsFT4": 2,
             "skipWorked": true, "watchdogMinutes": 20, "depth": 3, "writeWSJTXLog": true, "autoClearFreq": true,
-            "alertNewCountry": true, "manualBand": "20m", "webEnabled": true, "privacyMode": false, "rosterMinutes": 3,
+            "alertNewCountry": true, "soundOnLog": true, "logSound": "Hero", "manualBand": "20m", "webEnabled": true, "privacyMode": false, "rosterMinutes": 3,
             "lotwUpload": true, "connectAtLaunch": true, "mapClean": true, "manualControl": false,
             "lotwLocation": defaultLocation,
         ])
@@ -290,6 +295,8 @@ final class Station: ObservableObject {
         writeWSJTXLog = defaults.bool(forKey: "writeWSJTXLog")
         autoClearFreq = defaults.bool(forKey: "autoClearFreq")
         alertNewCountry = defaults.bool(forKey: "alertNewCountry")
+        soundOnLog = defaults.bool(forKey: "soundOnLog")
+        logSound = defaults.string(forKey: "logSound") ?? "Hero"
         manualBand = defaults.string(forKey: "manualBand") ?? "20m"
         webEnabled = defaults.bool(forKey: "webEnabled")
         privacyMode = defaults.bool(forKey: "privacyMode")
@@ -1227,8 +1234,21 @@ final class Station: ObservableObject {
 
     // MARK: Log
 
+    /// The logged-QSO sound (also Settings' preview). A new NSSound each time, so two QSOs logged
+    /// close together both sound.
+    func playLogSound() {
+        // Never into the radio: if the Mac's sound output is the Tx audio device, stay silent.
+        guard AudioDevices.defaultOutputName().map({ $0 != audioOut }) ?? false else {
+            log("Logged-QSO sound not played: the Mac's sound output is the radio (\(audioOut))")
+            return
+        }
+        let url = URL(fileURLWithPath: "/System/Library/Sounds/\(logSound).aiff")
+        (NSSound(contentsOf: url, byReference: true) ?? NSSound(named: logSound))?.play()
+    }
+
     private func logQSO(_ q: QSORecord) {
         qsos.insert(q, at: 0)
+        if soundOnLog { playLogSound() }
         if engine.target?.manual == true || engine.isOneShot { manualQSOs += 1 }
         else if engine.target.map({ !$0.answeredCQ }) ?? (engine.settings.mode == .run) { runQSOs += 1 } else { huntQSOs += 1 }
         let utc = DateFormatter()
