@@ -168,6 +168,7 @@ final class Station: ObservableObject {
     @Published var overviewAutoZoom = true { didSet { if overviewAutoZoom && !oldValue { frameOverview(force: true) } } }
     private var lastFrame: (lat: Double, lon: Double, dLat: Double, dLon: Double)?
     private var framedTarget = ""
+    private var followedRx: Int?
     @Published var logScope: LogScope = .all
     @Published var logSearch = ""
     @Published var rosterFilter = "all"           // all, cq, new
@@ -508,6 +509,10 @@ final class Station: ObservableObject {
         let into = now - m.start(ofSlot: slot)
         slotProgress = into / m.period
         if qsoCall != framedTarget { framedTarget = qsoCall; frameOverview(force: true) }   // new contact: go to them
+        // Rx follows the station being worked, as in WSJT-X: their reply shows up there.
+        if let f = engine.target?.freq {
+            if f != followedRx { followedRx = f; if rxFreq != f { rxFreq = f } }
+        } else { followedRx = nil }
         if transmitting != radio.transmitting { transmitting = radio.transmitting }
         // Keep the app's idea of "running" in step with the sequencer (it can stop by itself).
         if running && !engine.running && !tuning {

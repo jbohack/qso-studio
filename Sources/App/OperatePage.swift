@@ -310,15 +310,43 @@ struct WaterfallPanel: View {
                         ctx.stroke(path, with: .color(Self.trace), lineWidth: 1.2)
                     }
 
-                    func lines(_ hz: Double, _ color: Color) {
+                    // What to watch now: while you transmit, your Tx passband; while you listen
+                    // for a reply, the station you're working (Rx follows them). The one that
+                    // matters this period is shaded, drawn bold and named; the other is faint.
+                    let slot = c.mode.slot(at: Date().timeIntervalSince1970)
+                    let txNow = c.transmitting || c.tuning || c.isTxSlot(slot)
+                    let target = c.engine.target
+                    let awaiting = !txNow && target != nil
+                    func lines(_ hz: Double, _ color: Color, active: Bool) {
+                        if active {
+                            ctx.fill(Path(CGRect(x: x(hz), y: scaleH, width: x(hz + bw) - x(hz), height: size.height - scaleH)),
+                                     with: .color(color.opacity(0.13)))
+                        }
                         var l = Path()
                         for e in [hz, hz + bw] {
                             l.move(to: CGPoint(x: x(e), y: scaleH)); l.addLine(to: CGPoint(x: x(e), y: size.height))
                         }
-                        ctx.stroke(l, with: .color(color.opacity(0.85)), lineWidth: 1)
+                        ctx.stroke(l, with: .color(color.opacity(active ? 1 : 0.45)), lineWidth: active ? 2 : 1)
                     }
-                    lines(rx, Self.rxColor)
-                    lines(tx, Self.txColor)
+                    func tag(_ text: String, at hz: Double, row: Int, _ color: Color, active: Bool) {
+                        let t = ctx.resolve(Text(verbatim: text).font(.system(size: 11, weight: .bold)).foregroundStyle(.white))
+                        let sz = t.measure(in: CGSize(width: 400, height: 40))
+                        let w0 = sz.width + 10
+                        let x0 = min(size.width - w0 - 2, max(2, x(hz)))
+                        let r = CGRect(x: x0, y: scaleH + 4 + CGFloat(row) * 20, width: w0, height: sz.height + 4)
+                        ctx.fill(Path(roundedRect: r, cornerRadius: r.height / 2), with: .color(color.opacity(active ? 0.95 : 0.5)))
+                        ctx.draw(t, at: CGPoint(x: r.midX, y: r.midY), anchor: .center)
+                    }
+                    lines(rx, Self.rxColor, active: awaiting)
+                    lines(tx, Self.txColor, active: txNow)
+                    let onTarget = target.map { abs(Double($0.freq) - rx) <= 10 } ?? false
+                    let rxText = target != nil && onTarget
+                        ? (awaiting ? "Listening for \(target!.call) · \(Int(rx))" : "RX \(target!.call) · \(Int(rx))")
+                        : "RX \(Int(rx))"
+                    let txText = txNow ? (c.tuning ? "TUNE \(Int(tx))" : "TX \(Int(tx)) · sending") : "TX \(Int(tx))"
+                    let close = abs(rx - tx) < bw * 3
+                    tag(txText, at: tx, row: 0, Self.txColor, active: txNow)
+                    tag(rxText, at: rx, row: close ? 1 : 0, Self.rxColor, active: awaiting)
 
                     if let h = c.freqHover {
                         var l = Path()
