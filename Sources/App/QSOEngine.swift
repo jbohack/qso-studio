@@ -285,6 +285,8 @@ final class QSOEngine {
         skipUntil = skipUntil.filter { $0.value > now }
         if target != nil { oneShotHadTarget = true }
         ignoreUntil = ignoreUntil.filter { $0.value > now }
+        // Notes older than 10 minutes count as none: drop them, or a days-long run keeps them all.
+        if dupeNoted.count > 100 { dupeNoted = dupeNoted.filter { now.timeIntervalSince($0.value) <= 600 } }
 
         // Everything addressed to us this period.
         var toMe: [(Decode, Directed)] = []
@@ -395,9 +397,13 @@ final class QSOEngine {
             callers.append((d, m, slot))
         }
         // Someone is answering us while we're still calling a station that hasn't: take the
-        // station that answered (unless the operator picked the one we're calling).
+        // station that answered (unless the operator picked the one we're calling). Only one we'd
+        // answer: a sign-off or a repeat caller already worked would drop them for nothing.
         if let t = target, t.step == .calling, !t.manual, settings.mode != .run,
-           let c = callers.first(where: { $0.seen == slot }) {
+           let c = callers.first(where: { c in
+               guard c.seen == slot, let r = reply(to: c.msg, decode: c.decode, now: now) else { return false }
+               return r.step == .rr73 || !(settings.skipWorked && ctx.workedOnBand(r.call))
+           }) {
             events.append(.info("\(c.msg.from) is answering you: leaving \(t.call) for them"))
             events.append(.gaveUp(t.call))
             target = nil

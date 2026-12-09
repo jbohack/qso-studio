@@ -163,6 +163,9 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
   lid still sleeps it, unless it's on power with an external display.
 - **Audio watchdog:** if the radio's audio stops (the radio power-cycled, USB reset, the Mac woke
   from sleep), QSO Studio reopens it every 10 s until it's back, and says so in Activity.
+- **Radio reconnect:** if the radio stops answering on CAT (turned off, USB reset), operating stops
+  and QSO Studio connects again every 10 s until it's back. Press Start to carry on. Moving the
+  radio to another band by hand while operating also stops, so a QSO isn't logged on the wrong band.
 - **Tx watchdog:** stops after 20 minutes of transmitting with no answers. Time spent only
   listening doesn't count.
 - **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the

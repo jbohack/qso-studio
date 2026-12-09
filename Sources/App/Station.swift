@@ -210,7 +210,6 @@ final class Station: ObservableObject {
     @Published var logScope: LogScope = .all
     @Published var logSearch = ""
     @Published var rosterFilter = "all"           // all, cq, new
-    @Published var freqHover: Double?
     @Published var mapAllBands = false
     @Published private(set) var rows: [DecodeRow] = []
     @Published private(set) var roster: [RosterEntry] = []
@@ -241,10 +240,13 @@ final class Station: ObservableObject {
 
     // Worked-before sets, from the logs.
     private var workedCallBand = Set<String>()            // "CALL|band|yyyyMMdd" (UTC day): no repeat QSOs the same day
-    static func utcDay(_ d: Date = Date()) -> String {
+    /// One formatter: this runs for every decode and every log entry, and making a DateFormatter
+    /// each time is slow. (Formatting is thread-safe; reloadLog uses it in the background.)
+    private static let utcDayFormat: DateFormatter = {
         let f = DateFormatter(); f.timeZone = TimeZone(identifier: "UTC"); f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyyMMdd"; return f.string(from: d)
-    }
+        f.dateFormat = "yyyyMMdd"; return f
+    }()
+    static func utcDay(_ d: Date = Date()) -> String { utcDayFormat.string(from: d) }
     private var workedCalls = Set<String>()
     private var workedEntities = Set<String>()
     private var workedEntityBand = Set<String>()
@@ -259,8 +261,13 @@ final class Station: ObservableObject {
     /// Whether we transmit (or are scheduled to) in `slot` of the current mode. For the period bar.
     func isTxSlot(_ slot: Int) -> Bool { txSlots.contains(slot) }
     /// Scheduled transmissions: PTT on/off work items, and when PTT goes on.
-    private struct PendingTx { let slot: Int; let pttAt: Double; let on: DispatchWorkItem; let off: DispatchWorkItem }
+    private struct PendingTx { let slot: Int; let pttAt: Double; let offAt: Double; let on: DispatchWorkItem; let off: DispatchWorkItem }
     private var pending: [PendingTx] = []
+    /// A transmission is on the air or still to come. (`pending` keeps finished ones too.)
+    private var txQueued: Bool {
+        let now = Date().timeIntervalSince1970
+        return pending.contains { !$0.off.isCancelled && $0.offAt > now }
+    }
     /// What was (or will be) sent in each transmit period.
     private var sentInSlot: [Int: (text: String, freq: Int)] = [:]
     private var timer: Timer?
@@ -373,7 +380,7 @@ final class Station: ObservableObject {
         updateWeb()
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
-            if self.running || self.tuning || self.radio.transmitting || !self.pending.isEmpty {
+            if self.running || self.tuning || self.radio.transmitting || self.txQueued {
                 self.haltTx()
                 self.log("The Mac is going to sleep: stopped transmitting")
             }
@@ -462,6 +469,49 @@ final class Station: ObservableObject {
         }
     }
 
+    /// The radio moved to another band by hand while operating: the station being worked isn't
+    /// there, and the QSO would be logged on the new band. Stop; Start again to operate there.
+    /// (Band changes from the app stop first, in setBand.)
+    private var bandSeen = ""
+    private func watchBand() {
+        let b = band
+        guard b != bandSeen else { return }
+        defer { bandSeen = b }
+        guard !b.isEmpty, !bandSeen.isEmpty, running || txQueued else { return }
+        haltTx()
+        log("The radio moved to \(b): stopped. Press Start to operate there")
+    }
+
+    private var radioWasConnected = false
+    private var radioLostAt: TimeInterval?         // uptime when contact with the radio was lost
+    private var radioRetryAt: TimeInterval = 0
+    /// Connects again by itself after losing contact with the radio (powered off, USB reset, RF
+    /// into the USB cable): otherwise it stays disconnected until connected by hand. Only after a
+    /// loss: never after Disconnect or a connect that failed. Operating waits for Start again.
+    private func watchRadio() {
+        let connected = radioConnected
+        defer { radioWasConnected = connected }
+        let now = ProcessInfo.processInfo.systemUptime
+        if connected {
+            if let lost = radioLostAt { radioLostAt = nil; log("The radio is back (after \(Int(now - lost)) s)") }
+            return
+        }
+        if radioWasConnected, case .failed(let why) = radio.state, !disconnectedByHand, !Self.simulate {
+            radioLostAt = now
+            radioRetryAt = now + 10
+            let wasOperating = running || tuning
+            if wasOperating || txQueued { haltTx() }
+            log("\(why)" + (wasOperating ? ": stopped" : "") + ". Connecting again every 10 s until it's back")
+            return
+        }
+        guard radioLostAt != nil else { return }
+        if disconnectedByHand { radioLostAt = nil; return }
+        guard now >= radioRetryAt else { return }
+        radioRetryAt = now + 10
+        guard !serialPort.isEmpty, FileManager.default.fileExists(atPath: serialPort), !Radio.wsjtxRunning else { return }
+        radio.connect(port: serialPort, baud: baud)
+    }
+
     private func shutdown() {
         haltTx()
         radio.disconnect()
@@ -481,13 +531,7 @@ final class Station: ObservableObject {
     /// countries, new countries on this band, new grids, then signal. One line per station.
     var newCQs: [DecodeRow] {
         let now = mode.slot(at: Date().timeIntervalSince1970)
-        var seen = Set<String>()
-        return rows.reversed().filter { r in
-            guard r.kind == .cq, r.mode == mode, r.band == band, r.slot >= now - 3, r.decode != nil,
-                  !Calls.same(r.call, myCall), !seen.contains(r.call) else { return false }
-            seen.insert(r.call)
-            return true
-        }.sorted { a, b in
+        return recentRows(.cq, since: now - 3, excluding: myCall).sorted { a, b in
             func rank(_ r: DecodeRow) -> Int { (r.workedBand ? 0 : 1) * 1000 + (r.newCountry ? 3 : r.newCountryBand ? 2 : r.newGrid ? 1 : 0) * 100 + (r.snr ?? -30) }
             return rank(a) > rank(b)
         }
@@ -497,13 +541,39 @@ final class Station: ObservableObject {
     /// you're working: the newest message from each, strongest first.
     var callingMe: [DecodeRow] {
         let now = mode.slot(at: Date().timeIntervalSince1970)
-        var seen = Set<String>()
-        return rows.reversed().filter { r in
-            guard r.kind == .toMe, r.mode == mode, r.band == band, r.slot >= now - 3, r.decode != nil,
-                  !Calls.same(r.call, qsoCall), !seen.contains(r.call) else { return false }
-            seen.insert(r.call)
-            return true
-        }.sorted { ($0.snr ?? -30) > ($1.snr ?? -30) }
+        return recentRows(.toMe, since: now - 3, excluding: qsoCall).sorted { ($0.snr ?? -30) > ($1.snr ?? -30) }
+    }
+
+    /// The last `limit` lines between us and `call` (theirs to us, ours to them), oldest first.
+    /// Read back from the end, stopping once there are enough; the cheap call check comes before
+    /// splitting a message into words.
+    func exchange(with call: String, limit: Int = 12) -> [DecodeRow] {
+        let me = myCall.uppercased()
+        var out: [DecodeRow] = []
+        for r in rows.reversed() {
+            if out.count == limit { break }
+            if r.kind == .mine {
+                if (r.decode?.tokens ?? Calls.tokens(r.message)).first.map({ Calls.same($0, call) }) == true { out.append(r) }
+            } else if Calls.same(r.call, call), (r.decode?.tokens ?? Calls.tokens(r.message)).first.map({ Calls.same($0, me) }) == true {
+                out.append(r)
+            }
+        }
+        return out.reversed()
+    }
+
+    /// The newest decoded line of `kind` from each station (other than `excluding`) since period
+    /// `since`, in this mode and band. Views call this on every redraw: rows are in time order,
+    /// so it reads back from the end and stops at the first older one, not all 1,500.
+    private func recentRows(_ kind: DecodeRow.Kind, since: Int, excluding: String) -> [DecodeRow] {
+        let m = mode, b = band
+        var seen = Set<String>(), out: [DecodeRow] = []
+        for r in rows.reversed() where r.mode == m {
+            if r.slot < since { break }
+            guard r.kind == kind, r.band == b, r.decode != nil, !Calls.same(r.call, excluding),
+                  seen.insert(r.call).inserted else { continue }
+            out.append(r)
+        }
+        return out
     }
 
     var canStart: Bool { radioConnected && !myCall.isEmpty && myGrid.count >= 4 && !tuning }
@@ -604,6 +674,8 @@ final class Station: ObservableObject {
         if transmitting != radio.transmitting { transmitting = radio.transmitting }
         trackTuner()
         watchAudio()
+        watchRadio()
+        watchBand()
         // Keep the app's idea of "running" in step with the sequencer (it can stop by itself).
         if running && !engine.running && !tuning {
             running = false
@@ -702,7 +774,8 @@ final class Station: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.mode == m else { return }
                 self.lastDecodeMs = ms
-                self.decoderInUse = by == "jt9" ? "WSJT-X (jt9)" : (jt9 != nil ? "QSO Studio (jt9 failed or ran late)" : "QSO Studio")
+                let name = by == "jt9" ? "WSJT-X (jt9)" : (jt9 != nil ? "QSO Studio (jt9 failed or ran late)" : "QSO Studio")
+                if name != self.decoderInUse { self.decoderInUse = name }
                 self.ingest(decodes)
                 self.runEngine(slot: slot, decodes: decodes, heard: true)
             }
@@ -822,7 +895,7 @@ final class Station: ObservableObject {
     /// Today's QSOs (UTC), newest first.
     var todaysContactList: [LogEntry] {
         let d0 = Calendar.utc.startOfDay(for: Date())
-        return stats.entries.filter { $0.date >= d0 }.sorted { $0.date > $1.date }
+        return Array(stats.entries.prefix { $0.date >= d0 })     // entries are newest first
     }
 
     /// Today's QSOs placed on the map (one per call and band).
@@ -1112,7 +1185,7 @@ final class Station: ObservableObject {
     func setBand(_ b: String) {
         if radioConnected, let hz = Bands.dial(b, mode: mode) {
             // Never retune while keyed or with a transmission queued for the old band.
-            if running || tuning || radio.transmitting || !pending.isEmpty { haltTx() }
+            if running || tuning || radio.transmitting || txQueued { haltTx() }
             radio.setDial(hz)
             log("Band \(b)")
         } else {
@@ -1122,7 +1195,7 @@ final class Station: ObservableObject {
 
     private func modeChanged() {
         processed.removeAll()
-        if running || tuning || radio.transmitting || !pending.isEmpty { haltTx() }
+        if running || tuning || radio.transmitting || txQueued { haltTx() }
         if radioConnected, let hz = Bands.dial(band, mode: mode) { radio.setDial(hz) }
     }
 
@@ -1215,7 +1288,11 @@ final class Station: ObservableObject {
         }
         let on = DispatchWorkItem { [weak self] in
             // Late by more than a moment (the Mac slept, say): the audio isn't there; don't key.
-            guard Date().timeIntervalSince1970 < playAt + 0.5 else { return }
+            guard Date().timeIntervalSince1970 < playAt + 0.5 else {
+                off.cancel()                    // nothing was sent: no "sent" line or meter report for it
+                DispatchQueue.main.async { self?.tx.stop(); self?.log("Tx skipped: too late to start “\(text)” this period") }
+                return
+            }
             // The radio is transmitting by itself (its tuner tuning): don't key over it, and don't
             // unkey it either (TX0 could cut the tune short). This period's message isn't sent.
             if radio.busyOnItsOwn {
@@ -1232,10 +1309,11 @@ final class Station: ObservableObject {
                                 Double(dial) / 1e6, m.rawValue.padding(toLength: 4, withPad: " ", startingAt: 0), 0, 0.0, freq, text)])
             DispatchQueue.main.async { self?.txText = text; self?.transmitting = true }
         }
-        pending.append(PendingTx(slot: slot, pttAt: pttAt, on: on, off: off))
+        let offAt = playAt + duration + 0.12
+        pending.append(PendingTx(slot: slot, pttAt: pttAt, offAt: offAt, on: on, off: off))
         if pending.count > 20 { pending.removeFirst(pending.count - 20) }
         Self.runAt(pttAt, on)
-        Self.runAt(playAt + duration + 0.12, off)
+        Self.runAt(offAt, off)
         if !tx.play(samples, at: playAt, gain: gain) {
             on.cancel(); off.cancel()
             txSlots.remove(slot); sentInSlot[slot] = nil
@@ -1418,9 +1496,7 @@ final class Station: ObservableObject {
         guard f.count >= 4, let mhz = Double(f[1]) else { return }
         // Only if WSJT-X wrote it in the last few minutes.
         let stamp = String(f[0])
-        let fmt = DateFormatter()
-        fmt.timeZone = TimeZone(identifier: "UTC"); fmt.dateFormat = "yyMMdd_HHmmss"
-        if let t = fmt.date(from: stamp), Date().timeIntervalSince(t) > 300 { if wsjtxDialHz != 0 { wsjtxDialHz = 0 }; return }
+        if let t = Self.allStampFormat.date(from: stamp), Date().timeIntervalSince(t) > 300 { if wsjtxDialHz != 0 { wsjtxDialHz = 0 }; return }
         let hz = UInt64((mhz * 1000).rounded()) * 1000
         if hz != wsjtxDialHz { wsjtxDialHz = hz }
         if let m = FTXMode(rawValue: String(f[3])), m != mode, !running { mode = m }
@@ -1512,8 +1588,14 @@ final class Station: ObservableObject {
         }
     }
 
+    /// Bumped per reload: loads run concurrently, and an older one finishing last would put back
+    /// worked-before sets without the QSO just logged (and the sequencer could work them again).
+    private var logGeneration = 0
+
     func reloadLog() {
         let urls = [Self.logURL, ADIF.wsjtxLog]
+        logGeneration += 1
+        let gen = logGeneration
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let st = LogStats.load(urls: urls)
             var cb = Set<String>(), calls = Set<String>(), ents = Set<String>(), eb = Set<String>(), gb = Set<String>()
@@ -1524,7 +1606,7 @@ final class Station: ObservableObject {
                 if e.grid.count >= 4 { gb.insert("\(e.grid.prefix(4))|\(e.band)"); grids[e.call] = grids[e.call] ?? String(e.grid.prefix(4)) }
             }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, gen == self.logGeneration else { return }
                 self.stats = st
                 self.workedCallBand = cb; self.workedCalls = calls; self.workedEntities = ents
                 self.workedEntityBand = eb; self.workedGridBand = gb
@@ -1573,10 +1655,15 @@ final class Station: ObservableObject {
         let all: [LogEntry]
         switch scope {
         case .all: all = stats.entries
-        case .today: all = stats.entries.filter { $0.date >= Calendar.utc.startOfDay(for: Date()) }
+        // Entries are newest first: read only as far back as the scope goes (the log page redraws
+        // often, and a whole log can be many thousands).
+        case .today:
+            let d0 = Calendar.utc.startOfDay(for: Date())
+            all = Array(stats.entries.prefix { $0.date >= d0 })
         case .session:
             let calls = Set(qsos.map { "\($0.call)|\(Int($0.start.timeIntervalSince1970 / 60))" })
-            all = stats.entries.filter { e in
+            let since = sessionStart.addingTimeInterval(-180)
+            all = calls.isEmpty ? [] : stats.entries.prefix { $0.date >= since }.filter { e in
                 (-2...2).contains { calls.contains("\(e.call)|\(Int(e.date.timeIntervalSince1970 / 60) + $0)") }
             }
         }
