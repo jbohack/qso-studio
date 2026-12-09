@@ -8,6 +8,20 @@ import Foundation
 // Everything shown is what the Mac app shows, worked out the same way; private mode is honoured.
 
 extension Station {
+    /// Formatters are slow to make, and these run on the main thread every second.
+    private static let webHHMM: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
+    private static let webHHMMSS: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f }()
+    private static let webUTCDateTime: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyy-MM-dd HH:mm"; return f
+    }()
+    private static let webUTCDay: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyy-MM-dd"; return f
+    }()
+    private static let webShortTime: DateFormatter = { let f = DateFormatter(); f.dateStyle = .none; f.timeStyle = .short; return f }()
+    private static let webISO = ISO8601DateFormatter()
+
     func webAPI(_ name: String, _ q: [String: String]) -> Data? {
         let obj: Any
         switch name {
@@ -34,8 +48,7 @@ extension Station {
         let slot = m.slot(at: now)
         let t = engine.target
         let contactCall = t?.call ?? qsos.first?.call ?? ""
-        let hhmm = DateFormatter()
-        hhmm.dateFormat = "HH:mm"
+        let hhmm = Self.webHHMM
 
         var radioState = "disconnected", radioText = ""
         switch radio.state {
@@ -87,11 +100,18 @@ extension Station {
             contact["manual"] = t.manual; contact["tries"] = t.tries; contact["freq"] = t.freq
         }
         let me = myCall.uppercased()
-        let exchange: [[String: Any]] = contactCall.isEmpty ? [] : rows.filter { r in
-            let tk = r.decode?.tokens ?? Calls.tokens(r.message)
-            if r.kind == .mine { return tk.first.map { Calls.same($0, contactCall) } ?? false }
-            return Calls.same(r.call, contactCall) && (tk.first.map { Calls.same($0, me) } ?? false)
-        }.suffix(12).map { r in
+        // The last 12 lines between you and them: from the newest back, so the rest of the
+        // (up to 1500) decodes aren't looked at every second.
+        var lines: [DecodeRow] = []
+        if !contactCall.isEmpty {
+            for r in rows.reversed() {
+                let tk = r.decode?.tokens ?? Calls.tokens(r.message)
+                let ours = r.kind == .mine ? (tk.first.map { Calls.same($0, contactCall) } ?? false)
+                    : Calls.same(r.call, contactCall) && (tk.first.map { Calls.same($0, me) } ?? false)
+                if ours { lines.append(r); if lines.count == 12 { break } }
+            }
+        }
+        let exchange: [[String: Any]] = lines.reversed().map { r in
             ["sent": r.kind == .mine, "utc": r.utc, "message": redact(r.message), "snr": r.snr.map { $0 as Any } ?? NSNull()]
         }
 
@@ -218,8 +238,7 @@ extension Station {
     private func webLog(scope: String, search: String) -> [String: Any] {
         let s = LogScope(rawValue: scope) ?? .today
         let list = logEntries(scope: s, search: search)
-        let f = DateFormatter()
-        f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyy-MM-dd HH:mm"
+        let f = Self.webUTCDateTime
         return ["scope": s.rawValue, "count": list.count,
                 "entries": list.prefix(2000).map { e -> [String: Any] in
                     ["time": f.string(from: e.date), "call": e.call, "country": e.entity?.name ?? "", "grid": e.grid,
@@ -231,8 +250,7 @@ extension Station {
 
     private func webStats() -> [String: Any] {
         let st = stats
-        let day = DateFormatter()
-        day.timeZone = TimeZone(identifier: "UTC"); day.dateFormat = "yyyy-MM-dd"
+        let day = Self.webUTCDay
         func counts(_ c: [Count]) -> [[String: Any]] { c.map { ["label": $0.label, "count": $0.count] } }
         let up = Int(Date().timeIntervalSince(sessionStart) / 60)
         let tiles: [[String: String]] = [
@@ -245,8 +263,7 @@ extension Station {
             ["title": "Best DX", "value": st.best?.km.map(LogPage.distance) ?? "—",
              "detail": st.best.map { "\($0.call) · \($0.entity?.name ?? $0.grid)" } ?? ""],
         ]
-        let started = DateFormatter()
-        started.dateStyle = .none; started.timeStyle = .short
+        let started = Self.webShortTime
         let session: [[String]] = [
             ["Started", started.string(from: sessionStart)],
             ["Running for", up >= 60 ? "\(up / 60) hr \(up % 60) min" : "\(up) min"],
@@ -282,7 +299,7 @@ extension Station {
         if let g = mine, let cond = cur.bands[g] {
             qth.append("\(band) is \(((isDay ?? true) ? cond.day : cond.night).lowercased()) right now")
         }
-        let iso = ISO8601DateFormatter()
+        let iso = Self.webISO
         let tiles: [[String: String]] = [
             ["title": "Solar flux", "value": cur.sfi.map(String.init) ?? "—", "detail": "SFI, 10.7 cm"],
             ["title": "Sunspots", "value": cur.sunspots.map(String.init) ?? "—", "detail": "sunspot number"],
@@ -313,8 +330,7 @@ extension Station {
     // MARK: Activity
 
     private func webEvents() -> [String: Any] {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm:ss"
+        let f = Self.webHHMMSS
         return ["events": events.map { ["t": f.string(from: $0.time), "text": redact($0.text)] }]
     }
 

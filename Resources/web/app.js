@@ -65,10 +65,21 @@ const ICON = {
 
 // ---------------------------------------------------------------- talking to the Mac
 
-async function getJSON(path) {
-  const r = await fetch(path, { cache: "no-store" });
-  if (!r.ok) throw new Error(String(r.status));
-  return r.json();
+/** The page's own version (index.html); the server sends its current one with every answer. */
+const VERSION = (document.querySelector('meta[name="qs-version"]') || {}).content || "";
+/** GET some JSON. Gives up after `ms`: a Mac that's asleep or gone off the network otherwise
+ *  leaves the request hanging for a minute or more, and the page with it. */
+async function getJSON(path, ms = 6000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(path, { cache: "no-store", signal: ctl.signal });
+    const v = r.headers.get("X-Page-Version");
+    // QSO Studio was updated while this page was open: load the new page.
+    if (v && VERSION && !VERSION.includes("{") && v !== VERSION) { location.reload(); throw new Error("reloading"); }
+    if (!r.ok) throw new Error(String(r.status));
+    return await r.json();
+  } finally { clearTimeout(timer); }
 }
 
 let toastTimer = 0;
@@ -85,15 +96,20 @@ async function act(action, value = null, confirm = null) {
     const ok = await ask(confirm);
     if (!ok) return false;
   }
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 8000);
   try {
     const r = await fetch("/api/action", {
-      method: "POST", cache: "no-store",
+      method: "POST", cache: "no-store", signal: ctl.signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action, value: value == null ? null : String(value) }),
     });
     const j = await r.json().catch(() => ({}));
     if (!j.ok) { toast(j.message || "Didn't work"); return false; }
-  } catch { toast("Can't reach QSO Studio"); return false; }
+  } catch (e) {
+    toast(e && e.name === "AbortError" ? "No answer from QSO Studio" : "Can't reach QSO Studio");
+    return false;
+  } finally { clearTimeout(timer); }
   refreshState();
   return true;
 }
@@ -191,15 +207,25 @@ async function refreshState() {
   inflight = true;
   const t0 = Date.now();
   try {
-    const s = await getJSON("/api/state");
+    const s = await getJSON("/api/state", 4000);
     const t1 = Date.now();
-    clockOffset = s.now * 1000 - (t0 + t1) / 2;
+    // The Mac's clock, for the period bar: a slow answer says little, and one answer's jitter
+    // shouldn't make the bar jump, so it's smoothed (unless it moved a lot: a new clock).
+    const off = s.now * 1000 - (t0 + t1) / 2;
+    if (t1 - t0 < 400 || !lastOK) clockOffset = !lastOK || Math.abs(off - clockOffset) > 1000 ? off : clockOffset * 0.75 + off * 0.25;
     S = s; lastOK = t1;
-    $("offline").hidden = true;
+    setOffline(false);
     render();
   } catch {
-    if (Date.now() - lastOK > 4000) $("offline").hidden = false;
+    checkOffline();
   } finally { inflight = false; }
+}
+/** No answer for a few seconds: say so, and dim what's shown (it's out of date). */
+function checkOffline() { if (Date.now() - lastOK > 4000) setOffline(true); }
+function setOffline(off) {
+  if ($("offline").hidden === !off) return;
+  $("offline").hidden = !off;
+  document.body.classList.toggle("stale", off);
 }
 
 function render() {
@@ -446,8 +472,15 @@ function renderCQs() {
 // ---------------------------------------------------------------- period bar
 
 const TXC = "#f2403a", RXC = "#33bf59";
-function periodFrame() {
+let lastPeriodFrame = 0;
+const themeColors = { warn: "", text: "" };
+function readTheme() { themeColors.warn = css("--warn"); themeColors.text = css("--text"); }
+/** Text or class of an element, set only when it changes (no style work 30 times a second). */
+function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
+function periodFrame(t) {
   requestAnimationFrame(periodFrame);
+  if (t - lastPeriodFrame < 32) return;           // ~30 frames a second is smooth here, and half the battery
+  lastPeriodFrame = t;
   drawPeriod();
 }
 function drawPeriod() {
@@ -458,10 +491,11 @@ function drawPeriod() {
   const into = now - slot * m.period;
   const atu = S.tuner.busy;
   const tx = S.tuning || isTx(slot) || atu;
-  const color = atu ? css("--warn") : tx ? TXC : RXC;
+  if (!themeColors.text) readTheme();
+  const color = atu ? themeColors.warn : tx ? TXC : RXC;
   const cap = $("pCap");
-  cap.textContent = atu ? "ATU" : tx ? (S.tuning ? "TUNE" : "TX") : "RX";
-  cap.style.background = color;
+  setText(cap, atu ? "ATU" : tx ? (S.tuning ? "TUNE" : "TX") : "RX");
+  if (cap._bg !== color) { cap._bg = color; cap.style.background = color; }
   const c = $("pCanvas"), dpr = window.devicePixelRatio || 1;
   const w = c.clientWidth, hh = c.clientHeight;
   if (c.width !== Math.round(w * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(hh * dpr); }
@@ -477,14 +511,14 @@ function drawPeriod() {
   g.globalAlpha = 0.9; g.fillRect(0, 0, x(into), hh);
   g.restore();
   if (!tx) {
-    g.strokeStyle = css("--text"); g.globalAlpha = 0.55; g.lineWidth = 1.5;
+    g.strokeStyle = themeColors.text; g.globalAlpha = 0.55; g.lineWidth = 1.5;
     g.beginPath(); g.moveTo(x(m.decodeAt), 0); g.lineTo(x(m.decodeAt), hh); g.stroke(); g.globalAlpha = 1;
   }
-  $("pSec").textContent = Math.max(0, m.period - into).toFixed(1) + " s";
+  setText($("pSec"), Math.max(0, m.period - into).toFixed(1) + " s");
   const nextTx = isTx(slot + 1);
   const n = $("pNext");
-  n.textContent = "Next: " + (nextTx ? "Tx" : "Rx");
-  n.className = "pnext" + (nextTx ? " tx" : "");
+  setText(n, "Next: " + (nextTx ? "Tx" : "Rx"));
+  n.classList.toggle("tx", nextTx);
 }
 
 // ---------------------------------------------------------------- waterfall
@@ -515,15 +549,17 @@ function wfReset(cols, rowsMax) {
 function b64(s) { const bin = atob(s); const a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return a; }
 
 async function loadWaterfall() {
+  if (WF.busy) return;
+  WF.busy = true;
   let d;
-  try { d = await getJSON("/api/waterfall?since=" + WF.seq); } catch { return; }
+  try { d = await getJSON("/api/waterfall?since=" + WF.seq, 4000); } catch { return; } finally { WF.busy = false; }
   if (!WF.img || d.columns !== WF.cols || d.seq < WF.seq) { wfReset(d.columns, d.rowsMax); if (d.seq < WF.seq) return; }
   WF.maxHz = d.maxHz;
-  const rows = d.rows;
+  const rows = d.rows.filter((r) => r.seq == null || r.seq > WF.seq);
   if (rows.length) {
     const n = Math.min(rows.length, WF.rowsMax);
     const g = WF.img.getContext("2d");
-    if (n < WF.rowsMax) g.putImageData(g.getImageData(0, 0, WF.cols, WF.rowsMax - n), 0, n);
+    if (n < WF.rowsMax) g.drawImage(WF.img, 0, 0, WF.cols, WF.rowsMax - n, 0, n, WF.cols, WF.rowsMax - n);
     const line = g.createImageData(WF.cols, 1);
     const recent = rows.slice(-n);
     for (let i = 0; i < n; i++) {
@@ -681,9 +717,14 @@ function drawWF() {
 // ---------------------------------------------------------------- maps
 
 const HUE = { toMe: "#e07c0a", cq: "#2fa866", other: "#3a86ff", mine: "#0a84ff" };
-let MAPDATA = null;
+let MAPDATA = null, mapSig = "";
 async function loadMap() {
-  try { MAPDATA = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { return; }
+  let d;
+  try { d = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { return; }
+  // The same stations as last time: leave the markers be (no flicker, no work).
+  const sig = JSON.stringify(d) + "|" + page;
+  if (sig === mapSig) return;
+  mapSig = sig; MAPDATA = d;
   if (page === "dash") drawDashMap();
   if (page === "map") drawFullMap();
 }
@@ -904,7 +945,10 @@ function drawFullMap() {
   if (d.home && target) L.polyline(arc(d.home.at, N(target.at)), { color: HUE.toMe, weight: 2.5, interactive: false }).addTo(layer);
   for (const s of d.heard) heardMarker(layer, Object.assign({}, s, { labelled: false, isTarget: false }), N(s.at), true);
   if (d.home) L.marker(d.home.at, { icon: homeIcon(), interactive: false }).addTo(layer);
-  if (!fullMap._framed && d.home) {
+  if (!fullMap._framed && d.home && !d.heard.length) {
+    // Nobody heard yet: around home, not zoomed into its grid square; framed once some are.
+    if (!fullMap._homed) { fullMap._homed = true; fullMap.setView(d.home.at, 3); }
+  } else if (!fullMap._framed && d.home) {
     fullMap._framed = true;
     const pts = [d.home.at, ...d.heard.map((s) => N(s.at))];
     const b = L.latLngBounds(pts.map((p) => L.latLng(p[0], p[1])));
@@ -1029,11 +1073,13 @@ function renderRoster() {
 
 // ---------------------------------------------------------------- Log
 
-let logTimer = 0;
+let logTimer = 0, logSeq = 0;
 async function loadLog() {
   const scope = pref("logScope", "today"), q = $("logSearch").value.trim();
+  const mine = ++logSeq;
   let d;
-  try { d = await getJSON(`/api/log?scope=${scope}&q=${encodeURIComponent(q)}`); } catch { return; }
+  try { d = await getJSON(`/api/log?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}`); } catch { return; }
+  if (mine !== logSeq) return;                    // a newer search (or scope) is on its way
   segment($("logScope"), [["today", "Today"], ["session", "This Session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false);
   $("logCaption").textContent = `${d.count} QSO${d.count === 1 ? "" : "s"}` + (d.count > d.entries.length ? ` · showing the latest ${d.entries.length}` : "");
   fill($("logList"), JSON.stringify(d.entries), () => d.entries.length ? d.entries.map((e) => h("div", { class: "r-item" },
@@ -1283,15 +1329,24 @@ requestAnimationFrame(periodFrame);
 refreshState().then(() => page === "dash" && loadWaterfall());
 setInterval(() => {
   if (document.hidden) return;
+  checkOffline();
   refreshState();
   if (page === "dash") loadWaterfall();
 }, 1000);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshState(); if (page === "dash") loadWaterfall(); } });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  // Back from the background (or the lock screen): what's shown is old until the Mac answers.
+  checkOffline();
+  refreshState(); if (page === "dash") loadWaterfall();
+});
+// iOS can restore the page from its back/forward cache, timers and all, long after it was left.
+window.addEventListener("pageshow", (e) => { if (e.persisted) { checkOffline(); refreshState(); } });
 window.addEventListener("resize", () => {
   drawWF();
   for (const c of document.querySelectorAll(".page.on canvas.chart")) if (c._opts) drawChart(c);
 });
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+  readTheme();
   if (dashMap) tiles(dashMap, pref("mapClean", true));
   if (fullMap) tiles(fullMap, false);
   for (const c of document.querySelectorAll(".page.on canvas.chart")) if (c._opts) drawChart(c);
