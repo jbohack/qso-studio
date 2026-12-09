@@ -567,10 +567,16 @@ final class Station: ObservableObject {
     }
 
     /// Stations calling you (or answering your CQ) in the last two periods, other than the one
-    /// you're working: the newest message from each, strongest first.
+    /// you're working: the newest message from each, strongest first. A finished contact isn't
+    /// calling you: sign-offs (RR73, RRR, 73) and anyone logged on this band in the last 10
+    /// minutes (their repeats of the QSO you just finished) are left out.
     var callingMe: [DecodeRow] {
-        let now = mode.slot(at: Date().timeIntervalSince1970)
-        return recentRows(.toMe, since: now - 3, excluding: qsoCall).sorted { ($0.snr ?? -30) > ($1.snr ?? -30) }
+        let t = Date(), now = mode.slot(at: t.timeIntervalSince1970), b = band, me = myCall
+        let finished = qsos.suffix(30).filter { $0.band == b && t.timeIntervalSince($0.end) < 600 }.map(\.call)
+        return recentRows(.toMe, since: now - 3, excluding: qsoCall).filter { r in
+            !finished.contains { Calls.same($0, r.call) }
+                && !QSOEngine.directed(r.message).contains { Calls.same($0.to, me) && $0.isSignoff }
+        }.sorted { ($0.snr ?? -30) > ($1.snr ?? -30) }
     }
 
     /// The last `limit` lines between us and `call` (theirs to us, ours to them), oldest first.
