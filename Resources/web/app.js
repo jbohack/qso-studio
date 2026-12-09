@@ -331,6 +331,7 @@ function renderDash() {
   $("autoRow").hidden = s.manual;
   segment($("strategy"), s.opModes.map((m) => [m.id, m.label]), s.opMode, (v) => act("strategy", v), !can);
   $("strategyHint").textContent = (s.opModes.find((m) => m.id === s.opMode) || {}).detail || "";
+  $("strategyHint").hidden = s.running;
   const go = $("goBtn");
   const goKind = s.running ? "stop" : s.manual ? "cq" : "start";
   if (go._k !== goKind) {
@@ -415,8 +416,10 @@ function renderContact() {
         h("span", { class: "msg", text: x.message }), h("span", { class: "snr", text: x.sent ? "sent" : signed(x.snr) + " dB" }))))) {
     ex.scrollTop = ex.scrollHeight;
   }
-  fill($("cFeed"), JSON.stringify(s.events), () => s.events.map((e) =>
-    h("div", { class: "fline" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))));
+  fill($("cFeed"), JSON.stringify(s.events.slice(0, 6)), () => [
+    ...s.events.slice(0, 6).map((e) => h("div", { class: "fline" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))),
+    s.events.length > 6 ? h("button", { class: "more", onclick: () => setPage("activity") }, "All activity ›") : null,
+  ]);
 }
 
 function renderCQs() {
@@ -551,8 +554,9 @@ async function loadWaterfall() {
 
 function renderWFHeader() {
   const a = S.audio, lv = $("wfLevel");
-  lv.textContent = a.ok ? `${Math.round(a.level)} dBFS` : "";
-  lv.className = "wf-level" + (a.level > -10 ? " hot" : a.level < -60 ? " low" : "");
+  const txing = S.transmitting || S.tuning;
+  lv.textContent = !a.ok || txing ? "" : `${Math.round(a.level)} dBFS`;
+  lv.className = "wf-level" + (txing ? "" : a.level > -10 ? " hot" : a.level < -60 ? " low" : "");
   segment($("wfTap"), [["tx", "Tap: Tx"], ["rx", "Rx"]], WF.tap, (v) => { WF.tap = v; setPref("wfTap", v); renderWFHeader(); }, false);
   const msg = $("wfMsg");
   msg.hidden = a.ok;
@@ -623,8 +627,11 @@ function drawWF() {
     g.beginPath(); g.moveTo(0, yy); g.lineTo(W, yy); g.stroke();
     if (yy - 12 > y0) {
       const st = Math.round(a * p) % 86400;
+      const label = `${String(Math.floor(st / 3600)).padStart(2, "0")}:${String(Math.floor(st / 60) % 60).padStart(2, "0")}:${String(st % 60).padStart(2, "0")}  ${WF.meta[i].band || ""}`;
+      g.fillStyle = "rgba(0,0,0,.55)";
+      g.beginPath(); g.roundRect(2, yy - 14, g.measureText(label).width + 6, 13, 3); g.fill();
       g.fillStyle = "#fff";
-      g.fillText(`${String(Math.floor(st / 3600)).padStart(2, "0")}:${String(Math.floor(st / 60) % 60).padStart(2, "0")}:${String(st % 60).padStart(2, "0")}  ${WF.meta[i].band || ""}`, 4, yy - 2);
+      g.fillText(label, 5, yy - 2);
     }
   }
 
@@ -1042,7 +1049,7 @@ async function loadLog() {
     h("div", { class: "mid" },
       h("div", { class: "top" }, h("span", { class: "call", text: e.call }), h("span", { class: "sub", text: join(e.band, e.mode) })),
       h("div", { class: "sub", text: join(e.country, e.grid, e.dist) })),
-    h("div", { class: "right" }, h("div", { text: e.time.slice(5) + " UTC" }), h("div", { text: `${e.sent} / ${e.rcvd}` }))))
+    h("div", { class: "right" }, h("div", { text: e.time.slice(5) + " UTC" }), h("div", { text: `↗ ${e.sent}  ↙ ${e.rcvd}`, title: "Sent / received" }))))
     : h("div", { class: "empty", text: "No QSOs" }));
 }
 $("logSearch").addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(loadLog, 300); });
@@ -1060,7 +1067,7 @@ function chart(c, opts) {
   drawChart(c);
 }
 function drawChart(c) {
-  const { values, labels, colors, yMax, yTicks, line, line2, logY, xLabelEvery, rule } = c._opts;
+  const { values, labels, colors, yMax, yMin = 0, yTicks, line, line2, logY, xLabelEvery, rule } = c._opts;
   {
     const dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
     if (!W) return;
@@ -1071,7 +1078,7 @@ function drawChart(c) {
     const n = values.length;
     const ymax = yMax ?? Math.max(1, ...values.filter((v) => v != null));
     const yOf = logY ? (v) => padT + hh - ((Math.log10(Math.max(v, 1e-9)) - logY[0]) / (logY[1] - logY[0])) * hh
-                     : (v) => padT + hh - (v / ymax) * hh;
+                     : (v) => padT + hh - ((v - yMin) / (ymax - yMin)) * hh;
     g.font = "10px -apple-system, system-ui, sans-serif"; g.fillStyle = muted; g.strokeStyle = lineC; g.lineWidth = 0.5;
     const ticks = yTicks || [0, Math.round(ymax / 2), Math.round(ymax)];
     g.textAlign = "right"; g.textBaseline = "middle";
@@ -1101,7 +1108,15 @@ function drawChart(c) {
     }
     g.fillStyle = muted; g.textAlign = "center"; g.textBaseline = "top";
     const every = xLabelEvery || Math.ceil(n / 6);
-    labels.forEach((l, i) => { if (l && (i % every === 0)) g.fillText(l, padL + (i + 0.5) * bw, H - padB + 4); });
+    let lastRight = -Infinity;
+    labels.forEach((l, i) => {
+      if (!l || i % every !== 0) return;
+      const xx = clamp(padL + (i + 0.5) * bw, padL + g.measureText(l).width / 2, W - 4 - g.measureText(l).width / 2);
+      const half = g.measureText(l).width / 2;
+      if (xx - half < lastRight + 6) return;          // would overlap the previous label
+      g.fillText(l, xx, H - padB + 4);
+      lastRight = xx + half;
+    });
   }
 }
 function hbars(data) {
@@ -1153,6 +1168,7 @@ const kpStatus = (k) => (k < 4 ? "good" : k < 5 ? "warning" : k < 7 ? "serious" 
 async function loadProp() {
   let d;
   try { d = await getJSON("/api/propagation"); } catch { return; }
+  if (d.loading || (!d.kp.length && !d.error)) setTimeout(() => page === "prop" && loadProp(), 4000);   // still fetching
   const el = $("propBody");
   const chip = (st, text, now) => h("span", { class: "chipst", style: `background:${STATUS_COLOR[st]}` + (now ? ";outline:1px solid var(--text);outline-offset:1px" : ""), text });
   const kpCard = h("div", { class: "card" }, h("h3", null, "Planetary K index", h("small", { text: "last 7 days, every 3 hours" })));
@@ -1187,20 +1203,19 @@ async function loadProp() {
   chart(canvasFor(kpCard, 180), { values: d.kp.map((p) => p.kp), labels: kpLabels, colors: d.kp.map((p) => STATUS_COLOR[kpStatus(p.kp)]), yMax: 9, yTicks: [0, 3, 5, 7, 9], rule: 5, xLabelEvery: 1 });
   kpCard.append(h("div", { class: "legend-row" }, chip("good", "Quiet–unsettled (0–3)"), chip("warning", "Active (4)"), chip("serious", "Storm (5–6)"), chip("critical", "Severe (7+)")));
   if (d.flux.length) {
-    const fl = d.flux.map((p) => p.flux), lo = Math.min(...fl), hi = Math.max(...fl);
-    const off = Math.max(0, Math.floor((lo - 10) / 10) * 10);
+    const fl = d.flux.map((p) => p.flux).concat(d.flux.map((p) => p.mean).filter((v) => v != null));
+    const lo = Math.floor((Math.min(...fl) - 5) / 10) * 10, hi = Math.ceil((Math.max(...fl) + 5) / 10) * 10;
     chart(canvasFor(fluxCard, 170), {
-      values: fl.map((v) => v - off), line: true, line2: d.flux.map((p) => (p.mean == null ? null : p.mean - off)),
-      yMax: hi - off + 10, yTicks: [0, Math.round((hi - off) / 2), Math.round(hi - off)].map((v) => v),
-      labels: d.flux.map((p, i) => (i % Math.ceil(d.flux.length / 5) === 0 ? new Date(p.t).toLocaleDateString(undefined, { month: "numeric", day: "numeric" }) : "")), xLabelEvery: 1,
+      values: d.flux.map((p) => p.flux), line: true, line2: d.flux.map((p) => p.mean),
+      yMin: lo, yMax: hi, yTicks: [lo, Math.round((lo + hi) / 2), hi],
+      labels: d.flux.map((p) => new Date(p.t).toLocaleDateString(undefined, { month: "numeric", day: "numeric" })), xLabelEvery: Math.ceil(d.flux.length / 5),
     });
-    if (off) fluxCard.append(h("div", { class: "hint", text: `Scale starts at ${off} sfu.` }));
   }
   if (d.xray.length) {
     chart(canvasFor(xrayCard, 170), {
       values: d.xray.map((p) => p.flux), line: true, logY: [-8, -3], colors: "#f18a59",
       yTicks: [{ v: 1e-8, label: "A" }, { v: 1e-7, label: "B" }, { v: 1e-6, label: "C" }, { v: 1e-5, label: "M" }, { v: 1e-4, label: "X" }],
-      labels: d.xray.map((p, i) => (i % Math.ceil(d.xray.length / 6) === 0 ? new Date(p.t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : "")), xLabelEvery: 1,
+      labels: d.xray.map((p) => new Date(p.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })), xLabelEvery: Math.ceil(d.xray.length / 5),
     });
   }
 }
