@@ -16,6 +16,7 @@ struct RosterPage: View {
                     Text("Needed").tag("new")
                 }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 280)
+                CallFilterField()
                 Text("Heard in the last \(c.rosterMinutes) min on \(c.band) \(c.mode.rawValue)")
                     .font(.callout).foregroundStyle(.secondary)
                 Spacer()
@@ -83,10 +84,11 @@ struct RosterPage: View {
     }
 
     private var filtered: [RosterEntry] {
+        let shown = c.callFilter.isEmpty ? c.roster : c.roster.filter { c.shows($0.call, message: $0.message) }
         switch c.rosterFilter {
-        case "cq": c.roster.filter { $0.kind == .cq || $0.kind == .toMe }
-        case "new": c.roster.filter { $0.tag != nil }
-        default: c.roster
+        case "cq": return shown.filter { $0.kind == .cq || $0.kind == .toMe }
+        case "new": return shown.filter { $0.tag != nil }
+        default: return shown
         }
     }
 }

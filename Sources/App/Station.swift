@@ -219,6 +219,10 @@ final class Station: ObservableObject {
     @Published var logScope: LogScope = .all
     @Published var logSearch = ""
     @Published var rosterFilter = "all"           // all, cq, new
+    /// The call sign filter shared by CQs Now, Band Activity and the Call Roster (not saved, so a
+    /// forgotten filter can't hide stations after a restart).
+    @Published var callFilter = "" { didSet { let k = Calls.filterKey(callFilter); if k != callFilter { callFilter = k } } }
+    func shows(_ call: String, message: String = "") -> Bool { Calls.matches(callFilter, call: call, message: message) }
     @Published var mapAllBands = false
     @Published private(set) var rows: [DecodeRow] = []
     @Published private(set) var roster: [RosterEntry] = []
@@ -537,6 +541,17 @@ final class Station: ObservableObject {
     }
     var band: String { Bands.name(dialHz) }
     var radioConnected: Bool { radio.state.isConnected }
+    /// The median time offset (DT) of the latest period heard, from 3 decodes or more: how far the
+    /// Mac's clock is from everyone else's. Near 0 is right; beyond about ±1 s decoding suffers.
+    var clockDT: (dt: Double, count: Int)? {
+        let now = mode.slot(at: Date().timeIntervalSince1970), m = mode, b = band
+        guard let last = rows.last(where: { $0.mode == m && $0.decode != nil && $0.band == b })?.slot, last >= now - 2 else { return nil }
+        let v = rows.suffix(400).filter { $0.slot == last && $0.mode == m && $0.decode != nil }.compactMap(\.dt).sorted()
+        guard v.count >= 3 else { return nil }
+        let mid = v.count / 2
+        return (v.count % 2 == 1 ? v[mid] : (v[mid - 1] + v[mid]) / 2, v.count)
+    }
+
     /// Stations calling CQ in the latest period heard (this mode and band), best first: new
     /// countries, new countries on this band, new grids, then signal. Each period's decodes
     /// replace the list, so it's only who's calling now; while we transmit it keeps the last

@@ -105,14 +105,17 @@ struct DecodePane: View {
     var body: some View {
         let lines = rxOnly
             ? c.rows.filter { abs($0.freq - c.rxFreq) <= 10 || $0.kind == .toMe || $0.kind == .mine || Calls.same($0.call, c.qsoCall) }
-            : c.rows.filter { $0.kind != .mine }
+            : c.rows.filter { $0.kind != .mine && c.shows($0.call, message: $0.message) }
         let shown = Array(lines.suffix(400))
-        Panel(title: title, trailing: AnyView(
+        Panel(title: title, trailing: AnyView(HStack(spacing: 8) {
+            if !rxOnly { CallFilterField(width: 120) }
             Text(verbatim: rxOnly ? "\(c.rxFreq) Hz ±10" : "\(lines.count) lines")
-                .font(.caption).foregroundStyle(.secondary).monospacedDigit())) {
+                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+        })) {
             if lines.isEmpty {
                 Text(rxOnly ? "Decodes on your Rx frequency, calls to you and your own transmissions appear here."
-                            : "Decodes appear here at the end of each period.")
+                     : c.callFilter.isEmpty ? "Decodes appear here at the end of each period."
+                     : "Nothing heard with “\(c.callFilter)” yet. It shows here when heard.")
                     .font(.callout).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(20)

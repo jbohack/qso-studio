@@ -124,6 +124,12 @@ struct ControlBar: View {
                 Text(meters).font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
                 Text("Today \(c.stats.today) · Session \(c.qsos.count) · Last hour \(c.lastHourQSOs)")
                     .font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                if let t = c.clockDT {
+                    Text(String(format: "DT %+.1f s", t.dt)).font(.callout.weight(abs(t.dt) > 0.5 ? .semibold : .regular))
+                        .foregroundStyle(abs(t.dt) > 1 ? Color.red : abs(t.dt) > 0.5 ? Color.orange : .secondary)
+                        .monospacedDigit().lineLimit(1).fixedSize()
+                        .help(String(format: "Time offset: the median DT of the %d stations heard in the latest period. Near 0 means the Mac's clock is right; beyond ±1 s, check its time setting (System Settings › General › Date & Time).", t.count))
+                }
             }
             .controlSize(.small)
             PeriodBar()
@@ -520,14 +526,18 @@ struct CQPanel: View {
     @EnvironmentObject var c: Station
 
     var body: some View {
-        let cqs = c.newCQs
+        let heard = c.newCQs
+        let cqs = c.callFilter.isEmpty ? heard : heard.filter { c.shows($0.call, message: $0.message) }
         let callers = c.callingMe
         let fresh = cqs.filter { $0.newCountry || $0.newCountryBand }.count
-        Panel(title: callers.isEmpty ? "CQs Now" : "Calling You · CQs Now", trailing: AnyView(
-            Text(fresh > 0 ? "\(cqs.count) · \(fresh) new" : "\(cqs.count)")
-                .font(.caption).foregroundStyle(fresh > 0 ? Color.pink : .secondary).monospacedDigit())) {
+        Panel(title: callers.isEmpty ? "CQs Now" : "Calling You · CQs Now", trailing: AnyView(HStack(spacing: 8) {
+            CallFilterField(width: 120)
+            Text(c.callFilter.isEmpty ? (fresh > 0 ? "\(cqs.count) · \(fresh) new" : "\(cqs.count)") : "\(cqs.count) of \(heard.count)")
+                .font(.caption).foregroundStyle(fresh > 0 ? Color.pink : .secondary).monospacedDigit()
+        })) {
             if cqs.isEmpty && callers.isEmpty {
-                Text("Stations calling CQ appear here after each period.")
+                Text(c.callFilter.isEmpty ? "Stations calling CQ appear here after each period."
+                     : "No CQ from “\(c.callFilter)” in the latest period. It shows here when heard.")
                     .font(.callout).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(16)
@@ -627,9 +637,16 @@ struct CQPanel: View {
     }
 
     /// When it was heard: the period's start, UTC to the second, as WSJT-X shows it.
+    /// …and its time offset (DT), in orange when it's far off.
     private func heard(_ r: DecodeRow) -> some View {
-        Text(DecodeRow.clock(r.utc)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-            .help("Heard at \(DecodeRow.clock(r.utc)) UTC")
+        VStack(alignment: .trailing, spacing: 0) {
+            Text(DecodeRow.clock(r.utc)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+            if let dt = r.dt {
+                Text(String(format: "DT %+.1f", dt)).font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(abs(dt) > 1 ? Color.orange : Color.secondary)
+            }
+        }
+        .help("Heard at \(DecodeRow.clock(r.utc)) UTC" + (r.dt.map { String(format: ", time offset %+.1f s", $0) } ?? ""))
     }
 
     private func badge(_ r: DecodeRow) -> (String, Color)? {

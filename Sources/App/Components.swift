@@ -102,6 +102,29 @@ enum Hue {
     }
 }
 
+/// The call sign filter shared by CQs Now, Band Activity and the Call Roster.
+struct CallFilterField: View {
+    @EnvironmentObject var c: Station
+    var width: CGFloat = 130
+
+    var body: some View {
+        let on = !c.callFilter.isEmpty
+        HStack(spacing: 4) {
+            Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(on ? Color.accentColor : .secondary)
+            TextField("Call sign", text: $c.callFilter).textFieldStyle(.plain).font(.callout).autocorrectionDisabled()
+            if on {
+                Button { c.callFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).help("Show everyone")
+            }
+        }
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .frame(width: width)
+        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(on ? Color.accentColor.opacity(0.7) : .clear))
+        .help("Show only stations whose call contains this (any part: K1ABC, VK, /P). Filters CQs Now, Band Activity and the Call Roster.")
+    }
+}
+
 /// A rounded panel with a header, for content that runs to its edges (lists, charts, the map).
 struct Panel<Content: View>: View {
     let title: String

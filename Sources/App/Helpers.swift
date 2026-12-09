@@ -56,6 +56,24 @@ enum Bands {
 enum Calls {
     static let brackets = CharacterSet(charactersIn: "<>")
 
+    /// The call sign filter as typed: upper case, letters, digits and "/" only.
+    static func filterKey(_ typed: String) -> String {
+        String(typed.uppercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "/" })
+    }
+    /// A station matches the filter when any part of its call, or of a call in its message,
+    /// contains it (K1, VK, /P). Grids and reports in the message don't count.
+    static func matches(_ key: String, call: String, message: String = "") -> Bool {
+        if key.isEmpty || call.uppercased().contains(key) { return true }
+        return message.uppercased().split(separator: " ").contains { t in
+            t.count >= 3 && t.contains(key) && t.contains(where: \.isNumber) && t.contains(where: \.isLetter)
+                && !isGrid(t) && !t.hasPrefix("+") && !t.hasPrefix("-") && !t.hasPrefix("R+") && !t.hasPrefix("R-") && t != "RR73"
+        }
+    }
+    private static func isGrid(_ t: Substring) -> Bool {
+        let c = Array(t.utf8)
+        return c.count == 4 && (65...82).contains(c[0]) && (65...82).contains(c[1]) && (48...57).contains(c[2]) && (48...57).contains(c[3])
+    }
+
     // These run many times per UI tick, so the common case (already clean ASCII) skips the copies.
     static func clean(_ s: String) -> String {
         if s.utf8.allSatisfy({ $0 < 0x80 && $0 != 0x3C && $0 != 0x3E && !(0x61...0x7A).contains($0) }) { return s }

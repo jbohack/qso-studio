@@ -115,7 +115,7 @@ Switching to Manual while the automation is running lets the current contact fin
 
 | Page | |
 |---|---|
-| **Dashboard** | Controls, map (Auto Zoom follows the station you're working), current contact and activity, waterfall (highlights where to look: your Tx while sending, the station you're working while listening for their reply), CQs Now |
+| **Dashboard** | Controls, map (Auto Zoom follows the station you're working), current contact and activity, waterfall (highlights where to look: your Tx while sending, the station you're working while listening for their reply), CQs Now (the latest period only, each with the time heard and its DT), and the clock check: the median DT of the latest period, orange past ±0.5 s and red past ±1 s |
 | **Band Activity** | Full decode lists (as in WSJT-X), Rx frequency, Tune |
 | **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
 | **Map** | Stations on the air and the grids you've worked |
@@ -124,6 +124,8 @@ Switching to Manual while the automation is running lets the current contact fin
 | **Statistics** | Contact counts and other figures |
 | **Activity** | What the app did, and why |
 | **Settings** | Station, radio, audio, operating, LoTW, web page |
+
+CQs Now, Band Activity and the Call Roster share a call sign filter: type any part of a call (K1ABC, VK, /P) to show only matching stations, including ones being called. It isn't saved, so it can't hide stations after a restart. On the phone page the filter is per device.
 
 ### Phone and tablet
 

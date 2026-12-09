@@ -374,7 +374,12 @@ function renderDash() {
   stepper($("txStep"), "Tx", s.txFreq, "txFreq", !can);
   $("clearSpot").disabled = !can;
   $("metaMeters").textContent = s.meters;
-  $("metaCounts").textContent = `Today ${s.counts.today} · Session ${s.counts.session} · Last hour ${s.counts.lastHour}`;
+  const cd = s.clockDT, dtBad = cd && Math.abs(cd.dt) > 1 ? " bad" : cd && Math.abs(cd.dt) > 0.5 ? " warn" : "";
+  fill($("metaCounts"), JSON.stringify([s.counts.today, s.counts.session, s.counts.lastHour, cd && cd.dt.toFixed(1)]), () => [
+    h("span", { text: `Today ${s.counts.today} · Session ${s.counts.session} · Last hour ${s.counts.lastHour}` }),
+    cd ? h("span", { class: "clockdt" + dtBad, text: ` · DT ${cd.dt >= 0 ? "+" : "−"}${Math.abs(cd.dt).toFixed(1)} s`,
+      title: `Time offset: the median DT of the ${cd.count} stations heard in the latest period. Near 0 means the Mac's clock is right.` }) : null,
+  ]);
 
   drawPeriod();
   renderContact();
@@ -446,15 +451,45 @@ function renderContact() {
   ]);
 }
 
+// ---------------------------------------------------------------- call sign filter
+
+/** The call sign filter shared by CQs Now, Band Activity and the Call Roster, on this device. */
+let callQ = "";
+const GRID4 = /^[A-R]{2}\d{2}$/;
+/** Any part of the call, or of a call in the message (not grids or reports). */
+function callMatch(call, message) {
+  if (!callQ || (call || "").toUpperCase().includes(callQ)) return true;
+  return (message || "").toUpperCase().split(/\s+/).some((t) => t.length >= 3 && t.includes(callQ) && /\d/.test(t) && /[A-Z]/.test(t)
+    && !GRID4.test(t) && !/^(R?[+-]|RR73$)/.test(t));
+}
+for (const el of document.querySelectorAll(".callq")) {
+  el.addEventListener("input", () => {
+    callQ = el.value.toUpperCase().replace(/[^A-Z0-9/]/g, "");
+    for (const o of document.querySelectorAll(".callq")) if (o !== el) o.value = el.value;
+    if (S) renderCQs();
+    renderDecodes();
+    renderRoster();
+  });
+}
+
+/** When a CQ or caller was heard (UTC), and its time offset (DT). */
+function heardCell(r) {
+  const dt = r.dt == null ? "" : `DT ${r.dt >= 0 ? "+" : "−"}${Math.abs(r.dt).toFixed(1)}`;
+  return h("span", { class: "heard mono", title: `Heard at ${r.heard} UTC` + (dt ? `, time offset ${dt.slice(3)} s` : "") },
+    h("span", { text: r.heard }), dt ? h("span", { class: "hdt" + (Math.abs(r.dt) > 1 ? " warn" : ""), text: dt }) : null);
+}
+
 function renderCQs() {
   const s = S, can = s.canStart;
-  const fresh = s.cqs.filter((r) => r.badge === "NEW" || r.badge === "BAND").length;
+  const cqs = callQ ? s.cqs.filter((r) => callMatch(r.call, r.message)) : s.cqs;
+  const fresh = cqs.filter((r) => r.badge === "NEW" || r.badge === "BAND").length;
   $("qTitle").textContent = s.callers.length ? "Calling You · CQs Now" : "CQs Now";
   const qc = $("qCount");
-  qc.textContent = fresh ? `${s.cqs.length} · ${fresh} new` : String(s.cqs.length);
+  qc.textContent = callQ ? `${cqs.length} of ${s.cqs.length}` : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length);
   qc.style.color = fresh ? "var(--new)" : "";
-  fill($("qList"), JSON.stringify([s.callers, s.cqs, can]), () => {
-    if (!s.callers.length && !s.cqs.length) return h("div", { class: "empty", text: "Stations calling CQ appear here after each period." });
+  fill($("qList"), JSON.stringify([s.callers, cqs, can, callQ]), () => {
+    if (!s.callers.length && !cqs.length) return h("div", { class: "empty", text: callQ
+      ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : "Stations calling CQ appear here after each period." });
     const rows = [];
     for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.id, message: r.message, info: join(signed(r.snr) + " dB", r.country, r.region) }) },
       h("span", { class: "arrow-in", text: "↙" }),
@@ -462,16 +497,16 @@ function renderCQs() {
         h("div", { class: "l1" }, h("span", { class: "call", text: r.call }), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
           h("span", { class: "hint", text: join(r.snr != null ? signed(r.snr) + " dB" : "", r.country, r.region) })),
         h("div", { class: "l2 mono", text: r.message })),
-      h("span", { class: "heard mono", text: r.heard, title: `Heard at ${r.heard} UTC` }),
+      heardCell(r),
       h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
-    for (const r of s.cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.working ? null : r.id, message: r.message, info: join(signed(r.snr) + " dB", r.country, r.region, r.workedBand ? "worked today" : "") }) },
+    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.working ? null : r.id, message: r.message, info: join(signed(r.snr) + " dB", r.country, r.region, r.workedBand ? "worked today" : "") }) },
       h("span", { class: "snr", text: signed(r.snr) }),
       h("div", { class: "mid" },
         h("div", { class: "l1" }, h("span", { class: "call" + (r.workedBand ? " worked" : ""), text: r.call }),
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
           r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
         h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "") })),
-      h("span", { class: "heard mono", text: r.heard, title: `Heard at ${r.heard} UTC` }),
+      heardCell(r),
       r.working ? h("span", { class: "working-label", text: "Working" })
         : h("button", { class: "btn small", disabled: !can, onclick: () => act("call", r.id) }, "Call")));
     return rows;
@@ -1015,16 +1050,16 @@ function renderDecodes() {
   if (!DECODES || !S) return;
   const rx = S.rxFreq, q = S.qsoCall;
   const isRx = (r) => Math.abs(r.freq - rx) <= 10 || r.kind === "toMe" || r.kind === "mine" || (q && r.call === q);
-  const all = DECODES.rows.filter((r) => r.kind !== "mine");
+  const all = DECODES.rows.filter((r) => r.kind !== "mine" && callMatch(r.call, r.message));
   const rxs = DECODES.rows.filter(isRx);
   $("allCount").textContent = `${all.length} lines`;
   $("rxCount").textContent = `${rx} Hz ±10`;
-  decodeList($("decAll"), all, "Decodes appear here at the end of each period.");
+  decodeList($("decAll"), all, callQ ? `Nothing heard with “${callQ}” yet. It shows here when heard.` : "Decodes appear here at the end of each period.");
   decodeList($("decRx"), rxs, "Decodes on your Rx frequency, calls to you and your own transmissions appear here.");
 }
 function decodeList(el, rows, emptyText) {
   const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-  const sig = rows.length + "|" + (rows.length ? rows[rows.length - 1].id : "") + "|" + S.privacy;
+  const sig = rows.length + "|" + (rows.length ? rows[rows.length - 1].id : "") + "|" + S.privacy + "|" + emptyText;
   if (!fill(el, sig, () => {
     if (!rows.length) return h("div", { class: "empty", style: "font-family:inherit", text: emptyText });
     const out = [];
@@ -1063,7 +1098,8 @@ function renderRoster() {
   if (!ROSTER) return;
   const f = pref("rFilter", "all");
   segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ Only"], ["new", "Needed"]], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
-  const list = ROSTER.entries.filter((e) => f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : true);
+  const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : true)
+    && callMatch(e.call, e.message));
   $("rCaption").textContent = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
   fill($("rList"), JSON.stringify([list, f]), () => list.length ? list.map((e) => h("div", {
     class: "r-item tappable", onclick: () => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist) }),

@@ -113,7 +113,10 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 .panel-title { font-weight: 600; font-size: 14px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .panel-trail { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .hint, .caption { font-size: 12px; color: var(--muted); }
-.heard { font-size: 12px; color: var(--muted); flex: none; margin-right: 8px; }
+.heard { font-size: 12px; color: var(--muted); flex: none; margin-right: 8px; display: flex; flex-direction: column; align-items: flex-end; line-height: 1.25; }
+.heard .hdt { font-size: 10.5px; }
+.heard .hdt.warn, .clockdt.warn { color: #ff9500; font-weight: 600; }
+.clockdt.bad { color: #ff3b30; font-weight: 600; }
 .caption { margin: 6px 4px 8px; }
 .empty { padding: 22px 16px; text-align: center; color: var(--muted); font-size: 14px; }
 
@@ -326,6 +329,9 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 .r-item.tappable:active { background: var(--chip); }
 .a-item { display: flex; gap: 10px; padding: 7px 12px; border-bottom: 0.5px solid var(--line); font-size: 13.5px; }
 .a-item .t { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; width: 64px; }
+.callq-wrap { padding: 8px 12px 4px; }
+.callq-wrap .search { margin-bottom: 0; }
+.search.callq:not(:placeholder-shown) { box-shadow: inset 0 0 0 1.5px var(--accent); }
 .search { width: 100%; border: 0; border-radius: 10px; background: var(--seg); padding: 9px 12px; font-size: 16px; margin-bottom: 4px; }
 
 /* ---------- Stats and Propagation ---------- */

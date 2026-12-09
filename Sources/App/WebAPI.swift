@@ -148,6 +148,7 @@ extension Station {
             "band": band, "bands": Bands.all.map(\.name), "bandKnown": Bands.band(dialHz) != nil,
             "txFreq": txFreq, "rxFreq": rxFreq,
             "meters": meters,
+            "clockDT": clockDT.map { ["dt": $0.dt, "count": $0.count] as Any } ?? NSNull(),
             "counts": ["today": stats.today, "session": qsos.count, "lastHour": lastHourQSOs,
                        "split": split.joined(separator: " · "), "total": stats.total, "countries": stats.entities],
             "notice": notice ?? "",
@@ -167,7 +168,7 @@ extension Station {
          "region": region(of: r.call) ?? "", "workedBand": r.workedBand,
          "badge": r.newCountry ? "NEW" : r.newCountryBand ? "BAND" : r.newGrid ? "GRID" : "",
          "directed": CQInfo.parse(r.message)?.directed ?? "", "message": redact(r.message),
-         "working": Calls.same(r.call, qsoCall), "heard": DecodeRow.clock(r.utc)]
+         "working": Calls.same(r.call, qsoCall), "heard": DecodeRow.clock(r.utc), "dt": r.dt.map { $0 as Any } ?? NSNull()]
     }
 
     private static func kindName(_ k: DecodeRow.Kind) -> String {
