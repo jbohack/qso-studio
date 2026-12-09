@@ -442,7 +442,10 @@ final class Station: ObservableObject {
 
     private func syncEngine() {
         var s = engine.settings
-        s.myCall = myCall.uppercased(); s.myGrid = myGrid.uppercased(); s.mode = opMode
+        // A manual Call CQ runs the engine in Run whatever the operating mode: a settings change
+        // mustn't switch it to Hunt (and end it) halfway.
+        s.myCall = myCall.uppercased(); s.myGrid = myGrid.uppercased()
+        s.mode = engine.isOneShot && s.mode == .run ? .run : opMode
         s.cqParity = txFirst ? 0 : 1; s.cqWord = cqWord
         s.maxCalls = max(1, maxCalls); s.maxCallsFT4 = max(1, maxCallsFT4)
         s.skipWorked = skipWorked; s.watchdogMinutes = watchdogMinutes
@@ -1218,7 +1221,7 @@ final class Station: ObservableObject {
             if let err = openTxAudio() { notice = err; log(err); return }
             syncEngine()
         }
-        let events = engine.callManually(d, ctx: context())
+        let events = engine.callManually(d, ctx: context(), earliest: earliestTxSlot())
         let started = events.contains { if case .started = $0 { return true } else { return false } }
         guard started, engine.running, engine.target != nil else {
             // Nothing to answer in that message (or no sensible reply): stay as we were.
@@ -1237,6 +1240,15 @@ final class Station: ObservableObject {
         handle(events)
         phase = engine.phase
         if let p = engine.plan { schedule(p) }
+    }
+
+    /// How late into a period a transmission may still start (the message start is cut).
+    static func lateLimit(_ m: FTXMode) -> Double { m == .ft8 ? 2.5 : 1.0 }
+    /// The first period a transmission can still start in.
+    private func earliestTxSlot() -> Int {
+        let m = mode, now = Date().timeIntervalSince1970
+        let s = m.slot(at: now)
+        return now > m.start(ofSlot: s) + FTXMode.txStart + Self.lateLimit(m) ? s + 1 : s
     }
 
     func setMode(_ m: FTXMode) { mode = m }
@@ -1302,7 +1314,7 @@ final class Station: ObservableObject {
         let m = mode
         let now = Date().timeIntervalSince1970
         var slot = plan.slot
-        let lateLimit = m == .ft8 ? 2.5 : 1.0
+        let lateLimit = Self.lateLimit(m)
         if now > m.start(ofSlot: slot) + FTXMode.txStart + lateLimit {
             // Too late for that period: the next one of the same parity (computed, not stepped:
             // a stale slot number mustn't spin here).
@@ -1326,6 +1338,9 @@ final class Station: ObservableObject {
         }
         let duration = Double(samples.count) / sr
         let pttAt = max(m.start(ofSlot: slot), playAt - lead)
+        // On the air with an earlier period's message (a double-click while transmitting): starting
+        // this one's audio would cut that audio while PTT stays keyed, so end it cleanly now.
+        if pending.contains(where: { $0.slot != slot && $0.pttAt <= now && $0.offAt > now }) { cancelPendingTx(current: true) }
         // A new plan replaces any transmission that hasn't started yet (otherwise its PTT would
         // still key the radio, silently, in a period we should be listening in).
         cancelPendingTx()
@@ -1577,7 +1592,12 @@ final class Station: ObservableObject {
         (NSSound(contentsOf: url, byReference: true) ?? NSSound(named: logSound))?.play()
     }
 
-    private func logQSO(_ q: QSORecord) {
+    private func logQSO(_ rec: QSORecord) {
+        // No grid in the QSO itself (they answered with a report): the one they sent earlier, if heard.
+        let known = rec.grid.isEmpty ? (gridCache[Calls.clean(rec.call)] ?? gridCache[rec.call] ?? "") : rec.grid
+        let q = known == rec.grid ? rec
+            : QSORecord(call: rec.call, grid: known, sent: rec.sent, rcvd: rec.rcvd, start: rec.start, end: rec.end,
+                        band: rec.band, mode: rec.mode, dialHz: rec.dialHz, txFreq: rec.txFreq)
         qsos.insert(q, at: 0)
         if soundOnLog { playLogSound() }
         if engine.target?.manual == true || engine.isOneShot { manualQSOs += 1 }

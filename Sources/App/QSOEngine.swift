@@ -94,6 +94,8 @@ final class QSOEngine {
         var tries = 0               // transmissions of the current message
         var busy = 0                // periods they spent answering someone else while we called
         var manual = false          // picked by the operator (a double-click): the automation leaves it alone
+        var holdUntil = 0           // a manual call too late for its first period: the period it goes out in
+        var freed = false           // a busy station we kept calling is free again: one more call was granted
         var answeredCQ: Bool        // we answered their CQ (vs. they answered ours)
     }
 
@@ -132,6 +134,14 @@ final class QSOEngine {
     private var callers: [(decode: Decode, msg: Directed, seen: Int)] = []
     private var dupeNoted: [String: Date] = [:]
     private var rr73Repeats = 0
+    /// When each call was last decoded without a-priori help: an AP decode "MYCALL X …" from a
+    /// call never heard that way is usually false (the decoder assumed our call).
+    private var heardAt: [String: Date] = [:]
+    /// QSOs finished in the last 3 minutes, by base call: repeats get RR73 again, never a 2nd log.
+    private var recent: [String: (at: Date, record: QSORecord)] = [:]
+    /// Mid-QSO give-ups: their repeats within 5 minutes resume the same QSO (grid, start, report
+    /// kept), for one more round; after a second give-up they're left alone for 5 minutes.
+    private var abandoned: [String: (t: Target, at: Date, rounds: Int)] = [:]
 
     /// A message addressed to someone: "TO FROM payload".
     struct Directed: Equatable {
@@ -214,7 +224,9 @@ final class QSOEngine {
     /// Starts a QSO by hand (a double-click on a decode), like WSJT-X. Returns no `.started`
     /// event when there's nothing to answer in that message. Started while stopped, it's one QSO:
     /// the engine stops when it's over.
-    func callManually(_ d: Decode, ctx: EngineContext, now: Date = Date()) -> [Event] {
+    /// `earliest`: the first period a transmission can still start in (a double-click late in a
+    /// period misses the next one); the call goes out in the first one of the right parity.
+    func callManually(_ d: Decode, ctx: EngineContext, now: Date = Date(), earliest: Int? = nil) -> [Event] {
         var events: [Event] = []
         let me = settings.myCall
         var t: Target?
@@ -229,13 +241,15 @@ final class QSOEngine {
                        start: now, step: .calling, answeredCQ: true)
         }
         guard var t else { return events }
+        // Transmit in the next period of the opposite parity (a later one if that's too late).
+        var next = d.slot + 1
+        if let e = earliest, e > next { next += (e - next) + ((e - next) & 1) }
         t.manual = true
+        t.holdUntil = next
         target = t
         skipUntil[t.call] = nil
         ignoreUntil[t.call] = nil
         events.append(.started(t.call))
-        // Transmit in the next period of the opposite parity.
-        let next = d.slot + 1
         plan = message(for: t).map { TxPlan(slot: next, message: $0, kind: kind(for: t.step), call: t.call) }
         if plan != nil { lastPlanAt = now }
         target?.tries = 1
@@ -281,6 +295,11 @@ final class QSOEngine {
         let me = settings.myCall
         let next = slot + 1
         plan = nil
+        for d in decodes where d.ap == 0 {
+            if let cq = CQInfo.parse(d.message) { heardAt[Calls.base(cq.call)] = now }
+            for m in Self.directed(d.message) { heardAt[Calls.base(m.from)] = now }
+        }
+        if heardAt.count > 2000 { heardAt = heardAt.filter { now.timeIntervalSince($0.value) < 1800 } }
         guard running, !me.isEmpty else { phase = running ? "Set your callsign in Settings" : phase; return [] }
         skipUntil = skipUntil.filter { $0.value > now }
         if target != nil { oneShotHadTarget = true }
@@ -288,10 +307,21 @@ final class QSOEngine {
         // Notes older than 10 minutes count as none: drop them, or a days-long run keeps them all.
         if dupeNoted.count > 100 { dupeNoted = dupeNoted.filter { now.timeIntervalSince($0.value) <= 600 } }
 
+        // A manual call made too late for its first period: nothing is decided until it's gone out
+        // (silence before then isn't an answer missed). The plan is the deferred transmission.
+        if let t = target, t.holdUntil >= next, let text = message(for: t) {
+            plan = TxPlan(slot: t.holdUntil, message: text, kind: kind(for: t.step), call: t.call)
+            phase = describe(ctx: ctx)
+            return events
+        }
+
         // Everything addressed to us this period.
         var toMe: [(Decode, Directed)] = []
         for d in decodes {
             for m in Self.directed(d.message) where Calls.same(m.to, me) && !Calls.same(m.from, me) && ignoreUntil[m.from] == nil {
+                // An AP decode from a station we're not working, not heard unaided lately: likely false.
+                if d.ap != 0, !Calls.same(m.from, target?.call ?? ""),
+                   heardAt[Calls.base(m.from)].map({ now.timeIntervalSince($0) > 1800 }) ?? true { continue }
                 toMe.append((d, m))
                 FTXEncoder.remember(m.from)
             }
@@ -301,6 +331,7 @@ final class QSOEngine {
         // 1. The QSO in progress.
         if var t = target, heard, slot & 1 == t.parity {
             let mine = toMe.first { Calls.same($0.1.from, t.call) }
+            let busyBefore = t.busy
             if let (d, m) = mine {
                 t.snr = d.snr
                 t.freq = d.freq
@@ -348,6 +379,12 @@ final class QSOEngine {
                 target = nil
                 return finishPeriod(slot: slot, heard: heard, toMe: toMe, decodes: decodes, ctx: ctx, now: now, events: events)
             }
+            // A station we kept calling while it worked others is free again (calling CQ, say):
+            // at least one more call before giving up, or we'd quit just as our chance comes.
+            if target != nil, mine == nil, t.step == .calling, busyBefore > 0, t.busy == busyBefore, !t.freed {
+                t.freed = true
+                t.tries = min(t.tries, limit(for: t, ctx.mode) - 1)
+            }
             if target != nil { target = t }
             if let tt = target, tt.step == .seventyThree, tt.tries >= 1, mine == nil {
                 target = nil                                                 // 73 sent: done
@@ -372,6 +409,12 @@ final class QSOEngine {
         // Too many tries without progress. Once they've answered, the QSO is worth twice the
         // patience (WSJT-X never gives up on its own): repeats often get through.
         if let t = target, next & 1 != t.parity, t.tries >= limit(for: t, ctx.mode) {
+            if t.step == .report || t.step == .rogerReport {
+                let k = Calls.base(t.call)
+                let prev = abandoned[k].flatMap { now.timeIntervalSince($0.at) < 300 ? $0.rounds : nil } ?? 0
+                abandoned[k] = (t, now, prev + 1)
+                if abandoned.count > 50 { abandoned = abandoned.filter { now.timeIntervalSince($0.value.at) < 300 } }
+            }
             if t.step != .rr73 && t.step != .seventyThree {
                 events.append(.info("No reply from \(t.call) after \(t.tries) tries"))
                 events.append(.gaveUp(t.call))
@@ -402,6 +445,7 @@ final class QSOEngine {
         if let t = target, t.step == .calling, !t.manual, settings.mode != .run,
            let c = callers.first(where: { c in
                guard c.seen == slot, let r = reply(to: c.msg, decode: c.decode, now: now) else { return false }
+               if abandoned[Calls.base(r.call)].map({ now.timeIntervalSince($0.at) < 300 }) == true, r.step != .rr73 { return false }   // not over a fresh pick
                return r.step == .rr73 || !(settings.skipWorked && ctx.workedOnBand(r.call))
            }) {
             events.append(.info("\(c.msg.from) is answering you: leaving \(t.call) for them"))
@@ -531,13 +575,19 @@ final class QSOEngine {
         } else if let r = m.report {
             t.rcvd = Report.format(r)
             t.step = .rogerReport                              // they sent a report: R + ours (Tx3)
-        } else if let r = m.rogerReport, let last = lastFinished, Calls.same(last.call, m.from),
+        } else if let r = m.rogerReport, let last = recent[Calls.base(m.from)].map({ (call: $0.record.call, at: $0.at, record: $0.record) }),
                   now.timeIntervalSince(last.at) < 180 {
             t = Target(call: m.from, grid: last.record.grid, parity: d.parity, freq: d.freq, snr: d.snr,
                        sent: last.record.sent, rcvd: Report.format(r), start: last.record.start, step: .rr73,
                        answeredCQ: false)
         } else {
             return nil                                         // sign-offs and R-reports from nowhere
+        }
+        if let a = abandoned[Calls.base(m.from)], now.timeIntervalSince(a.at) < 300, t.step != .rr73 {   // same QSO, resumed
+            if a.rounds >= 2 { return nil }                    // given up on twice: let them go
+            if t.grid.isEmpty { t.grid = a.t.grid }
+            t.start = a.t.start
+            if !a.t.sent.isEmpty { t.sent = a.t.sent }
         }
         return t
     }
@@ -573,6 +623,7 @@ final class QSOEngine {
         }
         if t.step != before {
             t.tries = 0
+            t.busy = 0                                   // busy periods while calling don't count against the QSO
             if t.step == .rr73 { rr73Repeats = 0 }
             // Log when we send RR73 (we have their roger), or when they sign off after our roger.
             if t.step == .rr73 || (t.step == .seventyThree && before != .rr73) {
@@ -586,11 +637,13 @@ final class QSOEngine {
     }
 
     private func logRecord(_ t: Target, ctx: EngineContext, now: Date) -> QSORecord? {
-        if let l = lastFinished, Calls.same(l.call, t.call), l.record.band == ctx.band, l.record.mode == ctx.mode,
+        if let l = recent[Calls.base(t.call)], l.record.band == ctx.band, l.record.mode == ctx.mode,
            now.timeIntervalSince(l.at) < 180 { return nil }                                       // already logged
         let rec = QSORecord(call: t.call, grid: t.grid, sent: t.sent, rcvd: t.rcvd, start: t.start, end: now,
                             band: ctx.band, mode: ctx.mode, dialHz: ctx.dialHz, txFreq: ctx.txFreq)
         lastFinished = (t.call, now, rec)
+        recent = recent.filter { now.timeIntervalSince($0.value.at) < 180 }
+        recent[Calls.base(t.call)] = (now, rec)
         lastQSO = rec
         skipUntil[t.call] = now.addingTimeInterval(10 * 60)
         return rec

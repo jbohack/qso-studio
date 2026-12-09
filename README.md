@@ -75,7 +75,8 @@ Pick a strategy and press **Start** (⌘↩):
 Nothing is transmitted until you choose to:
 
 - **Call** next to a CQ, **Answer** next to a station calling you, or double-click any decode.
-  That works one contact, then stops.
+  That works one contact, then stops. Too late in a period for the next one, the first message goes
+  out in the one after (same parity), and nothing is given up until it has.
 - **Call CQ** calls until someone answers, works them, then stops.
 
 Switching to Manual while the automation is running lets the current contact finish first.
@@ -93,12 +94,21 @@ Switching to Manual while the automation is running lets the current contact fin
 - **Gives up** after 2 unanswered calls (configurable), or 4 repeats once a contact is under way,
   then leaves that station alone for 10 minutes.
   - Based on WSJT-X history: a third call was answered 4–7% of the time, a fourth almost never.
+  - If they keep repeating their report after a give-up, the same contact resumes (grid, start
+    time and report kept) for one more round of 4; after that they're left alone for 5 minutes.
 - **Moves on** as soon as the station it's calling is heard working someone else. The exceptions:
   - new countries are kept through their pileup (up to 8 periods);
-  - so are stations you picked yourself.
+  - so are stations you picked yourself;
+  - once such a station is free again (calling CQ), it gets at least one more call; and periods
+    spent waiting through its pileup don't count against the contact once it answers.
 - **Late answers are still taken.** Giving up only stops the calling: if the station answers a
   period or two later, the contact goes ahead.
-- **Logged** when RR73 is sent (Run), or when RR73, RRR or 73 is received (Hunt).
+- **Logged** when RR73 is sent (Run), or when RR73, RRR or 73 is received (Hunt). A station that
+  repeats its R-report within 3 minutes (it missed your RR73) gets RR73 again, never a second log
+  entry. A log entry without a grid takes the one the station sent earlier, if heard.
+- **False decodes ignored.** A decode that needed the decoder's guess at your call ("a2" and up),
+  from a station not heard on its own in the last 30 minutes, isn't treated as a call to you: those
+  are usually noise (impossible calls and grids).
 
 ### Keyboard shortcuts
 
