@@ -1275,7 +1275,8 @@ final class Station: ObservableObject {
             return
         }
         var text = plan.message
-        if plan.kind == .cq, autoClearFreq, let f = clearFrequency() , abs(f - txFreq) > 0 {
+        // Automatic only: in Manual the operator picks the Tx frequency (Clear Spot still moves it).
+        if plan.kind == .cq, autoClearFreq, !manualControl, let f = clearFrequency(), abs(f - txFreq) > 0 {
             log(txFreq > txMaxHz ? "Tx frequency \(txFreq) Hz is above the highest set (\(txMaxHz) Hz), moved to \(f) Hz"
                 : "Tx frequency \(txFreq) Hz is busy, moved to \(f) Hz")
             txFreq = f
