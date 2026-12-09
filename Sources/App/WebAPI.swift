@@ -124,7 +124,7 @@ extension Station {
             "startWhy": canStart ? "" : (radioConnected ? "Set your callsign and grid in Settings" : "Connect the radio to transmit"),
             "headline": headline, "subline": sub.joined(separator: " · "),
             "txText": redact(txText), "transmitting": transmitting, "tuning": tuning, "tuneLeft": tuneLeft,
-            "tuner": ["busy": tunerBusy, "atu": radio.tunerTuning,
+            "tuner": ["busy": tunerBusy, "atu": radio.tunerTuning, "starting": tunerRequestedAt != nil && !tunerBusy,
                       "seconds": tunerStarted.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0,
                       "swr": (tunerBusy || tuning) ? (radio.swr ?? -1) : -1,
                       "po": (tunerBusy || tuning) ? (radio.poMeter ?? -1) : -1,

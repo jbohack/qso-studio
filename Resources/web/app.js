@@ -276,6 +276,7 @@ function renderShell() {
   const b = $("txBadge");
   let cls = "off", text = "Listening";
   if (s.tuner.busy) { cls = "atu"; text = s.tuner.atu ? "Tuner tuning" : "Radio transmitting"; }
+  else if (s.tuner.starting) { cls = "atu"; text = "Tuner starting"; }
   else if (s.transmitting) { cls = "tx"; text = s.tuning ? "Tuning" : "Transmitting"; }
   else if (s.running) { cls = "on"; text = "Tx Enabled"; }
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
@@ -292,18 +293,23 @@ function renderNotices(el) {
     h("div", { class: "n-body" }, h("div", { class: "n-title", text: title }), text ? h("div", { class: "n-text", text }) : null),
     big || null, action || null);
   const t = s.tuner;
-  if (t.busy) {
+  // SWR, coloured: up to 1.5 good, to 2 fair, above 2 high.
+  const swrBig = (v) => h("div", { class: "n-big" },
+    h("b", { class: v > 2 ? "bad" : v > 1.5 ? "warn" : v > 0 ? "good" : "", text: v > 0 ? v.toFixed(1) : "–" }), h("span", { text: "SWR" }));
+  if (t.starting) {
+    out.push(notice("live", ICON.fork, "Starting the antenna tuner…", "Waiting for the radio to start tuning"));
+  } else if (t.busy) {
     out.push(notice("live", ICON.fork, t.atu ? "Antenna tuner tuning…" : "Radio transmitting by itself",
-      `${t.seconds} s · QSO Studio won't transmit until it's done`, null,
-      h("div", { class: "n-big", html: `<b>${t.swr > 0 ? t.swr.toFixed(1) : "–"}</b><span>SWR</span>` })));
+      `${t.seconds} s · QSO Studio won't transmit until it's done`, null, swrBig(t.swr)));
   } else if (s.tuning) {
     out.push(notice("live red", ICON.fork, "Tune: steady tone",
       join(`${s.txFreq} Hz`, t.po >= 0 ? `PO ${t.po}%` : "", `stops in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`),
       h("button", { class: "btn small danger", onclick: () => act("tune") }, "Stop"),
-      h("div", { class: "n-big", html: `<b>${t.swr > 0 ? t.swr.toFixed(1) : "–"}</b><span>SWR</span>` })));
+      swrBig(t.swr)));
   } else if (t.result) {
     out.push(notice(t.resultWarn ? "" : "green", t.resultWarn ? ICON.warn : ICON.check, t.result,
-      t.resultWarn ? "The SWR is still high: check the antenna" : null));
+      t.resultWarn ? "The tuner couldn't bring it down: check the antenna and its connections" : null, null,
+      t.resultSWR > 0 ? swrBig(t.resultSWR) : null));
   }
   if (s.notice) out.push(notice("", ICON.warn, "Heads up", s.notice,
     h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss")));
@@ -1030,8 +1036,8 @@ function renderBand() {
   tb.textContent = s.tuning ? "Stop Tuning" : "Tune";
   tb.className = "btn" + (s.tuning ? " danger" : "");
   tb.disabled = !can || !s.connected || (!s.tuning && (s.transmitting || s.tuner.busy));
-  $("autotuneBtn").disabled = !can || !s.connected || s.transmitting || s.tuning || s.tuner.busy;
-  $("autotuneBtn").textContent = s.tuner.busy ? "Tuning…" : "Antenna Tuner";
+  $("autotuneBtn").disabled = !can || !s.connected || s.transmitting || s.tuning || s.tuner.busy || s.tuner.starting;
+  $("autotuneBtn").textContent = s.tuner.busy ? "Tuning…" : s.tuner.starting ? "Starting…" : "Antenna Tuner";
   $("tuneHint").textContent = s.tuning
     ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
     : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most. Antenna Tuner: the radio's automatic tuner.";

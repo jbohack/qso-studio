@@ -62,6 +62,8 @@ final class Radio: ObservableObject {
     private(set) var simulated = false
     private var fd: Int32 = -1
     private var poll: DispatchSourceTimer?
+    private var pollFast = false                    // on the CAT queue: polling every 0.25 s
+    private var fastUntil = Date.distantPast        // on the CAT queue
     /// Guards serial writes and the PTT line state, which any thread may touch.
     private let io = NSLock()
     private var lineKeyed = false                   // guarded by io
@@ -352,7 +354,17 @@ final class Radio: ObservableObject {
     /// Starts the radio's automatic antenna tuner (it transmits briefly to tune).
     func autoTune() {
         guard state.isConnected, !simulated else { return }
-        queue.async { [weak self] in _ = self?.send("AC002;") }
+        queue.async { [weak self] in _ = self?.send("AC002;"); self?.pollFaster(for: 10) }
+    }
+
+    /// Polls every 0.25 s for a while (an antenna tuner retuning from memory can be done in
+    /// under a second), then back to once a second.
+    func pollFaster(for seconds: Double) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.fastUntil = max(self.fastUntil, Date().addingTimeInterval(seconds))
+            if !self.pollFast { self.pollFast = true; self.poll?.schedule(deadline: .now() + 0.1, repeating: 0.25) }
+        }
     }
 
     // MARK: Polling
@@ -416,6 +428,11 @@ final class Radio: ObservableObject {
             if tunerNow { if self.tunerSince == nil { self.tunerSince = Date() } } else { self.tunerSince = nil }
             self.io.unlock()
             let onAir = keyed || tunerNow || ownNow
+            if tunerNow || ownNow { self.fastUntil = max(self.fastUntil, Date().addingTimeInterval(2)) }
+            if self.pollFast, Date() > self.fastUntil {
+                self.pollFast = false
+                self.poll?.schedule(deadline: .now() + 1, repeating: 1.0)
+            }
             var pc: Int?
             var swr: Double?
             if n % 5 == 1 { pc = self.command("PC;").flatMap { Self.number($0, "PC") }.map { Int($0) } }

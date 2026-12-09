@@ -170,6 +170,9 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 .notice .n-big { text-align: right; font-variant-numeric: tabular-nums; }
 .notice .n-big b { display: block; font-size: 28px; line-height: 1.05; }
 .notice .n-big span { font-size: 11px; color: var(--muted); }
+.notice .n-big b.good { color: var(--good); }
+.notice .n-big b.warn { color: var(--warn); }
+.notice .n-big b.bad { color: var(--danger); }
 .notice.live .n-icon { animation: pulse 1.2s ease-in-out infinite; }
 
 /* ---------- Dashboard: controls ---------- */

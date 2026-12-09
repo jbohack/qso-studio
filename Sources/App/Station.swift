@@ -204,6 +204,8 @@ final class Station: ObservableObject {
     /// The radio's antenna tuner (or the radio transmitting by itself): when it started, the SWR it
     /// read, and how the last tune ended (shown for a while after).
     @Published private(set) var tunerStarted: Date?
+    /// The antenna tuner was started from QSO Studio and hasn't been seen tuning yet.
+    @Published private(set) var tunerRequestedAt: Date?
     @Published private(set) var tunerSWR: Double?
     private var tunerWasATU = false
     struct TunerResult { let at: Date; let seconds: Double; let swr: Double?; let atu: Bool }
@@ -212,12 +214,12 @@ final class Station: ObservableObject {
     var tunerBusy: Bool { radio.tunerTuning || radio.transmittingOnItsOwn }
     /// The last tune's result, for 30 s after it ended.
     var recentTunerResult: TunerResult? {
-        guard let r = tunerResult, tunerStarted == nil, Date().timeIntervalSince(r.at) < 30 else { return nil }
+        guard let r = tunerResult, tunerStarted == nil, Date().timeIntervalSince(r.at) < 120 else { return nil }
         return r
     }
     static func tunerText(_ r: TunerResult) -> String {
         (r.atu ? "Tuner done in " : "Radio stopped transmitting after ") + "\(max(1, Int(r.seconds.rounded()))) s"
-            + (r.swr.map { String(format: " · SWR %.1f", $0) } ?? "")
+            + (r.swr.map { String(format: " · SWR %.1f", $0) + ($0 > 2 ? ", still high" : "") } ?? "")
     }
     private var followedRx: Int?
     private var foxNoted: String?
@@ -749,6 +751,12 @@ final class Station: ObservableObject {
 
     /// Notices the radio's tuner (or the radio transmitting by itself) starting and finishing.
     private func trackTuner() {
+        if tunerBusy { if tunerRequestedAt != nil { tunerRequestedAt = nil } }
+        else if let r = tunerRequestedAt, Date().timeIntervalSince(r) > 5 {
+            tunerRequestedAt = nil
+            let text = "The radio didn't start tuning (no sign of it in 5 s). Look at its screen: the FT-991A's tuner works on HF and 6 m only."
+            log(text); notice = text
+        }
         if tunerBusy {
             if tunerStarted == nil {
                 tunerStarted = Date(); tunerSWR = nil; tunerResult = nil; tunerWasATU = false
@@ -1569,6 +1577,7 @@ final class Station: ObservableObject {
         for i in 0..<n { tone[i] = Float(sin(w * Double(i))) }
         tuning = true
         tuneStarted = Date()
+        radio.pollFaster(for: Self.tuneLimit + 2)                // live SWR and power while tuning
         radio.ptt(true, maxSeconds: Self.tuneLimit + 2, splitShift: shift)
         _ = tx.play(tone, at: Date().timeIntervalSince1970 + max(0.05, txDelay), gain: gain)
         log("Tune: steady tone at \(txFreq) Hz")
@@ -1580,6 +1589,8 @@ final class Station: ObservableObject {
         guard !radio.transmitting else { notice = "Wait for the current transmission to end before starting the tuner."; return }
         if running { stop() }
         cancelPendingTx()
+        tunerResult = nil
+        tunerRequestedAt = Date()
         radio.autoTune()
         log("Antenna tuner started from QSO Studio")
     }

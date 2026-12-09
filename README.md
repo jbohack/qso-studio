@@ -170,6 +170,10 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
   TUNE button, or on its own), the Dashboard and the web page show it, with the SWR as it tunes
   and the result after. The web page also shows live SWR during Tune, for tuning by hand away
   from the Mac. Nothing is keyed over it: a transmission due meanwhile is skipped.
+  Starting the tuner from the phone shows "Tuner starting" at once. The radio is checked every
+  0.25 s while it tunes, so even a quick retune from the tuner's memory is caught. If the radio
+  hasn't started tuning after 5 s, the page says so. The result (SWR green to 1.5, orange to 2,
+  red above) stays up for 2 minutes.
 - **The Mac stays awake** while QSO Studio is open (the display can still turn off), and starting
   QSO Studio wakes it fully. Sleep suspends USB, which stops the radio's audio. Closing a laptop's
   lid still sleeps it, unless it's on power with an external display.
