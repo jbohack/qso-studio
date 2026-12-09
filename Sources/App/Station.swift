@@ -1,4 +1,5 @@
 import Foundation
+import IOKit.pwr_mgt
 import AppKit
 import CoreLocation
 import Combine
@@ -110,6 +111,16 @@ final class Station: ObservableObject {
     private let awake = ProcessInfo.processInfo.beginActivity(
         options: [.userInitiated, .latencyCritical],
         reason: "QSO Studio is listening and transmitting on schedule")
+
+    /// That only stops idle sleep from starting: launched while the Mac is asleep (in a dark wake,
+    /// say by the installer with the lid closed), it would slip back to sleep with USB audio
+    /// unable to start. Counting the launch as user activity wakes it fully.
+    private static func wakeFully() {
+        var id = IOPMAssertionID(0)
+        if IOPMAssertionDeclareUserActivity("QSO Studio started" as CFString, kIOPMUserActiveLocal, &id) == kIOReturnSuccess {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { IOPMAssertionRelease(id) }
+        }
+    }
     private let tx = TxAudio()
     let engine = QSOEngine()
     let lotw = LoTW(dir: Station.supportDir)
@@ -346,6 +357,7 @@ final class Station: ObservableObject {
             defaults.set(false, forKey: "importedWSJTX")
             log("Imported station, radio and audio settings from WSJT-X")
         }
+        Self.wakeFully()
         lotw.onChange = { [weak self] in self?.objectWillChange.send() }
         regions.onChange = { [weak self] in self?.objectWillChange.send() }
         lotw.report = { [weak self] in self?.log($0) }
@@ -421,16 +433,27 @@ final class Station: ObservableObject {
     }
 
     private var audioRetryAt: TimeInterval = 0
+    private var audioLostAt: TimeInterval?         // uptime when the input went silent
     /// Reopens the input when it has stopped delivering audio (the radio was power-cycled, USB
     /// reset, the Mac woke), or when the device was missing and may be back: without this the app
     /// stays deaf until it's restarted.
     private func watchAudio() {
         let now = ProcessInfo.processInfo.systemUptime
+        if let lost = audioLostAt, case .running(let name) = rx.state, rx.silentFor < 2 {
+            audioLostAt = nil
+            log("Audio from \(name) is back (after \(Int(now - lost)) s)")
+            if notice?.hasPrefix("No audio from") == true { notice = nil }
+        }
         guard now >= audioRetryAt else { return }
         switch rx.state {
         case .running(let name) where rx.silentFor > 5:
             audioRetryAt = now + 10
-            log("No audio from \(name) for \(Int(rx.silentFor)) s: opened it again")
+            if audioLostAt == nil {
+                audioLostAt = now - rx.silentFor
+                log("No audio from \(name): opening it again (every 10 s until it's back)")
+            } else if let lost = audioLostAt, now - lost > 30, notice == nil {
+                notice = "No audio from \(name) for \(Int(now - lost)) s. Is the radio on and its USB cable connected? (If the Mac was asleep, it comes back by itself.)"
+            }
             rx.start(device: audioIn, rightChannel: inRight)
         case .noDevice, .failed:
             audioRetryAt = now + 10
