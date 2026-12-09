@@ -1318,7 +1318,9 @@ final class Station: ObservableObject {
         // its audio is already at the old frequency.
         let onAir = pending.contains { $0.pttAt <= Date().timeIntervalSince1970 && $0.offAt > Date().timeIntervalSince1970 }
         if plan.kind == .cq || plan.kind == .grid, autoClearFreq || (fox && txFreq < 1000), !onAir,
-           let f = clearFrequency(forFox: fox), f != txFreq {
+           let f = clearFrequency(forFox: fox, parity: plan.slot & 1,
+                                  avoid: plan.kind == .grid ? engine.target.flatMap { Calls.same($0.call, plan.call ?? "") ? $0.freq : nil } : nil),
+           f != txFreq {
             let r = txRange(forFox: fox)
             let why = txFreq > r.upperBound ? "is above \(r.upperBound) Hz (\(txLimitReason))"
                 : txFreq < r.lowerBound ? (fox ? "is below 1000 Hz, where a Fox doesn't listen" : "is below \(r.lowerBound) Hz") : "is busy"
@@ -1490,10 +1492,16 @@ final class Station: ObservableObject {
     }
 
     /// A quiet spot for our transmissions if the current one has signals on it.
-    func clearFrequency(forFox fox: Bool = false) -> Int? {
+    /// With `parity`, only signals sent in the same half of the cycle count: they're the ones our
+    /// transmission would land on. Signals in the other half (stations answering a CQ on our own
+    /// frequency, say) don't collide with us. `avoid` (the station being called) counts as busy
+    /// too: its other callers pile up there in our half.
+    func clearFrequency(forFox fox: Bool = false, parity: Int? = nil, avoid: Int? = nil) -> Int? {
         let m = mode, b = band, bw = m.bandwidth
-        let since = m.slot(at: Date().timeIntervalSince1970) - 4
-        let recent = rows.filter { $0.kind != .mine && $0.slot >= since && $0.mode == m && $0.band == b }.map(\.freq)
+        let since = m.slot(at: Date().timeIntervalSince1970) - 8
+        var recent = rows.filter { $0.kind != .mine && $0.slot >= since && $0.mode == m && $0.band == b
+            && (parity == nil || $0.slot & 1 == parity) }.map(\.freq)
+        if let avoid { recent.append(avoid) }
         let r = txRange(forFox: fox)
         let busy = recent.contains { abs($0 - txFreq) < bw + 10 } || !r.contains(txFreq)
         guard busy else { return nil }

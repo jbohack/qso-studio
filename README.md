@@ -202,6 +202,9 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
     and on the next connect if it was killed.
 - **Moving off busy Tx frequencies (QSO Studio's own; WSJT-X has no automatic move):** before a CQ or
   a call to a station, in Manual and Automatic, a busy Tx frequency moves to the nearest clear gap.
+  Busy means a signal in the same half of the cycle you're about to transmit in (signals in the
+  other half can't collide with yours, such as stations answering your CQ on your own frequency),
+  or the frequency of the station you're calling, where its other callers pile up.
   It never moves once a contact is under way, and Activity says why it moved and for which call.
   - With split, the move stays within 500–2900 Hz.
   - Without split, it stays within 1000 Hz to Settings › Highest Tx audio, since lower audio puts
