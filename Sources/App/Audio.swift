@@ -515,10 +515,21 @@ final class TxAudio {
         do { try e.start() } catch { return "Couldn't start audio output: \(error.localizedDescription)" }
         engine = e; player = p; format = fmt; sampleRate = hw.sampleRate; deviceName = device
         deviceID = dev.id; stale = false
+        // macOS posts a configuration change right after the start whenever the radio's output
+        // isn't the Mac's default output (AirPods connected, say), with nothing actually wrong.
+        // Only a real change counts: the engine stopped, or moved to another device.
         changeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: e, queue: .main) {
-            [weak self] _ in self?.stale = true
+            [weak self] _ in self?.configurationChanged()
         }
         return nil
+    }
+
+    private func configurationChanged() {
+        guard let e = engine else { return }
+        guard currentDevice == deviceID else { stale = true; return }      // moved: open it again
+        if !e.isRunning {
+            do { try e.start() } catch { stale = true }                    // stopped: start it again
+        }
     }
 
     func close() {

@@ -445,7 +445,14 @@ final class Station: ObservableObject {
         }
     }
 
-    private func save(_ key: String, _ v: Any) { defaults.set(v, forKey: key) }
+    private func save(_ key: String, _ v: Any) {
+        defaults.set(v, forKey: key)
+        if !Self.operatingKeys.contains(key) { settingsVersion &+= 1 }
+    }
+    /// Saved, but changed while operating rather than on the Settings page.
+    private static let operatingKeys: Set<String> = ["txFreq", "rxFreq", "mode", "opMode", "manualControl", "manualBand", "mapClean", "mapShowQSOs"]
+    /// Bumped by every settings change, so the phone's Settings page reloads when the Mac changes one.
+    private(set) var settingsVersion = 0
 
     func clearNotice() { notice = nil }
 
@@ -754,7 +761,7 @@ final class Station: ObservableObject {
         if tunerBusy { if tunerRequestedAt != nil { tunerRequestedAt = nil } }
         else if let r = tunerRequestedAt, Date().timeIntervalSince(r) > 5 {
             tunerRequestedAt = nil
-            let text = "The radio didn't start tuning (no sign of it in 5 s). Look at its screen: the FT-991A's tuner works on HF and 6 m only."
+            let text = "The radio didn't start tuning (no sign of it in 5 s). Look at its screen: is the tuner on (TUNER), and are you on HF or 6 m? The FT-991A has no tuner on 2 m and 70 cm."
             log(text); notice = text
         }
         if tunerBusy {
@@ -1298,7 +1305,8 @@ final class Station: ObservableObject {
         }
         if tx.isOpen && tx.deviceName == audioOut { return nil }
         if tx.deviceName == audioOut {
-            log("Tx audio had moved off \(audioOut)" + (tx.strayDeviceName.map { " (to \($0))" } ?? "") + ": opened \(audioOut) again")
+            log(tx.strayDeviceName.map { "Tx audio had moved off \(audioOut) (to \($0)): opened \(audioOut) again" }
+                ?? "Tx audio to \(audioOut) had stopped (an audio device changed): opened it again")
         }
         return tx.open(device: audioOut)
     }
@@ -1505,15 +1513,25 @@ final class Station: ObservableObject {
     /// frequency, say) don't collide with us. `avoid` (the station being called) counts as busy
     /// too: its other callers pile up there in our half.
     func clearFrequency(forFox fox: Bool = false, parity: Int? = nil, avoid: Int? = nil) -> Int? {
-        let m = mode, b = band, bw = m.bandwidth
-        let since = m.slot(at: Date().timeIntervalSince1970) - 8
-        var recent = rows.filter { $0.kind != .mine && $0.slot >= since && $0.mode == m && $0.band == b
-            && (parity == nil || $0.slot & 1 == parity) }.map(\.freq)
-        if let avoid { recent.append(avoid) }
+        let recent = recentSignals(parity: parity) + (avoid.map { [$0] } ?? [])
         let r = txRange(forFox: fox)
-        let busy = recent.contains { abs($0 - txFreq) < bw + 10 } || !r.contains(txFreq)
-        guard busy else { return nil }
-        return Self.clearSpot(signals: recent, from: txFreq, bandwidth: bw, range: r)
+        guard txSpotBusy(recent, range: r) else { return nil }
+        return Self.clearSpot(signals: recent, from: txFreq, bandwidth: mode.bandwidth, range: r)
+    }
+
+    /// Is the Tx frequency on top of someone heard lately, or outside where Tx may go?
+    var txFreqBusy: Bool { txSpotBusy(recentSignals(parity: nil), range: txRange()) }
+
+    private func txSpotBusy(_ signals: [Int], range r: ClosedRange<Int>) -> Bool {
+        signals.contains { abs($0 - txFreq) < mode.bandwidth + 10 } || !r.contains(txFreq)
+    }
+
+    /// Others' audio frequencies in the last 8 slots on this band and mode (one half of the cycle, if given).
+    private func recentSignals(parity: Int?) -> [Int] {
+        let m = mode, b = band
+        let since = m.slot(at: Date().timeIntervalSince1970) - 8
+        return rows.filter { $0.kind != .mine && $0.slot >= since && $0.mode == m && $0.band == b
+            && (parity == nil || $0.slot & 1 == parity) }.map(\.freq)
     }
 
     /// Where an automatic move may put the Tx frequency. With split the audio is always
@@ -1585,7 +1603,7 @@ final class Station: ObservableObject {
 
     /// The radio's automatic antenna tuner.
     func autoTune() {
-        guard radioConnected, !tuning, !tunerBusy else { return }
+        guard radioConnected, !tuning, !tunerBusy, tunerRequestedAt == nil else { return }
         guard !radio.transmitting else { notice = "Wait for the current transmission to end before starting the tuner."; return }
         if running { stop() }
         cancelPendingTx()

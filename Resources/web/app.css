@@ -363,7 +363,8 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 .sun { width: 52px; height: 52px; border-radius: 12px; display: grid; place-items: center; color: #fff; flex: none; }
 .sun svg { width: 28px; height: 28px; }
 .summary .h { font-size: 19px; font-weight: 700; }
-.summary .d { font-size: 13.5px; color: var(--muted); margin-top: 2px; }
+.summary .d, .summary-body .d { font-size: 13.5px; color: var(--muted); margin-top: 2px; }
+.summary-body { margin-top: 10px; }
 .st-good { background: #0aac23; } .st-warning { background: #fbb315; } .st-serious { background: #f18a59; } .st-critical { background: #dc3c3d; }
 .chipst { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; color: #fff; }
 .bandtable { width: 100%; border-collapse: collapse; font-size: 13.5px; }
@@ -441,3 +442,5 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
   .panes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .panes .pane { margin: 0; }
 }
+
+#setBody.busy { pointer-events: none; opacity: .7; transition: opacity .2s .15s; }

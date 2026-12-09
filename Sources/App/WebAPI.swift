@@ -40,7 +40,21 @@ extension Station {
         case "events": obj = webEvents()
         default: return nil
         }
-        return try? JSONSerialization.data(withJSONObject: obj)
+        // A NaN or infinity makes JSONSerialization raise an Objective-C exception, which would
+        // take the whole app down: those become null.
+        let clean = Self.finite(obj)
+        guard JSONSerialization.isValidJSONObject(clean) else { return nil }
+        return try? JSONSerialization.data(withJSONObject: clean)
+    }
+
+    private static func finite(_ v: Any) -> Any {
+        switch v {
+        case let d as Double: return d.isFinite ? d : NSNull()
+        case let f as Float: return f.isFinite ? Double(f) : NSNull()
+        case let a as [Any]: return a.map(finite)
+        case let m as [String: Any]: return m.mapValues(finite)
+        default: return v
+        }
     }
 
     // MARK: State (the Dashboard, every second)
@@ -114,7 +128,7 @@ extension Station {
             "station": ["call": shownCall, "grid": shownGrid],
             "versions": ["rows": rows.last?.id.uuidString ?? "",
                          "log": "\(stats.total)|\(qsos.count)|\(stats.entries.first?.date.timeIntervalSince1970 ?? 0)",
-                         "events": events.first?.id.uuidString ?? ""],
+                         "events": events.first?.id.uuidString ?? "", "settings": settingsVersion],
             "radio": ["state": radioState, "text": radioText],
             "connected": radioConnected,
             "followingWSJTX": wsjtxDialHz > 0 && !radioConnected,
@@ -172,7 +186,7 @@ extension Station {
         return ["rxFreq": rx, "rows": rows.suffix(400).map { r -> [String: Any] in
             ["id": r.id.uuidString, "slot": r.slot, "utc": r.utc, "band": r.band, "mode": r.mode.rawValue,
              "snr": r.snr.map { $0 as Any } ?? NSNull(), "dt": r.dt.map { $0 as Any } ?? NSNull(), "freq": r.freq,
-             "message": redact(r.message), "kind": Self.kindName(r.kind), "call": r.call, "country": r.country,
+             "message": redact(r.message), "kind": Self.kindName(r.kind), "call": r.kind == .mine ? "" : r.call, "country": r.country,
              "newCountry": r.newCountry, "newCountryBand": r.newCountryBand, "workedBand": r.workedBand,
              "rx": abs(r.freq - rx) <= 10 || r.kind == .toMe || r.kind == .mine || Calls.same(r.call, q),
              "canCall": r.decode != nil]
@@ -343,7 +357,7 @@ extension Station {
                       "canConnect": !serialPort.isEmpty && !wsjtxRunning, "connectAtLaunch": connectAtLaunch],
             "audio": ["in": audioIn, "right": inRight, "out": audioOut, "attenuation": attenuation, "txDelay": txDelay],
             "operating": ["txFirst": txFirst, "cqWord": cqWord, "maxCalls": maxCalls, "maxCallsFT4": maxCallsFT4,
-                          "skipWorked": skipWorked, "autoClearFreq": autoClearFreq, "splitFakeIt": splitFakeIt, "txMaxHz": txMaxHz, "watchdogMinutes": watchdogMinutes,
+                          "skipWorked": skipWorked, "autoClearFreq": autoClearFreq, "splitFakeIt": splitFakeIt, "txMaxHz": txMaxHz, "watchdogMinutes": watchdogMinutes, "rosterMinutes": rosterMinutes,
                           "depth": depth,
                           "decoder": decoderInUse.isEmpty ? (JT9Decoder.executable != nil ? "WSJT-X (jt9)" : "QSO Studio") : decoderInUse],
             "log": ["writeWSJTXLog": writeWSJTXLog, "soundOnLog": soundOnLog, "logSound": logSound, "sounds": Self.systemSounds],
@@ -357,20 +371,34 @@ extension Station {
     func webPerform(_ action: String, _ value: String?) -> WebServer.ActionResult {
         func fail(_ m: String) -> WebServer.ActionResult { .init(ok: false, message: m) }
         let notConnected = "The radio isn't connected"
+        let cantStart = !radioConnected ? notConnected : tuning ? "Tuning: stop it first"
+            : tunerBusy ? "The antenna tuner is tuning" : "Set your call and grid first"
         switch action {
         case "start":
-            guard canStart else { return fail(radioConnected ? "Set your call and grid first" : notConnected) }
+            // The phone's picture can be a second old: don't restart what's running, or start
+            // the automation after the Mac switched to Manual.
+            if running { return .init(ok: true, message: "") }
+            guard !manualControl else { return fail("Switched to Manual on the Mac: pick a station, or Call CQ") }
+            guard canStart else { return fail(cantStart) }
             start()
         case "callCQ":
-            guard canStart else { return fail(radioConnected ? "Set your call and grid first" : notConnected) }
+            if running { return .init(ok: true, message: "") }
+            guard manualControl else { return fail("Switched to Automatic on the Mac: press Start") }
+            guard canStart else { return fail(cantStart) }
             callCQOnce()
         case "stop": stop()
         case "halt": haltTx()
-        case "skip": skip()
+        case "skip":
+            // For the station the phone showed: if it's moved on since, don't skip the new one.
+            guard let t = engine.target else { return .init(ok: true, message: "") }
+            if let v = value, !v.isEmpty, !Calls.same(v, t.call) { return fail("Already moved on from \(v)") }
+            skip()
         case "manual": manualControl = value == "1"
         case "strategy":
             guard let v = value, let m = OpMode(rawValue: v) else { return fail("Unknown strategy") }
             opMode = m
+        case "mode" where wsjtxDialHz > 0 && !radioConnected, "band" where wsjtxDialHz > 0 && !radioConnected:
+            return fail("Following WSJT-X: change it there")
         case "mode":
             guard let v = value, let m = FTXMode(rawValue: v) else { return fail("Unknown mode") }
             setMode(m)
@@ -381,23 +409,27 @@ extension Station {
             guard let f = value.flatMap(Int.init), (200...2900).contains(f) else { return fail("Out of range (200–2900 Hz)") }
             if action == "txFreq" { txFreq = f } else { rxFreq = f }
         case "clearSpot":
-            guard let f = clearFrequency() else { return fail("No clear spot found") }
+            guard let f = clearFrequency() else {
+                return txFreqBusy ? fail("No clear spot found") : .init(ok: true, message: "Tx is already on a clear spot")
+            }
             txFreq = f
         case "call":
             // A decode, by its id (Band Activity, CQs Now, Calling You).
-            guard canStart else { return fail(radioConnected ? "Set your call and grid first" : notConnected) }
+            guard canStart else { return fail(cantStart) }
             guard let id = value, let r = rows.last(where: { $0.id.uuidString == id }), let d = r.decode else {
                 return fail("That decode is gone: pick a newer one")
             }
             call(d)
         case "callStation":
             // A station in the roster or on the map, by call: its latest message.
-            guard canStart else { return fail(radioConnected ? "Set your call and grid first" : notConnected) }
+            guard canStart else { return fail(cantStart) }
             guard let c = value, let e = roster.first(where: { $0.call == c }) else { return fail("Not heard recently") }
             call(e.decode)
         case "tune":
+            // "1" start, "0" stop: a stale or double tap on Stop must never start a tune.
             guard radioConnected else { return fail(notConnected) }
-            toggleTune()
+            let want = value == "1"
+            if want != tuning { toggleTune() }
         case "autotune":
             guard radioConnected else { return fail(notConnected) }
             autoTune()
@@ -419,9 +451,8 @@ extension Station {
 
     /// A setting, as "key=value". Only the ones a phone should change; the rest stay on the Mac.
     private func webSet(_ kv: String) -> WebServer.ActionResult {
-        let parts = kv.split(separator: "=", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { return .init(ok: false, message: "Bad setting") }
-        let k = parts[0], v = parts[1]
+        guard let eq = kv.firstIndex(of: "=") else { return .init(ok: false, message: "Bad setting") }
+        let k = String(kv[..<eq]), v = String(kv[kv.index(after: eq)...])        // v may be empty (cqWord)
         let on = v == "1" || v == "true"
         func int(_ r: ClosedRange<Int>) -> Int? { Int(v).flatMap { r.contains($0) ? $0 : nil } }
         func dbl(_ r: ClosedRange<Double>) -> Double? { Double(v).flatMap { r.contains($0) ? $0 : nil } }
@@ -435,6 +466,7 @@ extension Station {
         case "maxCalls": guard let n = int(1...20) else { return bad }; maxCalls = n
         case "maxCallsFT4": guard let n = int(1...30) else { return bad }; maxCallsFT4 = n
         case "watchdogMinutes": guard let n = int(0...60) else { return bad }; watchdogMinutes = n
+        case "rosterMinutes": guard let n = int(1...15) else { return bad }; rosterMinutes = n
         case "txMaxHz": guard let n = int(1000...3000) else { return bad }; txMaxHz = n
         case "depth": guard let n = int(1...3) else { return bad }; depth = n
         case "attenuation": guard let d = dbl(0...30) else { return bad }; attenuation = (d * 2).rounded() / 2

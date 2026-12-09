@@ -80,7 +80,7 @@ final class Radio: ObservableObject {
     private var movedAt = Date.distantPast          // the radio may answer FA with the old dial just after a move
     private var restorePending = false              // moved back but not yet read back: don't learn the dial
     private var splitFailed = false                 // the radio didn't follow a move: no split until reconnected
-    /// Told (on the main thread) when the radio didn't follow a split dial move.
+    /// Told (on the main thread) when the radio didn't follow a split dial move, or refused to tune.
     var onSplitProblem: ((String) -> Void)?
     private static let restoreKey = "splitRestoreDialHz"   // survives a kill mid-transmission
 
@@ -354,7 +354,37 @@ final class Radio: ObservableObject {
     /// Starts the radio's automatic antenna tuner (it transmits briefly to tune).
     func autoTune() {
         guard state.isConnected, !simulated else { return }
-        queue.async { [weak self] in _ = self?.send("AC002;"); self?.pollFaster(for: 10) }
+        queue.async { [weak self] in
+            guard let self else { return }
+            // "AC00x;": x = 0 tuner off, 1 on. The FT-991A ignores "start tuning" with its tuner
+            // switched off, so switch it on first (that's what pressing Antenna Tuner asks for).
+            if let r = self.command("AC;"), r.hasPrefix("AC"), r.count >= 6, Array(r)[4] == "0" {
+                _ = self.send("AC001;")
+                usleep(300_000)
+            }
+            let accepted = self.sendChecked("AC002;")
+            self.pollFaster(for: 10)
+            if !accepted {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onSplitProblem?("The radio refused to start its antenna tuner. Check its screen (on 2 m and 70 cm the FT-991A has no tuner).")
+                }
+            }
+        }
+    }
+
+    /// Sends a command that normally has no answer; false if the radio answers "?;" (rejected).
+    private func sendChecked(_ cmd: String) -> Bool {
+        guard fd >= 0 else { return false }
+        tcflush(fd, TCIFLUSH)
+        guard send(cmd) else { return false }
+        var out = [UInt8](), buf = [UInt8](repeating: 0, count: 16)
+        let deadline = Date().addingTimeInterval(0.25)
+        while Date() < deadline {
+            let n = read(fd, &buf, buf.count)
+            if n > 0 { out += buf[0..<n]; if out.last == UInt8(ascii: ";") { break } }
+            else if n < 0 && errno != EINTR && errno != EAGAIN { break }
+        }
+        return String(decoding: out, as: UTF8.self) != "?;"
     }
 
     /// Polls every 0.25 s for a while (an antenna tuner retuning from memory can be done in
@@ -564,11 +594,20 @@ final class Radio: ObservableObject {
 
     private static func model(_ id: String) -> String {
         switch id {
-        case "ID0570;": "FT-991A"       // the FT-991 and FT-991A both answer 0570
-        case "ID0650;": "FT-891"
+        // IDs as in Hamlib's newcat.c.
+        case "ID0570;": "FT-991"
+        case "ID0670;": "FT-991A"
+        case "ID0135;", "ID0650;": "FT-891"
         case "ID0800;": "FT-710"
         case "ID0761;": "FTdx10"
-        case "ID0681;", "ID0682;": "FTdx101"
+        case "ID0681;": "FTdx101D"
+        case "ID0682;": "FTdx101MP"
+        case "ID0462;": "FTdx3000"
+        case "ID0362;": "FTdx5000"
+        case "ID0583;": "FTdx1200"
+        case "ID0310;": "FT-950"
+        case "ID0241;": "FT-450"
+        case "ID0244;": "FT-450D"
         default: "Yaesu \(id.dropFirst(2).dropLast())"
         }
     }

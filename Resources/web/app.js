@@ -24,6 +24,7 @@ function h(tag, props, ...kids) {
   return e;
 }
 const signed = (n) => (n == null ? "" : (n >= 0 ? "+" : "") + n);
+const dB = (n) => (n == null ? "" : signed(n) + " dB");
 const join = (...a) => a.filter((x) => x != null && x !== "").join(" · ");
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const pref = (k, d) => { const v = localStorage.getItem("qs." + k); return v == null ? d : JSON.parse(v); };
@@ -106,6 +107,7 @@ async function act(action, value = null, confirm = null) {
     });
     const j = await r.json().catch(() => ({}));
     if (!j.ok) { toast(j.message || "Didn't work"); return false; }
+    if (j.message) toast(j.message);
   } catch (e) {
     toast(e && e.name === "AbortError" ? "No answer from QSO Studio" : "Can't reach QSO Studio");
     return false;
@@ -215,10 +217,11 @@ async function refreshState() {
     if (t1 - t0 < 400 || !lastOK) clockOffset = !lastOK || Math.abs(off - clockOffset) > 1000 ? off : clockOffset * 0.75 + off * 0.25;
     S = s; lastOK = t1;
     setOffline(false);
-    render();
   } catch {
     checkOffline();
+    return;
   } finally { inflight = false; }
+  try { render(); } catch (e) { console.error("render", e); }
 }
 /** A request failed with no answer for a few seconds: say so, and dim what's shown (it's out of
  *  date). */
@@ -258,7 +261,7 @@ function fetchForPage(force = false) {
   if (page === "stats" && changed("stats", v.log)) loadStats();
   if (page === "activity" && changed("events", v.events)) loadEvents();
   if (page === "prop" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
-  if (page === "settings" && changed("settings", "once")) loadSettings();
+  if (page === "settings" && changed("settings", v.settings)) loadSettings();
 }
 
 function onPageShown() {
@@ -304,7 +307,7 @@ function renderNotices(el) {
   } else if (s.tuning) {
     out.push(notice("live red", ICON.fork, "Tune: steady tone",
       join(`${s.txFreq} Hz`, t.po >= 0 ? `PO ${t.po}%` : "", `stops in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`),
-      h("button", { class: "btn small danger", onclick: () => act("tune") }, "Stop"),
+      h("button", { class: "btn small danger", onclick: () => act("tune", "0") }, "Stop"),
       swrBig(t.swr)));
   } else if (t.result) {
     out.push(notice(t.resultWarn ? "" : "green", t.resultWarn ? ICON.warn : ICON.check, t.result,
@@ -383,6 +386,7 @@ function renderDash() {
   bandSelect($("bandSel"), lockBand);
   stepper($("txStep"), "Tx", s.txFreq, "txFreq", !can);
   $("clearSpot").disabled = !can;
+  tuneButtons($("dashTune"), $("dashAtu"), can);
   $("metaMeters").textContent = s.meters;
   const cd = s.clockDT, dtBad = cd && Math.abs(cd.dt) > 1 ? " bad" : cd && Math.abs(cd.dt) > 0.5 ? " warn" : "";
   fill($("metaCounts"), JSON.stringify([s.counts.today, s.counts.session, s.counts.lastHour, cd && cd.dt.toFixed(1), cd && cd.count, dtBad]), () => [
@@ -430,9 +434,10 @@ function stepper(el, label, value, action, disabled) {
 function renderContact() {
   const s = S, c = s.contact;
   $("cTitle").textContent = c.title;
-  fill($("cTrail"), JSON.stringify([c.working, c.tries]), () => c.working ? [
+  const who = s.qsoCall;
+  fill($("cTrail"), JSON.stringify([c.working, c.tries, who]), () => c.working ? [
     h("span", { text: `${c.tries} ${c.tries === 1 ? "try" : "tries"}` }),
-    h("button", { class: "btn small", onclick: () => act("skip") }, "Skip"),
+    h("button", { class: "btn small", onclick: () => act("skip", who) }, "Skip"),
   ] : []);
   fill($("cBody"), JSON.stringify([c, s.manual]), () => {
     if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station." : "Press Start: the contact in progress shows here." });
@@ -452,7 +457,7 @@ function renderContact() {
     ? [h("div", { class: "hint", text: "Nothing sent or received yet" })]
     : s.exchange.map((x) => h("div", { class: "xline " + (x.sent ? "sent" : "rcvd") },
         h("span", { class: "arrow", text: x.sent ? "↗" : "↙" }), h("span", { class: "utc", text: x.utc }),
-        h("span", { class: "msg", text: x.message }), h("span", { class: "snr", text: x.sent ? "sent" : signed(x.snr) + " dB" }))))) {
+        h("span", { class: "msg", text: x.message }), h("span", { class: "snr", text: x.sent ? "sent" : dB(x.snr) }))))) {
     ex.scrollTop = ex.scrollHeight;
   }
   fill($("cFeed"), JSON.stringify(s.events.slice(0, 6)), () => [
@@ -501,7 +506,7 @@ function renderCQs() {
     if (!s.callers.length && !cqs.length) return h("div", { class: "empty", text: callQ
       ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : "Stations calling CQ appear here after each period." });
     const rows = [];
-    for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.id, message: r.message, info: join(signed(r.snr) + " dB", r.country, r.region) }) },
+    for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.id, message: r.message, info: join(dB(r.snr), r.country, r.region) }) },
       h("span", { class: "arrow-in", text: "↙" }),
       h("div", { class: "mid" },
         h("div", { class: "l1" }, h("span", { class: "call", text: r.call }), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
@@ -509,7 +514,7 @@ function renderCQs() {
         h("div", { class: "l2 mono", text: r.message })),
       heardCell(r),
       h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
-    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.working ? null : r.id, message: r.message, info: join(signed(r.snr) + " dB", r.country, r.region, r.workedBand ? "worked today" : "") }) },
+    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.working ? null : r.id, message: r.message, info: join(dB(r.snr), r.country, r.region, r.workedBand ? "worked today" : "") }) },
       h("span", { class: "snr", text: signed(r.snr) }),
       h("div", { class: "mid" },
         h("div", { class: "l1" }, h("span", { class: "call" + (r.workedBand ? " worked" : ""), text: r.call }),
@@ -1032,12 +1037,7 @@ function renderBand() {
   stepper($("bTx"), "Tx", s.txFreq, "txFreq", !can);
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
-  const tb = $("tuneBtn");
-  tb.textContent = s.tuning ? "Stop Tuning" : "Tune";
-  tb.className = "btn" + (s.tuning ? " danger" : "");
-  tb.disabled = !can || !s.connected || (!s.tuning && (s.transmitting || s.tuner.busy));
-  $("autotuneBtn").disabled = !can || !s.connected || s.transmitting || s.tuning || s.tuner.busy || s.tuner.starting;
-  $("autotuneBtn").textContent = s.tuner.busy ? "Tuning…" : s.tuner.starting ? "Starting…" : "Antenna Tuner";
+  tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
   $("tuneHint").textContent = s.tuning
     ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
     : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most. Antenna Tuner: the radio's automatic tuner.";
@@ -1046,9 +1046,22 @@ function renderBand() {
   $("p-band").querySelector(".panes").className = "panes show-" + pane;
   if (DECODES) renderDecodes();
 }
-$("tuneBtn").addEventListener("click", () => S && (S.tuning ? act("tune")
-  : act("tune", null, { title: "Transmit a steady tone?", text: `Tune keys the radio with a tone at ${S.txFreq} Hz for up to 2 minutes.`, ok: "Tune", cls: "danger" })));
-$("autotuneBtn").addEventListener("click", () => act("autotune", null, { title: "Start the radio's antenna tuner?", text: "The radio transmits briefly while it tunes.", ok: "Start Tuner" }));
+/** Tune and Antenna Tuner, on the Dashboard and the Band page alike. */
+function tuneButtons(tb, ab, can) {
+  const s = S;
+  tb.textContent = s.tuning ? "Stop Tuning" : "Tune";
+  tb.classList.toggle("danger", s.tuning);
+  tb.disabled = !can || !s.connected || (!s.tuning && (s.transmitting || s.tuner.busy || s.tuner.starting));
+  ab.disabled = !can || !s.connected || s.transmitting || s.tuning || s.tuner.busy || s.tuner.starting;
+  ab.textContent = s.tuner.busy ? "Tuning…" : s.tuner.starting ? "Starting…" : "Antenna Tuner";
+}
+const tuneClick = () => S && (S.tuning ? act("tune", "0")
+  : act("tune", "1", { title: "Transmit a steady tone?", text: `Tune keys the radio with a tone at ${S.txFreq} Hz for up to 2 minutes.`, ok: "Tune", cls: "danger" }));
+const atuClick = () => act("autotune", null, { title: "Start the radio's antenna tuner?", text: "The radio transmits briefly while it tunes. The result and SWR show at the top.", ok: "Start Tuner" });
+$("tuneBtn").addEventListener("click", tuneClick);
+$("dashTune").addEventListener("click", tuneClick);
+$("autotuneBtn").addEventListener("click", atuClick);
+$("dashAtu").addEventListener("click", atuClick);
 $("bClear").addEventListener("click", () => act("clearSpot"));
 $("clearSpot").addEventListener("click", () => act("clearSpot"));
 $("goBtn").addEventListener("click", () => {
@@ -1125,7 +1138,7 @@ function renderRoster() {
       h("div", { class: "sub", text: join(e.country, e.region) }),
       h("div", { class: "sub", text: join(e.grid, e.dist, e.heading) }),
       h("div", { class: "msg", text: e.message })),
-    h("div", { class: "right" }, h("b", { text: signed(e.snr) + " dB" }), h("div", { text: e.freq + " Hz" }), e.workedBand ? h("div", { text: "worked" }) : null)))
+    h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz" }), e.workedBand ? h("div", { text: "worked" }) : null)))
     : h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." }));
 }
 
@@ -1260,10 +1273,12 @@ async function loadEvents() {
 const STATUS_COLOR = { good: "#0aac23", warning: "#fbb315", serious: "#f18a59", critical: "#dc3c3d" };
 const bandStatus = (s) => ({ good: "good", fair: "warning" }[String(s).toLowerCase()] || "critical");
 const kpStatus = (k) => (k < 4 ? "good" : k < 5 ? "warning" : k < 7 ? "serious" : "critical");
+let propTimer = 0;
 async function loadProp() {
   let d;
   try { d = await getJSON("/api/propagation"); } catch { delete seen.prop; return; }
-  if (d.loading || (!d.kp.length && !d.error)) setTimeout(() => page === "prop" && loadProp(), 4000);   // still fetching
+  clearTimeout(propTimer);
+  if (d.loading || (!d.kp.length && !d.error)) propTimer = setTimeout(() => page === "prop" && loadProp(), 4000);   // still fetching
   const el = $("propBody");
   const chip = (st, text, now) => h("span", { class: "chipst", style: `background:${STATUS_COLOR[st]}` + (now ? ";outline:1px solid var(--text);outline-offset:1px" : ""), text });
   const kpCard = h("div", { class: "card" }, h("h3", null, "Planetary K index", h("small", { text: "last 7 days, every 3 hours" })));
@@ -1271,14 +1286,15 @@ async function loadProp() {
   const xrayCard = h("div", { class: "card" }, h("h3", null, "X-ray flux", h("small", { text: "GOES, last 24 hours" })));
   el.replaceChildren(...[
     d.error ? h("div", { class: "caption", text: d.error }) : null,
-    h("div", { class: "card" }, h("div", { class: "summary" },
-      h("div", { class: "sun st-" + d.status, html: ICON.sun }),
-      h("div", { style: "flex:1;min-width:0" },
-        h("div", { class: "h", text: d.headline + (d.loading ? " …" : "") }),
+    h("div", { class: "card" },
+      h("div", { class: "summary", style: "align-items:center" },
+        h("div", { class: "sun st-" + d.status, html: ICON.sun }),
+        h("div", { class: "h", style: "flex:1;min-width:0", text: d.headline + (d.loading ? " …" : "") }),
+        h("button", { class: "btn small", onclick: async () => { await act("refreshPropagation"); setTimeout(loadProp, 4000); } }, "Refresh")),
+      h("div", { class: "summary-body" },
         h("div", { class: "d", text: d.detail }),
         d.qth ? h("div", { class: "d", text: d.qth }) : null,
-        d.updated ? h("div", { class: "hint", style: "margin-top:4px", text: "Updated " + d.updated }) : null),
-      h("button", { class: "btn small", onclick: async () => { await act("refreshPropagation"); setTimeout(loadProp, 4000); } }, "Refresh"))),
+        d.updated ? h("div", { class: "hint", style: "margin-top:4px", text: "Updated " + d.updated }) : null)),
     tilesEl(d.tiles),
     h("div", { class: "two" },
       h("div", { class: "card" }, h("h3", { text: "Band conditions" }),
@@ -1317,11 +1333,21 @@ async function loadProp() {
 
 // ---------------------------------------------------------------- Settings
 
+let settingsSeq = 0;
 async function loadSettings() {
+  const seq = ++settingsSeq;
   let d;
   try { d = await getJSON("/api/settings"); } catch { delete seen.settings; return; }
+  if (seq !== settingsSeq) return;                         // a newer load is on its way
+  const body = $("setBody");
+  // Don't wipe what's being typed (Directed CQ): try again once it's done.
+  const typing = document.activeElement;
+  if (typing && body.contains(typing) && typing.tagName === "INPUT" && typing.type === "text") { delete seen.settings; return; }
+  body.classList.remove("busy");
   const can = true;
-  const set = (k, v) => act("set", `${k}=${v}`).then(() => setTimeout(loadSettings, 250));
+  // Until the answer is back, the page shows the old values: one change at a time, so a quick
+  // second tap on a stepper can't send the same value again.
+  const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
   const row = (label, control, small) => h("div", { class: "set-row" }, h("div", { class: "lab" }, label, small ? h("small", { text: small }) : null), control);
   const ro = (label, value) => row(label, h("span", { class: "val", text: value || "—" }));
   const toggle = (label, k, v, small) => row(label, h("label", { class: "switch" },
@@ -1359,6 +1385,7 @@ async function loadSettings() {
       toggle("Move off busy Tx frequencies automatically (before a CQ or a call)", "autoClearFreq", o.autoClearFreq),
       ...(o.splitFakeIt ? [] : [step("Highest Tx audio", "txMaxHz", o.txMaxHz, 1000, 3000, 100, (v) => `${v} Hz`)]),
       step("Tx watchdog", "watchdogMinutes", o.watchdogMinutes, 0, 60, 5, (v) => (v === 0 ? "Off" : `${v} min`)),
+      step("Keep stations in the roster", "rosterMinutes", o.rosterMinutes, 1, 15, 1, (v) => `${v} min`),
       seg("Decoding", "depth", o.depth, [[1, "Fast"], [2, "Normal"], [3, "Deep"]]),
       ro("Decoder", o.decoder),
     ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
@@ -1401,6 +1428,8 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   // Back from the background (or the lock screen): what's shown is old until the Mac answers.
   markStale();
+  if (Date.now() - reqStart > 4000) inflight = false;      // frozen while suspended: its answer is old anyway
+  for (const k of ["settings", "stats", "log", "events", "prop"]) delete seen[k];
   refreshState(); if (page === "dash") loadWaterfall();
 });
 // iOS can restore the page from its back/forward cache, timers and all, long after it was left.
