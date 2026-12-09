@@ -144,7 +144,7 @@ private struct MapPageLayer: View, Equatable {
     let key: Key
 
     struct Key: Equatable {
-        let roster: [RosterEntry]
+        let roster: [String]        // what's drawn per station (not lastHeard/SNR: those change every period)
         let target: String
         let myCall: String
         let myGrid: String
@@ -154,7 +154,7 @@ private struct MapPageLayer: View, Equatable {
         let privacy: Bool
 
         init(_ c: Station) {
-            roster = c.roster
+            roster = c.roster.map { "\($0.call)|\($0.grid)|\($0.kind)|\($0.workedBand)|\($0.tag ?? "")" }
             target = c.qsoCall
             myCall = c.myCall
             myGrid = c.myGrid
@@ -192,7 +192,7 @@ private struct MapPageLayer: View, Equatable {
                             .overlay(Circle().strokeBorder(Hue.of(s.kind), lineWidth: 2))
                             .overlay(Circle().strokeBorder(.white.opacity(0.8), lineWidth: s.tag != nil ? 1.5 : 0).padding(-3))
                             .frame(width: 12, height: 12)
-                            .onTapGesture(count: 2) { c.call(s.decode) }
+                            .onTapGesture(count: 2) { c.call(c.roster.first { $0.call == s.call }?.decode ?? s.decode) }
                             .help("\(s.call) · \(s.country) · \(s.snr) dB\(s.tag.map { " · \($0)" } ?? "")")
                     }
                 }

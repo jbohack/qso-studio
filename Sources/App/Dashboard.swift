@@ -145,13 +145,11 @@ struct ControlBar: View {
                 Image(systemName: "tuningfork")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.orange)
-                    .symbolEffect(.pulse, isActive: true)
                     .frame(width: 26)
             } else {
                 Image(systemName: c.transmitting ? "dot.radiowaves.up.forward" : c.running ? "antenna.radiowaves.left.and.right" : "ear")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(c.transmitting ? .red : c.running ? Color.accentColor : .secondary)
-                    .symbolEffect(.pulse, isActive: c.transmitting)
                     .frame(width: 26)
             }
             VStack(alignment: .leading, spacing: 1) {

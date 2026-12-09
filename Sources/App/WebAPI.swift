@@ -102,19 +102,9 @@ extension Station {
             contact["sent"] = t.sent; contact["rcvd"] = t.rcvd
             contact["manual"] = t.manual; contact["tries"] = t.tries; contact["freq"] = t.freq
         }
-        let me = myCall.uppercased()
-        // The last 12 lines between you and them: from the newest back, so the rest of the
-        // (up to 1500) decodes aren't looked at every second.
-        var lines: [DecodeRow] = []
-        if !contactCall.isEmpty {
-            for r in rows.reversed() {
-                let tk = r.decode?.tokens ?? Calls.tokens(r.message)
-                let ours = r.kind == .mine ? (tk.first.map { Calls.same($0, contactCall) } ?? false)
-                    : Calls.same(r.call, contactCall) && (tk.first.map { Calls.same($0, me) } ?? false)
-                if ours { lines.append(r); if lines.count == 12 { break } }
-            }
-        }
-        let exchange: [[String: Any]] = lines.reversed().map { r in
+        // The last 12 lines between you and them (the call is checked before a message is split).
+        let lines = contactCall.isEmpty ? [] : self.exchange(with: contactCall)
+        let exchange: [[String: Any]] = lines.map { r in
             ["sent": r.kind == .mine, "utc": r.utc, "message": redact(r.message), "snr": r.snr.map { $0 as Any } ?? NSNull()]
         }
 

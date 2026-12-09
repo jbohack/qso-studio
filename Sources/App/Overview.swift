@@ -43,6 +43,13 @@ struct OverviewMap: View {
         let f = DateFormatter(); f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "HH:mm"; return f
     }()
 
+    /// A small square on the map (about 40 km a side), for a contact drawn as a shape.
+    static func square(at c: CLLocationCoordinate2D) -> [CLLocationCoordinate2D] {
+        let h = 0.18, w = h / max(0.2, cos(c.latitude * .pi / 180))
+        return [.init(latitude: c.latitude + h, longitude: c.longitude - w), .init(latitude: c.latitude + h, longitude: c.longitude + w),
+                .init(latitude: c.latitude - h, longitude: c.longitude + w), .init(latitude: c.latitude - h, longitude: c.longitude - w)]
+    }
+
     /// One polygon over the whole world (no seams), traced in 10° steps so it can't wrap the wrong way.
     static let shade: [CLLocationCoordinate2D] = {
         let top = stride(from: -180.0, through: 180, by: 10).map { CLLocationCoordinate2D(latitude: 85, longitude: $0) }
@@ -106,7 +113,9 @@ private struct OverviewMapLayer: View, Equatable {
 
     /// Everything the map shows comes from these.
     struct Key: Equatable {
-        let roster: [RosterEntry]
+        /// What's drawn for each station heard (not when it was last heard or its signal: the
+        /// roster changes every period, and redrawing 100+ map annotations costs ~100 ms or more).
+        let roster: [String]
         let target: String
         let targetAt: [Double]
         let myCall: String
@@ -119,7 +128,7 @@ private struct OverviewMapLayer: View, Equatable {
         let position: MapCameraPosition
 
         init(_ c: Station) {
-            roster = c.roster
+            roster = c.roster.map { "\($0.call)|\($0.grid)|\($0.kind)|\($0.workedBand)|\($0.tag ?? "")" }
             target = c.qsoCall
             targetAt = c.targetCoordinate.map { [$0.latitude, $0.longitude] } ?? []
             myCall = c.myCall
@@ -182,8 +191,17 @@ private struct OverviewMapLayer: View, Equatable {
                         .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                 }
             }
-            // Today's contacts (not on the air right now): small white squares.
-            ForEach(pins.filter { !heardCalls.contains($0.call) && !Calls.same($0.call, target) }) { p in
+            // Today's contacts (not on the air right now): small white squares. Each map annotation
+            // is a view MapKit lays out on every update, so only the newest 30 are (with details
+            // on hover); older ones are drawn as shapes, and the count stays flat through the day.
+            let shown = pins.filter { !heardCalls.contains($0.call) && !Calls.same($0.call, target) }
+            let recent = shown.sorted { $0.time > $1.time }
+            ForEach(recent.dropFirst(30)) { p in
+                MapPolygon(coordinates: OverviewMap.square(at: p.coordinate))
+                    .foregroundStyle(Color.white.opacity(0.85))
+                    .stroke(.black.opacity(0.5), lineWidth: 0.5)
+            }
+            ForEach(recent.prefix(30)) { p in
                 Annotation(p.call, coordinate: p.coordinate, anchor: .center) {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(Color.white.opacity(0.9))
@@ -198,7 +216,8 @@ private struct OverviewMapLayer: View, Equatable {
                 if let p = Geo.place(call: s.call, grid: s.grid) {
                     Annotation(s.call, coordinate: p, anchor: .center) {
                         HeardDot(s: s, isTarget: Calls.same(s.call, target), message: c.redact(s.message))
-                            .onTapGesture(count: 2) { c.call(s.decode) }
+                            // The newest decode, not the one when the map was last redrawn.
+                            .onTapGesture(count: 2) { c.call(c.roster.first { $0.call == s.call }?.decode ?? s.decode) }
                     }
                     .annotationTitles(.hidden)
                 }
