@@ -1346,7 +1346,7 @@ async function loadSettings() {
       step("FT8: give up after", "maxCalls", o.maxCalls, 1, 20, 1, (v) => `${v} calls`),
       step("FT4: give up after", "maxCallsFT4", o.maxCallsFT4, 1, 30, 1, (v) => `${v} calls`),
       toggle("No repeat QSOs", "skipWorked", o.skipWorked, "skip stations already worked on this band today (UTC)"),
-      toggle("Move off busy Tx frequencies automatically (CQ, in Automatic)", "autoClearFreq", o.autoClearFreq),
+      toggle("Move off busy Tx frequencies automatically (before a CQ or a call)", "autoClearFreq", o.autoClearFreq),
       step("Highest Tx audio", "txMaxHz", o.txMaxHz, 1000, 3000, 100, (v) => `${v} Hz`),
       step("Tx watchdog", "watchdogMinutes", o.watchdogMinutes, 0, 60, 5, (v) => (v === 0 ? "Off" : `${v} min`)),
       seg("Decoding", "depth", o.depth, [[1, "Fast"], [2, "Normal"], [3, "Deep"]]),

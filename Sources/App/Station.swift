@@ -1300,8 +1300,9 @@ final class Station: ObservableObject {
             return
         }
         var text = plan.message
-        // Automatic only: in Manual the operator picks the Tx frequency (Clear Spot still moves it).
-        if plan.kind == .cq, autoClearFreq, !manualControl, let f = clearFrequency(), abs(f - txFreq) > 0 {
+        // Before a CQ or a call (Manual or Automatic), never mid-contact: once a station has
+        // answered, it is listening for us where we were.
+        if plan.kind == .cq || plan.kind == .grid, autoClearFreq, let f = clearFrequency(), f != txFreq {
             log(txFreq > txMaxHz ? "Tx frequency \(txFreq) Hz is above the highest set (\(txMaxHz) Hz), moved to \(f) Hz"
                 : "Tx frequency \(txFreq) Hz is busy, moved to \(f) Hz")
             txFreq = f
@@ -1464,15 +1465,23 @@ final class Station: ObservableObject {
 
     /// A quiet spot for our transmissions if the current one has signals on it.
     func clearFrequency() -> Int? {
-        let bw = mode.bandwidth
-        let recent = rows.filter { $0.kind != .mine && $0.slot >= mode.slot(at: Date().timeIntervalSince1970) - 4 }
-        let busy = recent.contains { abs($0.freq - txFreq) < bw + 10 } || txFreq > txMaxHz
+        let m = mode, b = band, bw = m.bandwidth
+        let since = m.slot(at: Date().timeIntervalSince1970) - 4
+        let recent = rows.filter { $0.kind != .mine && $0.slot >= since && $0.mode == m && $0.band == b }.map(\.freq)
+        let busy = recent.contains { abs($0 - txFreq) < bw + 10 } || txFreq > txMaxHz
         guard busy else { return nil }
+        return Self.clearSpot(signals: recent, from: txFreq, bandwidth: bw, maxHz: txMaxHz)
+    }
+
+    /// The nearest gap with room for our signal. A wider gap counts for a little (up to 50 Hz
+    /// of extra room), so it doesn't run to the empty edges of the passband, where radios' DATA
+    /// filters cut and few listen. 500 Hz and up, as most stations' receive passbands start there.
+    static func clearSpot(signals: [Int], from: Int, bandwidth bw: Int, maxHz: Int) -> Int? {
         var best: (f: Int, score: Double)?
-        for f in stride(from: 400, through: min(2900, txMaxHz), by: 10) {
-            let nearest = recent.map { abs($0.freq - f) }.min() ?? 1000
+        for f in stride(from: 500, through: min(2900, maxHz), by: 10) {
+            let nearest = signals.map { abs($0 - f) }.min() ?? 1000
             guard nearest >= bw + 15 else { continue }
-            let score = Double(min(nearest, 200)) - Double(abs(f - txFreq)) * 0.05
+            let score = Double(min(nearest - bw, 50)) - Double(abs(f - from)) * 0.1
             if best == nil || score > best!.score { best = (f, score) }
         }
         return best?.f

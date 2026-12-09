@@ -184,8 +184,10 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
   set to OTHERS loses most of its power above about 2 kHz). QSO Studio compares each transmission's
   power meter with the best this session and says in Activity when a higher Tx frequency comes out
   much weaker. Settings › Highest Tx audio keeps the automatic move off busy frequencies below it, and moves
-  a CQ that would start above it (even on a quiet frequency) back under. That move
-  happens only in Automatic, before a CQ; in Manual the Tx frequency is yours (Clear Spot moves it once).
+  a CQ or call that would start above it (even on a quiet frequency) back under. The move happens
+  in Manual and Automatic, before a CQ or a call to a station, never once a contact is under way.
+  It picks the nearest clear gap at 500 Hz or above. Rx follows the station you're working,
+  including when it moves.
 - **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the
   period. A strict timer off the main thread keeps PTT within about 1 ms, and the display can't
   delay it.
