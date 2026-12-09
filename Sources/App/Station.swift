@@ -1302,9 +1302,12 @@ final class Station: ObservableObject {
         var text = plan.message
         // Before a CQ or a call (Manual or Automatic), never mid-contact: once a station has
         // answered, it is listening for us where we were.
-        if plan.kind == .cq || plan.kind == .grid, autoClearFreq, let f = clearFrequency(), f != txFreq {
-            log(txFreq > txMaxHz ? "Tx frequency \(txFreq) Hz is above the highest set (\(txMaxHz) Hz), moved to \(f) Hz"
-                : "Tx frequency \(txFreq) Hz is busy, moved to \(f) Hz")
+        // Not while a transmission is on the air: its audio is already at the old frequency.
+        let onAir = pending.contains { $0.pttAt <= Date().timeIntervalSince1970 && $0.offAt > Date().timeIntervalSince1970 }
+        if plan.kind == .cq || plan.kind == .grid, autoClearFreq, !onAir, let f = clearFrequency(), f != txFreq {
+            let why = txFreq > txMaxHz ? "is above the highest set (\(txMaxHz) Hz)"
+                : txFreq < Self.lowestTxHz ? "is below \(Self.lowestTxHz) Hz, where few stations listen" : "is busy"
+            log("Tx frequency \(txFreq) Hz \(why), moved to \(f) Hz" + (plan.call.map { " to call \($0)" } ?? " for the CQ"))
             txFreq = f
         }
         guard let enc = FTXEncoder.tones(text, mode: mode) else {
@@ -1468,7 +1471,7 @@ final class Station: ObservableObject {
         let m = mode, b = band, bw = m.bandwidth
         let since = m.slot(at: Date().timeIntervalSince1970) - 4
         let recent = rows.filter { $0.kind != .mine && $0.slot >= since && $0.mode == m && $0.band == b }.map(\.freq)
-        let busy = recent.contains { abs($0 - txFreq) < bw + 10 } || txFreq > txMaxHz
+        let busy = recent.contains { abs($0 - txFreq) < bw + 10 } || txFreq > txMaxHz || txFreq < Self.lowestTxHz
         guard busy else { return nil }
         return Self.clearSpot(signals: recent, from: txFreq, bandwidth: bw, maxHz: txMaxHz)
     }
@@ -1476,9 +1479,11 @@ final class Station: ObservableObject {
     /// The nearest gap with room for our signal. A wider gap counts for a little (up to 50 Hz
     /// of extra room), so it doesn't run to the empty edges of the passband, where radios' DATA
     /// filters cut and few listen. 500 Hz and up, as most stations' receive passbands start there.
+    static let lowestTxHz = 500
+
     static func clearSpot(signals: [Int], from: Int, bandwidth bw: Int, maxHz: Int) -> Int? {
         var best: (f: Int, score: Double)?
-        for f in stride(from: 500, through: min(2900, maxHz), by: 10) {
+        for f in stride(from: lowestTxHz, through: min(2900, maxHz), by: 10) {
             let nearest = signals.map { abs($0 - f) }.min() ?? 1000
             guard nearest >= bw + 15 else { continue }
             let score = Double(min(nearest - bw, 50)) - Double(abs(f - from)) * 0.1

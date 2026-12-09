@@ -186,7 +186,7 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
   much weaker. Settings › Highest Tx audio keeps the automatic move off busy frequencies below it, and moves
   a CQ or call that would start above it (even on a quiet frequency) back under. The move happens
   in Manual and Automatic, before a CQ or a call to a station, never once a contact is under way.
-  It picks the nearest clear gap at 500 Hz or above. Rx follows the station you're working,
+  A Tx frequency below 500 Hz is moved up the same way. It picks the nearest clear gap at 500 Hz or above, and logs which CQ or call it moved for. Rx follows the station you're working,
   including when it moves.
 - **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the
   period. A strict timer off the main thread keeps PTT within about 1 ms, and the display can't
