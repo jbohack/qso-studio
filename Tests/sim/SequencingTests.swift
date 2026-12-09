@@ -149,4 +149,33 @@ do { let e = manualEngine()
   check(e.plan?.message == "K1ABC KD0TST R-10" || e.plan?.message.hasPrefix("K1ABC KD0TST R") == true, "R-report next: \(e.plan?.message ?? "-")")
 }
 
+// MARK: T9 Hound: a Fox (multi-answer messages) is called, reports us in a multi-answer message,
+// gets our R+report, and its RR73 logs the QSO with no 73 from us (as WSJT-X's Hound mode).
+do { let e = manualEngine()
+  p(e, 500, ["CQ KH1/KH7Z AH48", "W9XYZ RR73; K1ABC <KH1/KH7Z> -08"]); p(e, 501)
+  check(e.isFox("KH1/KH7Z", now: at(501)), "multi-answer sender seen as a Fox")
+  _ = e.callManually(d(502, "CQ KH1/KH7Z AH48"), ctx: ctx, now: at(502).addingTimeInterval(14), earliest: 503)
+  check(e.plan?.message == "KH1/KH7Z KD0TST DM79" || e.plan?.kind == .grid, "calls the Fox: \(e.plan?.message ?? "-")")
+  p(e, 503); p(e, 504, ["K1ABC RR73; KD0TST <KH1/KH7Z> -12"])
+  check(e.plan?.kind == .rogerReport, "R+report to the Fox: \(e.plan?.message ?? "-")")
+  // The Fox works others for two periods (didn't copy our R+report): we keep sending it.
+  p(e, 505); p(e, 506, ["W2AA RR73; N0XX <KH1/KH7Z> -11"])
+  check(e.plan?.kind == .rogerReport, "still R+report after a Fox period for others: \(e.plan?.message ?? "-")")
+  p(e, 507); p(e, 508, ["N0XX RR73; W3BB <KH1/KH7Z> -07"])
+  check(e.plan?.kind == .rogerReport, "still R+report after two Fox periods for others: \(e.plan?.message ?? "-")")
+  p(e, 509); let ev = p(e, 510, ["KD0TST RR73; W2AA <KH1/KH7Z> -03"])
+  check(logs(ev).count == 1, "logged on the Fox's RR73")
+  check(e.plan == nil || e.plan?.kind != .seventyThree, "no 73 to a Fox: \(e.plan?.message ?? "-")")
+}
+// A Fox busy with others: keep calling (not 'moving on'), and stop after 5 minutes.
+do { let e = engine(.hunt)
+  p(e, 600, ["CQ KH1/KH7Z AH48", "W9XYZ RR73; K1ABC <KH1/KH7Z> -08"]); p(e, 601)
+  var calls = 0
+  for s in stride(from: 602, to: 640, by: 2) {
+    p(e, s, ["A1AA RR73; B2BB <KH1/KH7Z> -05"]); if e.plan?.message.hasPrefix("KH1/KH7Z KD0TST") == true { calls += 1 }; p(e, s + 1)
+  }
+  check(calls >= 9 && calls <= 11, "kept calling the busy Fox about 5 minutes (10 calls in our periods): \(calls) calls")
+  check(e.target == nil || !Calls.same(e.target!.call, "KH1/KH7Z"), "stopped after 5 minutes")
+}
+
 print(failures == 0 ? "ALL SEQUENCING TESTS PASSED" : "\(failures) FAILURES")

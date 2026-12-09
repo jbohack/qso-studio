@@ -584,7 +584,7 @@ const PALETTE = (() => {
   }
   return out;
 })();
-const WF = { seq: 0, cols: 600, rowsMax: 240, maxHz: 3000, img: null, meta: [], spec: null, preview: null, tap: pref("wfTap", "tx") };
+const WF = { seq: 0, cols: 600, rowsMax: 240, maxHz: 3000, img: null, meta: [], spec: null, preview: null, tap: pref("wfTap", "rx") };
 function wfReset(cols, rowsMax) {
   WF.cols = cols; WF.rowsMax = rowsMax; WF.seq = 0; WF.meta = [];
   WF.img = document.createElement("canvas");
@@ -632,7 +632,7 @@ function renderWFHeader() {
   const txing = S.transmitting || S.tuning;
   lv.textContent = !a.ok || txing ? "" : `${Math.round(a.level)} dBFS`;
   lv.className = "wf-level" + (txing ? "" : a.level > -10 ? " hot" : a.level < -60 ? " low" : "");
-  segment($("wfTap"), [["tx", "Tap: Tx"], ["rx", "Rx"]], WF.tap, (v) => { WF.tap = v; setPref("wfTap", v); renderWFHeader(); }, false);
+  segment($("wfTap"), [["rx", "Tap: Rx"], ["tx", "Tx"]], WF.tap, (v) => { WF.tap = v; setPref("wfTap", v); renderWFHeader(); }, false);
   const msg = $("wfMsg");
   msg.hidden = a.ok;
   if (!a.ok) fill(msg, a.title, () => h("div", null, h("b", { text: a.title }), h("span", { text: a.detail })));
@@ -747,7 +747,8 @@ function drawWF() {
   }
 }
 
-// Tap (or drag, then let go) on the waterfall: sets Tx, or Rx with "Tap: Rx".
+// Tap (or drag, then let go) on the waterfall: sets Rx, or Tx with "Tap: Tx". With a mouse, as
+// in WSJT-X: click Rx, Shift-click Tx, Ctrl- (or Cmd-) click both.
 (() => {
   const c = $("wfCanvas");
   const hzAt = (e) => { const r = c.getBoundingClientRect(); return clamp(Math.round((((e.clientX - r.left) / r.width) * WF.maxHz) / 5) * 5, 200, 2900); };
@@ -756,9 +757,11 @@ function drawWF() {
   c.addEventListener("pointerup", (e) => {
     if (WF.preview == null) return;
     const f = hzAt(e); WF.preview = null; drawWF();
-    act(WF.tap === "rx" ? "rxFreq" : "txFreq", f);
+    if (e.ctrlKey || e.metaKey) { act("rxFreq", f); act("txFreq", f); }
+    else act(e.shiftKey || WF.tap === "tx" ? "txFreq" : "rxFreq", f);
   });
   c.addEventListener("pointercancel", () => { WF.preview = null; drawWF(); });
+  c.addEventListener("contextmenu", (e) => e.preventDefault());   // Ctrl-click on a Mac: both, not a menu
   c.addEventListener("pointerleave", () => { if (WF.preview != null) { WF.preview = null; drawWF(); } });
 })();
 
@@ -1346,8 +1349,9 @@ async function loadSettings() {
       step("FT8: give up after", "maxCalls", o.maxCalls, 1, 20, 1, (v) => `${v} calls`),
       step("FT4: give up after", "maxCallsFT4", o.maxCallsFT4, 1, 30, 1, (v) => `${v} calls`),
       toggle("No repeat QSOs", "skipWorked", o.skipWorked, "skip stations already worked on this band today (UTC)"),
+      toggle("Split operation (Fake It)", "splitFakeIt", o.splitFakeIt, "as in WSJT-X: Tx audio always 1500–2000 Hz"),
       toggle("Move off busy Tx frequencies automatically (before a CQ or a call)", "autoClearFreq", o.autoClearFreq),
-      step("Highest Tx audio", "txMaxHz", o.txMaxHz, 1000, 3000, 100, (v) => `${v} Hz`),
+      ...(o.splitFakeIt ? [] : [step("Highest Tx audio", "txMaxHz", o.txMaxHz, 1000, 3000, 100, (v) => `${v} Hz`)]),
       step("Tx watchdog", "watchdogMinutes", o.watchdogMinutes, 0, 60, 5, (v) => (v === 0 ? "Off" : `${v} min`)),
       seg("Decoding", "depth", o.depth, [[1, "Fast"], [2, "Normal"], [3, "Deep"]]),
       ro("Decoder", o.decoder),

@@ -117,7 +117,7 @@ struct ControlBar: View {
                     Text(verbatim: "Tx \(c.txFreq) Hz").monospacedDigit()
                 }
                 .fixedSize()
-                .help("Your transmit audio frequency. Click the waterfall to set it.")
+                .help("Your transmit audio frequency. Shift-click the waterfall to set it (as in WSJT-X).")
                 Button("Clear Spot") { if let f = c.clearFrequency() { c.txFreq = f } }
                     .help("Move Tx to a quiet spot (⇧⌘F)")
                 Spacer(minLength: 8)

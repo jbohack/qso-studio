@@ -343,7 +343,7 @@ extension Station {
                       "canConnect": !serialPort.isEmpty && !wsjtxRunning, "connectAtLaunch": connectAtLaunch],
             "audio": ["in": audioIn, "right": inRight, "out": audioOut, "attenuation": attenuation, "txDelay": txDelay],
             "operating": ["txFirst": txFirst, "cqWord": cqWord, "maxCalls": maxCalls, "maxCallsFT4": maxCallsFT4,
-                          "skipWorked": skipWorked, "autoClearFreq": autoClearFreq, "txMaxHz": txMaxHz, "watchdogMinutes": watchdogMinutes,
+                          "skipWorked": skipWorked, "autoClearFreq": autoClearFreq, "splitFakeIt": splitFakeIt, "txMaxHz": txMaxHz, "watchdogMinutes": watchdogMinutes,
                           "depth": depth,
                           "decoder": decoderInUse.isEmpty ? (JT9Decoder.executable != nil ? "WSJT-X (jt9)" : "QSO Studio") : decoderInUse],
             "log": ["writeWSJTXLog": writeWSJTXLog, "soundOnLog": soundOnLog, "logSound": logSound, "sounds": Self.systemSounds],
@@ -441,6 +441,7 @@ extension Station {
         case "txDelay": guard let d = dbl(0...0.5) else { return bad }; txDelay = (d * 10).rounded() / 10
         case "skipWorked": skipWorked = on
         case "autoClearFreq": autoClearFreq = on
+        case "splitFakeIt": splitFakeIt = on
         case "writeWSJTXLog": writeWSJTXLog = on
         case "soundOnLog": soundOnLog = on
         case "logSound":

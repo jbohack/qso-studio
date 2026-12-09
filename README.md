@@ -147,7 +147,7 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
 - **Same controls:**
   - Start, Stop and Halt Tx;
   - Automatic or Manual, and the Run, Hunt or Auto strategy;
-  - mode, band, and Tx and Rx frequencies (tap or drag on the waterfall);
+  - mode, band, and Tx and Rx frequencies (tap or drag on the waterfall: Tap: Rx / Tx chooses which; with a mouse, Shift sets Tx and Ctrl/Cmd sets both);
   - Answer and Call (tap any station on a list or the map);
   - Tune and the antenna tuner;
   - most settings.
@@ -180,14 +180,38 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
   radio to another band by hand while operating also stops, so a QSO isn't logged on the wrong band.
 - **Tx watchdog:** stops after 20 minutes of transmitting with no answers. Time spent only
   listening doesn't count.
+- **Tx and Rx frequencies, as in WSJT-X:**
+  - **Split operation (Fake It)**, on by default (Settings › Operating). While transmitting, the
+    dial moves in 500 Hz steps so the Tx audio is always 1500–2000 Hz, and moves back for
+    receiving. This uses the same formula as WSJT-X. The audio stays where the radio's passband is
+    flat, its harmonics fall outside it, and power doesn't depend on where Tx sits on the waterfall.
+  - **Rx follows the station you're working**, including when it moves. Your Tx stays on your own
+    spot, as with WSJT-X's Hold Tx Freq.
+  - **Waterfall:** click sets Rx, Shift-click sets Tx, and Command- (or Control-) click sets both.
+    On the phone page, Tap: Rx / Tx chooses.
+  - **Fox/Hound DXpeditions:** a station sending several answers in one message
+    ("A RR73; B <FOX> -05") is treated as WSJT-X's Hound mode treats a Fox. It's called above
+    1000 Hz, even with the automatic move off. Calling continues while the Fox works others, for up
+    to 5 minutes (WSJT-X's Hound watchdog). The R+report goes out on the frequency the Fox called
+    you on (300 Hz off it if that brings no RR73), and its RR73 logs the QSO with no 73. SuperFox
+    signals can't be decoded; use WSJT-X for those.
+  - **Split safety:** every dial move is read back. The dial goes back 0.1 s after unkeying, since
+    the FT-991 can miss a change sent right after TX0. If the radio doesn't follow a move, that
+    transmission is stopped rather than sent off frequency, and split stays off until the radio
+    reconnects. The receive dial is also restored if QSO Studio quits or crashes mid-transmission,
+    and on the next connect if it was killed.
+- **Moving off busy Tx frequencies (QSO Studio's own; WSJT-X has no automatic move):** before a CQ or
+  a call to a station, in Manual and Automatic, a busy Tx frequency moves to the nearest clear gap.
+  It never moves once a contact is under way, and Activity says why it moved and for which call.
+  - With split, the move stays within 500–2900 Hz.
+  - Without split, it stays within 1000 Hz to Settings › Highest Tx audio, since lower audio puts
+    harmonics in the passband.
+  - Either way, it stays below the top of the radio's receive passband, measured from the
+    waterfall's noise floor. A spot can't be checked for signals the radio filters out.
 - **Power by audio frequency:** some radios cut high audio in DATA mode (an FT-991A with DATA MODE
-  set to OTHERS loses most of its power above about 2 kHz). QSO Studio compares each transmission's
-  power meter with the best this session and says in Activity when a higher Tx frequency comes out
-  much weaker. Settings › Highest Tx audio keeps the automatic move off busy frequencies below it, and moves
-  a CQ or call that would start above it (even on a quiet frequency) back under. The move happens
-  in Manual and Automatic, before a CQ or a call to a station, never once a contact is under way.
-  A Tx frequency below 500 Hz is moved up the same way. It picks the nearest clear gap at 500 Hz or above, and logs which CQ or call it moved for. Rx follows the station you're working,
-  including when it moves.
+  set to OTHERS loses most of its power above about 2 kHz). QSO Studio compares each
+  transmission's power meter with the best this session and says in Activity when higher Tx audio
+  comes out much weaker. The fix is the radio's DATA filter: WIDTH 3000 Hz, DATA HCUT FREQ OFF.
 - **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the
   period. A strict timer off the main thread keeps PTT within about 1 ms, and the display can't
   delay it.

@@ -397,6 +397,27 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
 
     /// Waterfall rows newer than `since` (all of them, up to 2 minutes, for a new page), oldest
     /// first, and the current spectrum; for the web page. Any thread.
+    /// The top of the radio's receive passband on `band`: the highest frequency where the noise
+    /// floor (median over the last minute or so of waterfall lines) is within 6 dB of the
+    /// band's middle. Signals are rare enough not to move a median. Nil until there are enough lines.
+    func passbandTopHz(band: String) -> Int? {
+        lock.lock()
+        let rows = webRows.suffix(120).filter { $0.band == band }.map(\.px)
+        lock.unlock()
+        guard rows.count >= 40 else { return nil }
+        // Waterfall levels are (dB over the floor + 8) / 36 * 255: -6 dB is about 14.
+        let group = 4                                           // 20 Hz
+        var c = Self.columns - group
+        while c >= 0 {
+            var v = [UInt8](); v.reserveCapacity(rows.count * group)
+            for r in rows where r.count >= c + group { v.append(contentsOf: r[c..<(c + group)]) }
+            v.sort()
+            if !v.isEmpty, v[v.count / 2] >= 14 { return Int(Double(c + group / 2) * Self.colHz) }
+            c -= group
+        }
+        return nil
+    }
+
     func webWaterfall(since: Int) -> [String: Any] {
         // Copy under the lock, encode outside it: the capture queue waits on this lock.
         lock.lock()

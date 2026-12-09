@@ -137,6 +137,10 @@ final class QSOEngine {
     /// When each call was last decoded without a-priori help: an AP decode "MYCALL X …" from a
     /// call never heard that way is usually false (the decoder assumed our call).
     private var heardAt: [String: Date] = [:]
+    /// Stations heard sending several answers in one message ("A RR73; B <C> -05"): an FT8
+    /// DXpedition Fox (or MSHV multi-stream). Worked as WSJT-X's Hound mode does.
+    private var foxes: [String: Date] = [:]
+    func isFox(_ call: String, now: Date = Date()) -> Bool { foxes[Calls.base(call)].map { now.timeIntervalSince($0) < 3600 } ?? false }
     /// QSOs finished in the last 3 minutes, by base call: repeats get RR73 again, never a 2nd log.
     private var recent: [String: (at: Date, record: QSORecord)] = [:]
     /// Mid-QSO give-ups: their repeats within 5 minutes resume the same QSO (grid, start, report
@@ -297,8 +301,11 @@ final class QSOEngine {
         plan = nil
         for d in decodes where d.ap == 0 {
             if let cq = CQInfo.parse(d.message) { heardAt[Calls.base(cq.call)] = now }
-            for m in Self.directed(d.message) { heardAt[Calls.base(m.from)] = now }
+            let parts = Self.directed(d.message)
+            for m in parts { heardAt[Calls.base(m.from)] = now }
+            if parts.count == 2 { foxes[Calls.base(parts[0].from)] = now }
         }
+        if foxes.count > 200 { foxes = foxes.filter { now.timeIntervalSince($0.value) < 3600 } }
         if heardAt.count > 2000 { heardAt = heardAt.filter { now.timeIntervalSince($0.value) < 1800 } }
         guard running, !me.isEmpty else { phase = running ? "Set your callsign in Settings" : phase; return [] }
         skipUntil = skipUntil.filter { $0.value > now }
@@ -337,6 +344,18 @@ final class QSOEngine {
                 t.freq = d.freq
                 if let g = m.grid { t.grid = g }
                 advance(&t, with: m, ctx: ctx, now: now, events: &events)
+            } else if t.step == .calling, isFox(t.call, now: now) {
+                // A Fox works several Hounds at once, so it always looks busy: keep calling, as
+                // WSJT-X's Hound mode does, for up to 5 minutes (its Hound watchdog). Those periods
+                // don't count as tries.
+                if now.timeIntervalSince(t.start) > 300 {
+                    events.append(.info("No answer from \(t.call) (Fox) in 5 minutes; stopped calling"))
+                    events.append(.gaveUp(t.call))
+                    target = nil
+                    return finishPeriod(slot: slot, heard: heard, toMe: toMe, decodes: decodes, ctx: ctx, now: now, events: events)
+                }
+                t.tries = max(0, t.tries - 1)
+                target = t
             } else if t.step == .calling, t.manual || (ctx.tier(t.call, t.grid.isEmpty ? nil : t.grid) >= 3 && t.busy < Self.maxBusyNewCountry),
                       decodes.contains(where: { d in
                 Self.directed(d.message).contains { Calls.same($0.from, t.call) && !Calls.same($0.to, me) }
@@ -362,7 +381,7 @@ final class QSOEngine {
                 events.append(.gaveUp(t.call))
                 target = nil
                 return finishPeriod(slot: slot, heard: heard, toMe: toMe, decodes: decodes, ctx: ctx, now: now, events: events)
-            } else if t.step == .report || t.step == .rogerReport, decodes.contains(where: { d in
+            } else if t.step == .report || t.step == .rogerReport, !isFox(t.call, now: now), decodes.contains(where: { d in
                 Self.directed(d.message).contains { Calls.same($0.from, t.call) && !Calls.same($0.to, me) && !$0.isSignoff }
             }) {
                 // Mid-QSO they went on to work someone else: after a second time, let them go.
@@ -629,8 +648,9 @@ final class QSOEngine {
             if t.step == .rr73 || (t.step == .seventyThree && before != .rr73) {
                 if let rec = logRecord(t, ctx: ctx, now: now) { events.append(.logged(rec)) }
             }
-            if t.step == .seventyThree && m.payload == "73" && before != .rogerReport {
-                // They sent 73 after our RR73: nothing more to send.
+            if t.step == .seventyThree && ((m.payload == "73" && before != .rogerReport) || isFox(t.call, now: now)) {
+                // They sent 73 after our RR73: nothing more to send. A Fox's RR73 ends it too: a
+                // Hound sends no 73 (as in WSJT-X).
                 target = nil; t.tries = Int.max
             }
         }

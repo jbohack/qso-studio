@@ -171,8 +171,12 @@ final class Station: ObservableObject {
     @Published var depth: Int { didSet { save("depth", depth) } }
     @Published var writeWSJTXLog: Bool { didSet { save("writeWSJTXLog", writeWSJTXLog) } }
     @Published var autoClearFreq: Bool { didSet { save("autoClearFreq", autoClearFreq) } }
-    /// The highest Tx audio frequency to move to. Some radios cut high audio in DATA mode (an
-    /// FT-991A with DATA MODE "OTHERS" lost most of its power above about 2 kHz).
+    /// Split operation, Fake It (as in WSJT-X): the dial moves in 500 Hz steps while transmitting
+    /// so the Tx audio is always 1500-2000 Hz, where the radio's passband is flat and audio
+    /// harmonics fall outside it, wherever the Tx frequency is on the waterfall.
+    @Published var splitFakeIt: Bool { didSet { save("splitFakeIt", splitFakeIt) } }
+    /// Without split: the highest Tx audio frequency to move to. Some radios cut high audio in DATA
+    /// mode (an FT-991A with DATA MODE "OTHERS" lost most of its power above about 2 kHz).
     @Published var txMaxHz: Int { didSet { save("txMaxHz", txMaxHz) } }
     @Published var alertNewCountry: Bool { didSet { save("alertNewCountry", alertNewCountry) } }
     @Published var soundOnLog: Bool { didSet { save("soundOnLog", soundOnLog) } }
@@ -216,6 +220,7 @@ final class Station: ObservableObject {
             + (r.swr.map { String(format: " · SWR %.1f", $0) } ?? "")
     }
     private var followedRx: Int?
+    private var foxNoted: String?
     @Published var logScope: LogScope = .all
     @Published var logSearch = ""
     @Published var rosterFilter = "all"           // all, cq, new
@@ -276,7 +281,7 @@ final class Station: ObservableObject {
     /// Whether we transmit (or are scheduled to) in `slot` of the current mode. For the period bar.
     func isTxSlot(_ slot: Int) -> Bool { txSlots.contains(slot) }
     /// Scheduled transmissions: PTT on/off work items, and when PTT goes on.
-    private struct PendingTx { let slot: Int; let pttAt: Double; let offAt: Double; let on: DispatchWorkItem; let off: DispatchWorkItem }
+    private struct PendingTx { let slot: Int; let pttAt: Double; let offAt: Double; let shift: Int; let on: DispatchWorkItem; let off: DispatchWorkItem }
     private var pending: [PendingTx] = []
     /// A transmission is on the air or still to come. (`pending` keeps finished ones too.)
     private var txQueued: Bool {
@@ -328,7 +333,7 @@ final class Station: ObservableObject {
             "myCall": "", "myGrid": "", "audioIn": "USB Audio CODEC", "audioOut": "USB Audio CODEC", "inRight": false,
             "serialPort": "", "baud": 38_400, "txFreq": 1500, "rxFreq": 1500, "attenuation": 0.0, "txDelay": 0.2,
             "mode": "FT8", "opMode": "auto", "cqWord": "", "txFirst": true, "maxCalls": 2, "maxCallsFT4": 2,
-            "skipWorked": true, "watchdogMinutes": 20, "depth": 3, "writeWSJTXLog": true, "autoClearFreq": true, "txMaxHz": 2600,
+            "skipWorked": true, "watchdogMinutes": 20, "depth": 3, "writeWSJTXLog": true, "autoClearFreq": true, "txMaxHz": 2600, "splitFakeIt": true,
             "alertNewCountry": true, "soundOnLog": true, "logSound": "Hero", "manualBand": "20m", "webEnabled": true, "privacyMode": false, "rosterMinutes": 3,
             "lotwUpload": true, "connectAtLaunch": true, "mapClean": true, "mapShowQSOs": true, "manualControl": false,
             "lotwLocation": defaultLocation,
@@ -356,6 +361,7 @@ final class Station: ObservableObject {
         depth = defaults.integer(forKey: "depth")
         writeWSJTXLog = defaults.bool(forKey: "writeWSJTXLog")
         autoClearFreq = defaults.bool(forKey: "autoClearFreq")
+        splitFakeIt = defaults.bool(forKey: "splitFakeIt")
         txMaxHz = min(3000, max(1000, defaults.integer(forKey: "txMaxHz")))
         alertNewCountry = defaults.bool(forKey: "alertNewCountry")
         soundOnLog = defaults.bool(forKey: "soundOnLog")
@@ -372,6 +378,7 @@ final class Station: ObservableObject {
 
         engine.setMode(opMode)
         syncEngine()
+        radio.onSplitProblem = { [weak self] text in self?.log(text); self?.notice = text }
         radioSink = radio.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.objectWillChange.send() }
         }
@@ -1044,9 +1051,10 @@ final class Station: ObservableObject {
             if let b = bestPO, freq >= b.freq + 300, p.po * 2 < b.po {
                 weakHigh += 1
                 if weakHigh == 2 {
-                    log("Low power at \(freq) Hz: PO \(p.po)%, against \(b.po)% at \(b.freq) Hz. The radio is cutting high Tx audio "
-                        + "(its DATA mode filter or shift). Move your Tx frequency below \(freq) Hz and set Settings › Highest Tx audio "
-                        + "there (the automatic move then stays below it), or open the radio's filter.")
+                    log("Low power at \(freq) Hz Tx audio: PO \(p.po)%, against \(b.po)% at \(b.freq) Hz. The radio is cutting high Tx audio "
+                        + "(its DATA mode filter: set WIDTH to 3000 Hz and DATA HCUT FREQ to OFF). "
+                        + (splitFakeIt ? "Until then, turn off Split operation in Settings and set Highest Tx audio below \(freq) Hz."
+                           : "Or move your Tx frequency below \(freq) Hz and set Settings › Highest Tx audio there."))
                 }
             } else {
                 weakHigh = 0
@@ -1300,16 +1308,30 @@ final class Station: ObservableObject {
             return
         }
         var text = plan.message
+        let fox = plan.call.map { engine.isFox($0) } ?? false
+        if fox, plan.kind == .grid, foxNoted != plan.call {
+            foxNoted = plan.call
+            log("\(plan.call ?? "") is a DXpedition in Fox/Hound mode: calling it above 1000 Hz, as WSJT-X's Hound mode does")
+        }
         // Before a CQ or a call (Manual or Automatic), never mid-contact: once a station has
-        // answered, it is listening for us where we were.
-        // Not while a transmission is on the air: its audio is already at the old frequency.
+        // answered, it is listening for us where we were. Not while a transmission is on the air:
+        // its audio is already at the old frequency.
         let onAir = pending.contains { $0.pttAt <= Date().timeIntervalSince1970 && $0.offAt > Date().timeIntervalSince1970 }
-        if plan.kind == .cq || plan.kind == .grid, autoClearFreq, !onAir, let f = clearFrequency(), f != txFreq {
-            let why = txFreq > txMaxHz ? "is above the highest set (\(txMaxHz) Hz)"
-                : txFreq < Self.lowestTxHz ? "is below \(Self.lowestTxHz) Hz, where few stations listen" : "is busy"
+        if plan.kind == .cq || plan.kind == .grid, autoClearFreq || (fox && txFreq < 1000), !onAir,
+           let f = clearFrequency(forFox: fox), f != txFreq {
+            let r = txRange(forFox: fox)
+            let why = txFreq > r.upperBound ? "is above \(r.upperBound) Hz (\(txLimitReason))"
+                : txFreq < r.lowerBound ? (fox ? "is below 1000 Hz, where a Fox doesn't listen" : "is below \(r.lowerBound) Hz") : "is busy"
             log("Tx frequency \(txFreq) Hz \(why), moved to \(f) Hz" + (plan.call.map { " to call \($0)" } ?? " for the CQ"))
             txFreq = f
         }
+        // Hound: the R+report goes out on the frequency the Fox called us on; if that try brings
+        // no RR73, 300 Hz off it (kept under 900 Hz), as WSJT-X does.
+        var freq = txFreq
+        if fox, plan.kind == .rogerReport, let t = engine.target, Calls.same(t.call, plan.call ?? "") {
+            freq = t.tries <= 1 ? t.freq : (t.freq > 600 ? t.freq - 300 : t.freq + 300)
+        }
+        let shift = splitFakeIt && radio.splitReady ? Self.splitShift(freq) : 0
         guard let enc = FTXEncoder.tones(text, mode: mode) else {
             log("Can't send “\(text)” (not a valid FT8/FT4 message)")
             return
@@ -1327,7 +1349,7 @@ final class Station: ObservableObject {
             if slot - plan.slot > 4 { log("Transmission for an old period dropped"); return }
         }
         let sr = tx.sampleRate
-        var samples = FTXEncoder.audio(tones: enc.tones, mode: m, baseHz: Double(txFreq), sampleRate: sr)
+        var samples = FTXEncoder.audio(tones: enc.tones, mode: m, baseHz: Double(freq - shift), sampleRate: sr)
         // Key up well before the audio, as WSJT-X does (it keys at the start of the period and the
         // signal starts 0.5 s in): relays and the radio's own Tx delay never clip the first tones.
         let lead = max(Self.pttLead, txDelay)
@@ -1344,26 +1366,27 @@ final class Station: ObservableObject {
         let pttAt = max(m.start(ofSlot: slot), playAt - lead)
         // On the air with an earlier period's message (a double-click while transmitting): starting
         // this one's audio would cut that audio while PTT stays keyed, so end it cleanly now.
-        if pending.contains(where: { $0.slot != slot && $0.pttAt <= now && $0.offAt > now }) { cancelPendingTx(current: true) }
+        // Or on the air with a different split move: the dial can't move under a transmission.
+        if pending.contains(where: { ($0.slot != slot || $0.shift != shift) && $0.pttAt <= now && $0.offAt > now }) { cancelPendingTx(current: true) }
         // A new plan replaces any transmission that hasn't started yet (otherwise its PTT would
         // still key the radio, silently, in a period we should be listening in).
         cancelPendingTx()
         txSlots.insert(slot)
-        sentInSlot[slot] = (text, txFreq)
+        sentInSlot[slot] = (text, freq)
         if sentInSlot.count > 100 { sentInSlot = sentInSlot.filter { $0.key > slot - 50 } }
         if txSlots.count > 100 { txSlots = Set(txSlots.filter { $0 > slot - 50 }) }
 
         // PTT runs on its own timing queue, so a busy main thread (drawing the map, say) can't make
         // it late; only the display updates go to the main thread.
         let radio = self.radio
-        let dial = dialHz, freq = txFreq
+        let dial = dialHz, audioHz = freq - shift
         let off = DispatchWorkItem { [weak self] in
             radio.keyLine(false)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.transmitting = false
                 self.addOwnRow(slot: slot)
-                self.noteTxMeters(freq: freq)
+                self.noteTxMeters(freq: audioHz)
             }
         }
         let on = DispatchWorkItem { [weak self] in
@@ -1383,14 +1406,14 @@ final class Station: ObservableObject {
                 }
                 return
             }
-            radio.keyLine(true, maxSeconds: duration + 1.5)
+            radio.keyLine(true, maxSeconds: duration + 1.5, splitShift: shift)
             Self.logTiming("PTT on", target: pttAt)
             Self.allLog([String(format: "%@ %9.3f Tx %@ %6d %4.1f %4d %@", Self.allStamp(Date(timeIntervalSince1970: m.start(ofSlot: slot))),
                                 Double(dial) / 1e6, m.rawValue.padding(toLength: 4, withPad: " ", startingAt: 0), 0, 0.0, freq, text)])
             DispatchQueue.main.async { self?.txText = text; self?.transmitting = true }
         }
         let offAt = playAt + duration + 0.12
-        pending.append(PendingTx(slot: slot, pttAt: pttAt, offAt: offAt, on: on, off: off))
+        pending.append(PendingTx(slot: slot, pttAt: pttAt, offAt: offAt, shift: shift, on: on, off: off))
         if pending.count > 20 { pending.removeFirst(pending.count - 20) }
         Self.runAt(pttAt, on)
         Self.runAt(offAt, off)
@@ -1404,7 +1427,7 @@ final class Station: ObservableObject {
         if Self.simulate {
             let late = playAt - (m.start(ofSlot: slot) + FTXMode.txStart)
             log(String(format: "DRY RUN Tx slot %d (%@) “%@” at %d Hz, PTT in %.2f s%@", slot, slot & 1 == 0 ? "even" : "odd",
-                       text, txFreq, pttAt - now, late > 0.01 ? String(format: ", late %.2f s", late) : ""))
+                       text, freq, pttAt - now, late > 0.01 ? String(format: ", late %.2f s", late) : ""))
         }
     }
 
@@ -1467,23 +1490,50 @@ final class Station: ObservableObject {
     }
 
     /// A quiet spot for our transmissions if the current one has signals on it.
-    func clearFrequency() -> Int? {
+    func clearFrequency(forFox fox: Bool = false) -> Int? {
         let m = mode, b = band, bw = m.bandwidth
         let since = m.slot(at: Date().timeIntervalSince1970) - 4
         let recent = rows.filter { $0.kind != .mine && $0.slot >= since && $0.mode == m && $0.band == b }.map(\.freq)
-        let busy = recent.contains { abs($0 - txFreq) < bw + 10 } || txFreq > txMaxHz || txFreq < Self.lowestTxHz
+        let r = txRange(forFox: fox)
+        let busy = recent.contains { abs($0 - txFreq) < bw + 10 } || !r.contains(txFreq)
         guard busy else { return nil }
-        return Self.clearSpot(signals: recent, from: txFreq, bandwidth: bw, maxHz: txMaxHz)
+        return Self.clearSpot(signals: recent, from: txFreq, bandwidth: bw, range: r)
     }
+
+    /// Where an automatic move may put the Tx frequency. With split the audio is always
+    /// 1500-2000 Hz, so the whole waterfall is clean: 500 Hz up (most stations' receive passbands
+    /// start lower, but the bottom is where Fox stations and weak-signal QRM sit). Without split,
+    /// 1000 Hz up (lower audio puts harmonics in the passband) and no higher than Highest Tx audio.
+    /// Never above the top of the radio's receive passband (measured from the waterfall's noise
+    /// floor): signals it can't hear can't be avoided. A Fox listens only above 1000 Hz.
+    func txRange(forFox fox: Bool = false) -> ClosedRange<Int> {
+        let split = splitFakeIt && radio.splitReady
+        var hi = split ? 2900 : min(2900, txMaxHz)
+        if let top = rx.passbandTopHz(band: band) { hi = min(hi, max(1100, top - mode.bandwidth)) }
+        let lo = fox || !split ? 1000 : Self.lowestTxHz
+        return lo...max(lo + 100, hi)
+    }
+
+    private var txLimitReason: String {
+        let split = splitFakeIt && radio.splitReady
+        if let top = rx.passbandTopHz(band: band), top - mode.bandwidth < (split ? 2900 : txMaxHz) {
+            return "the radio's receive passband ends about \(top) Hz, and signals it can't hear can't be avoided"
+        }
+        return split ? "the top of the band" : "Settings › Highest Tx audio"
+    }
+
+    /// WSJT-X's split offset: the dial moves by this so the audio (Tx frequency less it) is
+    /// 1500-1999 Hz.
+    static func splitShift(_ txHz: Int) -> Int { Int((Double(txHz) / 500).rounded(.down)) * 500 - 1500 }
 
     /// The nearest gap with room for our signal. A wider gap counts for a little (up to 50 Hz
     /// of extra room), so it doesn't run to the empty edges of the passband, where radios' DATA
     /// filters cut and few listen. 500 Hz and up, as most stations' receive passbands start there.
     static let lowestTxHz = 500
 
-    static func clearSpot(signals: [Int], from: Int, bandwidth bw: Int, maxHz: Int) -> Int? {
+    static func clearSpot(signals: [Int], from: Int, bandwidth bw: Int, range: ClosedRange<Int>) -> Int? {
         var best: (f: Int, score: Double)?
-        for f in stride(from: lowestTxHz, through: min(2900, maxHz), by: 10) {
+        for f in stride(from: range.lowerBound, through: range.upperBound, by: 10) {
             let nearest = signals.map { abs($0 - f) }.min() ?? 1000
             guard nearest >= bw + 15 else { continue }
             let score = Double(min(nearest - bw, 50)) - Double(abs(f - from)) * 0.1
@@ -1506,11 +1556,12 @@ final class Station: ObservableObject {
         let sr = tx.sampleRate
         let n = Int(sr * Self.tuneLimit)
         var tone = [Float](repeating: 0, count: n)
-        let w = 2 * Double.pi * Double(txFreq) / sr
+        let shift = splitFakeIt && radio.splitReady ? Self.splitShift(txFreq) : 0
+        let w = 2 * Double.pi * Double(txFreq - shift) / sr
         for i in 0..<n { tone[i] = Float(sin(w * Double(i))) }
         tuning = true
         tuneStarted = Date()
-        radio.ptt(true, maxSeconds: Self.tuneLimit + 2)
+        radio.ptt(true, maxSeconds: Self.tuneLimit + 2, splitShift: shift)
         _ = tx.play(tone, at: Date().timeIntervalSince1970 + max(0.05, txDelay), gain: gain)
         log("Tune: steady tone at \(txFreq) Hz")
     }

@@ -7,9 +7,20 @@ private var catFD: Int32 = -1
 /// "TX0;" in a fixed buffer: a signal handler mustn't allocate (the crash may be inside malloc).
 private var unkeyBytes: (UInt8, UInt8, UInt8, UInt8) = (0x54, 0x58, 0x30, 0x3B)
 
+/// "FA<receive dial>;" while the dial is moved for split, so a crash mid-transmission can still
+/// put the dial back (set before the move, under the radio's lock).
+private var restoreBytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+private var restoreArmed: Int32 = 0
+
 private func writeUnkey() {
     guard catFD >= 0 else { return }
     _ = withUnsafePointer(to: &unkeyBytes) { write(catFD, $0, 4) }
+    if restoreArmed != 0 {
+        tcdrain(catFD)
+        var pause = timespec(tv_sec: 0, tv_nsec: 100_000_000)   // the FT-991 wants a moment after TX0
+        nanosleep(&pause, nil)
+        _ = withUnsafePointer(to: &restoreBytes) { write(catFD, $0, 12) }
+    }
     tcdrain(catFD)
 }
 
@@ -58,6 +69,109 @@ final class Radio: ObservableObject {
     private var unkeyedAt = Date.distantPast        // guarded by io
     private var tunerSince: Date?                   // guarded by io: when the tuner was first seen tuning
     private var ownTx = false                       // guarded by io
+    /// Split operation, "Fake It" as in WSJT-X (Settings › Radio › Split operation): while
+    /// transmitting, the dial is moved by `splitShift` Hz (a multiple of 500) so the Tx audio stays
+    /// between 1500 and 2000 Hz, and moved back for receiving. All guarded by io.
+    private var splitShift = 0
+    private var rxDial: UInt64 = 0                  // the receive dial to come back to
+    private var shiftGen = 0                        // bumped on every move: a poll's FA read across one is dropped
+    private var movedAt = Date.distantPast          // the radio may answer FA with the old dial just after a move
+    private var restorePending = false              // moved back but not yet read back: don't learn the dial
+    private var splitFailed = false                 // the radio didn't follow a move: no split until reconnected
+    /// Told (on the main thread) when the radio didn't follow a split dial move.
+    var onSplitProblem: ((String) -> Void)?
+    private static let restoreKey = "splitRestoreDialHz"   // survives a kill mid-transmission
+
+    /// The receive dial is known and the radio follows split moves, so a transmission can use split.
+    var splitReady: Bool {
+        io.lock(); defer { io.unlock() }
+        return !simulated && fd >= 0 && rxDial > 0 && !splitFailed
+    }
+
+    private static func faCommand(_ hz: UInt64) -> String { String(format: "FA%09llu;", hz) }
+
+    /// Arms (or clears) the crash-time restore of the receive dial. The caller holds `io`.
+    private func armRestore(_ hz: UInt64?) {
+        if let hz {
+            let b = Array(Self.faCommand(hz).utf8)
+            withUnsafeMutableBytes(of: &restoreBytes) { for i in 0..<min(12, b.count) { $0[i] = b[i] } }
+            restoreArmed = 1
+            UserDefaults.standard.set(Int64(hz), forKey: Self.restoreKey)
+        } else {
+            restoreArmed = 0
+            UserDefaults.standard.removeObject(forKey: Self.restoreKey)
+        }
+    }
+
+    /// Unkeys and, if the dial was moved for split, moves it back: right away when the port is
+    /// about to close, otherwise 0.1 s later (the FT-991 can miss a frequency change sent right
+    /// after TX0) and read back. The caller holds `io`.
+    private func unkeyLocked(immediate: Bool = false) {
+        _ = sendLocked("TX0;")
+        guard splitShift != 0 else { return }
+        splitShift = 0; shiftGen += 1; movedAt = Date()
+        if immediate {
+            if rxDial > 0 { usleep(100_000); _ = sendLocked(Self.faCommand(rxDial)) }
+            armRestore(nil)
+            return
+        }
+        restorePending = true
+        queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.restoreDial(attempt: 1) }
+    }
+
+    /// Puts the dial back to the receive dial and checks it took (on the CAT queue).
+    private func restoreDial(attempt: Int) {
+        io.lock()
+        guard fd >= 0, !lineKeyed, splitShift == 0, rxDial > 0 else { restorePending = false; io.unlock(); return }
+        let want = rxDial
+        _ = sendLocked(Self.faCommand(want)); shiftGen += 1; movedAt = Date()
+        io.unlock()
+        let got = command("FA;").flatMap { Self.number($0, "FA") }
+        io.lock()
+        let stillIdle = !lineKeyed && splitShift == 0
+        if got == want || !stillIdle {
+            if got == want { armRestore(nil) }
+            restorePending = false
+            io.unlock()
+            return
+        }
+        io.unlock()
+        if attempt < 3 {
+            queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.restoreDial(attempt: attempt + 1) }
+        } else {
+            io.lock(); restorePending = false; splitFailed = true; io.unlock()
+            let msg = String(format: "The radio didn't go back to %.3f MHz after transmitting (split): check its dial. Split is off until the radio reconnects.", Double(want) / 1e6)
+            DispatchQueue.main.async { [weak self] in self?.onSplitProblem?(msg) }
+        }
+    }
+
+    /// Checks a split move before keying took; once more if not, then gives up on this
+    /// transmission (on the CAT queue).
+    private func verifyMove(_ shift: Int, attempt: Int) {
+        io.lock()
+        guard fd >= 0, lineKeyed, splitShift == shift, rxDial > 0 else { io.unlock(); return }
+        let want = UInt64(Int64(rxDial) + Int64(shift))
+        io.unlock()
+        let got = command("FA;").flatMap { Self.number($0, "FA") }
+        guard got != want else { return }
+        io.lock()
+        guard lineKeyed, splitShift == shift else { io.unlock(); return }
+        if attempt < 2 {
+            _ = sendLocked(Self.faCommand(want)); shiftGen += 1; movedAt = Date()
+            io.unlock()
+            queue.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.verifyMove(shift, attempt: attempt + 1) }
+            return
+        }
+        // Off frequency: don't let the signal go out there.
+        lineKeyed = false; lineDeadline = nil; unkeyedAt = Date()
+        splitFailed = true
+        unkeyLocked()
+        io.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.transmitting = false
+            self?.onSplitProblem?("The radio didn't move its dial for split, so that transmission was stopped. Split is off until the radio reconnects.")
+        }
+    }
 
     /// True while the radio is busy transmitting by itself (its tuner, say): QSO Studio mustn't key
     /// over it. A tuner that still reads "tuning" after 30 s no longer holds transmissions back.
@@ -151,7 +265,7 @@ final class Radio: ObservableObject {
         io.lock(); ownTx = false; tunerSince = nil; io.unlock()
         queue.async { [weak self] in
             guard let self else { return }
-            if self.fd >= 0 { _ = self.send("TX0;") }
+            if self.fd >= 0 { self.io.lock(); self.unkeyLocked(immediate: true); self.io.unlock() }
             self.closePort()
         }
         state = .disconnected
@@ -165,31 +279,67 @@ final class Radio: ObservableObject {
         guard state.isConnected else { return }
         if simulated { dialHz = hz; return }
         queue.async { [weak self] in
-            _ = self?.send(String(format: "FA%09llu;", hz))
-            _ = self?.send("MD0C;")                       // DATA-USB
-            let fa = self?.command("FA;")
-            DispatchQueue.main.async { if let fa, let v = Self.number(fa, "FA"), v != self?.dialHz { self?.dialHz = v } }
+            guard let self else { return }
+            // Mid-transmission with the dial moved for split: keep the move, come back to `hz`.
+            self.io.lock()
+            self.rxDial = hz; self.shiftGen += 1; self.movedAt = Date()
+            let moved = self.splitShift
+            _ = self.sendLocked(String(format: "FA%09llu;", UInt64(Int64(hz) + Int64(moved))))
+            self.io.unlock()
+            _ = self.send("MD0C;")                        // DATA-USB
+            let dial = self.command("FA;").flatMap { Self.number($0, "FA") }.map { UInt64(max(0, Int64($0) - Int64(moved))) }
+            DispatchQueue.main.async { [weak self] in if let dial, dial != self?.dialHz { self?.dialHz = dial } }
         }
     }
 
     /// Keys or unkeys the transmitter. `maxSeconds` is a hard limit: the radio is unkeyed then
     /// even if nothing else does it.
-    func ptt(_ on: Bool, maxSeconds: Double = 16) {
+    func ptt(_ on: Bool, maxSeconds: Double = 16, splitShift: Int = 0) {
         guard state.isConnected || !on else { return }
-        keyLine(on, maxSeconds: maxSeconds)
+        keyLine(on, maxSeconds: maxSeconds, splitShift: splitShift)
     }
 
     /// Keys or unkeys right now, from any thread. The command goes straight to the radio rather
     /// than waiting behind polling (a poll can wait up to 0.4 s for an answer), so the transmitter
     /// is keyed when the audio starts, as WSJT-X does.
-    func keyLine(_ on: Bool, maxSeconds: Double = 16) {
+    /// With `splitShift` (split, Fake It), the dial is moved by that many Hz before keying, as
+    /// WSJT-X does, and back after unkeying.
+    func keyLine(_ on: Bool, maxSeconds: Double = 16, splitShift shift: Int = 0) {
         // State and command together under one lock, so two threads keying and unkeying at once
         // can't leave the radio keyed with no watchdog deadline.
         io.lock()
+        if on, !simulated, shift != 0, rxDial == 0 || splitFailed {
+            // The audio was made for a moved dial that can't be moved now: sending it unmoved
+            // would put the signal up to 1.5 kHz off. Don't key.
+            io.unlock()
+            DispatchQueue.main.async { [weak self] in
+                self?.onSplitProblem?("Transmission skipped: the radio's dial couldn't be moved for split.")
+            }
+            return
+        }
+        let wasKeyed = lineKeyed
         lineKeyed = on
         lineDeadline = on ? Date().addingTimeInterval(maxSeconds) : nil
         if !on { unkeyedAt = Date() }
-        if !simulated { _ = sendLocked(on ? "TX1;" : "TX0;") }
+        if !simulated {
+            if on {
+                // The dial first, then PTT: the radio never transmits while its frequency changes.
+                let move = shift != splitShift
+                if move {
+                    if wasKeyed { _ = sendLocked("TX0;"); usleep(100_000) }
+                    _ = sendLocked(Self.faCommand(UInt64(Int64(rxDial) + Int64(shift))))
+                    splitShift = shift; shiftGen += 1; movedAt = Date()
+                    restorePending = false
+                }
+                _ = sendLocked("TX1;")
+                if move {
+                    if shift != 0 { armRestore(rxDial) } else { armRestore(nil) }
+                    queue.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.verifyMove(shift, attempt: 1) }
+                }
+            } else {
+                unkeyLocked()
+            }
+        }
         io.unlock()
         let update = { [weak self] in
             guard let self else { return }
@@ -219,12 +369,30 @@ final class Radio: ObservableObject {
             // PTT watchdog.
             self.io.lock()
             let expired = self.lineDeadline.map { Date() > $0 } ?? false
-            if expired { self.lineKeyed = false; self.lineDeadline = nil; _ = self.sendLocked("TX0;") }
+            if expired { self.lineKeyed = false; self.lineDeadline = nil; self.unkeyLocked() }
+            let gen0 = self.shiftGen
             let keyed = self.lineKeyed
             let settled = Date().timeIntervalSince(self.unkeyedAt) > 1.5   // our own Tx has fully ended
             self.io.unlock()
             if expired { DispatchQueue.main.async { if self.transmitting { self.transmitting = false } } }
             let fa = self.command("FA;").flatMap { Self.number($0, "FA") }
+            // The receive dial: FA less any split move, and only if no move happened during the read.
+            self.io.lock()
+            let sameMove = self.shiftGen == gen0 && Date().timeIntervalSince(self.movedAt) > 0.6 && !self.restorePending
+            let moved = self.splitShift
+            var dial = sameMove ? fa.map { UInt64(max(0, Int64($0) - Int64(moved))) } : nil
+            if n == 1, let f = fa, !keyed, moved == 0,
+               let saved = (UserDefaults.standard.object(forKey: Self.restoreKey) as? NSNumber)?.uint64Value {
+                // Quit or killed mid-transmission with the dial moved for split: put it back
+                // (only if it's within a split move of where it was).
+                if f != saved, abs(Int64(f) - Int64(saved)) <= 1500 {
+                    _ = self.sendLocked(Self.faCommand(saved)); self.shiftGen += 1; self.movedAt = Date()
+                    dial = nil
+                }
+                self.armRestore(nil)
+            }
+            if let dial, moved == 0 { self.rxDial = dial }
+            self.io.unlock()
             // The antenna tuner: "AC00x;", x = 0 off, 1 on, 2 tuning. A miss counts only when FA
             // was answered: a radio that's off (or busy) for a few polls mustn't lose these for good.
             var tunerNow = false
@@ -269,7 +437,7 @@ final class Radio: ObservableObject {
                 }
             }
             DispatchQueue.main.async {
-                if let fa, fa != self.dialHz { self.dialHz = fa }
+                if let dial, dial != self.dialHz { self.dialHz = dial }
                 // Only what changed: each @Published set redraws every view, even to the same value.
                 if let pc, pc != self.powerW { self.powerW = pc }
                 if tunerNow != self.tunerTuning { self.tunerTuning = tunerNow }
@@ -295,7 +463,7 @@ final class Radio: ObservableObject {
         tunerTuning = false; transmittingOnItsOwn = false
         io.lock(); ownTx = false; tunerSince = nil; io.unlock()
         // Unkey first, in case it can still hear us (a CAT hiccup mid-transmission).
-        queue.async { _ = self.send("TX0;"); self.closePort() }
+        queue.async { self.io.lock(); self.unkeyLocked(immediate: true); self.io.unlock(); self.closePort() }
         state = .failed("Lost contact with the radio")
         transmitting = false
     }
@@ -332,6 +500,8 @@ final class Radio: ObservableObject {
         if fd >= 0 { Darwin.close(fd) }
         fd = -1
         catFD = -1
+        rxDial = 0; splitShift = 0; shiftGen += 1      // learnt again on the next connect
+        restorePending = false; splitFailed = false; restoreArmed = 0
     }
 
     @discardableResult

@@ -57,7 +57,7 @@ struct OperatePage: View {
                         }
                         .fixedSize()
                         Button("Clear Spot") { if let f = c.clearFrequency() { c.txFreq = f } }
-                            .help("Move Tx to a quiet spot (⇧⌘F). In the waterfall: click sets Tx, ⌥-click sets Rx.")
+                            .help("Move Tx to a quiet spot (⇧⌘F). In the waterfall, as in WSJT-X: click sets Rx, ⇧-click Tx, ⌘-click both.")
                     }
                 }
                 GridRow {
@@ -190,7 +190,7 @@ final class FreqHover: ObservableObject {
 }
 
 /// WSJT-X-style Wide Graph: scale, waterfall (newest on top, a line and the time at each period),
-/// spectrum, and the Rx (green) and Tx (red) markers. Click sets Tx, ⌥-click sets Rx.
+/// spectrum, and the Rx (green) and Tx (red) markers. Click sets Rx, ⇧-click Tx, ⌘-click both (as in WSJT-X).
 struct WaterfallPanel: View {
     @EnvironmentObject var c: Station
     @EnvironmentObject var audio: RxAudio
@@ -352,7 +352,7 @@ struct WaterfallPanel: View {
                     lines(tx, Self.txColor, active: txNow)
                 }
                 .accessibilityLabel("Waterfall and spectrum")
-                .accessibilityHint("Click to set the Tx frequency, Option-click to set Rx")
+                .accessibilityHint("Click to set the Rx frequency, Shift-click to set Tx, Command-click to set both")
                 HoverLine(hover: Self.hover, scaleH: scaleH)
                 overlayMessage
             }
@@ -366,7 +366,10 @@ struct WaterfallPanel: View {
             .gesture(SpatialTapGesture().onEnded { e in
                 let hz = Int((Double(e.location.x / w) * RxAudio.maxHz / 5).rounded()) * 5
                 let f = max(200, min(2900, hz))
-                if NSEvent.modifierFlags.contains(.option) { c.rxFreq = f } else { c.txFreq = f }
+                // As in WSJT-X: click Rx, Shift-click Tx, Command- (or Control-) click both.
+                let mods = NSEvent.modifierFlags
+                if mods.contains(.command) || mods.contains(.control) { c.rxFreq = f; c.txFreq = f }
+                else if mods.contains(.shift) { c.txFreq = f } else { c.rxFreq = f }
             })
             }
         }
