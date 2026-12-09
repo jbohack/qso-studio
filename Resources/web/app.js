@@ -1364,6 +1364,10 @@ async function loadSettings() {
     section("Alerts and privacy", [
       toggle("Sound when a new country calls CQ", "alertNewCountry", d.alerts.alertNewCountry, "plays on the Mac"),
       toggle("Privacy mode", "privacyMode", d.alerts.privacyMode, "hides your call and grid on screen"),
+    ]),
+    section("Support", [
+      row("QSO Studio is free. If it's earned a place in your shack, you can buy its developer a coffee.",
+        h("a", { class: "btn small kofi", href: "https://ko-fi.com/jbohack", target: "_blank", rel: "noopener noreferrer" }, "♥ Ko-fi")),
     ]));
 }
 

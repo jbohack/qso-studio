@@ -17,6 +17,9 @@ struct QSOStudioApp: App {
                 .environmentObject(station.space)
         }
         .commands {
+            CommandGroup(after: .help) {
+                Button("Support QSO Studio on Ko-fi…") { NSWorkspace.shared.open(Links.kofi) }
+            }
             CommandGroup(after: .toolbar) {
                 Toggle("Privacy Mode", isOn: $station.privacyMode)
                     .keyboardShortcut("p", modifiers: [.command, .shift])
@@ -45,6 +48,11 @@ struct QSOStudioApp: App {
         .windowResizability(.contentMinSize)
         .windowToolbarStyle(.unified)
     }
+}
+
+enum Links {
+    /// Where to support QSO Studio's development.
+    static let kofi = URL(string: "https://ko-fi.com/jbohack")!
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {

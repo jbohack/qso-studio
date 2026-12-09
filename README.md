@@ -270,6 +270,12 @@ Resources/         icon, country file (cty.dat), jt9 notice
 Tests/             engine tests, loopback, sample recordings
 ```
 
+## Support
+
+QSO Studio is free. If it's useful to you, you can support its development on
+[Ko-fi](https://ko-fi.com/jbohack). The same link is in Help and at the end of Settings, on the
+Mac and the phone page.
+
 ## Credits and licenses
 
 - [ft8_lib](https://github.com/kgoba/ft8_lib) by Kārlis Goba: MIT (`Sources/FTX/LICENSE-ft8_lib.txt`)

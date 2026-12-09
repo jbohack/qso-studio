@@ -428,6 +428,21 @@ struct SettingsPage: View {
             } footer: {
                 Text("The same pages and controls on a phone or tablet on your network. Open the address there, then Share › Add to Home Screen. Anyone on your network can use it, controls included.").font(.caption).foregroundStyle(.secondary)
             }
+
+            Section {
+                HStack {
+                    Text("QSO Studio is free. If it's earned a place in your shack, you can buy its developer a coffee.")
+                    Spacer()
+                    Link(destination: Links.kofi) {
+                        Label("Support on Ko-fi", systemImage: "heart.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(red: 1, green: 0x5E / 255, blue: 0x5B / 255))
+                    .help(Links.kofi.absoluteString)
+                }
+            } header: {
+                Text("Support")
+            }
         }
         .formStyle(.grouped)
         .onAppear { dev.refresh() }
