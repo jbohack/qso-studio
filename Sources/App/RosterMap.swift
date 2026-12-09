@@ -359,7 +359,7 @@ struct SettingsPage: View {
             } header: {
                 Text("Web page")
             } footer: {
-                Text("The same pages and controls on a phone or tablet on your network. Open the link there, then Share › Add to Home Screen. Without the key in the link, the page only shows.").font(.caption).foregroundStyle(.secondary)
+                Text("The same pages and controls on a phone or tablet on your network. Open the address there, then Share › Add to Home Screen. Anyone on your network can use it, controls included.").font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

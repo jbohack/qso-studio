@@ -1541,11 +1541,12 @@ final class Station: ObservableObject {
 
     private func updateWeb() {
         if webEnabled, web == nil {
-            web = WebServer(port: Self.webPort, key: webKey,
-                            api: { [weak self] name, q, can in self?.webAPI(name, q, canControl: can) },
+            web = WebServer(port: Self.webPort,
+                            api: { [weak self] name, q in self?.webAPI(name, q) },
                             perform: { [weak self] a, v in self?.webPerform(a, v) ?? .init(ok: false, message: "Not ready") })
             web?.start()
-            webURLs = WebServer.addresses().map { "http://\($0):\(Self.webPort)/#key=\(webKey)" }
+            webURLs = WebServer.addresses().map { "http://\($0):\(Self.webPort)/" }
+            UserDefaults.standard.removeObject(forKey: "webKey")     // the old control key, no longer used
         } else if !webEnabled {
             web?.stop(); web = nil; webURLs = []
         }
@@ -1555,15 +1556,4 @@ final class Station: ObservableObject {
     static var webPort: UInt16 {
         ProcessInfo.processInfo.environment["QSOSTUDIO_WEB_PORT"].flatMap(UInt16.init) ?? 8075
     }
-
-    /// The web page's control key: random, made once, kept in the settings.
-    private lazy var webKey: String = {
-        if let k = UserDefaults.standard.string(forKey: "webKey"), k.count >= 24 { return k }
-        var bytes = [UInt8](repeating: 0, count: 24)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let chars = Array("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")
-        let k = String(bytes.map { chars[Int($0) % chars.count] })
-        UserDefaults.standard.set(k, forKey: "webKey")
-        return k
-    }()
 }

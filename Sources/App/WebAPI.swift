@@ -8,10 +8,10 @@ import Foundation
 // Everything shown is what the Mac app shows, worked out the same way; private mode is honoured.
 
 extension Station {
-    func webAPI(_ name: String, _ q: [String: String], canControl: Bool) -> Data? {
+    func webAPI(_ name: String, _ q: [String: String]) -> Data? {
         let obj: Any
         switch name {
-        case "state": obj = webState(canControl: canControl)
+        case "state": obj = webState()
         case "decodes": obj = webDecodes()
         case "roster": obj = webRoster()
         case "map": obj = webMap(allBands: q["all"] == "1")
@@ -28,7 +28,7 @@ extension Station {
 
     // MARK: State (the Dashboard, every second)
 
-    private func webState(canControl: Bool) -> [String: Any] {
+    private func webState() -> [String: Any] {
         let now = Date().timeIntervalSince1970
         let m = mode
         let slot = m.slot(at: now)
@@ -97,7 +97,7 @@ extension Station {
 
         let tuneLeft = max(0, Int(Self.tuneLimit - Date().timeIntervalSince(tuneStarted ?? Date())))
         return [
-            "now": now, "canControl": canControl, "privacy": privacyMode,
+            "now": now, "privacy": privacyMode,
             "station": ["call": shownCall, "grid": shownGrid],
             "versions": ["rows": rows.last?.id.uuidString ?? "",
                          "log": "\(stats.total)|\(qsos.count)|\(stats.entries.first?.date.timeIntervalSince1970 ?? 0)",

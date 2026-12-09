@@ -127,9 +127,8 @@ Switching to Manual while the automation is running lets the current contact fin
 
 ### Phone and tablet
 
-QSO Studio serves the same pages on your network, at port 8075. Settings › Web page shows the link,
-which includes the control key. Open it on the phone, then use Share › Add to Home Screen to run it
-as an app.
+QSO Studio serves the same pages on your network, at port 8075 (Settings › Web page shows the
+address). Open it on the phone, then use Share › Add to Home Screen to run it as an app.
 
 - **Phone:** the pages stack, with tabs along the bottom (Dashboard, Band, Roster, Log, More).
 - **Tablet:** a sidebar. From about 1000 px wide, the Dashboard is laid out as on the Mac.
@@ -141,7 +140,9 @@ as an app.
   - Tune and the antenna tuner;
   - most settings.
   Your call, grid, serial port and audio devices are set on the Mac.
-- **Without the key** (a plain address), the page only shows; nothing can be changed.
+- **No password:** anyone on your network can use it, controls included. Turn it off in
+  Settings › Web page on a network you don't trust. Other web sites open in a browser can't use
+  it: it answers only to this Mac's own addresses, and takes controls only from its own page.
 - The maps load tiles from Esri. Everything else comes from the Mac.
 
 ## Radio and safety

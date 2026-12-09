@@ -58,8 +58,7 @@ button { cursor: pointer; }
 .txbadge.off { color: var(--muted); }
 @keyframes pulse { 50% { opacity: .62; } }
 
-.viewonly, .offline { margin: 8px 12px 0; padding: 9px 12px; border-radius: 10px; font-size: 13px; }
-.viewonly { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.offline { margin: 8px 12px 0; padding: 9px 12px; border-radius: 10px; font-size: 13px; }
 .offline { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); font-weight: 600; }
 
 #main { flex: 1; padding: 10px calc(10px + var(--sar)) calc(84px + var(--sab)) calc(10px + var(--sal)); }

@@ -5,9 +5,10 @@ import Network
 /// same pages (Dashboard, Band Activity, Call Roster, Map, Propagation, Log, Statistics,
 /// Activity, Settings) and the same controls. The page itself is in Resources/web; its data
 /// comes from /api/... (JSON, read on the main thread).
-/// Controls need the key in the control link (Settings › Web page): without it the page is view
-/// only. Requests must name this Mac as their Host (no DNS rebinding), and actions must be JSON
-/// with the key in a header, which a web page elsewhere can't send to it (no CORS here).
+/// Anyone on the network can use it, controls included. What keeps other web sites (open in a
+/// browser on the network) out: requests must name this Mac as their Host (no DNS rebinding), and
+/// actions must be JSON from this page's own origin, which a page elsewhere can't send (no CORS
+/// here, so the browser's preflight fails).
 final class WebServer {
 
     struct ActionResult { let ok: Bool; let message: String }
@@ -15,22 +16,18 @@ final class WebServer {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "qsostudio.web")
     private let port: UInt16
-    /// JSON for GET /api/<name>, for a client that may (or may not) control; nil: not found.
-    /// Main thread.
-    private let api: (_ name: String, _ query: [String: String], _ canControl: Bool) -> Data?
+    /// JSON for GET /api/<name>; nil: not found. Main thread.
+    private let api: (_ name: String, _ query: [String: String]) -> Data?
     /// The page's files (Resources/web), by path, with their content types.
     private var files: [String: (type: String, data: Data)]
     /// For working on the page: QSOSTUDIO_WEB_DIR serves it from there, read again on every request.
     private static let devDir = ProcessInfo.processInfo.environment["QSOSTUDIO_WEB_DIR"].map { URL(fileURLWithPath: $0) }
-    /// The control key.
-    private let key: String
     /// Runs a control action. Main thread.
     private let perform: (_ action: String, _ value: String?) -> ActionResult
 
-    init(port: UInt16, key: String, api: @escaping (String, [String: String], Bool) -> Data?,
+    init(port: UInt16, api: @escaping (String, [String: String]) -> Data?,
          perform: @escaping (String, String?) -> ActionResult) {
         self.port = port
-        self.key = key
         self.api = api
         self.perform = perform
         self.files = Self.loadFiles()
@@ -134,13 +131,13 @@ final class WebServer {
         return r
     }
 
-    /// The request carries the control key (compared in constant time).
-    private func hasKey(_ r: Request) -> Bool {
-        let a = Array((r.headers["x-qsostudio-key"] ?? "").utf8), b = Array(key.utf8)
-        guard !b.isEmpty, a.count == b.count else { return false }
-        var d: UInt8 = 0
-        for i in 0..<a.count { d |= a[i] ^ b[i] }
-        return d == 0
+    /// An action from this page: JSON (a cross-site page would need CORS for that), and if the
+    /// browser names the page it came from, it's this server's own.
+    private func fromOwnPage(_ r: Request) -> Bool {
+        guard (r.headers["content-type"] ?? "").lowercased().hasPrefix("application/json") else { return false }
+        guard let origin = r.headers["origin"], !origin.isEmpty else { return true }
+        let host = (r.headers["host"] ?? "").lowercased()
+        return origin.lowercased() == "http://" + host
     }
 
     /// The Host header names this Mac (localhost, one of its addresses, or its .local name), so a
@@ -167,18 +164,16 @@ final class WebServer {
             let cache = f.type.hasPrefix("text/html") ? "no-store" : "max-age=86400"
             send(c, "200 OK", f.type, f.data, head: r.method == "HEAD", cache: cache)
         case ("GET", let p) where p.hasPrefix("/api/") && p != "/api/action":
-            let can = hasKey(r)
             let name = String(p.dropFirst(5))
             let q = r.query
-            guard let body = DispatchQueue.main.sync(execute: { api(name, q, can) }) else {
+            guard let body = DispatchQueue.main.sync(execute: { api(name, q) }) else {
                 send(c, "404 Not Found", "text/plain", Data("Not found\n".utf8))
                 return
             }
             send(c, "200 OK", "application/json", body)
         case ("POST", "/api/action"):
-            guard (r.headers["content-type"] ?? "").lowercased().hasPrefix("application/json"), hasKey(r) else {
-                let out = (try? JSONSerialization.data(withJSONObject: ["ok": false, "message":
-                    "View only: open the control link from QSO Studio › Settings › Web page to use the controls."])) ?? Data()
+            guard fromOwnPage(r) else {
+                let out = (try? JSONSerialization.data(withJSONObject: ["ok": false, "message": "Not from this page"])) ?? Data()
                 send(c, "403 Forbidden", "application/json", out)
                 return
             }

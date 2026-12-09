@@ -2,8 +2,7 @@
 // web server (WebServer.swift / WebAPI.swift). Plain JavaScript, no build step.
 //
 // Data: /api/state every second (what the Dashboard shows); everything else when its page is open
-// and `versions` says it changed. Controls: POST /api/action with the control key from the link
-// the Mac shows in Settings › Web page (kept on this device).
+// and `versions` says it changed. Controls: POST /api/action (JSON).
 "use strict";
 (() => {
 
@@ -64,16 +63,10 @@ const ICON = {
   scope: svg('<circle cx="12" cy="12" r="7"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>'),
 };
 
-// ---------------------------------------------------------------- the control key
-
-const KEY = (() => {
-  const m = location.hash.match(/key=([A-Za-z0-9]+)/);
-  if (m) localStorage.setItem("qs.key", m[1]);       // kept in the URL too, for "Add to Home Screen"
-  return (m && m[1]) || localStorage.getItem("qs.key") || "";
-})();
+// ---------------------------------------------------------------- talking to the Mac
 
 async function getJSON(path) {
-  const r = await fetch(path, { cache: "no-store", headers: { "X-QSOStudio-Key": KEY } });
+  const r = await fetch(path, { cache: "no-store" });
   if (!r.ok) throw new Error(String(r.status));
   return r.json();
 }
@@ -88,7 +81,6 @@ function toast(msg) {
 
 /** Runs a control on the Mac. `confirm`: ask first (a sheet). */
 async function act(action, value = null, confirm = null) {
-  if (!S || !S.canControl) { toast("View only: open the control link from the Mac (Settings › Web page)."); return false; }
   if (confirm) {
     const ok = await ask(confirm);
     if (!ok) return false;
@@ -96,7 +88,7 @@ async function act(action, value = null, confirm = null) {
   try {
     const r = await fetch("/api/action", {
       method: "POST", cache: "no-store",
-      headers: { "Content-Type": "application/json", "X-QSOStudio-Key": KEY },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action, value: value == null ? null : String(value) }),
     });
     const j = await r.json().catch(() => ({}));
@@ -139,10 +131,10 @@ const ask = (q) => sheet({ title: q.title || q, text: q.text, actions: [{ label:
 
 /** Tap on a station anywhere: what it sent, and Call. */
 async function stationSheet({ call, info, message, id, freq }) {
-  const can = S && S.canControl && S.canStart;
+  const can = S && S.canStart;
   const actions = [];
   if (id || call) actions.push({ label: "Call " + call, cls: "primary", value: "call", disabled: !can });
-  if (freq != null) actions.push({ label: `Set Rx to ${freq} Hz`, value: "rx", disabled: !(S && S.canControl) });
+  if (freq != null) actions.push({ label: `Set Rx to ${freq} Hz`, value: "rx", disabled: !S });
   const r = await sheet({ title: call, text: info, msg: message, actions });
   if (r === "call") act(id ? "call" : "callStation", id || call);
   if (r === "rx") act("rxFreq", freq);
@@ -244,7 +236,6 @@ function onPageShown() {
 function renderShell() {
   const s = S;
   $("topStation").textContent = join(s.station.call, s.station.grid, s.radio.state === "connected" ? s.radio.text : "Radio not connected");
-  $("viewOnly").hidden = s.canControl;
   const b = $("txBadge");
   let cls = "off", text = "Listening";
   if (s.tuner.busy) { cls = "atu"; text = s.tuner.atu ? "Tuner tuning" : "Radio transmitting"; }
@@ -278,11 +269,11 @@ function renderNotices(el) {
       t.resultWarn ? "The SWR is still high: check the antenna" : null));
   }
   if (s.notice) out.push(notice("", ICON.warn, "Heads up", s.notice,
-    s.canControl ? h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss") : null));
+    h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss")));
   if (!s.audio.ok && s.audio.title === "Microphone access is off") out.push(notice("red", ICON.micOff, s.audio.title, s.audio.detail));
   if (s.radio.state === "failed") out.push(notice("red", ICON.cable, "Radio", s.radio.text,
-    s.canControl ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
-  fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio, s.canControl]), () => out);
+    h("button", { class: "btn small", onclick: () => act("connect") }, "Connect")));
+  fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio]), () => out);
 }
 
 // ---------------------------------------------------------------- Dashboard
@@ -302,7 +293,7 @@ function segment(el, items, current, onPick, disabled) {
 }
 
 function renderDash() {
-  const s = S, can = s.canControl;
+  const s = S, can = true;
   renderNotices($("dNotices"));
 
   // Status
@@ -391,9 +382,9 @@ function stepper(el, label, value, action, disabled) {
 function renderContact() {
   const s = S, c = s.contact;
   $("cTitle").textContent = c.title;
-  fill($("cTrail"), JSON.stringify([c.working, c.tries, s.canControl]), () => c.working ? [
+  fill($("cTrail"), JSON.stringify([c.working, c.tries]), () => c.working ? [
     h("span", { text: `${c.tries} ${c.tries === 1 ? "try" : "tries"}` }),
-    h("button", { class: "btn small", disabled: !s.canControl, onclick: () => act("skip") }, "Skip"),
+    h("button", { class: "btn small", onclick: () => act("skip") }, "Skip"),
   ] : []);
   fill($("cBody"), JSON.stringify([c, s.manual]), () => {
     if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station." : "Press Start: the contact in progress shows here." });
@@ -423,7 +414,7 @@ function renderContact() {
 }
 
 function renderCQs() {
-  const s = S, can = s.canControl && s.canStart;
+  const s = S, can = s.canStart;
   const fresh = s.cqs.filter((r) => r.badge === "NEW" || r.badge === "BAND").length;
   $("qTitle").textContent = s.callers.length ? "Calling You · CQs Now" : "CQs Now";
   const qc = $("qCount");
@@ -676,7 +667,7 @@ function drawWF() {
 (() => {
   const c = $("wfCanvas");
   const hzAt = (e) => { const r = c.getBoundingClientRect(); return clamp(Math.round((((e.clientX - r.left) / r.width) * WF.maxHz) / 5) * 5, 200, 2900); };
-  c.addEventListener("pointerdown", (e) => { if (!S || !S.canControl) return; WF.preview = hzAt(e); drawWF(); });
+  c.addEventListener("pointerdown", (e) => { if (!S) return; WF.preview = hzAt(e); drawWF(); });
   c.addEventListener("pointermove", (e) => { if (WF.preview == null) return; WF.preview = hzAt(e); drawWF(); });
   c.addEventListener("pointerup", (e) => {
     if (WF.preview == null) return;
@@ -931,7 +922,7 @@ async function loadDecodes() {
 }
 
 function renderBand() {
-  const s = S, can = s.canControl;
+  const s = S, can = true;
   renderNotices($("bNotices"));
   const lock = !can || s.followingWSJTX;
   segment($("bMode"), s.modes.map((m) => [m, m]), s.mode.name, (v) => act("mode", v), lock);
@@ -1225,7 +1216,7 @@ async function loadProp() {
 async function loadSettings() {
   let d;
   try { d = await getJSON("/api/settings"); } catch { return; }
-  const can = S && S.canControl;
+  const can = true;
   const set = (k, v) => act("set", `${k}=${v}`).then(() => setTimeout(loadSettings, 250));
   const row = (label, control, small) => h("div", { class: "set-row" }, h("div", { class: "lab" }, label, small ? h("small", { text: small }) : null), control);
   const ro = (label, value) => row(label, h("span", { class: "val", text: value || "—" }));
