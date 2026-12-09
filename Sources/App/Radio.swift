@@ -39,6 +39,11 @@ final class Radio: ObservableObject {
     /// The highest readings during the current (or last) transmission.
     struct TxPeaks { var po = 0, alc = 0; var swr: Double?; var readings = 0 }
     private(set) var txPeaks = TxPeaks()
+    /// The radio's antenna tuner is tuning (CAT "AC" answers P3 = 2).
+    @Published private(set) var tunerTuning = false
+    /// The radio is transmitting without QSO Studio keying it ("TX" answers 2): its tuner tuning,
+    /// MOX, or the mic's PTT.
+    @Published private(set) var transmittingOnItsOwn = false
     @Published private(set) var rigID = ""
 
     private let queue = DispatchQueue(label: "qsostudio.cat", qos: .userInteractive)
@@ -50,6 +55,16 @@ final class Radio: ObservableObject {
     private let io = NSLock()
     private var lineKeyed = false                   // guarded by io
     private var lineDeadline: Date?                 // guarded by io
+    private var unkeyedAt = Date.distantPast        // guarded by io
+    private var tunerSince: Date?                   // guarded by io: when the tuner was first seen tuning
+    private var ownTx = false                       // guarded by io
+
+    /// True while the radio is busy transmitting by itself (its tuner, say): QSO Studio mustn't key
+    /// over it. A tuner that still reads "tuning" after 30 s no longer holds transmissions back.
+    var busyOnItsOwn: Bool {
+        io.lock(); defer { io.unlock() }
+        return ownTx || (tunerSince.map { Date().timeIntervalSince($0) < 30 } ?? false)
+    }
     private static var handlersInstalled = false
 
     static func ports() -> [String] {
@@ -103,6 +118,8 @@ final class Radio: ObservableObject {
     func disconnect() {
         if simulated { simulated = false; state = .disconnected; return }
         poll?.cancel(); poll = nil
+        tunerTuning = false; transmittingOnItsOwn = false
+        io.lock(); ownTx = false; tunerSince = nil; io.unlock()
         queue.async { [weak self] in
             guard let self else { return }
             if self.fd >= 0 { _ = self.send("TX0;") }
@@ -142,6 +159,7 @@ final class Radio: ObservableObject {
         io.lock()
         lineKeyed = on
         lineDeadline = on ? Date().addingTimeInterval(maxSeconds) : nil
+        if !on { unkeyedAt = Date() }
         if !simulated { _ = sendLocked(on ? "TX1;" : "TX0;") }
         io.unlock()
         let update = { [weak self] in
@@ -165,6 +183,7 @@ final class Radio: ObservableObject {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 0.2, repeating: 1.0)
         var n = 0
+        var acMisses = 0, txMisses = 0, ownStreak = 0      // models that don't answer AC or TX stop being asked
         t.setEventHandler { [weak self] in
             guard let self, self.fd >= 0 else { return }
             n += 1
@@ -173,18 +192,41 @@ final class Radio: ObservableObject {
             let expired = self.lineDeadline.map { Date() > $0 } ?? false
             if expired { self.lineKeyed = false; self.lineDeadline = nil; _ = self.sendLocked("TX0;") }
             let keyed = self.lineKeyed
+            let settled = Date().timeIntervalSince(self.unkeyedAt) > 1.5   // our own Tx has fully ended
             self.io.unlock()
             if expired { DispatchQueue.main.async { self.transmitting = false } }
             let fa = self.command("FA;").flatMap { Self.number($0, "FA") }
+            // The antenna tuner: "AC00x;", x = 0 off, 1 on, 2 tuning.
+            var tunerNow = false
+            if acMisses < 3 {
+                if let r = self.command("AC;"), r.hasPrefix("AC"), r.count >= 6 {
+                    acMisses = 0
+                    tunerNow = Array(r)[4] == "2"
+                } else { acMisses += 1 }
+            }
+            // Transmitting by itself: "TX2;" (radio Tx on, CAT Tx off). Asked only when QSO Studio
+            // hasn't keyed it lately, and believed on two polls in a row (or with the tuner tuning).
+            if !keyed && settled && txMisses < 3 {
+                if let r = self.command("TX;"), r.hasPrefix("TX") {
+                    txMisses = 0
+                    ownStreak = r == "TX2;" ? ownStreak + 1 : 0
+                } else { txMisses += 1 }
+            } else { ownStreak = 0 }
+            let ownNow = ownStreak >= 2 || (ownStreak >= 1 && tunerNow)
+            self.io.lock()
+            self.ownTx = ownNow
+            if tunerNow { if self.tunerSince == nil { self.tunerSince = Date() } } else { self.tunerSince = nil }
+            self.io.unlock()
+            let onAir = keyed || tunerNow || ownNow
             var pc: Int?
             var swr: Double?
             if n % 5 == 1 { pc = self.command("PC;").flatMap { Self.number($0, "PC") }.map { Int($0) } }
             var po: Int?, alc: Int?
-            if keyed, let rm = self.command("RM6;").flatMap({ Self.number($0, "RM6") }) {
+            if onAir, let rm = self.command("RM6;").flatMap({ Self.number($0, "RM6") }) {
                 // RM6 meter 0-255: 0 = 1.0, ~ 128 = 3.0 (FT-991 scale, approximate).
                 swr = 1 + Double(rm) / 64
             }
-            if keyed {
+            if onAir {
                 // RM5 power out, RM4 ALC: 0-255 meter readings.
                 po = self.command("RM5;").flatMap { Self.number($0, "RM5") }.map { Int($0) * 100 / 255 }
                 alc = self.command("RM4;").flatMap { Self.number($0, "RM4") }.map { Int($0) * 100 / 255 }
@@ -199,9 +241,11 @@ final class Radio: ObservableObject {
             DispatchQueue.main.async {
                 if let fa, fa != self.dialHz { self.dialHz = fa }
                 if let pc { self.powerW = pc }
-                if let swr { self.swr = swr } else if !self.transmitting { self.swr = nil }
-                self.poMeter = keyed ? po : nil
-                self.alcMeter = keyed ? alc : nil
+                if tunerNow != self.tunerTuning { self.tunerTuning = tunerNow }
+                if ownNow != self.transmittingOnItsOwn { self.transmittingOnItsOwn = ownNow }
+                if let swr { self.swr = swr } else if !self.transmitting && !onAir { self.swr = nil }
+                self.poMeter = onAir ? po : nil
+                self.alcMeter = onAir ? alc : nil
                 if keyed, po != nil || alc != nil {
                     self.txPeaks.po = max(self.txPeaks.po, po ?? 0)
                     self.txPeaks.alc = max(self.txPeaks.alc, alc ?? 0)
@@ -216,6 +260,8 @@ final class Radio: ObservableObject {
 
     private func lost() {
         poll?.cancel(); poll = nil
+        tunerTuning = false; transmittingOnItsOwn = false
+        io.lock(); ownTx = false; tunerSince = nil; io.unlock()
         queue.async { self.closePort() }
         state = .failed("Lost contact with the radio")
         transmitting = false

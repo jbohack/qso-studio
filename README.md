@@ -131,6 +131,9 @@ Switching to Manual while the automation is running lets the current contact fin
   - quit;
   - a crash or kill (signal handlers send `TX0;`);
   - a transmission that runs past its time (a watchdog in the CAT poll).
+- **Antenna tuner:** when the radio's tuner tunes (started from QSO Studio, from the radio's
+  TUNE button, or on its own), the Dashboard shows it with the SWR as it tunes and the result
+  after. Nothing is keyed over it: a transmission due meanwhile is skipped.
 - **Tx watchdog:** stops after 20 minutes of transmitting with no answers. Time spent only
   listening doesn't count.
 - **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the

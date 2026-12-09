@@ -179,6 +179,7 @@ struct TxBadge: View {
 
     var body: some View {
         let (text, symbol, color): (String, String, Color) = {
+            if c.tunerBusy { return (radio.tunerTuning ? "Tuner tuning" : "Radio transmitting", "tuningfork", .orange) }
             if radio.transmitting || c.transmitting { return (c.tuning ? "Tuning" : "Transmitting", "dot.radiowaves.up.forward", .red) }
             if c.running { return ("Tx Enabled", "checkmark.circle.fill", .orange) }
             if radio.state.isConnected { return ("Tx Off", "circle", .secondary) }

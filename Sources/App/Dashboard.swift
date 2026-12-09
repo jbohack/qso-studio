@@ -134,15 +134,33 @@ struct ControlBar: View {
 
     private var status: some View {
         HStack(spacing: 10) {
-            Image(systemName: c.transmitting ? "dot.radiowaves.up.forward" : c.running ? "antenna.radiowaves.left.and.right" : "ear")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(c.transmitting ? .red : c.running ? Color.accentColor : .secondary)
-                .symbolEffect(.pulse, isActive: c.transmitting)
-                .frame(width: 26)
+            if c.tunerStarted != nil {
+                Image(systemName: "tuningfork")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .symbolEffect(.pulse, isActive: true)
+                    .frame(width: 26)
+            } else {
+                Image(systemName: c.transmitting ? "dot.radiowaves.up.forward" : c.running ? "antenna.radiowaves.left.and.right" : "ear")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(c.transmitting ? .red : c.running ? Color.accentColor : .secondary)
+                    .symbolEffect(.pulse, isActive: c.transmitting)
+                    .frame(width: 26)
+            }
             VStack(alignment: .leading, spacing: 1) {
                 Text(headline).font(.headline).lineLimit(1).truncationMode(.tail)
+                    .foregroundStyle(c.tunerStarted != nil ? .orange : .primary)
                 HStack(spacing: 6) {
-                    if c.transmitting || (c.running && !c.txText.isEmpty) {
+                    if let t = c.tunerStarted {
+                        // The radio's tuner is tuning (it transmits a carrier): how long, the SWR it reads.
+                        Text("\(max(0, Int(Date().timeIntervalSince(t)))) s"
+                             + (c.tunerSWR.map { String(format: " · SWR %.1f", $0) } ?? "")
+                             + " · QSO Studio waits until it's done")
+                            .foregroundStyle(.secondary)
+                    } else if let r = c.recentTunerResult, !c.transmitting {
+                        Label(Station.tunerText(r), systemImage: (r.swr ?? 0) > 2 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle((r.swr ?? 0) > 2 ? .orange : .green)
+                    } else if c.transmitting || (c.running && !c.txText.isEmpty) {
                         Text(c.transmitting ? "Sending" : "Next").foregroundStyle(.secondary)
                         Text(c.redact(c.txText)).font(.system(.caption, design: .monospaced).weight(.semibold))
                             .foregroundStyle(c.transmitting ? .red : .primary)
@@ -157,6 +175,9 @@ struct ControlBar: View {
     }
 
     private var headline: String {
+        if c.tunerStarted != nil {
+            return radio.tunerTuning ? "Antenna tuner tuning…" : "Radio transmitting by itself"
+        }
         if c.running { return c.redact(c.phase) }
         if !radio.state.isConnected { return c.sourceLine }
         return c.manualControl ? "Manual · pick a station to call" : "Ready"
@@ -169,7 +190,7 @@ struct ControlBar: View {
     }
 
     private var meters: String {
-        if radio.transmitting {
+        if radio.transmitting || c.tunerBusy {
             var bits: [String] = []
             if let po = radio.poMeter { bits.append("PO \(po)%") }
             if let alc = radio.alcMeter { bits.append("ALC \(alc)%") }
@@ -231,11 +252,12 @@ struct PeriodBar: View {
             let now = tl.date.timeIntervalSince1970
             let slot = m.slot(at: now)
             let into = now - m.start(ofSlot: slot)
-            let tx = c.tuning || c.isTxSlot(slot)
+            let atu = c.tunerBusy
+            let tx = c.tuning || c.isTxSlot(slot) || atu
             let nextTx = c.isTxSlot(slot + 1)
-            let color = tx ? Self.txColor : Self.rxColor
+            let color = atu ? Color.orange : tx ? Self.txColor : Self.rxColor
             HStack(spacing: 10) {
-                Text(tx ? (c.tuning ? "TUNE" : "TX") : "RX")
+                Text(atu ? "ATU" : tx ? (c.tuning ? "TUNE" : "TX") : "RX")
                     .font(.caption.weight(.heavy)).foregroundStyle(.white)
                     .frame(width: 40)
                     .padding(.vertical, 2)
@@ -260,7 +282,8 @@ struct PeriodBar: View {
                     }
                 }
                 .frame(height: 8)
-                .help(tx ? "Transmitting this period (the shaded part is the signal on the air)"
+                .help(atu ? "The radio's antenna tuner is tuning (it transmits a carrier); QSO Studio won't key until it's done"
+                      : tx ? "Transmitting this period (the shaded part is the signal on the air)"
                          : "Listening this period; it's decoded at the mark (\(String(format: "%.1f", m.decodeAt)) s)")
                 Text(String(format: "%4.1f s", max(0, m.period - into)))
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)

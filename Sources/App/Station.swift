@@ -168,6 +168,24 @@ final class Station: ObservableObject {
     @Published var overviewAutoZoom = true { didSet { if overviewAutoZoom && !oldValue { frameOverview(force: true) } } }
     private var lastFrame: (lat: Double, lon: Double, dLat: Double, dLon: Double)?
     private var framedTarget = ""
+    /// The radio's antenna tuner (or the radio transmitting by itself): when it started, the SWR it
+    /// read, and how the last tune ended (shown for a while after).
+    @Published private(set) var tunerStarted: Date?
+    @Published private(set) var tunerSWR: Double?
+    private var tunerWasATU = false
+    struct TunerResult { let at: Date; let seconds: Double; let swr: Double?; let atu: Bool }
+    @Published var tunerResult: TunerResult?
+    /// The tuner (or the radio by itself) is transmitting now.
+    var tunerBusy: Bool { radio.tunerTuning || radio.transmittingOnItsOwn }
+    /// The last tune's result, for 30 s after it ended.
+    var recentTunerResult: TunerResult? {
+        guard let r = tunerResult, tunerStarted == nil, Date().timeIntervalSince(r.at) < 30 else { return nil }
+        return r
+    }
+    static func tunerText(_ r: TunerResult) -> String {
+        (r.atu ? "Tuner done in " : "Radio stopped transmitting after ") + "\(max(1, Int(r.seconds.rounded()))) s"
+            + (r.swr.map { String(format: " · SWR %.1f", $0) } ?? "")
+    }
     private var followedRx: Int?
     @Published var logScope: LogScope = .all
     @Published var logSearch = ""
@@ -522,6 +540,7 @@ final class Station: ObservableObject {
             if f != followedRx { followedRx = f; if rxFreq != f { rxFreq = f } }
         } else { followedRx = nil }
         if transmitting != radio.transmitting { transmitting = radio.transmitting }
+        trackTuner()
         // Keep the app's idea of "running" in step with the sequencer (it can stop by itself).
         if running && !engine.running && !tuning {
             running = false
@@ -542,6 +561,27 @@ final class Station: ObservableObject {
             followWSJTX()
             if lotwUpload && !Self.simulate { lotw.pump(location: lotwLocation) }
             if let t = tuneStarted, tuning, Date().timeIntervalSince(t) > Self.tuneLimit { stopTune() }
+        }
+    }
+
+    /// Notices the radio's tuner (or the radio transmitting by itself) starting and finishing.
+    private func trackTuner() {
+        if tunerBusy {
+            if tunerStarted == nil {
+                tunerStarted = Date(); tunerSWR = nil; tunerResult = nil; tunerWasATU = false
+                log(radio.tunerTuning ? "Antenna tuner tuning…"
+                    : "The radio is transmitting by itself (its tuner, MOX or the mic): QSO Studio won't key over it")
+            }
+            if radio.tunerTuning && !tunerWasATU {
+                if radio.transmittingOnItsOwn { log("It's the antenna tuner, tuning") }
+                tunerWasATU = true
+            }
+            if let s = radio.swr, s != tunerSWR { tunerSWR = s }
+        } else if let t = tunerStarted {
+            let r = TunerResult(at: Date(), seconds: Date().timeIntervalSince(t), swr: tunerSWR, atu: tunerWasATU)
+            tunerStarted = nil
+            tunerResult = r
+            log(Self.tunerText(r) + ((r.swr ?? 0) > 2 ? ": the SWR is still high" : ""))
         }
     }
 
@@ -1101,15 +1141,6 @@ final class Station: ObservableObject {
         // it late; only the display updates go to the main thread.
         let radio = self.radio
         let dial = dialHz, freq = txFreq
-        let on = DispatchWorkItem { [weak self] in
-            // Late by more than a moment (the Mac slept, say): the audio isn't there; don't key.
-            guard Date().timeIntervalSince1970 < playAt + 0.5 else { return }
-            radio.keyLine(true, maxSeconds: duration + 1.5)
-            Self.logTiming("PTT on", target: pttAt)
-            Self.allLog([String(format: "%@ %9.3f Tx %@ %6d %4.1f %4d %@", Self.allStamp(Date(timeIntervalSince1970: m.start(ofSlot: slot))),
-                                Double(dial) / 1e6, m.rawValue.padding(toLength: 4, withPad: " ", startingAt: 0), 0, 0.0, freq, text)])
-            DispatchQueue.main.async { self?.txText = text; self?.transmitting = true }
-        }
         let off = DispatchWorkItem { [weak self] in
             radio.keyLine(false)
             DispatchQueue.main.async {
@@ -1118,6 +1149,25 @@ final class Station: ObservableObject {
                 self.addOwnRow(slot: slot)
                 self.noteTxMeters()
             }
+        }
+        let on = DispatchWorkItem { [weak self] in
+            // Late by more than a moment (the Mac slept, say): the audio isn't there; don't key.
+            guard Date().timeIntervalSince1970 < playAt + 0.5 else { return }
+            // The radio is transmitting by itself (its tuner tuning): don't key over it, and don't
+            // unkey it either (TX0 could cut the tune short). This period's message isn't sent.
+            if radio.busyOnItsOwn {
+                off.cancel()
+                DispatchQueue.main.async {
+                    self?.tx.stop()
+                    self?.log("Tx held: the radio is transmitting by itself (antenna tuner). “\(text)” wasn't sent this period")
+                }
+                return
+            }
+            radio.keyLine(true, maxSeconds: duration + 1.5)
+            Self.logTiming("PTT on", target: pttAt)
+            Self.allLog([String(format: "%@ %9.3f Tx %@ %6d %4.1f %4d %@", Self.allStamp(Date(timeIntervalSince1970: m.start(ofSlot: slot))),
+                                Double(dial) / 1e6, m.rawValue.padding(toLength: 4, withPad: " ", startingAt: 0), 0, 0.0, freq, text)])
+            DispatchQueue.main.async { self?.txText = text; self?.transmitting = true }
         }
         pending.append(PendingTx(slot: slot, pttAt: pttAt, on: on, off: off))
         if pending.count > 20 { pending.removeFirst(pending.count - 20) }
@@ -1220,6 +1270,7 @@ final class Station: ObservableObject {
         if running { stop() }
         cancelPendingTx()
         guard !radio.transmitting else { notice = "Wait for the current transmission to end (or Halt Tx) before tuning."; return }
+        guard !tunerBusy else { notice = "The radio's antenna tuner is tuning: wait for it to finish."; return }
         if let err = openTxAudio() { notice = err; return }
         let sr = tx.sampleRate
         let n = Int(sr * Self.tuneLimit)
@@ -1235,12 +1286,12 @@ final class Station: ObservableObject {
 
     /// The radio's automatic antenna tuner.
     func autoTune() {
-        guard radioConnected, !tuning else { return }
+        guard radioConnected, !tuning, !tunerBusy else { return }
         guard !radio.transmitting else { notice = "Wait for the current transmission to end before starting the tuner."; return }
         if running { stop() }
         cancelPendingTx()
         radio.autoTune()
-        log("Antenna tuner started")
+        log("Antenna tuner started from QSO Studio")
     }
 
     func stopTune() {
@@ -1566,7 +1617,9 @@ final class Station: ObservableObject {
                       "swr": radio.swr ?? -1, "lastTx": lastTxReport],
             "bands": Bands.all.filter { $0.name != "2m" }.map { ["button": $0.name, "name": $0.name] },
             "currentBand": band,
-            "tune": ["on": tuning, "left": tuneLeft, "autotuning": false],   // the tuner reports nothing back
+            "tune": ["on": tuning, "left": tuneLeft, "autotuning": tunerBusy,
+                     "tuner": tunerBusy ? (radio.tunerTuning ? "Antenna tuner tuning" : "Radio transmitting by itself")
+                        : (recentTunerResult.map(Self.tunerText) ?? "")],
             "counts": ["session": qsos.count, "sessionSplit": split.joined(separator: " · "), "lastHour": lastHourQSOs,
                        "today": stats.today, "total": stats.total, "countries": stats.entities],
             "session": session,

@@ -525,7 +525,7 @@ function render(s) {
   $("station").textContent = [s.station.call, s.station.grid].filter(Boolean).join(" · ");
   const conn = $("conn");
   conn.className = "conn " + (s.connected ? "ok" : "bad");
-  $("connText").textContent = s.connected ? (s.radio.transmitting ? "Transmitting" : "Radio connected") : "Radio not connected";
+  $("connText").textContent = s.connected ? (s.tune.autotuning ? s.tune.tuner : s.radio.transmitting ? "Transmitting" : "Radio connected") : "Radio not connected";
   if (tab === "operate") renderOperate();
   if (tab === "decodes") renderDecodes();
   if (tab === "log") renderLog();
