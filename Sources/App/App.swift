@@ -69,7 +69,7 @@ struct RootView: View {
         NavigationSplitView {
             List(selection: Binding(get: { Optional(c.page) }, set: { if let p = $0 { c.page = p } })) {
                 Section {
-                    ForEach([Page.overview, .operate, .roster, .map, .propagation, .log, .stats]) { p in
+                    ForEach([Page.overview, .operate, .roster, .map, .propagation, .psk, .log, .stats]) { p in
                         Label(p.title, systemImage: p.symbol).tag(p)
                     }
                 }
