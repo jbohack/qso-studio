@@ -158,6 +158,9 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
   TUNE button, or on its own), the Dashboard and the web page show it, with the SWR as it tunes
   and the result after. The web page also shows live SWR during Tune, for tuning by hand away
   from the Mac. Nothing is keyed over it: a transmission due meanwhile is skipped.
+- **The Mac stays awake** while QSO Studio is open (the display can still turn off). Sleep
+  suspends USB, which stops the radio's audio and can leave its USB sound device stuck. Closing a
+  laptop's lid still sleeps it, unless it's on power with an external display.
 - **Tx watchdog:** stops after 20 minutes of transmitting with no answers. Time spent only
   listening doesn't count.
 - **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the

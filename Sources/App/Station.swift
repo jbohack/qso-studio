@@ -104,6 +104,12 @@ final class Station: ObservableObject {
 
     let radio = Radio()
     let rx = RxAudio()
+    /// Keeps the Mac awake while QSO Studio is open (the display may still turn off). Idle sleep
+    /// suspends USB: the radio's audio stops, and its USB sound device can stay stuck after waking
+    /// (error 35 until it's reset). Also keeps App Nap and timer coalescing off, for PTT timing.
+    private let awake = ProcessInfo.processInfo.beginActivity(
+        options: [.userInitiated, .latencyCritical],
+        reason: "QSO Studio is listening and transmitting on schedule")
     private let tx = TxAudio()
     let engine = QSOEngine()
     let lotw = LoTW(dir: Station.supportDir)
