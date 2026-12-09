@@ -356,15 +356,26 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
         webSpectrum = specBytes
         lock.unlock()
 
-        let image = Self.image(pixels)
-        let t = times, b = bands
-        DispatchQueue.main.async {
-            self.waterfall = image
-            self.spectrum = avg
-            self.rowTimes = t
-            self.rowBands = b
-            self.levelDB = level
-        }
+        // At most one update waiting for the main thread, carrying the newest row: queued one per
+        // row, a busy main thread let them (a 576 KB image each) pile up by the gigabyte.
+        lock.lock()
+        let first = uiUpdate == nil
+        uiUpdate = UIUpdate(image: Self.image(pixels), spectrum: avg, times: times, bands: bands, level: level)
+        lock.unlock()
+        if first { DispatchQueue.main.async { self.showUpdate() } }
+    }
+
+    private struct UIUpdate { let image: CGImage?; let spectrum: [Float]; let times: [Date]; let bands: [String]; let level: Float }
+    private var uiUpdate: UIUpdate?                              // guarded by `lock`
+
+    private func showUpdate() {
+        lock.lock(); let u = uiUpdate; uiUpdate = nil; lock.unlock()
+        guard let u else { return }
+        waterfall = u.image
+        spectrum = u.spectrum
+        rowTimes = u.times
+        rowBands = u.bands
+        levelDB = u.level
     }
 
     /// Waterfall rows newer than `since` (all of them, up to 2 minutes, for a new page), oldest

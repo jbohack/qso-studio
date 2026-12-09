@@ -28,13 +28,102 @@ struct OverviewMap: View {
     var showPathCard = true
 
     var body: some View {
+        OverviewMapLayer(c: c, key: OverviewMapLayer.Key(c))
+            .equatable()
+            .overlay(alignment: .topLeading) { if showPathCard { PathCard().padding(10) } }
+            .overlay(alignment: .bottomLeading) { legend.padding(10) }
+            .onChange(of: c.overviewPosition.positionedByUser) { _, byUser in
+                if byUser && c.overviewAutoZoom { c.overviewAutoZoom = false }    // you moved it: leave it there
+            }
+            .onAppear { c.frameOverview(force: true) }
+    }
+
+    static let hhmm: DateFormatter = {
+        let f = DateFormatter(); f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "HH:mm"; return f
+    }()
+
+    /// One polygon over the whole world (no seams), traced in 10° steps so it can't wrap the wrong way.
+    static let shade: [CLLocationCoordinate2D] = {
+        let top = stride(from: -180.0, through: 180, by: 10).map { CLLocationCoordinate2D(latitude: 85, longitude: $0) }
+        let bottom = stride(from: 180.0, through: -180, by: -10).map { CLLocationCoordinate2D(latitude: -85, longitude: $0) }
+        return top + bottom
+    }()
+
+    private var legend: some View {
+        HStack(spacing: 12) {
+            Picker("Map", selection: $c.mapClean) {
+                Text("Clean").tag(true)
+                Text("Detailed").tag(false)
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
+            key(Circle().fill(Hue.callingMe), "Calling you")
+            key(Circle().fill(Hue.cq), "CQ")
+            Toggle(isOn: $c.mapShowQSOs) {
+                HStack(spacing: 4) {
+                    Capsule().fill(Hue.other).frame(width: 12, height: 2.5)
+                    Text("QSOs")
+                }
+            }
+            .toggleStyle(.checkbox)
+            .help("Lines between other stations working each other")
+            key(Circle().fill(Hue.other), "In a QSO")
+            key(RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.9)), "Worked today")
+        }
+        .font(.caption)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+    }
+
+    private func key<S: View>(_ shape: S, _ text: String) -> some View {
+        HStack(spacing: 4) { shape.frame(width: 8, height: 8); Text(text) }
+    }
+}
+
+/// The map itself. SwiftUI's Map rebuilds every pin (an AppKit view each, laid out again) each
+/// time its body runs, and the Station changes several times a second: redrawn on every change,
+/// a busy band kept the main thread fully busy and the app froze. So it's redrawn only when
+/// what it shows changes.
+private struct OverviewMapLayer: View, Equatable {
+    let c: Station
+    let key: Key
+
+    /// Everything the map shows comes from these.
+    struct Key: Equatable {
+        let roster: [RosterEntry]
+        let target: String
+        let targetAt: [Double]
+        let myGrid: String
+        let logCount: Int
+        let utcDay: Int
+        let clean: Bool
+        let showQSOs: Bool
+        let privacy: Bool
+        let position: MapCameraPosition
+
+        init(_ c: Station) {
+            roster = c.roster
+            target = c.qsoCall
+            targetAt = c.targetCoordinate.map { [$0.latitude, $0.longitude] } ?? []
+            myGrid = c.myGrid
+            logCount = c.stats.entries.count
+            utcDay = Int(Date().timeIntervalSince1970 / 86_400)
+            clean = c.mapClean
+            showQSOs = c.mapShowQSOs
+            privacy = c.privacyMode
+            position = c.overviewPosition
+        }
+    }
+
+    static func == (a: Self, b: Self) -> Bool { a.key == b.key }
+
+    var body: some View {
         let home = c.homeCoordinate
         let heard = c.roster.filter { !$0.grid.isEmpty }
         let target = c.qsoCall
         let pins = c.todaysContacts
         let heardCalls = Set(heard.map(\.call))
         let others = c.mapShowQSOs ? c.otherQSOs : []
-        Map(position: $c.overviewPosition) {
+        Map(position: Binding(get: { c.overviewPosition }, set: { c.overviewPosition = $0 })) {
             // Clean style: no labels or borders, the imagery dimmed so the stations stand out.
             if c.mapClean {
                 MapPolygon(coordinates: OverviewMap.shade)
@@ -119,24 +208,7 @@ struct OverviewMap: View {
             MapZoomStepper()
             MapScaleView()
         }
-        .overlay(alignment: .topLeading) { if showPathCard { PathCard().padding(10) } }
-        .overlay(alignment: .bottomLeading) { legend.padding(10) }
-        .onChange(of: c.overviewPosition.positionedByUser) { _, byUser in
-            if byUser && c.overviewAutoZoom { c.overviewAutoZoom = false }    // you moved it: leave it there
-        }
-        .onAppear { c.frameOverview(force: true) }
     }
-
-    static let hhmm: DateFormatter = {
-        let f = DateFormatter(); f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "HH:mm"; return f
-    }()
-
-    /// One polygon over the whole world (no seams), traced in 10° steps so it can't wrap the wrong way.
-    static let shade: [CLLocationCoordinate2D] = {
-        let top = stride(from: -180.0, through: 180, by: 10).map { CLLocationCoordinate2D(latitude: 85, longitude: $0) }
-        let bottom = stride(from: 180.0, through: -180, by: -10).map { CLLocationCoordinate2D(latitude: -85, longitude: $0) }
-        return top + bottom
-    }()
 
     private func pinHelp(_ p: ContactPin) -> String {
         var bits = ["\(p.call) · worked \(OverviewMap.hhmm.string(from: p.time)) UTC on \(p.band)"]
@@ -144,35 +216,6 @@ struct OverviewMap: View {
         if let km = p.km { bits.append(LogPage.distance(km) + (p.bearing.map { " \(Geo.compass($0))" } ?? "")) }
         bits.append("sent \(p.sent), rcvd \(p.rcvd)")
         return bits.joined(separator: " · ")
-    }
-
-    private var legend: some View {
-        HStack(spacing: 12) {
-            Picker("Map", selection: $c.mapClean) {
-                Text("Clean").tag(true)
-                Text("Detailed").tag(false)
-            }
-            .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
-            key(Circle().fill(Hue.callingMe), "Calling you")
-            key(Circle().fill(Hue.cq), "CQ")
-            Toggle(isOn: $c.mapShowQSOs) {
-                HStack(spacing: 4) {
-                    Capsule().fill(Hue.other).frame(width: 12, height: 2.5)
-                    Text("QSOs")
-                }
-            }
-            .toggleStyle(.checkbox)
-            .help("Lines between other stations working each other")
-            key(Circle().fill(Hue.other), "In a QSO")
-            key(RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.9)), "Worked today")
-        }
-        .font(.caption)
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
-    }
-
-    private func key<S: View>(_ shape: S, _ text: String) -> some View {
-        HStack(spacing: 4) { shape.frame(width: 8, height: 8); Text(text) }
     }
 }
 

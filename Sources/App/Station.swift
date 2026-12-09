@@ -236,7 +236,6 @@ final class Station: ObservableObject {
     @Published private(set) var wsjtxDialHz: UInt64 = 0     // followed from WSJT-X's ALL.TXT
     @Published private(set) var wsjtxRunning = false
     @Published private(set) var lastDecodeMs = 0
-    @Published private(set) var slotProgress = 0.0
     @Published private(set) var notice: String?
     @Published private(set) var webURLs: [String] = []
 
@@ -597,7 +596,6 @@ final class Station: ObservableObject {
         let m = mode
         let slot = m.slot(at: now)
         let into = now - m.start(ofSlot: slot)
-        slotProgress = into / m.period
         if qsoCall != framedTarget { framedTarget = qsoCall; frameOverview(force: true) }   // new contact: go to them
         // Rx follows the station being worked, as in WSJT-X: their reply shows up there.
         if let f = engine.target?.freq {
@@ -1403,12 +1401,12 @@ final class Station: ObservableObject {
 
     private func followWSJTX() {
         let was = wsjtxRunning
-        wsjtxRunning = Radio.wsjtxRunning
-        if was && !wsjtxRunning {                           // WSJT-X let go of the radio
+        let now = Radio.wsjtxRunning
+        if now != was { wsjtxRunning = now }
+        if was && !now {                           // WSJT-X let go of the radio
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.autoConnect() }
         }
-        guard !radioConnected else { wsjtxDialHz = 0; return }
-        guard wsjtxRunning else { wsjtxDialHz = 0; return }
+        guard !radioConnected, wsjtxRunning else { if wsjtxDialHz != 0 { wsjtxDialHz = 0 }; return }
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WSJT-X/ALL.TXT")
         guard let h = try? FileHandle(forReadingFrom: url) else { return }
         defer { try? h.close() }
@@ -1422,7 +1420,7 @@ final class Station: ObservableObject {
         let stamp = String(f[0])
         let fmt = DateFormatter()
         fmt.timeZone = TimeZone(identifier: "UTC"); fmt.dateFormat = "yyMMdd_HHmmss"
-        if let t = fmt.date(from: stamp), Date().timeIntervalSince(t) > 300 { wsjtxDialHz = 0; return }
+        if let t = fmt.date(from: stamp), Date().timeIntervalSince(t) > 300 { if wsjtxDialHz != 0 { wsjtxDialHz = 0 }; return }
         let hz = UInt64((mhz * 1000).rounded()) * 1000
         if hz != wsjtxDialHz { wsjtxDialHz = hz }
         if let m = FTXMode(rawValue: String(f[3])), m != mode, !running { mode = m }

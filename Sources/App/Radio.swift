@@ -240,12 +240,14 @@ final class Radio: ObservableObject {
             }
             DispatchQueue.main.async {
                 if let fa, fa != self.dialHz { self.dialHz = fa }
-                if let pc { self.powerW = pc }
+                // Only what changed: each @Published set redraws every view, even to the same value.
+                if let pc, pc != self.powerW { self.powerW = pc }
                 if tunerNow != self.tunerTuning { self.tunerTuning = tunerNow }
                 if ownNow != self.transmittingOnItsOwn { self.transmittingOnItsOwn = ownNow }
-                if let swr { self.swr = swr } else if !self.transmitting && !onAir { self.swr = nil }
-                self.poMeter = onAir ? po : nil
-                self.alcMeter = onAir ? alc : nil
+                let newSWR = swr ?? (!self.transmitting && !onAir ? nil : self.swr)
+                if newSWR != self.swr { self.swr = newSWR }
+                if (onAir ? po : nil) != self.poMeter { self.poMeter = onAir ? po : nil }
+                if (onAir ? alc : nil) != self.alcMeter { self.alcMeter = onAir ? alc : nil }
                 if keyed, po != nil || alc != nil {
                     self.txPeaks.po = max(self.txPeaks.po, po ?? 0)
                     self.txPeaks.alc = max(self.txPeaks.alc, alc ?? 0)

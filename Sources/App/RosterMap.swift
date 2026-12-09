@@ -98,45 +98,9 @@ struct MapPage: View {
     @EnvironmentObject var c: Station
 
     var body: some View {
-        let home = c.homeCoordinate
-        let grids = c.workedGrids(band: c.mapAllBands ? nil : c.band)
-        let target = c.roster.first { Calls.same($0.call, c.qsoCall) }
-        Map(initialPosition: .region(MKCoordinateRegion(center: home ?? CLLocationCoordinate2D(latitude: 39, longitude: -95),
-                                                        span: MKCoordinateSpan(latitudeDelta: 70, longitudeDelta: 120)))) {
-            ForEach(grids, id: \.self) { g in
-                if let p = Self.square(g) {
-                    MapPolygon(coordinates: p)
-                        .foregroundStyle(Color.accentColor.opacity(0.22))
-                        .stroke(Color.accentColor.opacity(0.5), lineWidth: 0.5)
-                }
-            }
-            if let home, let t = target, let tc = Geo.coordinate(grid: t.grid) {
-                MapPolyline(coordinates: Geo.arc(home, tc))
-                    .stroke(Hue.callingMe, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-            }
-            ForEach(c.roster.filter { !$0.grid.isEmpty }) { s in
-                if let p = Geo.place(call: s.call, grid: s.grid) {
-                    Annotation(s.call, coordinate: p, anchor: .center) {
-                        Circle()
-                            .fill(s.workedBand ? Color.clear : Hue.of(s.kind))
-                            .overlay(Circle().strokeBorder(Hue.of(s.kind), lineWidth: 2))
-                            .overlay(Circle().strokeBorder(.white.opacity(0.8), lineWidth: s.tag != nil ? 1.5 : 0).padding(-3))
-                            .frame(width: 12, height: 12)
-                            .onTapGesture(count: 2) { c.call(s.decode) }
-                            .help("\(s.call) · \(s.country) · \(s.snr) dB\(s.tag.map { " · \($0)" } ?? "")")
-                    }
-                }
-            }
-            if let home {
-                Annotation(c.shownCall, coordinate: home, anchor: .center) {
-                    Image(systemName: "house.fill")
-                        .font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
-                        .padding(5).background(Color.accentColor, in: Circle())
-                }
-            }
-        }
-        .mapStyle(.standard(elevation: .flat, emphasis: .muted))
-        .overlay(alignment: .topLeading) { legend.padding(12) }
+        MapPageLayer(c: c, key: MapPageLayer.Key(c))
+            .equatable()
+            .overlay(alignment: .topLeading) { legend.padding(12) }
     }
 
     private var legend: some View {
@@ -169,6 +133,75 @@ struct MapPage: View {
         let lat0 = c.lat - 0.5, lon0 = c.lon - 1
         return [CLLocationCoordinate2D(latitude: lat0, longitude: lon0), CLLocationCoordinate2D(latitude: lat0 + 1, longitude: lon0),
                 CLLocationCoordinate2D(latitude: lat0 + 1, longitude: lon0 + 2), CLLocationCoordinate2D(latitude: lat0, longitude: lon0 + 2)]
+    }
+}
+
+/// The map itself, redrawn only when what it shows changes (see OverviewMapLayer).
+private struct MapPageLayer: View, Equatable {
+    let c: Station
+    let key: Key
+
+    struct Key: Equatable {
+        let roster: [RosterEntry]
+        let target: String
+        let myGrid: String
+        let band: String
+        let allBands: Bool
+        let logCount: Int
+        let privacy: Bool
+
+        init(_ c: Station) {
+            roster = c.roster
+            target = c.qsoCall
+            myGrid = c.myGrid
+            band = c.band
+            allBands = c.mapAllBands
+            logCount = c.stats.entries.count
+            privacy = c.privacyMode
+        }
+    }
+
+    static func == (a: Self, b: Self) -> Bool { a.key == b.key }
+
+    var body: some View {
+        let home = c.homeCoordinate
+        let grids = c.workedGrids(band: c.mapAllBands ? nil : c.band)
+        let target = c.roster.first { Calls.same($0.call, c.qsoCall) }
+        Map(initialPosition: .region(MKCoordinateRegion(center: home ?? CLLocationCoordinate2D(latitude: 39, longitude: -95),
+                                                        span: MKCoordinateSpan(latitudeDelta: 70, longitudeDelta: 120)))) {
+            ForEach(grids, id: \.self) { g in
+                if let p = MapPage.square(g) {
+                    MapPolygon(coordinates: p)
+                        .foregroundStyle(Color.accentColor.opacity(0.22))
+                        .stroke(Color.accentColor.opacity(0.5), lineWidth: 0.5)
+                }
+            }
+            if let home, let t = target, let tc = Geo.coordinate(grid: t.grid) {
+                MapPolyline(coordinates: Geo.arc(home, tc))
+                    .stroke(Hue.callingMe, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+            }
+            ForEach(c.roster.filter { !$0.grid.isEmpty }) { s in
+                if let p = Geo.place(call: s.call, grid: s.grid) {
+                    Annotation(s.call, coordinate: p, anchor: .center) {
+                        Circle()
+                            .fill(s.workedBand ? Color.clear : Hue.of(s.kind))
+                            .overlay(Circle().strokeBorder(Hue.of(s.kind), lineWidth: 2))
+                            .overlay(Circle().strokeBorder(.white.opacity(0.8), lineWidth: s.tag != nil ? 1.5 : 0).padding(-3))
+                            .frame(width: 12, height: 12)
+                            .onTapGesture(count: 2) { c.call(s.decode) }
+                            .help("\(s.call) · \(s.country) · \(s.snr) dB\(s.tag.map { " · \($0)" } ?? "")")
+                    }
+                }
+            }
+            if let home {
+                Annotation(c.shownCall, coordinate: home, anchor: .center) {
+                    Image(systemName: "house.fill")
+                        .font(.system(size: 12, weight: .bold)).foregroundStyle(.white)
+                        .padding(5).background(Color.accentColor, in: Circle())
+                }
+            }
+        }
+        .mapStyle(.standard(elevation: .flat, emphasis: .muted))
     }
 }
 
