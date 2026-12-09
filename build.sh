@@ -30,6 +30,10 @@ cp Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp Sources/FTX/LICENSE-ft8_lib.txt "$APP/Contents/Resources/"
 cp Resources/cty.dat "$APP/Contents/Resources/cty.dat"     # country prefixes (AD1C, country-files.com)
+# The web page (phone / tablet), and its home-screen icon from the app icon.
+cp -R Resources/web "$APP/Contents/Resources/web"
+sips -s format png -z 180 180 Resources/AppIcon.icns --out "$APP/Contents/Resources/web/icon-180.png" >/dev/null
+sips -s format png -z 512 512 Resources/AppIcon.icns --out "$APP/Contents/Resources/web/icon-512.png" >/dev/null
 # WSJT-X's decoder (jt9, GPLv3) and its FFTW libraries, bundled so decoding is exactly WSJT-X's and
 # doesn't need WSJT-X installed. From WSJT-X if it's here, else from the installed QSO Studio.
 JT9_SRC=""

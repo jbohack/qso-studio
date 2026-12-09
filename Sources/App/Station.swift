@@ -108,6 +108,8 @@ final class Station: ObservableObject {
     let engine = QSOEngine()
     let lotw = LoTW(dir: Station.supportDir)
     let regions = RegionLookup(dir: Station.supportDir)
+    /// Space weather (the Propagation page, here and on the web page).
+    let space: SpaceWeather = MainActor.assumeIsolated { SpaceWeather() }      // Station is made on the main thread
     private let defaults = UserDefaults.standard
 
     // MARK: Settings
@@ -1517,9 +1519,11 @@ final class Station: ObservableObject {
         }
     }
 
-    var scopedEntries: [LogEntry] {
+    var scopedEntries: [LogEntry] { logEntries(scope: logScope, search: logSearch) }
+
+    func logEntries(scope: LogScope, search: String) -> [LogEntry] {
         let all: [LogEntry]
-        switch logScope {
+        switch scope {
         case .all: all = stats.entries
         case .today: all = stats.entries.filter { $0.date >= Calendar.utc.startOfDay(for: Date()) }
         case .session:
@@ -1528,7 +1532,7 @@ final class Station: ObservableObject {
                 (-2...2).contains { calls.contains("\(e.call)|\(Int(e.date.timeIntervalSince1970 / 60) + $0)") }
             }
         }
-        let q = logSearch.trimmingCharacters(in: .whitespaces).uppercased()
+        let q = search.trimmingCharacters(in: .whitespaces).uppercased()
         guard !q.isEmpty else { return all }
         return all.filter { $0.call.contains(q) || $0.grid.contains(q) || ($0.entity?.name.uppercased().contains(q) ?? false) || $0.band.uppercased() == q }
     }
@@ -1537,42 +1541,19 @@ final class Station: ObservableObject {
 
     private func updateWeb() {
         if webEnabled, web == nil {
-            web = WebServer(port: 8075, key: webKey, snapshot: { [weak self] can in self?.webSnapshot(canControl: can) ?? Data("{}".utf8) },
+            web = WebServer(port: Self.webPort, key: webKey,
+                            api: { [weak self] name, q, can in self?.webAPI(name, q, canControl: can) },
                             perform: { [weak self] a, v in self?.webPerform(a, v) ?? .init(ok: false, message: "Not ready") })
             web?.start()
-            webURLs = WebServer.addresses().map { "http://\($0):8075/#key=\(webKey)" }
+            webURLs = WebServer.addresses().map { "http://\($0):\(Self.webPort)/#key=\(webKey)" }
         } else if !webEnabled {
             web?.stop(); web = nil; webURLs = []
         }
     }
 
-    private func webPerform(_ action: String, _ value: String?) -> WebServer.ActionResult {
-        switch action {
-        case "start":
-            guard canStart else { return .init(ok: false, message: radioConnected ? "Set your call and grid first" : "The radio isn't connected") }
-            start()
-        case "stop": stop()
-        case "halt": haltTx()
-        case "skip": skip()
-        case "strategy":
-            guard let v = value, let m = OpMode(rawValue: v) else { return .init(ok: false, message: "Unknown strategy") }
-            opMode = m
-        case "mode":
-            guard let v = value, let m = FTXMode(rawValue: v) else { return .init(ok: false, message: "Unknown mode") }
-            setMode(m)
-        case "band":
-            guard let v = value, Bands.dial(v, mode: mode) != nil else { return .init(ok: false, message: "Unknown band") }
-            setBand(v)
-        case "tune":
-            guard radioConnected else { return .init(ok: false, message: "The radio isn't connected") }
-            toggleTune()
-        case "autotune":
-            guard radioConnected else { return .init(ok: false, message: "The radio isn't connected") }
-            autoTune()
-        default:
-            return .init(ok: false, message: "Unknown action")
-        }
-        return .init(ok: true, message: "")
+    /// 8075; a dry run can use another (QSOSTUDIO_WEB_PORT) so it runs beside the real app.
+    static var webPort: UInt16 {
+        ProcessInfo.processInfo.environment["QSOSTUDIO_WEB_PORT"].flatMap(UInt16.init) ?? 8075
     }
 
     /// The web page's control key: random, made once, kept in the settings.
@@ -1585,72 +1566,4 @@ final class Station: ObservableObject {
         UserDefaults.standard.set(k, forKey: "webKey")
         return k
     }()
-
-    private func webSnapshot(canControl: Bool) -> Data {
-        let iso = ISO8601DateFormatter()
-        let dayFmt = DateFormatter()
-        dayFmt.timeZone = TimeZone(identifier: "UTC"); dayFmt.dateFormat = "yyyy-MM-dd"
-        func mi(_ km: Double?) -> Any { km.map { Int(($0 / 1.609344).rounded()) as Any } ?? NSNull() }
-        func entry(_ e: LogEntry) -> [String: Any] {
-            ["time": iso.string(from: e.date), "call": e.call, "band": e.band, "sent": e.sent, "rcvd": e.rcvd,
-             "grid": e.grid, "country": e.entity?.name ?? "", "mi": mi(e.km)]
-        }
-        func counts(_ c: [Count]) -> [[String: Any]] { c.map { ["label": $0.label, "count": $0.count] } }
-        let home = homeCoordinate
-        let session: [[String: Any]] = qsos.map { q in
-            ["time": iso.string(from: q.end), "call": q.call, "band": q.band, "sent": q.sent, "rcvd": q.rcvd, "grid": q.grid,
-             "country": CountryFile.shared.entity(forCall: q.call)?.name ?? "",
-             "mi": mi(home.flatMap { h in Geo.coordinate(grid: q.grid).map { Geo.distanceKm(h, $0) } })]
-        }
-        let decodes: [[String: Any]] = rows.suffix(150).reversed().map { d in
-            ["utc": d.utc, "snr": d.snr.map { $0 as Any } ?? NSNull(), "dt": d.dt.map { $0 as Any } ?? NSNull(), "df": d.freq,
-             "message": redact(d.message), "kind": d.kind == .toMe ? "toMe" : "\(d.kind)", "band": d.band,
-             "nearRx": abs(d.freq - rxFreq) <= 10 || d.kind == .toMe || d.kind == .mine,
-             "worked": d.workedBand, "newCountry": d.newCountry]
-        }
-        let manual = manualQSOs
-        var split = ["\(runQSOs) run", "\(huntQSOs) hunt"]
-        if manual > 0 { split.append("\(manual) manual") }
-        let tuneLeft = max(0, Int(Self.tuneLimit - Date().timeIntervalSince(tuneStarted ?? Date())))
-        let active = engine.plan?.kind == .cq || opMode == .run ? "run" : "hunt"
-        let state: [String: Any] = [
-            "canControl": canControl, "app": "QSO Studio",
-            "station": ["call": shownCall, "grid": shownGrid],
-            "running": running, "connected": radioConnected,
-            "canStart": canStart,
-            "opMode": opMode.rawValue, "opModeDetail": opMode.detail,
-            "active": active,
-            "strategy": opMode == .auto ? "Auto · \(active == "run" ? "Run" : "Hunt")" : opMode.label,
-            "phase": redact(running ? phase : (radioConnected ? "Ready" : sourceLine)), "qsoCall": qsoCall,
-            "qsoCountry": qsoCall.isEmpty ? "" : [CountryFile.shared.entity(forCall: qsoCall)?.name, region(of: qsoCall)]
-                .compactMap { $0 }.joined(separator: " · "),
-            "switching": "",
-            "radio": ["band": band, "mode": mode.rawValue, "dialMHz": Double(dialHz) / 1e6, "txDF": txFreq,
-                      "transmitting": transmitting, "dxCall": qsoCall,
-                      "powerSettingW": radio.powerW ?? -1, "poMeter": radio.poMeter ?? -1, "alcMeter": radio.alcMeter ?? -1,
-                      "swr": radio.swr ?? -1, "lastTx": lastTxReport],
-            "bands": Bands.all.filter { $0.name != "2m" }.map { ["button": $0.name, "name": $0.name] },
-            "currentBand": band,
-            "tune": ["on": tuning, "left": tuneLeft, "autotuning": tunerBusy,
-                     "tuner": radio.tunerTuning ? "Antenna tuner tuning" : "Radio transmitting by itself",
-                     "seconds": tunerStarted.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0,
-                     "swr": (tunerBusy || tuning) ? (radio.swr ?? -1) : -1,
-                     "po": (tunerBusy || tuning) ? (radio.poMeter ?? -1) : -1,
-                     "result": recentTunerResult.map(Self.tunerText) ?? "",
-                     "resultSWR": recentTunerResult?.swr ?? -1,
-                     "resultWarn": (recentTunerResult?.swr ?? 0) > 2],
-            "counts": ["session": qsos.count, "sessionSplit": split.joined(separator: " · "), "lastHour": lastHourQSOs,
-                       "today": stats.today, "total": stats.total, "countries": stats.entities],
-            "session": session,
-            "log": stats.entries.prefix(2000).map(entry),
-            "stats": ["total": stats.total, "today": stats.today, "last7": stats.last7, "entities": stats.entities,
-                      "grids": stats.grids, "continents": counts(stats.continents), "byBand": counts(stats.byBand),
-                      "byHour": counts(stats.byHour), "topCountries": counts(stats.topCountries),
-                      "perDay": stats.perDay.map { ["day": dayFmt.string(from: $0.day), "count": $0.count] },
-                      "best": stats.best.map(entry) as Any? ?? NSNull()],
-            "events": events.prefix(200).map { ["time": iso.string(from: $0.time), "text": redact($0.text)] },
-            "decodes": decodes,
-        ]
-        return (try? JSONSerialization.data(withJSONObject: state)) ?? Data("{}".utf8)
-    }
 }

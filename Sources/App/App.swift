@@ -7,7 +7,6 @@ import SwiftUI
 struct QSOStudioApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var station = Station()
-    @StateObject private var space = SpaceWeather()
 
     var body: some Scene {
         Window("QSO Studio", id: "main") {
@@ -15,7 +14,7 @@ struct QSOStudioApp: App {
                 .environmentObject(station)
                 .environmentObject(station.rx)
                 .environmentObject(station.radio)
-                .environmentObject(space)
+                .environmentObject(station.space)
         }
         .commands {
             CommandGroup(after: .toolbar) {

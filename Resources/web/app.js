@@ -1,0 +1,1294 @@
+// QSO Studio on a phone or tablet. The same pages and controls as the Mac app, from the app's own
+// web server (WebServer.swift / WebAPI.swift). Plain JavaScript, no build step.
+//
+// Data: /api/state every second (what the Dashboard shows); everything else when its page is open
+// and `versions` says it changed. Controls: POST /api/action with the control key from the link
+// the Mac shows in Settings › Web page (kept on this device).
+"use strict";
+(() => {
+
+// ---------------------------------------------------------------- helpers
+
+const $ = (id) => document.getElementById(id);
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  if (props) for (const [k, v] of Object.entries(props)) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k === "text") e.textContent = v;
+    else if (k === "html") e.innerHTML = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "style") e.style.cssText = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k != null && k !== false) e.append(k.nodeType ? k : String(k));
+  return e;
+}
+const signed = (n) => (n == null ? "" : (n >= 0 ? "+" : "") + n);
+const join = (...a) => a.filter((x) => x != null && x !== "").join(" · ");
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const pref = (k, d) => { const v = localStorage.getItem("qs." + k); return v == null ? d : JSON.parse(v); };
+const setPref = (k, v) => localStorage.setItem("qs." + k, JSON.stringify(v));
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+/** Replace a container's children only when what it shows changed (no flicker, keeps scroll). */
+function fill(el, sig, build) {
+  if (el._sig === sig) return false;
+  el._sig = sig;
+  el.replaceChildren(...[].concat(build()).filter(Boolean));
+  return true;
+}
+
+const svg = (body, extra = "") =>
+  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ${extra}>${body}</svg>`;
+const ICON = {
+  dash: svg('<rect x="3" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6"/>'),
+  band: svg('<path d="M3 12h2l2-6 3 12 3-9 2 5 2-2h4"/>'),
+  roster: svg('<circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><circle cx="17" cy="9" r="2.6"/><path d="M16 14.2c2.9.2 5 2.6 5 5.8"/>'),
+  map: svg('<path d="M9 4 3 6.5v13.5l6-2.5 6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>'),
+  prop: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/>'),
+  log: svg('<path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/>'),
+  stats: svg('<path d="M5 20V10M12 20V4M19 20v-7"/>'),
+  activity: svg('<path d="M4 6h16M4 10h10M4 14h16M4 18h8"/>'),
+  settings: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
+  more: svg('<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>'),
+  ear: svg('<path d="M6 8.5a6 6 0 0 1 12 0c0 3.5-3 4.5-3 7.5a3 3 0 0 1-6 0"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.5-1.5 2-1.5 3"/>'),
+  antenna: svg('<path d="M5 12.5a7 7 0 0 1 14 0"/><path d="M8.5 12.5a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="13" r="1.2"/><path d="M12 14v6"/>'),
+  tx: svg('<circle cx="8" cy="12" r="1.6"/><path d="M12 8.5a5 5 0 0 1 0 7M15.5 6a8.5 8.5 0 0 1 0 12M19 4a12 12 0 0 1 0 16"/>'),
+  fork: svg('<path d="M9 3v8a3 3 0 0 0 6 0V3M12 14v7"/>'),
+  warn: svg('<path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17v.5"/>'),
+  check: svg('<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>'),
+  micOff: svg('<path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V5a3 3 0 0 0-5.9-.7"/><path d="M19 11a7 7 0 0 1-1.3 4M5 11a7 7 0 0 0 11.3 5.5M12 18v3M3 3l18 18"/>'),
+  cable: svg('<path d="M7 7l10 10M14 4l6 6-3 3-6-6zM10 20l-6-6 3-3 6 6z"/>'),
+  house: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3 2 11.5h3V21h5.5v-6h3v6H19v-9.5h3z"/></svg>',
+  sun: '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="5"/><g stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 1.5v2.5M12 20v2.5M1.5 12H4M20 12h2.5M4.6 4.6l1.8 1.8M17.6 17.6l1.8 1.8M4.6 19.4l1.8-1.8M17.6 6.4l1.8-1.8"/></g></svg>',
+  scope: svg('<circle cx="12" cy="12" r="7"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>'),
+};
+
+// ---------------------------------------------------------------- the control key
+
+const KEY = (() => {
+  const m = location.hash.match(/key=([A-Za-z0-9]+)/);
+  if (m) localStorage.setItem("qs.key", m[1]);       // kept in the URL too, for "Add to Home Screen"
+  return (m && m[1]) || localStorage.getItem("qs.key") || "";
+})();
+
+async function getJSON(path) {
+  const r = await fetch(path, { cache: "no-store", headers: { "X-QSOStudio-Key": KEY } });
+  if (!r.ok) throw new Error(String(r.status));
+  return r.json();
+}
+
+let toastTimer = 0;
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), 3200);
+}
+
+/** Runs a control on the Mac. `confirm`: ask first (a sheet). */
+async function act(action, value = null, confirm = null) {
+  if (!S || !S.canControl) { toast("View only: open the control link from the Mac (Settings › Web page)."); return false; }
+  if (confirm) {
+    const ok = await ask(confirm);
+    if (!ok) return false;
+  }
+  try {
+    const r = await fetch("/api/action", {
+      method: "POST", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-QSOStudio-Key": KEY },
+      body: JSON.stringify({ action, value: value == null ? null : String(value) }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok) { toast(j.message || "Didn't work"); return false; }
+  } catch { toast("Can't reach QSO Studio"); return false; }
+  refreshState();
+  return true;
+}
+
+// ---------------------------------------------------------------- sheet
+
+let sheetDone = null;
+function closeSheet(result) {
+  $("sheet").hidden = true; $("sheetBack").hidden = true;
+  const f = sheetDone; sheetDone = null;
+  if (f) f(result);
+}
+$("sheetBack").addEventListener("click", () => closeSheet(false));
+/** A bottom sheet: title, text, an optional message (mono), and buttons. Resolves with the value
+ *  of the button pressed (false for Cancel). */
+function sheet({ title, text, msg, actions = [], list = null }) {
+  return new Promise((resolve) => {
+    if (sheetDone) closeSheet(false);
+    sheetDone = resolve;
+    const s = $("sheet");
+    const kids = [];
+    if (title) kids.push(h("div", { class: "s-title", text: title }));
+    if (text) kids.push(h("div", { class: "s-text", text }));
+    if (msg) kids.push(h("div", { class: "s-msg", text: msg }));
+    if (list) kids.push(h("div", { class: "s-list" }, list.map((it) =>
+      h("button", { onclick: () => closeSheet(it.value) }, h("span", { html: it.icon || "" }), it.label))));
+    kids.push(h("div", { class: "s-actions" },
+      actions.map((a) => h("button", { class: "btn " + (a.cls || ""), disabled: a.disabled, onclick: () => closeSheet(a.value ?? true) }, a.label)),
+      h("button", { class: "btn", onclick: () => closeSheet(false) }, "Cancel")));
+    s.replaceChildren(...kids);
+    s.hidden = false; $("sheetBack").hidden = false;
+  });
+}
+const ask = (q) => sheet({ title: q.title || q, text: q.text, actions: [{ label: q.ok || "OK", cls: q.cls || "primary" }] });
+
+/** Tap on a station anywhere: what it sent, and Call. */
+async function stationSheet({ call, info, message, id, freq }) {
+  const can = S && S.canControl && S.canStart;
+  const actions = [];
+  if (id || call) actions.push({ label: "Call " + call, cls: "primary", value: "call", disabled: !can });
+  if (freq != null) actions.push({ label: `Set Rx to ${freq} Hz`, value: "rx", disabled: !(S && S.canControl) });
+  const r = await sheet({ title: call, text: info, msg: message, actions });
+  if (r === "call") act(id ? "call" : "callStation", id || call);
+  if (r === "rx") act("rxFreq", freq);
+}
+
+// ---------------------------------------------------------------- pages and navigation
+
+const PAGES = [
+  { id: "dash", title: "Dashboard", icon: "dash", tab: "Dashboard" },
+  { id: "band", title: "Band Activity", icon: "band", tab: "Band" },
+  { id: "roster", title: "Call Roster", icon: "roster", tab: "Roster" },
+  { id: "map", title: "Map", icon: "map" },
+  { id: "prop", title: "Propagation", icon: "prop" },
+  { id: "log", title: "Log", icon: "log", tab: "Log" },
+  { id: "stats", title: "Statistics", icon: "stats" },
+  { id: "activity", title: "Activity", icon: "activity" },
+  { id: "settings", title: "Settings", icon: "settings" },
+];
+const linked = (location.hash.match(/page=(\w+)/) || [])[1];      // a link straight to a page
+let page = [linked, pref("page", "dash")].find((id) => PAGES.some((p) => p.id === id)) || "dash";
+
+function buildNav() {
+  $("sideNav").replaceChildren(...PAGES.map((p) =>
+    h("button", { "data-p": p.id, onclick: () => setPage(p.id) }, h("span", { html: ICON[p.icon] }), p.title)));
+  const tabs = PAGES.filter((p) => p.tab).map((p) =>
+    h("button", { "data-p": p.id, onclick: () => setPage(p.id) }, h("span", { html: ICON[p.icon] }), p.tab));
+  tabs.push(h("button", { "data-p": "more", onclick: moreSheet }, h("span", { html: ICON.more }), "More"));
+  $("tabs").replaceChildren(...tabs);
+}
+async function moreSheet() {
+  const r = await sheet({ title: "More", list: PAGES.filter((p) => !p.tab).map((p) => ({ label: p.title, value: p.id, icon: ICON[p.icon] })) });
+  if (r) setPage(r);
+}
+function setPage(id) {
+  page = id; setPref("page", id);
+  for (const p of PAGES) $("p-" + p.id).classList.toggle("on", p.id === id);
+  const inMore = !PAGES.find((p) => p.id === id).tab;
+  for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.p === id || (inMore && b.dataset.p === "more"));
+  for (const b of document.querySelectorAll("#sideNav button")) b.classList.toggle("on", b.dataset.p === id);
+  $("topPage").textContent = PAGES.find((p) => p.id === id).title;
+  window.scrollTo(0, 0);
+  onPageShown();
+}
+
+// ---------------------------------------------------------------- state
+
+let S = null;                 // the latest /api/state
+let clockOffset = 0;          // the Mac's clock minus this device's, ms
+let lastOK = 0, inflight = false;
+const seen = {};              // versions already fetched, per resource
+
+async function refreshState() {
+  if (inflight) return;
+  inflight = true;
+  const t0 = Date.now();
+  try {
+    const s = await getJSON("/api/state");
+    const t1 = Date.now();
+    clockOffset = s.now * 1000 - (t0 + t1) / 2;
+    S = s; lastOK = t1;
+    $("offline").hidden = true;
+    render();
+  } catch {
+    if (Date.now() - lastOK > 4000) $("offline").hidden = false;
+  } finally { inflight = false; }
+}
+
+function render() {
+  renderShell();
+  if (page === "dash") renderDash();
+  if (page === "band") renderBand();
+  fetchForPage();
+}
+
+/** What the open page needs, when it changed. */
+function fetchForPage(force = false) {
+  if (!S) return;
+  const v = S.versions;
+  const changed = (k, ver) => { if (force || seen[k] !== ver) { seen[k] = ver; return true; } return false; };
+  if (page === "band" && changed("decodes", v.rows)) loadDecodes();
+  if (page === "roster" && changed("roster", v.rows)) loadRoster();
+  if ((page === "dash" || page === "map") && changed("map", v.rows + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000))) loadMap();
+  if (page === "log" && changed("log", v.log)) loadLog();
+  if (page === "stats" && changed("stats", v.log)) loadStats();
+  if (page === "activity" && changed("events", v.events)) loadEvents();
+  if (page === "prop" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
+  if (page === "settings" && changed("settings", "once")) loadSettings();
+}
+
+function onPageShown() {
+  for (const k of ["decodes", "roster", "map", "log", "stats", "events", "prop", "settings"]) delete seen[k];
+  if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
+  if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
+  if (S) render();
+}
+
+// ---------------------------------------------------------------- shell
+
+function renderShell() {
+  const s = S;
+  $("topStation").textContent = join(s.station.call, s.station.grid, s.radio.state === "connected" ? s.radio.text : "Radio not connected");
+  $("viewOnly").hidden = s.canControl;
+  const b = $("txBadge");
+  let cls = "off", text = "Listening";
+  if (s.tuner.busy) { cls = "atu"; text = s.tuner.atu ? "Tuner tuning" : "Radio transmitting"; }
+  else if (s.transmitting) { cls = "tx"; text = s.tuning ? "Tuning" : "Transmitting"; }
+  else if (s.running) { cls = "on"; text = "Tx Enabled"; }
+  else if (s.connected) { cls = "off"; text = "Tx Off"; }
+  b.className = "txbadge " + cls;
+  b.replaceChildren(h("span", { class: "dot" }), text);
+  $("sideStatus").textContent = join(s.mode.name, s.band, s.counts.today + " today");
+}
+
+/** Heads up, audio, radio, and the antenna tuner: above everything (Dashboard, Band Activity). */
+function renderNotices(el) {
+  const s = S, out = [];
+  const notice = (cls, icon, title, text, action, big) => h("div", { class: "notice " + cls },
+    h("div", { class: "n-icon", html: icon }),
+    h("div", { class: "n-body" }, h("div", { class: "n-title", text: title }), text ? h("div", { class: "n-text", text }) : null),
+    big || null, action || null);
+  const t = s.tuner;
+  if (t.busy) {
+    out.push(notice("live", ICON.fork, t.atu ? "Antenna tuner tuning…" : "Radio transmitting by itself",
+      `${t.seconds} s · QSO Studio won't transmit until it's done`, null,
+      h("div", { class: "n-big", html: `<b>${t.swr > 0 ? t.swr.toFixed(1) : "–"}</b><span>SWR</span>` })));
+  } else if (s.tuning) {
+    out.push(notice("live red", ICON.fork, "Tune: steady tone",
+      join(`${s.txFreq} Hz`, t.po >= 0 ? `PO ${t.po}%` : "", `stops in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`),
+      h("button", { class: "btn small danger", onclick: () => act("tune") }, "Stop"),
+      h("div", { class: "n-big", html: `<b>${t.swr > 0 ? t.swr.toFixed(1) : "–"}</b><span>SWR</span>` })));
+  } else if (t.result) {
+    out.push(notice(t.resultWarn ? "" : "green", t.resultWarn ? ICON.warn : ICON.check, t.result,
+      t.resultWarn ? "The SWR is still high: check the antenna" : null));
+  }
+  if (s.notice) out.push(notice("", ICON.warn, "Heads up", s.notice,
+    s.canControl ? h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss") : null));
+  if (!s.audio.ok && s.audio.title === "Microphone access is off") out.push(notice("red", ICON.micOff, s.audio.title, s.audio.detail));
+  if (s.radio.state === "failed") out.push(notice("red", ICON.cable, "Radio", s.radio.text,
+    s.canControl ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
+  fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio, s.canControl]), () => out);
+}
+
+// ---------------------------------------------------------------- Dashboard
+
+function isTx(slot) {
+  const i = slot - S.slot + 1;
+  return i >= 0 && i < S.txSlots.length ? S.txSlots[i] : false;
+}
+function segment(el, items, current, onPick, disabled) {
+  const sig = JSON.stringify([items, current, disabled]);
+  if (el._sig !== sig) {
+    el._sig = sig;
+    el.replaceChildren(...items.map(([v, label]) => h("button", {
+      class: v === current ? "on" : "", disabled: disabled, onclick: () => v !== current && onPick(v),
+    }, label)));
+  }
+}
+
+function renderDash() {
+  const s = S, can = s.canControl;
+  renderNotices($("dNotices"));
+
+  // Status
+  const icon = $("stIcon");
+  const iconKind = s.tuner.busy ? "atu" : s.transmitting ? "tx" : s.running ? "run" : "";
+  if (icon._k !== iconKind) {
+    icon._k = iconKind; icon.className = "status-icon " + iconKind;
+    icon.innerHTML = iconKind === "atu" ? ICON.fork : iconKind === "tx" ? ICON.tx : iconKind === "run" ? ICON.antenna : ICON.ear;
+  }
+  const head = $("stHead");
+  head.textContent = s.headline; head.className = "headline" + (s.tuner.busy ? " atu" : "");
+  const sub = $("stSub");
+  if (s.tuner.busy) {
+    fill(sub, "t" + s.tuner.seconds + s.tuner.swr, () => [`${s.tuner.seconds} s` + (s.tuner.swr > 0 ? ` · SWR ${s.tuner.swr.toFixed(1)}` : "") + " · QSO Studio waits until it's done"]);
+  } else if (s.tuner.result && !s.transmitting) {
+    fill(sub, "r" + s.tuner.result, () => [h("span", { class: s.tuner.resultWarn ? "warn" : "ok", text: s.tuner.result })]);
+  } else if (s.transmitting || (s.running && s.txText)) {
+    fill(sub, "x" + s.transmitting + s.txText, () => [s.transmitting ? "Sending " : "Next ",
+      h("span", { class: "sending" + (s.transmitting ? " tx" : ""), text: s.txText })]);
+  } else {
+    fill(sub, "s" + s.subline, () => [s.subline]);
+  }
+
+  // Automatic / Manual, strategy, Start / Stop / Call CQ, Halt
+  segment($("ctlMode"), [[false, "Automatic"], [true, "Manual"]], s.manual, (v) => act("manual", v ? "1" : "0"), !can);
+  $("autoRow").hidden = s.manual;
+  segment($("strategy"), s.opModes.map((m) => [m.id, m.label]), s.opMode, (v) => act("strategy", v), !can);
+  $("strategyHint").textContent = (s.opModes.find((m) => m.id === s.opMode) || {}).detail || "";
+  const go = $("goBtn");
+  const goKind = s.running ? "stop" : s.manual ? "cq" : "start";
+  if (go._k !== goKind) {
+    go._k = goKind;
+    go.className = "btn big " + (goKind === "stop" ? "stop" : "primary");
+    go.textContent = goKind === "stop" ? "Stop" : goKind === "cq" ? "Call CQ" : "Start";
+  }
+  go.disabled = !can || (!s.running && !s.canStart);
+  go.title = s.running ? "" : s.startWhy;
+  $("haltBtn").disabled = !can || !s.connected;
+
+  // Mode, band, Tx
+  const lockBand = !can || s.followingWSJTX;
+  segment($("modeSeg"), s.modes.map((m) => [m, m]), s.mode.name, (v) => act("mode", v), lockBand);
+  bandSelect($("bandSel"), lockBand);
+  stepper($("txStep"), "Tx", s.txFreq, "txFreq", !can);
+  $("clearSpot").disabled = !can;
+  $("metaMeters").textContent = s.meters;
+  $("metaCounts").textContent = `Today ${s.counts.today} · Session ${s.counts.session} · Last hour ${s.counts.lastHour}`;
+
+  drawPeriod();
+  renderContact();
+  renderCQs();
+  renderWFHeader();
+  drawWF();
+  $("autoZoom").classList.toggle("on", pref("autoZoom", true));
+}
+
+function bandSelect(sel, disabled) {
+  const s = S;
+  const sig = JSON.stringify([s.bands, s.band, s.bandKnown]);
+  if (sel._sig !== sig) {
+    sel._sig = sig;
+    sel.replaceChildren(...(s.bandKnown ? [] : [new Option("—", "", true, true)]),
+      ...s.bands.map((b) => new Option(b, b, false, b === s.band)));
+  }
+  sel.disabled = disabled;
+}
+function stepper(el, label, value, action, disabled) {
+  const span = el.querySelector("span");
+  if (!el._wired) {
+    el._wired = true;
+    for (const b of el.querySelectorAll("button")) b.addEventListener("click", () => {
+      const next = clamp((el._value ?? value) + Number(b.dataset.d), 200, 2900);
+      el._value = next; el._hold = Date.now();
+      span.textContent = `${label} ${next} Hz`;
+      act(action, next);
+    });
+  }
+  // Show what was pressed until the Mac reports it back.
+  if (el._hold && Date.now() - el._hold < 2500 && el._value !== value) return;
+  el._value = value; el._hold = 0;
+  span.textContent = `${label} ${value} Hz`;
+  for (const b of el.querySelectorAll("button")) b.disabled = disabled;
+}
+
+function renderContact() {
+  const s = S, c = s.contact;
+  $("cTitle").textContent = c.title;
+  fill($("cTrail"), JSON.stringify([c.working, c.tries, s.canControl]), () => c.working ? [
+    h("span", { text: `${c.tries} ${c.tries === 1 ? "try" : "tries"}` }),
+    h("button", { class: "btn small", disabled: !s.canControl, onclick: () => act("skip") }, "Skip"),
+  ] : []);
+  fill($("cBody"), JSON.stringify([c, s.manual]), () => {
+    if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station." : "Press Start: the contact in progress shows here." });
+    const kids = [h("div", { class: "c-call" }, h("b", { text: c.call }), h("span", { class: "where", text: join(c.country, c.region) }))];
+    if (c.working) {
+      kids.push(h("div", { class: "c-step", text: c.step }));
+      if (c.path) kids.push(h("div", { class: "c-path", text: c.path }));
+      kids.push(h("div", { class: "c-reports" },
+        h("span", null, h("span", { class: "lab", text: "Sent " }), c.sent || "—"),
+        h("span", null, h("span", { class: "lab", text: "Rcvd " }), c.rcvd || "—"),
+        c.manual ? h("span", { class: "lab", text: "picked by you" }) : null));
+    }
+    return h("div", null, kids);
+  });
+  const ex = $("cExchange");
+  if (fill(ex, JSON.stringify([c.call, s.exchange]), () => !c.call ? [] : s.exchange.length === 0
+    ? [h("div", { class: "hint", text: "Nothing sent or received yet" })]
+    : s.exchange.map((x) => h("div", { class: "xline " + (x.sent ? "sent" : "rcvd") },
+        h("span", { class: "arrow", text: x.sent ? "↗" : "↙" }), h("span", { class: "utc", text: x.utc }),
+        h("span", { class: "msg", text: x.message }), h("span", { class: "snr", text: x.sent ? "sent" : signed(x.snr) + " dB" }))))) {
+    ex.scrollTop = ex.scrollHeight;
+  }
+  fill($("cFeed"), JSON.stringify(s.events), () => s.events.map((e) =>
+    h("div", { class: "fline" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))));
+}
+
+function renderCQs() {
+  const s = S, can = s.canControl && s.canStart;
+  const fresh = s.cqs.filter((r) => r.badge === "NEW" || r.badge === "BAND").length;
+  $("qTitle").textContent = s.callers.length ? "Calling You · CQs Now" : "CQs Now";
+  const qc = $("qCount");
+  qc.textContent = fresh ? `${s.cqs.length} · ${fresh} new` : String(s.cqs.length);
+  qc.style.color = fresh ? "var(--new)" : "";
+  fill($("qList"), JSON.stringify([s.callers, s.cqs, can]), () => {
+    if (!s.callers.length && !s.cqs.length) return h("div", { class: "empty", text: "Stations calling CQ appear here after each period." });
+    const rows = [];
+    for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.id, message: r.message, info: join(signed(r.snr) + " dB", r.country, r.region) }) },
+      h("span", { class: "arrow-in", text: "↙" }),
+      h("div", { class: "mid" },
+        h("div", { class: "l1" }, h("span", { class: "call", text: r.call }), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
+          h("span", { class: "hint", text: join(r.snr != null ? signed(r.snr) + " dB" : "", r.country, r.region) })),
+        h("div", { class: "l2 mono", text: r.message })),
+      h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
+    for (const r of s.cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.working ? null : r.id, message: r.message, info: join(signed(r.snr) + " dB", r.country, r.region, r.workedBand ? "worked today" : "") }) },
+      h("span", { class: "snr", text: signed(r.snr) }),
+      h("div", { class: "mid" },
+        h("div", { class: "l1" }, h("span", { class: "call" + (r.workedBand ? " worked" : ""), text: r.call }),
+          r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
+          r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
+        h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "") })),
+      r.working ? h("span", { class: "working-label", text: "Working" })
+        : h("button", { class: "btn small", disabled: !can, onclick: () => act("call", r.id) }, "Call")));
+    return rows;
+  });
+}
+
+// ---------------------------------------------------------------- period bar
+
+const TXC = "#f2403a", RXC = "#33bf59";
+function periodFrame() {
+  requestAnimationFrame(periodFrame);
+  drawPeriod();
+}
+function drawPeriod() {
+  if (!S || page !== "dash") return;
+  const m = S.mode;
+  const now = (Date.now() + clockOffset) / 1000;
+  const slot = Math.floor(now / m.period);
+  const into = now - slot * m.period;
+  const atu = S.tuner.busy;
+  const tx = S.tuning || isTx(slot) || atu;
+  const color = atu ? css("--warn") : tx ? TXC : RXC;
+  const cap = $("pCap");
+  cap.textContent = atu ? "ATU" : tx ? (S.tuning ? "TUNE" : "TX") : "RX";
+  cap.style.background = color;
+  const c = $("pCanvas"), dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth, hh = c.clientHeight;
+  if (c.width !== Math.round(w * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(hh * dpr); }
+  const g = c.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, hh);
+  const x = (t) => (t / m.period) * w;
+  const r = hh / 2;
+  g.save();
+  g.beginPath(); g.roundRect(0, 0, w, hh, r); g.clip();
+  g.fillStyle = "rgba(128,128,128,.2)"; g.fillRect(0, 0, w, hh);
+  g.globalAlpha = 0.18; g.fillStyle = color; g.fillRect(x(m.txStart), 0, x(m.txDuration), hh);
+  g.globalAlpha = 0.9; g.fillRect(0, 0, x(into), hh);
+  g.restore();
+  if (!tx) {
+    g.strokeStyle = css("--text"); g.globalAlpha = 0.55; g.lineWidth = 1.5;
+    g.beginPath(); g.moveTo(x(m.decodeAt), 0); g.lineTo(x(m.decodeAt), hh); g.stroke(); g.globalAlpha = 1;
+  }
+  $("pSec").textContent = Math.max(0, m.period - into).toFixed(1) + " s";
+  const nextTx = isTx(slot + 1);
+  const n = $("pNext");
+  n.textContent = "Next: " + (nextTx ? "Tx" : "Rx");
+  n.className = "pnext" + (nextTx ? " tx" : "");
+}
+
+// ---------------------------------------------------------------- waterfall
+
+const PALETTE = (() => {
+  const stops = [[0, [0, 0, 0.1]], [0.22, [0.02, 0.1, 0.62]], [0.42, [0.1, 0.3, 1]], [0.58, [0.85, 0.88, 0.2]], [0.78, [1, 0.7, 0]], [1, [1, 0.15, 0]]];
+  const out = [];
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let j = 0;
+    for (let k = 0; k < stops.length; k++) if (stops[k][0] <= t) j = k;
+    const a = stops[j], b = stops[Math.min(j + 1, stops.length - 1)];
+    const f = b[0] > a[0] ? (t - a[0]) / (b[0] - a[0]) : 0;
+    out.push(a[1].map((v, n) => Math.round((v + (b[1][n] - v) * f) * 255)));
+  }
+  return out;
+})();
+const WF = { seq: 0, cols: 600, rowsMax: 240, maxHz: 3000, img: null, meta: [], spec: null, preview: null, tap: pref("wfTap", "tx") };
+function wfReset(cols, rowsMax) {
+  WF.cols = cols; WF.rowsMax = rowsMax; WF.seq = 0; WF.meta = [];
+  WF.img = document.createElement("canvas");
+  WF.img.width = cols; WF.img.height = rowsMax;
+  const g = WF.img.getContext("2d");
+  const p = PALETTE[0];
+  g.fillStyle = `rgb(${p[0]},${p[1]},${p[2]})`;
+  g.fillRect(0, 0, cols, rowsMax);
+}
+function b64(s) { const bin = atob(s); const a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return a; }
+
+async function loadWaterfall() {
+  let d;
+  try { d = await getJSON("/api/waterfall?since=" + WF.seq); } catch { return; }
+  if (!WF.img || d.columns !== WF.cols || d.seq < WF.seq) { wfReset(d.columns, d.rowsMax); if (d.seq < WF.seq) return; }
+  WF.maxHz = d.maxHz;
+  const rows = d.rows;
+  if (rows.length) {
+    const n = Math.min(rows.length, WF.rowsMax);
+    const g = WF.img.getContext("2d");
+    if (n < WF.rowsMax) g.putImageData(g.getImageData(0, 0, WF.cols, WF.rowsMax - n), 0, n);
+    const line = g.createImageData(WF.cols, 1);
+    const recent = rows.slice(-n);
+    for (let i = 0; i < n; i++) {
+      const r = recent[n - 1 - i];                 // newest at the top
+      const px = b64(r.px);
+      for (let c = 0; c < WF.cols; c++) {
+        const p = PALETTE[px[c]], o = c * 4;
+        line.data[o] = p[0]; line.data[o + 1] = p[1]; line.data[o + 2] = p[2]; line.data[o + 3] = 255;
+      }
+      g.putImageData(line, 0, i);
+    }
+    for (const r of rows) WF.meta.unshift({ t: r.t, band: r.band });
+    if (WF.meta.length > WF.rowsMax) WF.meta.length = WF.rowsMax;
+  }
+  WF.seq = d.seq;
+  if (d.spectrum) WF.spec = b64(d.spectrum);
+  drawWF();
+}
+
+function renderWFHeader() {
+  const a = S.audio, lv = $("wfLevel");
+  lv.textContent = a.ok ? `${Math.round(a.level)} dBFS` : "";
+  lv.className = "wf-level" + (a.level > -10 ? " hot" : a.level < -60 ? " low" : "");
+  segment($("wfTap"), [["tx", "Tap: Tx"], ["rx", "Rx"]], WF.tap, (v) => { WF.tap = v; setPref("wfTap", v); renderWFHeader(); }, false);
+  const msg = $("wfMsg");
+  msg.hidden = a.ok;
+  if (!a.ok) fill(msg, a.title, () => h("div", null, h("b", { text: a.title }), h("span", { text: a.detail })));
+}
+
+function drawWF() {
+  if (!S || page !== "dash") return;
+  const c = $("wfCanvas"), dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  if (!W || !H) return;
+  if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+  const g = c.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const s = S, m = s.mode, bw = m.bandwidth;
+  const stripH = 22, scaleH = 20;
+  const specH = Math.max(50, (H - stripH - scaleH) * 0.28), fallH = H - stripH - scaleH - specH;
+  const y0 = stripH + scaleH;
+  const x = (hz) => (hz / WF.maxHz) * W;
+  const rx = s.rxFreq, tx = s.txFreq;
+  const slot = Math.floor(((Date.now() + clockOffset) / 1000) / m.period);
+  const txNow = s.transmitting || s.tuning || isTx(slot);
+  const c0 = s.contact;
+  const awaiting = !txNow && c0.working;
+
+  // Label strip: what to watch this period (solid) and the other (faint).
+  g.fillStyle = "#171717"; g.fillRect(0, 0, W, stripH);
+  g.font = "bold 11px -apple-system, system-ui, sans-serif"; g.textBaseline = "middle";
+  const tag = (text, hz, color, active, avoid) => {
+    const tw = g.measureText(text).width + 12, th = 16;
+    let x0 = Math.min(W - tw - 2, Math.max(2, x(hz)));
+    if (avoid && x0 < avoid.x1 + 4 && x0 + tw > avoid.x0 - 4) x0 = avoid.x1 + 4 + tw <= W ? avoid.x1 + 4 : Math.max(2, avoid.x0 - 4 - tw);
+    g.globalAlpha = active ? 0.95 : 0.35; g.fillStyle = color;
+    g.beginPath(); g.roundRect(x0, (stripH - th) / 2, tw, th, th / 2); g.fill();
+    g.globalAlpha = 1; g.fillStyle = "#fff"; g.fillText(text, x0 + 6, stripH / 2 + 0.5);
+    return { x0, x1: x0 + tw };
+  };
+  const onTarget = c0.working && Math.abs((c0.freq ?? -99) - rx) <= 10;
+  const rxText = onTarget ? (awaiting ? `Listening for ${c0.call} · ${rx}` : `RX ${c0.call} · ${rx}`) : `RX ${rx}`;
+  const txText = txNow ? (s.tuning ? `TUNE ${tx}` : `TX ${tx} · sending`) : `TX ${tx}`;
+  const tr = tag(txText, tx, "#ff3333", txNow, null);
+  tag(rxText, rx, "#33e64d", awaiting, tr);
+
+  // Scale
+  g.fillStyle = "#1f1f1f"; g.fillRect(0, stripH, W, scaleH);
+  g.strokeStyle = "rgba(255,255,255,.7)"; g.lineWidth = 1; g.fillStyle = "rgba(255,255,255,.85)";
+  g.font = "10px -apple-system, system-ui, sans-serif"; g.textAlign = "center";
+  for (let hz = 0; hz <= 3000; hz += 100) {
+    const major = hz % 500 === 0, xx = Math.round(x(hz)) + 0.5;
+    g.beginPath(); g.moveTo(xx, y0); g.lineTo(xx, y0 - (major ? 7 : 4)); g.stroke();
+    if (major && hz > 0 && hz < 3000) g.fillText(String(hz), xx, stripH + 7);
+  }
+  g.textAlign = "left";
+  const bracket = (a, b, yy, color) => { g.strokeStyle = color; g.lineWidth = 2; g.beginPath(); g.moveTo(a, yy + 3); g.lineTo(a, yy); g.lineTo(b, yy); g.lineTo(b, yy + 3); g.stroke(); };
+  bracket(x(rx), x(rx + bw), y0 - 2, "#33e64d");
+  bracket(x(tx), x(tx + bw), y0 - 5, "#ff3333");
+
+  // Waterfall and the period lines
+  g.fillStyle = "#00001a"; g.fillRect(0, y0, W, fallH);
+  if (WF.img) { g.imageSmoothingEnabled = true; g.drawImage(WF.img, 0, 0, WF.cols, WF.rowsMax, 0, y0, W, fallH); }
+  const rowH = fallH / WF.rowsMax, p = m.period;
+  g.font = "500 10px -apple-system, system-ui, sans-serif"; g.textBaseline = "bottom";
+  for (let i = 0; i < WF.meta.length - 1; i++) {
+    const a = Math.floor(WF.meta[i].t / p), b = Math.floor(WF.meta[i + 1].t / p);
+    if (a === b) continue;
+    const yy = y0 + (i + 1) * rowH;
+    g.strokeStyle = "rgba(51,242,77,.9)"; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(0, yy); g.lineTo(W, yy); g.stroke();
+    if (yy - 12 > y0) {
+      const st = Math.round(a * p) % 86400;
+      g.fillStyle = "#fff";
+      g.fillText(`${String(Math.floor(st / 3600)).padStart(2, "0")}:${String(Math.floor(st / 60) % 60).padStart(2, "0")}:${String(st % 60).padStart(2, "0")}  ${WF.meta[i].band || ""}`, 4, yy - 2);
+    }
+  }
+
+  // Spectrum
+  const sy = y0 + fallH;
+  g.fillStyle = "rgb(5,15,107)"; g.fillRect(0, sy, W, specH);
+  g.strokeStyle = "rgba(255,255,255,.35)"; g.lineWidth = 0.8; g.setLineDash([1, 3]);
+  g.beginPath();
+  for (let hz = 500; hz < 3000; hz += 500) { g.moveTo(x(hz), sy); g.lineTo(x(hz), sy + specH); }
+  for (let k = 1; k < 4; k++) { const yy = sy + (specH * k) / 4; g.moveTo(0, yy); g.lineTo(W, yy); }
+  g.stroke(); g.setLineDash([]);
+  if (WF.spec && WF.spec.length) {
+    g.strokeStyle = "#4dff4d"; g.lineWidth = 1.2; g.beginPath();
+    const n = WF.spec.length;
+    for (let i = 0; i < n; i++) {
+      const db = WF.spec[i] / 5 - 6, f = clamp((db + 6) / 40, 0, 1);
+      const px = ((i + 0.5) / n) * W, py = sy + specH - f * specH;
+      i ? g.lineTo(px, py) : g.moveTo(px, py);
+    }
+    g.stroke();
+  }
+
+  // Tx and Rx passbands: the one that matters now shaded and bold.
+  const lines = (hz, color, active) => {
+    if (active) { g.globalAlpha = 0.1; g.fillStyle = color; g.fillRect(x(hz), y0, x(hz + bw) - x(hz), H - y0); g.globalAlpha = 1; }
+    g.strokeStyle = color; g.globalAlpha = active ? 1 : 0.45; g.lineWidth = active ? 2 : 1;
+    g.beginPath(); for (const e of [hz, hz + bw]) { g.moveTo(x(e), y0); g.lineTo(x(e), H); } g.stroke(); g.globalAlpha = 1;
+  };
+  lines(rx, "#33e64d", awaiting);
+  lines(tx, "#ff3333", txNow);
+  if (WF.preview != null) {
+    const xx = x(WF.preview);
+    g.strokeStyle = "#fff"; g.lineWidth = 1.5; g.beginPath(); g.moveTo(xx, y0); g.lineTo(xx, H); g.stroke();
+    g.font = "600 12px -apple-system, system-ui, sans-serif"; g.textBaseline = "top"; g.fillStyle = "#fff";
+    const label = `${WF.tap === "rx" ? "Rx" : "Tx"} ${WF.preview} Hz`;
+    const lw = g.measureText(label).width;
+    g.fillText(label, Math.min(W - lw - 4, xx + 6), y0 + 6);
+  }
+}
+
+// Tap (or drag, then let go) on the waterfall: sets Tx, or Rx with "Tap: Rx".
+(() => {
+  const c = $("wfCanvas");
+  const hzAt = (e) => { const r = c.getBoundingClientRect(); return clamp(Math.round((((e.clientX - r.left) / r.width) * WF.maxHz) / 5) * 5, 200, 2900); };
+  c.addEventListener("pointerdown", (e) => { if (!S || !S.canControl) return; WF.preview = hzAt(e); drawWF(); });
+  c.addEventListener("pointermove", (e) => { if (WF.preview == null) return; WF.preview = hzAt(e); drawWF(); });
+  c.addEventListener("pointerup", (e) => {
+    if (WF.preview == null) return;
+    const f = hzAt(e); WF.preview = null; drawWF();
+    act(WF.tap === "rx" ? "rxFreq" : "txFreq", f);
+  });
+  c.addEventListener("pointercancel", () => { WF.preview = null; drawWF(); });
+  c.addEventListener("pointerleave", () => { if (WF.preview != null) { WF.preview = null; drawWF(); } });
+})();
+
+// ---------------------------------------------------------------- maps
+
+const HUE = { toMe: "#e07c0a", cq: "#2fa866", other: "#3a86ff", mine: "#0a84ff" };
+let MAPDATA = null;
+async function loadMap() {
+  try { MAPDATA = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { return; }
+  if (page === "dash") drawDashMap();
+  if (page === "map") drawFullMap();
+}
+
+/** Longitude moved by whole turns to within 180° of home, so lines and dots agree (no seam). */
+function near(at, homeLon) {
+  let lon = at[1];
+  while (lon - homeLon > 180) lon -= 360;
+  while (lon - homeLon < -180) lon += 360;
+  return [at[0], lon];
+}
+/** Geo.arc: the great circle from a to b, bowed toward the pole. */
+function arc(a, b, bow = 0.16, steps = 48) {
+  const r = Math.PI / 180;
+  const vec = (c) => [Math.cos(c[0] * r) * Math.cos(c[1] * r), Math.cos(c[0] * r) * Math.sin(c[1] * r), Math.sin(c[0] * r)];
+  const p = vec(a), q = vec(b);
+  const dot = clamp(p[0] * q[0] + p[1] * q[1] + p[2] * q[2], -1, 1);
+  const omega = Math.acos(dot);
+  let dLon = b[1] - a[1];
+  if (dLon > 180) dLon -= 360; else if (dLon < -180) dLon += 360;
+  const dLat = b[0] - a[0];
+  const len = Math.hypot(dLon, dLat);
+  let perp = len > 0 ? [-dLat / len, dLon / len] : [0, 0];
+  const pole = a[0] + b[0] >= 0 ? 1 : -1;
+  if (perp[1] * pole < 0) perp = [-perp[0], -perp[1]];
+  const out = [];
+  let prev = a[1];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    let v = p;
+    if (omega > 1e-9) {
+      const s0 = Math.sin((1 - t) * omega) / Math.sin(omega), s1 = Math.sin(t * omega) / Math.sin(omega);
+      v = [s0 * p[0] + s1 * q[0], s0 * p[1] + s1 * q[1], s0 * p[2] + s1 * q[2]];
+    }
+    let lat = Math.atan2(v[2], Math.hypot(v[0], v[1])) / r;
+    let lon = Math.atan2(v[1], v[0]) / r;
+    while (lon - prev > 180) lon -= 360;
+    while (lon - prev < -180) lon += 360;
+    prev = lon;
+    const k = Math.sin(Math.PI * t) * Math.min(len * bow, 6);
+    out.push([clamp(lat + perp[1] * k, -85, 85), lon + perp[0] * k]);
+  }
+  return out;
+}
+
+const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/";
+function tiles(map, clean) {
+  if (map._tiles) map.removeLayer(map._tiles);
+  const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+  const layer = (path, o) => L.tileLayer(ESRI + path + "/MapServer/tile/{z}/{y}/{x}", Object.assign({ maxZoom: 16 }, o));
+  map._tiles = clean
+    ? layer("World_Imagery", { attribution: "Imagery © Esri" })
+    : dark
+      ? L.layerGroup([layer("Canvas/World_Dark_Gray_Base", { attribution: "© Esri, HERE, Garmin, © OpenStreetMap contributors" }),
+                      layer("Canvas/World_Dark_Gray_Reference")])
+      : layer("World_Street_Map", { attribution: "© Esri, HERE, Garmin, © OpenStreetMap contributors" });
+  map._tiles.addTo(map);
+  map.getContainer().classList.toggle("clean", clean);
+}
+function newMap(el) {
+  const map = L.map(el, { worldCopyJump: false, minZoom: 1, zoomSnap: 0.25, attributionControl: true });
+  map.attributionControl.setPrefix(false);
+  map.setView([39, -95], 2);
+  map._layer = L.layerGroup().addTo(map);
+  return map;
+}
+const homeIcon = () => L.divIcon({ className: "", html: `<div class="m-home">${ICON.house}</div>`, iconSize: [22, 22], iconAnchor: [11, 11] });
+const labelIcon = (text, color, bold) => L.divIcon({ className: "", html: `<span class="m-label${bold ? " bold" : ""}" style="background:${color}e6">${escapeHTML(text)}</span>`, iconSize: [0, 0], iconAnchor: [0, 0] });
+function escapeHTML(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+/** A station on the air: a dot (hollow if worked on this band, ringed if needed), a label for the
+ *  ones that matter, and on tap what it sent and Call. */
+function heardMarker(layer, s, at, big) {
+  const color = s.isTarget ? HUE.mine : HUE[s.kind] || HUE.other;
+  const rad = s.isTarget ? 6.5 : big ? 6 : 4.8;
+  if (s.ringed) L.circleMarker(at, { radius: rad + 3, color: "#fff", weight: 1.2, opacity: 0.9, fill: false, interactive: false }).addTo(layer);
+  const dot = L.circleMarker(at, { radius: rad, color, weight: 2, fillColor: color, fillOpacity: s.workedBand ? 0 : 1 }).addTo(layer);
+  dot.on("click", () => stationSheet({ call: s.call, info: s.info, message: s.message }));
+  if (s.labelled) L.marker(at, { icon: labelIcon(s.call, color, s.isTarget), interactive: false, keyboard: false }).addTo(layer);
+}
+
+let dashMap = null, dashFramed = null, programmatic = false;
+function ensureDashMap() {
+  if (dashMap) return;
+  dashMap = newMap($("dMap"));
+  tiles(dashMap, pref("mapClean", true));
+  const off = () => { if (!programmatic && pref("autoZoom", true)) { setPref("autoZoom", false); $("autoZoom").classList.remove("on"); } };
+  dashMap.on("dragstart", off);
+  dashMap.on("zoomstart", off);
+  dashMap.on("moveend", () => (programmatic = false));
+  renderDashLegend();
+}
+$("autoZoom").addEventListener("click", () => {
+  const on = !pref("autoZoom", true);
+  setPref("autoZoom", on);
+  $("autoZoom").classList.toggle("on", on);
+  if (on) { dashFramed = null; drawDashMap(); }
+});
+function renderDashLegend() {
+  const clean = pref("mapClean", true), qsos = pref("mapQSOs", true);
+  $("dLegend").replaceChildren(
+    h("span", { class: "seg seg-small" },
+      h("button", { class: clean ? "on" : "", onclick: () => { setPref("mapClean", true); tiles(dashMap, true); renderDashLegend(); } }, "Clean"),
+      h("button", { class: clean ? "" : "on", onclick: () => { setPref("mapClean", false); tiles(dashMap, false); renderDashLegend(); } }, "Detailed")),
+    h("span", { class: "key" }, h("i", { style: "background:" + HUE.toMe }), "Calling you"),
+    h("span", { class: "key" }, h("i", { style: "background:" + HUE.cq }), "CQ"),
+    h("label", { class: "check" }, h("input", { type: "checkbox", checked: qsos, onchange: (e) => { setPref("mapQSOs", e.target.checked); drawDashMap(); } }),
+      h("i", { class: "line", style: "display:inline-block;width:14px;height:3px;border-radius:2px;background:" + HUE.other }), "QSOs"),
+    h("span", { class: "key" }, h("i", { style: "background:" + HUE.other }), "In a QSO"),
+    h("span", { class: "key" }, h("i", { class: "sq" }), "Worked today"));
+}
+
+function drawDashMap() {
+  if (!dashMap || !MAPDATA) return;
+  const d = MAPDATA, layer = dashMap._layer;
+  layer.clearLayers();
+  const homeLon = d.home ? d.home.at[1] : 0;
+  const N = (at) => near(at, homeLon);
+  const target = d.target ? Object.assign({}, d.target, { at: N(d.target.at) }) : null;
+  if (pref("mapQSOs", true)) {
+    const heardCalls = new Set(d.heard.map((s) => s.call));
+    for (const q of d.others) {
+      const a = N(q.aAt), b = N(q.bAt);
+      L.polyline(arc(a, b, 0.12, 40), { color: HUE.other, opacity: 0.55, weight: 1.3, interactive: false }).addTo(layer);
+      if (!q.bHeard && !heardCalls.has(q.b) && (!target || target.call !== q.b))
+        L.circleMarker(b, { radius: 4, color: HUE.other, weight: 1.5, opacity: 0.9, fill: false, dashArray: q.bExact ? null : "2 2" })
+          .on("click", () => stationSheet({ call: q.b, info: `${q.b} · working ${q.a}` + (q.bExact ? "" : " · placed by country (grid not heard)"), message: q.message }))
+          .addTo(layer);
+    }
+  }
+  if (d.home) {
+    for (const s of d.heard) if (s.kind === "toMe" && !s.isTarget)
+      L.polyline(arc(N(s.at), d.home.at), { color: HUE.toMe, opacity: 0.85, weight: 1.6, dashArray: "5 4", interactive: false }).addTo(layer);
+    if (target) {
+      const path = arc(d.home.at, target.at);
+      L.polyline(path, { color: HUE.mine, opacity: 0.22, weight: 9, interactive: false }).addTo(layer);
+      L.polyline(path, { color: HUE.mine, weight: 2.5, interactive: false }).addTo(layer);
+    }
+  }
+  for (const p of d.pins) {
+    L.marker(N(p.at), { icon: L.divIcon({ className: "", html: '<div class="m-pin"></div>', iconSize: [7, 7], iconAnchor: [3.5, 3.5] }) })
+      .on("click", () => sheet({ title: p.call, text: p.info })).addTo(layer);
+  }
+  for (const s of d.heard) heardMarker(layer, s, N(s.at), false);
+  if (target && !d.heard.some((s) => s.call === target.call))
+    L.marker(target.at, { icon: labelIcon(target.call, HUE.mine, true), interactive: false }).addTo(layer);
+  if (d.home) L.marker(d.home.at, { icon: homeIcon(), interactive: false }).addTo(layer);
+  autoFrame(d, target, N);
+}
+
+/** Auto Zoom, as on the Mac: working someone, just you and them; otherwise everyone heard. */
+function autoFrame(d, target, N) {
+  if (!pref("autoZoom", true) || !d.home) return;
+  const home = d.home.at;
+  let lat, lon, dLat, dLon;
+  if (target) {
+    const t = target.at;
+    const la0 = Math.min(home[0], t[0]), la1 = Math.max(home[0], t[0]);
+    const dl = t[1] - home[1];
+    const lo0 = Math.min(0, dl), lo1 = Math.max(0, dl);
+    const bow = Math.min(25, Math.hypot(la1 - la0, lo1 - lo0) * 0.12);
+    dLat = Math.min(140, Math.max(9, (la1 - la0) * 1.5 + 5 + bow * 2));
+    dLon = Math.min(340, Math.max(14, (lo1 - lo0) * 1.4 + 8));
+    lat = clamp((la0 + la1) / 2, -60, 70); lon = home[1] + (lo0 + lo1) / 2;
+  } else {
+    const pts = [home, ...d.heard.map((s) => N(s.at))];
+    const lats = pts.map((p) => p[0]), lons = pts.map((p) => p[1]);
+    const la0 = Math.min(...lats), la1 = Math.max(...lats), lo0 = Math.min(...lons), lo1 = Math.max(...lons);
+    dLat = Math.min(140, Math.max(20, (la1 - la0) * 1.3 + 8));
+    dLon = Math.min(340, Math.max(30, (lo1 - lo0) * 1.3 + 10));
+    lat = clamp((la0 + la1) / 2, -60, 70); lon = (lo0 + lo1) / 2;
+  }
+  const key = target ? target.call : "";
+  const f = dashFramed;
+  if (f && f.key === key && Math.abs(f.lat - lat) < f.dLat * 0.15 && Math.abs(f.lon - lon) < f.dLon * 0.15
+      && Math.abs(f.dLat - dLat) < f.dLat * 0.25 && Math.abs(f.dLon - dLon) < f.dLon * 0.25) return;
+  dashFramed = { key, lat, lon, dLat, dLon };
+  programmatic = true;
+  dashMap.fitBounds([[lat - dLat / 2, lon - dLon / 2], [lat + dLat / 2, lon + dLon / 2]], { animate: !!f, padding: [6, 6] });
+  setTimeout(() => (programmatic = false), 900);
+}
+
+let fullMap = null;
+function ensureFullMap() {
+  if (fullMap) return;
+  fullMap = newMap($("fMap"));
+  tiles(fullMap, false);
+  fullMap._grids = L.layerGroup().addTo(fullMap);
+  fullMap._framed = false;
+  renderFullLegend();
+}
+function renderFullLegend() {
+  const all = pref("mapAll", false), band = MAPDATA ? MAPDATA.band : (S ? S.band : "");
+  $("fLegend").replaceChildren(
+    h("span", { class: "seg seg-small" },
+      h("button", { class: all ? "" : "on", onclick: () => { setPref("mapAll", false); renderFullLegend(); loadMap(); } }, `Grids on ${band}`),
+      h("button", { class: all ? "on" : "", onclick: () => { setPref("mapAll", true); renderFullLegend(); loadMap(); } }, "All bands")),
+    h("span", { class: "key" }, h("i", { style: "background:" + HUE.toMe }), "Calling you"),
+    h("span", { class: "key" }, h("i", { style: "background:" + HUE.cq }), "CQ"),
+    h("span", { class: "key" }, h("i", { style: "background:" + HUE.other }), "In a QSO"),
+    h("span", { text: `Hollow: worked on ${band}. Ringed: needed. Shaded squares: grids worked.` }));
+}
+function drawFullMap() {
+  if (!fullMap || !MAPDATA) return;
+  const d = MAPDATA, layer = fullMap._layer, grids = fullMap._grids;
+  layer.clearLayers(); grids.clearLayers();
+  const homeLon = d.home ? d.home.at[1] : 0;
+  const N = (at) => near(at, homeLon);
+  const acc = css("--accent") || "#0a84ff";
+  for (const g of d.grids) {
+    const A = g.charCodeAt(0) - 65, B = g.charCodeAt(1) - 65, c = +g[2], e = +g[3];
+    const lon0 = A * 20 - 180 + c * 2, lat0 = B * 10 - 90 + e;
+    const [, lo] = N([lat0 + 0.5, lon0 + 1]);
+    const lon = lo - 1;
+    L.rectangle([[lat0, lon], [lat0 + 1, lon + 2]], { color: acc, weight: 0.5, opacity: 0.5, fillColor: acc, fillOpacity: 0.22, interactive: false }).addTo(grids);
+  }
+  const target = d.heard.find((s) => s.isTarget);
+  if (d.home && target) L.polyline(arc(d.home.at, N(target.at)), { color: HUE.toMe, weight: 2.5, interactive: false }).addTo(layer);
+  for (const s of d.heard) heardMarker(layer, Object.assign({}, s, { labelled: false, isTarget: false }), N(s.at), true);
+  if (d.home) L.marker(d.home.at, { icon: homeIcon(), interactive: false }).addTo(layer);
+  if (!fullMap._framed && d.home) {
+    fullMap._framed = true;
+    const pts = [d.home.at, ...d.heard.map((s) => N(s.at))];
+    const b = L.latLngBounds(pts.map((p) => L.latLng(p[0], p[1])));
+    fullMap.fitBounds(b.pad(0.25), { maxZoom: 6 });
+  }
+  renderFullLegend();
+}
+
+// ---------------------------------------------------------------- Band Activity
+
+let DECODES = null;
+async function loadDecodes() {
+  try { DECODES = await getJSON("/api/decodes"); } catch { return; }
+  renderDecodes();
+}
+
+function renderBand() {
+  const s = S, can = s.canControl;
+  renderNotices($("bNotices"));
+  const lock = !can || s.followingWSJTX;
+  segment($("bMode"), s.modes.map((m) => [m, m]), s.mode.name, (v) => act("mode", v), lock);
+  bandSelect($("bBand"), lock);
+  $("bBandHint").textContent = s.followingWSJTX ? "Following WSJT-X's band and mode" : "";
+  stepper($("bTx"), "Tx", s.txFreq, "txFreq", !can);
+  stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
+  $("bClear").disabled = !can;
+  const tb = $("tuneBtn");
+  tb.textContent = s.tuning ? "Stop Tuning" : "Tune";
+  tb.className = "btn" + (s.tuning ? " danger" : "");
+  tb.disabled = !can || !s.connected || (!s.tuning && (s.transmitting || s.tuner.busy));
+  $("autotuneBtn").disabled = !can || !s.connected || s.transmitting || s.tuning || s.tuner.busy;
+  $("autotuneBtn").textContent = s.tuner.busy ? "Tuning…" : "Antenna Tuner";
+  $("tuneHint").textContent = s.tuning
+    ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
+    : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most. Antenna Tuner: the radio's automatic tuner.";
+  const pane = pref("pane", "all");
+  segment($("paneSeg"), [["all", "Band Activity"], ["rx", "Rx Frequency"]], pane, (v) => { setPref("pane", v); renderBand(); }, false);
+  $("p-band").querySelector(".panes").className = "panes show-" + pane;
+  if (DECODES) renderDecodes();
+}
+$("tuneBtn").addEventListener("click", () => S && (S.tuning ? act("tune")
+  : act("tune", null, { title: "Transmit a steady tone?", text: `Tune keys the radio with a tone at ${S.txFreq} Hz for up to 2 minutes.`, ok: "Tune", cls: "danger" })));
+$("autotuneBtn").addEventListener("click", () => act("autotune", null, { title: "Start the radio's antenna tuner?", text: "The radio transmits briefly while it tunes.", ok: "Start Tuner" }));
+$("bClear").addEventListener("click", () => act("clearSpot"));
+$("clearSpot").addEventListener("click", () => act("clearSpot"));
+$("goBtn").addEventListener("click", () => {
+  if (!S) return;
+  if (S.running) act("stop"); else if (S.manual) act("callCQ"); else act("start");
+});
+$("haltBtn").addEventListener("click", () => act("halt"));
+$("bandSel").addEventListener("change", (e) => e.target.value && act("band", e.target.value));
+$("bBand").addEventListener("change", (e) => e.target.value && act("band", e.target.value));
+
+function renderDecodes() {
+  if (!DECODES || !S) return;
+  const rx = S.rxFreq, q = S.qsoCall;
+  const isRx = (r) => Math.abs(r.freq - rx) <= 10 || r.kind === "toMe" || r.kind === "mine" || (q && r.call === q);
+  const all = DECODES.rows.filter((r) => r.kind !== "mine");
+  const rxs = DECODES.rows.filter(isRx);
+  $("allCount").textContent = `${all.length} lines`;
+  $("rxCount").textContent = `${rx} Hz ±10`;
+  decodeList($("decAll"), all, "Decodes appear here at the end of each period.");
+  decodeList($("decRx"), rxs, "Decodes on your Rx frequency, calls to you and your own transmissions appear here.");
+}
+function decodeList(el, rows, emptyText) {
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+  const sig = rows.length + "|" + (rows.length ? rows[rows.length - 1].id : "") + "|" + S.privacy;
+  if (!fill(el, sig, () => {
+    if (!rows.length) return h("div", { class: "empty", style: "font-family:inherit", text: emptyText });
+    const out = [];
+    let lastSlot = null;
+    for (const r of rows) {
+      if (r.slot !== lastSlot) {
+        lastSlot = r.slot;
+        out.push(h("div", { class: "dsep", text: `${r.utc.slice(0, 2)}:${r.utc.slice(2, 4)}:${r.utc.slice(4, 6)} · ${r.band} ${r.mode}` }));
+      }
+      const bold = r.kind === "toMe" || r.kind === "mine";
+      out.push(h("div", {
+        class: "dline " + (r.kind === "toMe" || r.kind === "mine" ? r.kind : "") + (r.canCall ? " tappable" : ""),
+        onclick: r.canCall ? () => stationSheet({ call: r.call, id: r.id, message: r.message, freq: r.freq, info: join(r.snr != null ? signed(r.snr) + " dB" : "", r.freq + " Hz", r.country) }) : null,
+      },
+        h("span", { class: "n snr", text: r.snr == null ? "Tx" : signed(r.snr) }),
+        h("span", { class: "n dt", text: r.dt == null ? "" : r.dt.toFixed(1) }),
+        h("span", { class: "n df", text: r.freq }),
+        h("span", { class: "bar", style: "background:" + (HUE[r.kind] || HUE.other) }),
+        h("span", { class: "m" + (bold ? " b" : "") + (r.workedBand && r.kind === "cq" ? " worked" : ""), text: r.message }),
+        r.newCountry || r.newCountryBand ? h("span", { class: "badge " + (r.newCountry ? "NEW" : "BAND"), text: r.newCountry ? "NEW" : "BAND" }) : null,
+        h("span", { class: "ctry", text: r.country })));
+    }
+    return out;
+  })) return;
+  if (atBottom || !el._scrolled) { el.scrollTop = el.scrollHeight; el._scrolled = true; }
+}
+
+// ---------------------------------------------------------------- Call Roster
+
+let ROSTER = null;
+async function loadRoster() {
+  try { ROSTER = await getJSON("/api/roster"); } catch { return; }
+  renderRoster();
+}
+function renderRoster() {
+  if (!ROSTER) return;
+  const f = pref("rFilter", "all");
+  segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ Only"], ["new", "Needed"]], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
+  const list = ROSTER.entries.filter((e) => f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : true);
+  $("rCaption").textContent = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
+  fill($("rList"), JSON.stringify([list, f]), () => list.length ? list.map((e) => h("div", {
+    class: "r-item tappable", onclick: () => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist) }),
+  },
+    h("span", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }),
+    h("div", { class: "mid" },
+      h("div", { class: "top" }, h("span", { class: "call", text: e.call }),
+        e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag }) : null,
+        e.lotw ? h("span", { class: "seal", text: "LoTW ✓" }) : null),
+      h("div", { class: "sub", text: join(e.country, e.region) }),
+      h("div", { class: "sub", text: join(e.grid, e.dist, e.heading) }),
+      h("div", { class: "msg", text: e.message })),
+    h("div", { class: "right" }, h("b", { text: signed(e.snr) + " dB" }), h("div", { text: e.freq + " Hz" }), e.workedBand ? h("div", { text: "worked" }) : null)))
+    : h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." }));
+}
+
+// ---------------------------------------------------------------- Log
+
+let logTimer = 0;
+async function loadLog() {
+  const scope = pref("logScope", "today"), q = $("logSearch").value.trim();
+  let d;
+  try { d = await getJSON(`/api/log?scope=${scope}&q=${encodeURIComponent(q)}`); } catch { return; }
+  segment($("logScope"), [["today", "Today"], ["session", "This Session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false);
+  $("logCaption").textContent = `${d.count} QSO${d.count === 1 ? "" : "s"}` + (d.count > d.entries.length ? ` · showing the latest ${d.entries.length}` : "");
+  fill($("logList"), JSON.stringify(d.entries), () => d.entries.length ? d.entries.map((e) => h("div", { class: "r-item" },
+    h("div", { class: "mid" },
+      h("div", { class: "top" }, h("span", { class: "call", text: e.call }), h("span", { class: "sub", text: join(e.band, e.mode) })),
+      h("div", { class: "sub", text: join(e.country, e.grid, e.dist) })),
+    h("div", { class: "right" }, h("div", { text: e.time.slice(5) + " UTC" }), h("div", { text: `${e.sent} / ${e.rcvd}` }))))
+    : h("div", { class: "empty", text: "No QSOs" }));
+}
+$("logSearch").addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(loadLog, 300); });
+
+// ---------------------------------------------------------------- charts
+
+function canvasFor(el, height) {
+  const c = h("canvas", { class: "chart", style: `height:${height}px` });
+  el.append(c);
+  return c;
+}
+/** Bars (or a line) on a canvas, drawn after layout. */
+function chart(c, opts) {
+  c._opts = opts;
+  drawChart(c);
+}
+function drawChart(c) {
+  const { values, labels, colors, yMax, yTicks, line, line2, logY, xLabelEvery, rule } = c._opts;
+  {
+    const dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+    if (!W) return;
+    c.width = W * dpr; c.height = H * dpr;
+    const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const padL = 30, padB = 18, padT = 6, w = W - padL - 4, hh = H - padB - padT;
+    const muted = css("--muted"), lineC = css("--line"), acc = css("--accent");
+    const n = values.length;
+    const ymax = yMax ?? Math.max(1, ...values.filter((v) => v != null));
+    const yOf = logY ? (v) => padT + hh - ((Math.log10(Math.max(v, 1e-9)) - logY[0]) / (logY[1] - logY[0])) * hh
+                     : (v) => padT + hh - (v / ymax) * hh;
+    g.font = "10px -apple-system, system-ui, sans-serif"; g.fillStyle = muted; g.strokeStyle = lineC; g.lineWidth = 0.5;
+    const ticks = yTicks || [0, Math.round(ymax / 2), Math.round(ymax)];
+    g.textAlign = "right"; g.textBaseline = "middle";
+    for (const t of ticks) {
+      const yy = logY ? yOf(t.v) : yOf(t);
+      g.beginPath(); g.moveTo(padL, yy); g.lineTo(W - 4, yy); g.stroke();
+      g.fillText(logY ? t.label : String(t), padL - 4, yy);
+    }
+    if (rule != null) { g.setLineDash([4, 3]); g.strokeStyle = "#f18a59"; g.lineWidth = 1; const yy = yOf(rule); g.beginPath(); g.moveTo(padL, yy); g.lineTo(W - 4, yy); g.stroke(); g.setLineDash([]); }
+    const bw = w / Math.max(1, n);
+    if (line) {
+      const path = (vals, color, dash) => {
+        g.strokeStyle = color; g.lineWidth = 1.6; g.setLineDash(dash || []); g.beginPath();
+        let started = false;
+        vals.forEach((v, i) => { if (v == null) return; const xx = padL + (i + 0.5) * bw, yy = yOf(v); started ? g.lineTo(xx, yy) : g.moveTo(xx, yy); started = true; });
+        g.stroke(); g.setLineDash([]);
+      };
+      path(values, colors || acc);
+      if (line2) path(line2, muted, [4, 3]);
+    } else {
+      values.forEach((v, i) => {
+        if (!v) return;
+        g.fillStyle = Array.isArray(colors) ? colors[i] : colors || acc;
+        const yy = yOf(v);
+        g.beginPath(); g.roundRect(padL + i * bw + bw * 0.12, yy, Math.max(1, bw * 0.76), padT + hh - yy, 2); g.fill();
+      });
+    }
+    g.fillStyle = muted; g.textAlign = "center"; g.textBaseline = "top";
+    const every = xLabelEvery || Math.ceil(n / 6);
+    labels.forEach((l, i) => { if (l && (i % every === 0)) g.fillText(l, padL + (i + 0.5) * bw, H - padB + 4); });
+  }
+}
+function hbars(data) {
+  const top = Math.max(1, ...data.map((d) => d.count));
+  return h("div", { class: "hbars" }, data.map((d) => h("div", { class: "hbar" },
+    h("span", { class: "lab", text: d.label }),
+    h("div", { class: "track" }, h("div", { class: "fill", style: `width:${(d.count / top) * 100}%` })),
+    h("span", { class: "num", text: d.count }))));
+}
+const tilesEl = (tiles) => h("div", { class: "tiles" }, tiles.map((t) => h("div", { class: "tile" },
+  h("div", { class: "k", text: t.title }), h("div", { class: "v", text: t.value }), h("div", { class: "d", text: t.detail || "" }))));
+
+// ---------------------------------------------------------------- Statistics
+
+async function loadStats() {
+  let d;
+  try { d = await getJSON("/api/stats"); } catch { return; }
+  const el = $("statsBody");
+  if (!d.total) { el.replaceChildren(h("div", { class: "empty", text: "No QSOs logged yet. Statistics come from your log." })); return; }
+  const perDay = h("div", { class: "card" }, h("h3", null, "QSOs per day", h("small", { text: `Last ${d.perDay.length} days, UTC` })));
+  const byHour = h("div", { class: "card" }, h("h3", null, "Hour of day", h("small", { text: "UTC" })));
+  el.replaceChildren(
+    tilesEl(d.tiles), perDay,
+    h("div", { class: "two" },
+      h("div", { class: "card" }, h("h3", { text: "By band" }), hbars(d.byBand)),
+      h("div", { class: "card" }, h("h3", { text: "By continent" }), hbars(d.continents))),
+    h("div", { class: "two" }, byHour, h("div", { class: "card" }, h("h3", { text: "Top countries" }), hbars(d.topCountries))),
+    h("div", { class: "card" }, h("h3", { text: "This session" }),
+      h("div", { class: "kv" }, d.session.flatMap(([k, v]) => [h("span", { class: "k", text: k }), h("span", { text: v })]))));
+  chart(canvasFor(perDay, 170), { values: d.perDay.map((x) => x.count), labels: d.perDay.map((x) => { const [, m, dd] = x.day.split("-"); return `${+m}/${+dd}`; }) });
+  const hours = Array.from({ length: 24 }, (_, i) => (d.byHour.find((x) => +x.label === i) || { count: 0 }).count);
+  chart(canvasFor(byHour, 170), { values: hours, labels: hours.map((_, i) => (i % 6 === 0 ? String(i).padStart(2, "0") + ":00" : "")), xLabelEvery: 1 });
+}
+
+// ---------------------------------------------------------------- Activity
+
+async function loadEvents() {
+  let d;
+  try { d = await getJSON("/api/events"); } catch { return; }
+  fill($("actList"), JSON.stringify(d.events), () => d.events.map((e) =>
+    h("div", { class: "a-item" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))));
+}
+
+// ---------------------------------------------------------------- Propagation
+
+const STATUS_COLOR = { good: "#0aac23", warning: "#fbb315", serious: "#f18a59", critical: "#dc3c3d" };
+const bandStatus = (s) => ({ good: "good", fair: "warning" }[String(s).toLowerCase()] || "critical");
+const kpStatus = (k) => (k < 4 ? "good" : k < 5 ? "warning" : k < 7 ? "serious" : "critical");
+async function loadProp() {
+  let d;
+  try { d = await getJSON("/api/propagation"); } catch { return; }
+  const el = $("propBody");
+  const chip = (st, text, now) => h("span", { class: "chipst", style: `background:${STATUS_COLOR[st]}` + (now ? ";outline:1px solid var(--text);outline-offset:1px" : ""), text });
+  const kpCard = h("div", { class: "card" }, h("h3", null, "Planetary K index", h("small", { text: "last 7 days, every 3 hours" })));
+  const fluxCard = h("div", { class: "card" }, h("h3", null, "Solar flux", h("small", { text: "10.7 cm, with the 90-day mean (dashed)" })));
+  const xrayCard = h("div", { class: "card" }, h("h3", null, "X-ray flux", h("small", { text: "GOES, last 24 hours" })));
+  el.replaceChildren(...[
+    d.error ? h("div", { class: "caption", text: d.error }) : null,
+    h("div", { class: "card" }, h("div", { class: "summary" },
+      h("div", { class: "sun st-" + d.status, html: ICON.sun }),
+      h("div", { style: "flex:1;min-width:0" },
+        h("div", { class: "h", text: d.headline + (d.loading ? " …" : "") }),
+        h("div", { class: "d", text: d.detail }),
+        d.qth ? h("div", { class: "d", text: d.qth }) : null,
+        d.updated ? h("div", { class: "hint", style: "margin-top:4px", text: "Updated " + d.updated }) : null),
+      h("button", { class: "btn small", onclick: async () => { await act("refreshPropagation"); setTimeout(loadProp, 4000); } }, "Refresh"))),
+    tilesEl(d.tiles),
+    h("div", { class: "two" },
+      h("div", { class: "card" }, h("h3", { text: "Band conditions" }),
+        h("table", { class: "bandtable" },
+          h("tr", null, h("th", { text: "Bands" }), h("th", { class: d.isDay === true ? "now" : "", text: "☀︎ Day" }), h("th", { class: d.isDay === false ? "now" : "", text: "☾ Night" })),
+          d.bands.map((b) => h("tr", null,
+            h("td", null, h("span", { style: b.mine ? "font-weight:600" : "", text: b.group.replace("-", "–") }), b.mine ? h("span", { class: "you", text: "You" }) : null),
+            h("td", null, b.day ? chip(bandStatus(b.day), b.day, d.isDay === true) : "—"),
+            h("td", null, b.night ? chip(bandStatus(b.night), b.night, d.isDay === false) : "—")))),
+        h("div", { class: "hint", style: "margin-top:8px", text: "Outlined: now at your station." })),
+      kpCard),
+    h("div", { class: "two" }, fluxCard, xrayCard),
+    h("div", { class: "caption", text: "Sources: N0NBH (hamqsl.com) for indices and band conditions, NOAA SWPC for the charts. Band conditions are N0NBH's estimates from the indices, not measurements." }),
+  ].filter(Boolean));
+  const wd = (t) => new Date(t).toLocaleDateString(undefined, { weekday: "short" });
+  const kpLabels = d.kp.map((p, i) => (i === 0 || wd(p.t) !== wd(d.kp[i - 1].t) ? wd(p.t) : ""));
+  chart(canvasFor(kpCard, 180), { values: d.kp.map((p) => p.kp), labels: kpLabels, colors: d.kp.map((p) => STATUS_COLOR[kpStatus(p.kp)]), yMax: 9, yTicks: [0, 3, 5, 7, 9], rule: 5, xLabelEvery: 1 });
+  kpCard.append(h("div", { class: "legend-row" }, chip("good", "Quiet–unsettled (0–3)"), chip("warning", "Active (4)"), chip("serious", "Storm (5–6)"), chip("critical", "Severe (7+)")));
+  if (d.flux.length) {
+    const fl = d.flux.map((p) => p.flux), lo = Math.min(...fl), hi = Math.max(...fl);
+    const off = Math.max(0, Math.floor((lo - 10) / 10) * 10);
+    chart(canvasFor(fluxCard, 170), {
+      values: fl.map((v) => v - off), line: true, line2: d.flux.map((p) => (p.mean == null ? null : p.mean - off)),
+      yMax: hi - off + 10, yTicks: [0, Math.round((hi - off) / 2), Math.round(hi - off)].map((v) => v),
+      labels: d.flux.map((p, i) => (i % Math.ceil(d.flux.length / 5) === 0 ? new Date(p.t).toLocaleDateString(undefined, { month: "numeric", day: "numeric" }) : "")), xLabelEvery: 1,
+    });
+    if (off) fluxCard.append(h("div", { class: "hint", text: `Scale starts at ${off} sfu.` }));
+  }
+  if (d.xray.length) {
+    chart(canvasFor(xrayCard, 170), {
+      values: d.xray.map((p) => p.flux), line: true, logY: [-8, -3], colors: "#f18a59",
+      yTicks: [{ v: 1e-8, label: "A" }, { v: 1e-7, label: "B" }, { v: 1e-6, label: "C" }, { v: 1e-5, label: "M" }, { v: 1e-4, label: "X" }],
+      labels: d.xray.map((p, i) => (i % Math.ceil(d.xray.length / 6) === 0 ? new Date(p.t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : "")), xLabelEvery: 1,
+    });
+  }
+}
+
+// ---------------------------------------------------------------- Settings
+
+async function loadSettings() {
+  let d;
+  try { d = await getJSON("/api/settings"); } catch { return; }
+  const can = S && S.canControl;
+  const set = (k, v) => act("set", `${k}=${v}`).then(() => setTimeout(loadSettings, 250));
+  const row = (label, control, small) => h("div", { class: "set-row" }, h("div", { class: "lab" }, label, small ? h("small", { text: small }) : null), control);
+  const ro = (label, value) => row(label, h("span", { class: "val", text: value || "—" }));
+  const toggle = (label, k, v, small) => row(label, h("label", { class: "switch" },
+    h("input", { type: "checkbox", checked: v, disabled: !can, onchange: (e) => set(k, e.target.checked ? 1 : 0) }), h("span")), small);
+  const step = (label, k, v, min, max, by, fmt) => row(label, h("div", { class: "stepper" },
+    h("button", { disabled: !can || v <= min, onclick: () => set(k, Math.round(Math.max(min, v - by) * 100) / 100) }, "−"),
+    h("span", { text: fmt(v) }),
+    h("button", { disabled: !can || v >= max, onclick: () => set(k, Math.round(Math.min(max, v + by) * 100) / 100) }, "+")));
+  const seg = (label, k, v, opts) => row(label, h("div", { class: "seg seg-small" }, opts.map(([ov, ol]) =>
+    h("button", { class: ov === v ? "on" : "", disabled: !can, onclick: () => ov !== v && set(k, ov) }, ol))));
+  const section = (title, rows, foot) => h("div", { class: "set-section" }, h("h4", { text: title }), h("div", { class: "set-group" }, rows), foot ? h("div", { class: "foot", text: foot }) : null);
+  const o = d.operating, a = d.audio;
+  $("setBody").replaceChildren(
+    section("Station", [ro("Callsign", d.station.call), ro("Grid", d.station.grid)], "Your call and grid, the serial port and the audio devices are set on the Mac."),
+    section("Radio (Yaesu CAT)", [
+      row(d.radio.text, d.radio.connected
+        ? h("button", { class: "btn small", disabled: !can, onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
+        : h("button", { class: "btn small primary", disabled: !can || !d.radio.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
+      ro("Serial port", d.radio.port), ro("Baud rate", String(d.radio.baud)),
+      toggle("Connect at launch, and when WSJT-X quits", "connectAtLaunch", d.radio.connectAtLaunch),
+    ], "Connecting only reads the radio; nothing is sent on the air until you press Start."),
+    section("Audio", [
+      ro("Input (from radio)", d.audio.in), ro("Channel", a.right ? "Right" : "Left / Mono"), ro("Output (to radio)", a.out),
+      step("Tx level", "attenuation", a.attenuation, 0, 30, 0.5, (v) => (v === 0 ? "Full" : `−${v.toFixed(1)} dB`)),
+      step("PTT to audio delay", "txDelay", a.txDelay, 0, 0.5, 0.1, (v) => `${v.toFixed(1)} s`),
+    ]),
+    section("Operating", [
+      seg("Call CQ on", "txFirst", o.txFirst ? 1 : 0, [[1, "Even (first)"], [0, "Odd (second)"]]),
+      row("Directed CQ", h("input", { type: "text", value: o.cqWord, placeholder: "DX, NA, POTA", maxlength: 4, disabled: !can,
+        onchange: (e) => set("cqWord", e.target.value.trim()) }), "optional"),
+      step("FT8: give up after", "maxCalls", o.maxCalls, 1, 20, 1, (v) => `${v} calls`),
+      step("FT4: give up after", "maxCallsFT4", o.maxCallsFT4, 1, 30, 1, (v) => `${v} calls`),
+      toggle("No repeat QSOs", "skipWorked", o.skipWorked, "skip stations already worked on this band today (UTC)"),
+      toggle("Move off busy Tx frequencies automatically (CQ)", "autoClearFreq", o.autoClearFreq),
+      step("Tx watchdog", "watchdogMinutes", o.watchdogMinutes, 0, 60, 5, (v) => (v === 0 ? "Off" : `${v} min`)),
+      seg("Decoding", "depth", o.depth, [[1, "Fast"], [2, "Normal"], [3, "Deep"]]),
+      ro("Decoder", o.decoder),
+    ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
+    section("Log", [
+      toggle("Also add QSOs to WSJT-X's log", "writeWSJTXLog", d.log.writeWSJTXLog),
+      toggle("Play a sound when a QSO is logged", "soundOnLog", d.log.soundOnLog, "plays on the Mac"),
+      row("Sound", (() => {
+        const sel = h("select", { class: "select", disabled: !can || !d.log.soundOnLog, onchange: (e) => set("logSound", e.target.value) },
+          d.log.sounds.map((x) => new Option(x, x, false, x === d.log.logSound)));
+        return sel;
+      })()),
+    ]),
+    section("LoTW", [
+      toggle("Upload each QSO to LoTW as it's logged", "lotwUpload", d.lotw.upload),
+      ro("TQSL station location", d.lotw.location), ro("Status", d.lotw.status),
+    ]),
+    section("Alerts and privacy", [
+      toggle("Sound when a new country calls CQ", "alertNewCountry", d.alerts.alertNewCountry, "plays on the Mac"),
+      toggle("Privacy mode", "privacyMode", d.alerts.privacyMode, "hides your call and grid on screen"),
+    ]));
+}
+
+// ---------------------------------------------------------------- start
+
+buildNav();
+setPage(page);
+requestAnimationFrame(periodFrame);
+refreshState().then(() => page === "dash" && loadWaterfall());
+setInterval(() => {
+  if (document.hidden) return;
+  refreshState();
+  if (page === "dash") loadWaterfall();
+}, 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshState(); if (page === "dash") loadWaterfall(); } });
+window.addEventListener("resize", () => {
+  drawWF();
+  for (const c of document.querySelectorAll(".page.on canvas.chart")) if (c._opts) drawChart(c);
+});
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+  if (dashMap) tiles(dashMap, pref("mapClean", true));
+  if (fullMap) tiles(fullMap, false);
+  for (const c of document.querySelectorAll(".page.on canvas.chart")) if (c._opts) drawChart(c);
+});
+
+})();

@@ -29,7 +29,8 @@ GridTracker in one window.
   protection against getting stuck transmitting.
 - **Logging and LoTW**: ADIF log, an optional sound for each logged contact, and each contact
   is uploaded through TQSL as soon as it's logged.
-- **Web page** on your network to watch it, and run it, from a phone or tablet.
+- **Phone and tablet**: the same pages and controls in a web page on your network, laid out for a
+  small screen. It can be added to the Home Screen.
 - **Standalone**: WSJT-X doesn't need to be running. If it is, QSO Studio listens alongside it.
 
 ## Requirements
@@ -124,6 +125,25 @@ Switching to Manual while the automation is running lets the current contact fin
 | **Activity** | What the app did, and why |
 | **Settings** | Station, radio, audio, operating, LoTW, web page |
 
+### Phone and tablet
+
+QSO Studio serves the same pages on your network, at port 8075. Settings › Web page shows the link,
+which includes the control key. Open it on the phone, then use Share › Add to Home Screen to run it
+as an app.
+
+- **Phone:** the pages stack, with tabs along the bottom (Dashboard, Band, Roster, Log, More).
+- **Tablet:** a sidebar. From about 1000 px wide, the Dashboard is laid out as on the Mac.
+- **Same controls:**
+  - Start, Stop and Halt Tx;
+  - Automatic or Manual, and the Run, Hunt or Auto strategy;
+  - mode, band, and Tx and Rx frequencies (tap or drag on the waterfall);
+  - Answer and Call (tap any station on a list or the map);
+  - Tune and the antenna tuner;
+  - most settings.
+  Your call, grid, serial port and audio devices are set on the Mac.
+- **Without the key** (a plain address), the page only shows; nothing can be changed.
+- The maps load tiles from Esri. Everything else comes from the Mac.
+
 ## Radio and safety
 
 - **Connecting only reads the radio.** Nothing is transmitted until you press Start or Call.
@@ -212,6 +232,12 @@ Tests/run.sh all    # plus the over-the-air loopback (a few minutes; needs jt9)
     ~/Applications/QSO\ Studio.app/Contents/MacOS/QSOStudio
   ```
 
+  It shares settings with the installed app. Run it only while the installed app is closed, or
+  set `QSOSTUDIO_WEB_PORT` (for example 8076) so the two web servers don't clash.
+- **Web page:** `Resources/web` (plain HTML, CSS and JavaScript; no build step). With
+  `QSOSTUDIO_WEB_DIR=$PWD/Resources/web`, the app serves the files from there, so a page reload
+  picks up edits. The data comes from `/api/<name>` (`WebAPI.swift`).
+
 ### Layout
 
 ```
@@ -220,8 +246,11 @@ Sources/App/       SwiftUI app
   Station.swift      app state: audio, decoding, Tx scheduling, logging
   Radio.swift        Yaesu CAT
   Dashboard.swift    the main screen
+  WebServer.swift    the web page's server
+  WebAPI.swift       what the web page reads, and its controls
 Sources/FTX/       FT8/FT4 encoder and decoder (C)
 Resources/         icon, country file (cty.dat), jt9 notice
+  web/               the phone and tablet page (Leaflet in web/vendor)
 Tests/             engine tests, loopback, sample recordings
 ```
 
@@ -232,3 +261,5 @@ Tests/             engine tests, loopback, sample recordings
   Group, and FFTW: GPLv3, bundled at build time and run as a separate program
   (`Resources/JT9-NOTICE.txt`)
 - Country file `cty.dat` by AD1C ([country-files.com](https://www.country-files.com))
+- [Leaflet](https://leafletjs.com) 1.9.4 for the web page's maps: BSD-2-Clause
+  (`Resources/web/vendor/LICENSE-leaflet.txt`). Map tiles and imagery © Esri and its partners.

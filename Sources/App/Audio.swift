@@ -98,6 +98,11 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
     private var bands: [String] = []
     private var recent: [[Float]] = []
     private var levelAcc: Float = 0
+    // For the web page: the newest rows as palette indexes (0-255, one byte a column), numbered so
+    // a page can ask for only what it hasn't got. Guarded by `lock`.
+    private var webSeq = 0
+    private var webRows: [(seq: Int, time: Double, band: String, px: Data)] = []
+    private var webSpectrum = Data()
     private var levelN = 0
 
     // MARK: Start / stop
@@ -309,12 +314,14 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
         let rel = cols.map { $0 - floor }
 
         let w = Self.columns
+        var idx = [UInt8](repeating: 0, count: w)
         pixels.withUnsafeMutableBufferPointer { px in
             let base = px.baseAddress!
             memmove(base + w, base, (Self.rows - 1) * w * 4)
             for c in 0..<w {
                 let t = (rel[c] + 8) / 36
-                px[c] = Self.palette[Int(max(0, min(1, t)) * 255)]
+                idx[c] = UInt8(max(0, min(1, t)) * 255)
+                px[c] = Self.palette[Int(idx[c])]
             }
         }
         times.insert(Date(), at: 0)
@@ -327,6 +334,15 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
         var k = 1 / Float(recent.count)
         vDSP_vsmul(avg, 1, &k, &avg, 1, vDSP_Length(w))
 
+        // Spectrum for the web page: dB above the floor, -6...+34 as 0...200.
+        let specBytes = Data(avg.map { UInt8(max(0, min(200, (($0 + 6) * 5).rounded()))) })
+        lock.lock()
+        webSeq += 1
+        webRows.append((webSeq, Date().timeIntervalSince1970, band, Data(idx)))
+        if webRows.count > Self.rows { webRows.removeFirst(webRows.count - Self.rows) }
+        webSpectrum = specBytes
+        lock.unlock()
+
         let image = Self.image(pixels)
         let t = times, b = bands
         DispatchQueue.main.async {
@@ -336,6 +352,16 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
             self.rowBands = b
             self.levelDB = level
         }
+    }
+
+    /// Waterfall rows newer than `since` (all of them, up to 2 minutes, for a new page), oldest
+    /// first, and the current spectrum; for the web page. Any thread.
+    func webWaterfall(since: Int) -> [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        let rows = webRows.filter { $0.seq > since }
+        return ["seq": webSeq, "columns": Self.columns, "maxHz": Self.maxHz, "rowsMax": Self.rows,
+                "rows": rows.map { ["seq": $0.seq, "t": $0.time, "band": $0.band, "px": $0.px.base64EncodedString()] },
+                "spectrum": webSpectrum.base64EncodedString()]
     }
 
     private static func image(_ px: [UInt32]) -> CGImage? {
