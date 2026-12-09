@@ -18,6 +18,8 @@ GridTracker in one window.
 - **Automatic or Manual**: let it run (Auto, Hunt or Run), or pick each station yourself.
 - **WSJT-X's own decoder**: `jt9` is bundled, plus a second decoder of its own that fills in
   hashed calls and catches the odd weak signal `jt9` misses.
+- **State and region** next to each station's country (Maryland, Ontario, Bavaria…), from its
+  grid. Grids that cross a border show both ("Maryland / Pennsylvania").
 - **Smart sequencing**:
   - new countries first;
   - no duplicate contacts on the same day;
@@ -132,8 +134,9 @@ Switching to Manual while the automation is running lets the current contact fin
   - a crash or kill (signal handlers send `TX0;`);
   - a transmission that runs past its time (a watchdog in the CAT poll).
 - **Antenna tuner:** when the radio's tuner tunes (started from QSO Studio, from the radio's
-  TUNE button, or on its own), the Dashboard shows it with the SWR as it tunes and the result
-  after. Nothing is keyed over it: a transmission due meanwhile is skipped.
+  TUNE button, or on its own), the Dashboard and the web page show it, with the SWR as it tunes
+  and the result after. The web page also shows live SWR during Tune, for tuning by hand away
+  from the Mac. Nothing is keyed over it: a transmission due meanwhile is skipped.
 - **Tx watchdog:** stops after 20 minutes of transmitting with no answers. Time spent only
   listening doesn't count.
 - **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the
@@ -181,6 +184,7 @@ All in `~/Library/Application Support/QSO Studio/`:
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
 | `ALL.TXT` | Every decode and transmission |
 | `lotw_queue.json` | Contacts waiting to upload |
+| `regions.json` | States and regions already looked up, by grid |
 
 ## Development
 

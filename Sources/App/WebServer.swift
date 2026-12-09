@@ -247,6 +247,16 @@ final class WebServer {
   .badge svg { width: 26px; height: 26px; }
   .badge.run { background: var(--accent); } .badge.tx { background: var(--tx); animation: pulse 1.2s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .65; } }
+  .card.tuner { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, var(--card)); }
+  .card.tuner.ok { border-color: var(--good); background: color-mix(in srgb, var(--good) 10%, var(--card)); }
+  .tunerRow { display: flex; align-items: center; gap: 12px; }
+  .tunerIcon { width: 30px; height: 30px; color: var(--warn); flex: none; } .tunerIcon svg { width: 30px; height: 30px; }
+  .card.tuner.ok .tunerIcon, .card.tuner.ok .tunerTitle { color: var(--good); }
+  .card.tuner.live .tunerIcon { animation: pulse 1.2s ease-in-out infinite; }
+  .tunerTitle { font-weight: 700; font-size: 17px; color: var(--warn); }
+  .tunerText { font-size: 13px; color: var(--muted); margin-top: 2px; }
+  .tunerSWR { margin-left: auto; text-align: right; font-variant-numeric: tabular-nums; }
+  .tunerSWR b { display: block; font-size: 30px; line-height: 1.1; } .tunerSWR span { font-size: 12px; color: var(--muted); }
   .role { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
   .phase { font-size: 20px; font-weight: 650; line-height: 1.25; overflow-wrap: anywhere; }
   .rig { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
@@ -366,6 +376,14 @@ final class WebServer {
         <button id="startStop" class="btn primary wide"></button>
         <button id="skip" class="btn" hidden></button>
         <button id="halt" class="btn danger"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>Halt Tx</button>
+      </div>
+    </div>
+
+    <div class="card tuner" id="tunerCard" hidden>
+      <div class="tunerRow">
+        <div class="tunerIcon" id="tunerIcon"></div>
+        <div><div class="tunerTitle" id="tunerTitle"></div><div class="tunerText" id="tunerText"></div></div>
+        <div class="tunerSWR" id="tunerSWR"></div>
       </div>
     </div>
 
@@ -542,7 +560,8 @@ function renderOperate() {
   $("phase").textContent = s.running ? s.phase : (s.connected ? "Ready" : "Radio not connected");
   $("rig").textContent = s.radio.band ? [s.radio.mode, s.radio.band, s.radio.dialMHz.toFixed(3) + " MHz", "Tx " + s.radio.txDF + " Hz", s.radio.dxCall ? "DX " + s.radio.dxCall : ""].filter(Boolean).join(" · ") : "";
   const flags = $("flags"); flags.replaceChildren();
-  if (tx) flags.append(el("span", "flag tx", "Transmitting"));
+  if (tx && !s.tune.autotuning) flags.append(el("span", "flag tx", "Transmitting"));
+  renderTuner(s);
   if (s.qsoCall) flags.append(el("span", "flag call", s.qsoCall + (s.qsoCountry ? " · " + s.qsoCountry : "")));
   if (!can) flags.append(el("span", "flag", "View only · open the control link from QSO Studio › Settings"));
 
@@ -682,6 +701,31 @@ function renderStats() {
   if (st.best) { const b = $("best"); b.replaceChildren(qsoRow(st.best, false)); }
 }
 
+// The radio's antenna tuner, or QSO Studio's steady Tune tone: live SWR, big enough to read
+// from across the yard; then the result for a while after.
+function renderTuner(s) {
+  const card = $("tunerCard"), t = s.tune;
+  const live = t.autotuning || t.on;
+  card.hidden = !live && !t.result;
+  if (card.hidden) return;
+  card.className = "card tuner" + (live ? " live" : t.resultWarn ? "" : " ok");
+  $("tunerIcon").innerHTML = icon.fork;
+  const swr = t.swr > 0 ? t.swr.toFixed(1) : "–";
+  if (t.autotuning) {
+    $("tunerTitle").textContent = t.tuner + "…";
+    $("tunerText").textContent = t.seconds + " s · QSO Studio won't transmit until it's done";
+  } else if (t.on) {
+    $("tunerTitle").textContent = "Tune: steady tone";
+    $("tunerText").textContent = `${s.radio.txDF} Hz` + (t.po >= 0 ? ` · PO ${t.po}%` : "")
+      + ` · stops in ${Math.floor(t.left / 60)}:${String(t.left % 60).padStart(2, "0")}`;
+  } else {
+    $("tunerTitle").textContent = t.result;
+    $("tunerText").textContent = t.resultWarn ? "The SWR is still high: check the antenna" : "Ready";
+  }
+  $("tunerSWR").innerHTML = live || t.resultSWR > 0
+    ? `<b>${live ? swr : t.resultSWR.toFixed(1)}</b><span>SWR</span>` : "";
+}
+
 async function refresh() {
   try {
     const r = await fetch("/api/state", { cache: "no-store", headers: { "X-QSOStudio-Key": key() } });
@@ -692,7 +736,13 @@ async function refresh() {
   }
 }
 refresh();
-setInterval(() => { if (!document.hidden) refresh(); }, 2500);
+// Every 2.5 s; every second while tuning (to watch the SWR).
+let lastRefresh = 0;
+setInterval(() => {
+  if (document.hidden) return;
+  const fast = S && S.tune && (S.tune.on || S.tune.autotuning);
+  if (fast || Date.now() - lastRefresh >= 2400) { lastRefresh = Date.now(); refresh(); }
+}, 1000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 </script>
 </body>

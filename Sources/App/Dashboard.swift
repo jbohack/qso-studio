@@ -346,10 +346,15 @@ struct ContactPanel: View {
 
     private func header(call: String, target t: QSOEngine.Target?) -> some View {
         let country = CountryFile.shared.entity(forCall: call)?.name
+        let region = c.region(of: call, urgent: true)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(call).font(.title2.weight(.bold))
-                if let country { Text(country).foregroundStyle(.secondary).lineLimit(1) }
+                if let country {
+                    Text([country, region].compactMap { $0 }.joined(separator: " · "))
+                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                        .help(region.map { "\($0), \(country) (from their grid)" } ?? country)
+                }
                 Spacer()
                 if let t { Text(c.stepText(t.step)).font(.callout.weight(.medium)).foregroundStyle(Color.accentColor) }
             }
@@ -475,7 +480,7 @@ struct CQPanel: View {
                             .overlay(Capsule().strokeBorder(Hue.cq.opacity(0.7)))
                     }
                 }
-                Text([r.country, r.workedBand ? "worked today" : ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text([r.country, c.region(of: r.call) ?? "", r.workedBand ? "worked today" : ""].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
@@ -508,7 +513,9 @@ struct CQPanel: View {
                             .padding(.horizontal, 4).padding(.vertical, 1)
                             .background(tag.1, in: Capsule())
                     }
-                    Text(r.snr.map { String(format: "%+d dB", $0) } ?? "").font(.caption).foregroundStyle(.secondary)
+                    Text([r.snr.map { String(format: "%+d dB", $0) } ?? "", r.country, c.region(of: r.call) ?? ""]
+                            .filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Text(c.redact(r.message)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
             }

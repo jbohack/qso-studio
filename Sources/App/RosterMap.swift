@@ -46,7 +46,9 @@ struct RosterPage: View {
                     }
                 }
                 .width(min: 80, ideal: 110)
-                TableColumn("Country") { e in Text(e.country.isEmpty ? "—" : e.country).lineLimit(1) }
+                TableColumn("Country") { e in
+                    Text(e.country.isEmpty ? "—" : [e.country, c.region(of: e.call)].compactMap { $0 }.joined(separator: " · ")).lineLimit(1)
+                }
                     .width(min: 90, ideal: 140)
                 TableColumn("Grid") { e in Text(e.grid) }
                     .width(min: 40, ideal: 50)

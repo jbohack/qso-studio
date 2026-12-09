@@ -107,6 +107,7 @@ final class Station: ObservableObject {
     private let tx = TxAudio()
     let engine = QSOEngine()
     let lotw = LoTW(dir: Station.supportDir)
+    let regions = RegionLookup(dir: Station.supportDir)
     private let defaults = UserDefaults.standard
 
     // MARK: Settings
@@ -338,6 +339,7 @@ final class Station: ObservableObject {
             log("Imported station, radio and audio settings from WSJT-X")
         }
         lotw.onChange = { [weak self] in self?.objectWillChange.send() }
+        regions.onChange = { [weak self] in self?.objectWillChange.send() }
         lotw.report = { [weak self] in self?.log($0) }
         log("QSO Studio started")
         if Self.simulate { radio.simulate(dialHz: Bands.dial(manualBand, mode: mode) ?? 7_074_000); log("DRY RUN: simulated radio, silent audio") }
@@ -470,6 +472,17 @@ final class Station: ObservableObject {
             return (CLLocationCoordinate2D(latitude: c.lat, longitude: c.lon), false)
         }
         return nil
+    }
+
+    /// The state, province or region a station is in, from its grid ("Maryland"; "Maryland /
+    /// Pennsylvania" when the grid crosses the line). Nil until it's been looked up (the first
+    /// time a grid is seen it takes a few seconds; `urgent` puts it first in line).
+    func region(of call: String, urgent: Bool = false) -> String? {
+        let fromTarget = engine.target.flatMap { Calls.same($0.call, call) && !$0.grid.isEmpty ? $0.grid : nil }
+        let fromRoster = roster.first { $0.call == call }.flatMap { $0.grid.isEmpty ? nil : $0.grid }
+        guard let grid = fromTarget ?? fromRoster ?? gridCache[Calls.clean(call)],
+              let country = CountryFile.shared.entity(forCall: call)?.name else { return nil }
+        return regions.region(grid: grid, country: country, urgent: urgent)
     }
 
     /// Two other stations in a QSO with each other, heard in the last few minutes (the roster's
@@ -1609,7 +1622,8 @@ final class Station: ObservableObject {
             "active": active,
             "strategy": opMode == .auto ? "Auto · \(active == "run" ? "Run" : "Hunt")" : opMode.label,
             "phase": redact(running ? phase : (radioConnected ? "Ready" : sourceLine)), "qsoCall": qsoCall,
-            "qsoCountry": qsoCall.isEmpty ? "" : (CountryFile.shared.entity(forCall: qsoCall)?.name ?? ""),
+            "qsoCountry": qsoCall.isEmpty ? "" : [CountryFile.shared.entity(forCall: qsoCall)?.name, region(of: qsoCall)]
+                .compactMap { $0 }.joined(separator: " · "),
             "switching": "",
             "radio": ["band": band, "mode": mode.rawValue, "dialMHz": Double(dialHz) / 1e6, "txDF": txFreq,
                       "transmitting": transmitting, "dxCall": qsoCall,
@@ -1618,8 +1632,13 @@ final class Station: ObservableObject {
             "bands": Bands.all.filter { $0.name != "2m" }.map { ["button": $0.name, "name": $0.name] },
             "currentBand": band,
             "tune": ["on": tuning, "left": tuneLeft, "autotuning": tunerBusy,
-                     "tuner": tunerBusy ? (radio.tunerTuning ? "Antenna tuner tuning" : "Radio transmitting by itself")
-                        : (recentTunerResult.map(Self.tunerText) ?? "")],
+                     "tuner": radio.tunerTuning ? "Antenna tuner tuning" : "Radio transmitting by itself",
+                     "seconds": tunerStarted.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0,
+                     "swr": (tunerBusy || tuning) ? (radio.swr ?? -1) : -1,
+                     "po": (tunerBusy || tuning) ? (radio.poMeter ?? -1) : -1,
+                     "result": recentTunerResult.map(Self.tunerText) ?? "",
+                     "resultSWR": recentTunerResult?.swr ?? -1,
+                     "resultWarn": (recentTunerResult?.swr ?? 0) > 2],
             "counts": ["session": qsos.count, "sessionSplit": split.joined(separator: " · "), "lastHour": lastHourQSOs,
                        "today": stats.today, "total": stats.total, "countries": stats.entities],
             "session": session,
