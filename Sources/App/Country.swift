@@ -64,6 +64,8 @@ final class CountryFile {
         lock.withLock { cache = [:] }
         var current: (name: String, cont: String)?
         var waeOnly = false
+        var waePrefix = ""
+        var waeExact: [(call: String, prefix: String)] = []   // exact calls listed under a WAE-only entity
         var pending = ""
         for raw in text.split(whereSeparator: \.isNewline) {
             let line = String(raw)
@@ -77,21 +79,39 @@ final class CountryFile {
                 // Turkey…), not a DXCC one. Like WSJT-X (by default), skip them: their calls then
                 // fall through to the DXCC entity (Italy, Scotland, Asiatic Turkey).
                 waeOnly = f[7].hasPrefix("*")
+                waePrefix = waeOnly ? String(f[7].dropFirst().prefix { $0 != "/" }).uppercased() : ""
                 if !waeOnly, !f[7].isEmpty { add(f[7], Entity(name: f[0], continent: f[3])) }
                 pending = ""
                 continue
             }
-            guard let cur = current, !waeOnly else { continue }
+            guard let cur = current else { continue }
             pending += line.trimmingCharacters(in: .whitespaces)
             let done = pending.hasSuffix(";")
             for item in pending.trimmingCharacters(in: CharacterSet(charactersIn: ";")).split(separator: ",") {
                 if item.isEmpty { continue }
-                parse(String(item), cur)
+                if !waeOnly { parse(String(item), cur) }
+                // Its exact calls are listed because their prefix misleads (IT9ABC/N, MM/OK1ABC):
+                // keep them, as the DXCC entity of the WAE prefix (IT9: Italy), found below.
+                else if item.hasPrefix("="), let k = Self.key(String(item.dropFirst())) { waeExact.append((k, waePrefix)) }
             }
             pending = ""
             if done { current = nil }
         }
+        // Not over a DXCC entity's own listing of the call (4U1VIC: Austria lists it too).
+        for w in waeExact where exact[w.call] == nil {
+            let p = w.prefix
+            if let n = stride(from: min(maxPrefix, p.count), through: 1, by: -1).first(where: { prefixes[String(p.prefix($0))] != nil }) {
+                exact[w.call] = prefixes[String(p.prefix(n))]
+            }
+        }
         return !prefixes.isEmpty
+    }
+
+    /// The call or prefix in a cty.dat item, without its overrides ("(14)", "[28]", "{EU}", …).
+    private static func key(_ item: String) -> String? {
+        let s = item.trimmingCharacters(in: .whitespaces)
+        let k = String(s[..<(s.firstIndex(where: { "([{<~".contains($0) }) ?? s.endIndex)]).uppercased()
+        return k.isEmpty ? nil : k
     }
 
     private func parse(_ item: String, _ cur: (name: String, cont: String)) {

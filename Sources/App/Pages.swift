@@ -54,7 +54,11 @@ private struct LogTable: View, Equatable {
     let rows: [LogEntry]
 
     static func == (a: Self, b: Self) -> Bool {
-        a.rows.count == b.rows.count && zip(a.rows, b.rows).allSatisfy { $0.id == $1.id }
+        // Every shown field, not just the id: a reload can fill in a grid or report.
+        a.rows.count == b.rows.count && zip(a.rows, b.rows).allSatisfy { x, y in
+            x.id == y.id && x.grid == y.grid && x.mode == y.mode && x.sent == y.sent && x.rcvd == y.rcvd
+                && x.entity == y.entity && x.km == y.km
+        }
     }
 
     var body: some View {

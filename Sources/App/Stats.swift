@@ -18,11 +18,14 @@ struct LogEntry: Identifiable {
     init?(_ r: [String: String], cty: CountryFile) {
         guard let call = r["call"]?.uppercased(), !call.isEmpty,
               let d = r["qso_date"], d.count == 8 else { return nil }
-        let t = (r["time_on"] ?? "000000").padding(toLength: 6, withPad: "0", startingAt: 0)
-        // A malformed date or time would otherwise become year 1 or wrap into another day.
+        // A malformed date can't be placed: skip it (it would become year 1). A malformed time
+        // ("12:34:56", "2460") keeps the QSO, at what's readable of it: dropping it would hide a
+        // contact from worked-before, and the same station could be worked again that day.
+        let t = String((r["time_on"] ?? "").filter { $0.isASCII && $0.isNumber }.prefix(6)).padding(toLength: 6, withPad: "0", startingAt: 0)
+        var h = Int(t.prefix(2)) ?? 0, mi = Int(t.dropFirst(2).prefix(2)) ?? 0, sec = Int(t.suffix(2)) ?? 0
+        if !(0...23).contains(h) { (h, mi, sec) = (0, 0, 0) } else if !(0...59).contains(mi) { (mi, sec) = (0, 0) } else if !(0...59).contains(sec) { sec = 0 }
         guard let y = Int(d.prefix(4)), let mo = Int(d.dropFirst(4).prefix(2)), let dd = Int(d.suffix(2)),
-              let h = Int(t.prefix(2)), let mi = Int(t.dropFirst(2).prefix(2)), let sec = Int(t.suffix(2)),
-              (1...12).contains(mo), (1...31).contains(dd), (0...23).contains(h), (0...59).contains(mi), (0...60).contains(sec),
+              (1...12).contains(mo), (1...31).contains(dd),
               let date = Calendar.utc.date(from: DateComponents(year: y, month: mo, day: dd, hour: h, minute: mi, second: sec))
         else { return nil }
         self.call = call
