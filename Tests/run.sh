@@ -20,6 +20,9 @@ build() {   # build <test file> <dir>
 echo "== Engine tests"
 build Tests/sim/EngineTests.swift "$WORK/et"
 "$WORK/et/run" | tail -3
+mkdir -p "$WORK/seq"
+build Tests/sim/SequencingTests.swift "$WORK/seq"
+"$WORK/seq/run" | tail -3
 if [[ "${1:-}" == "all" ]]; then
     echo "== Over-the-air loopback"
     build Tests/sim/OTALoopback.swift "$WORK/ota"
