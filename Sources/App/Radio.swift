@@ -76,11 +76,33 @@ final class Radio: ObservableObject {
             .map { "/dev/" + $0 }.sorted()
     }
 
-    static var wsjtxRunning: Bool {
-        NSWorkspace.shared.runningApplications.contains {
-            $0.bundleIdentifier == "org.k1jt.wsjtx" || ($0.localizedName ?? "").lowercased() == "wsjtx"
-                || $0.executableURL?.lastPathComponent == "wsjtx"
+    /// Main thread. Scanning every running app's name and path took ~10% of the main thread (it's
+    /// asked every 3 s): scanned once, then kept up to date as apps launch and quit.
+    static var wsjtxRunning: Bool { WSJTXWatch.shared.running }
+
+    private final class WSJTXWatch {
+        static let shared = WSJTXWatch()
+        private(set) var running = WSJTXWatch.scan()
+        private var observers: [NSObjectProtocol] = []
+
+        init() {
+            let nc = NSWorkspace.shared.notificationCenter
+            observers = [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification].map { name in
+                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] n in
+                    guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                          Self.isWSJTX(app) else { return }
+                    // Two copies can run: on a quit, count what's left (not the one quitting).
+                    self?.running = name == NSWorkspace.didLaunchApplicationNotification
+                        || NSWorkspace.shared.runningApplications.contains { $0 != app && Self.isWSJTX($0) }
+                }
+            }
         }
+
+        static func isWSJTX(_ a: NSRunningApplication) -> Bool {
+            a.bundleIdentifier == "org.k1jt.wsjtx" || (a.localizedName ?? "").lowercased() == "wsjtx"
+                || a.executableURL?.lastPathComponent == "wsjtx"
+        }
+        static func scan() -> Bool { NSWorkspace.shared.runningApplications.contains(where: isWSJTX) }
     }
 
     // MARK: Connect
