@@ -8,9 +8,10 @@ import Foundation
 // Everything shown is what the Mac app shows, worked out the same way; private mode is honoured.
 
 extension Station {
-    /// Formatters are slow to make, and these run on the main thread every second.
-    private static let webHHMM: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
-    private static let webHHMMSS: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f }()
+    /// Formatters are slow to make, and these run on the main thread every second. Local times
+    /// follow the Mac's time zone if it changes while QSO Studio runs (autoupdatingCurrent).
+    private static let webHHMM: DateFormatter = { let f = DateFormatter(); f.timeZone = .autoupdatingCurrent; f.dateFormat = "HH:mm"; return f }()
+    private static let webHHMMSS: DateFormatter = { let f = DateFormatter(); f.timeZone = .autoupdatingCurrent; f.dateFormat = "HH:mm:ss"; return f }()
     private static let webUTCDateTime: DateFormatter = {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyy-MM-dd HH:mm"; return f
@@ -19,7 +20,9 @@ extension Station {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "UTC"); f.dateFormat = "yyyy-MM-dd"; return f
     }()
-    private static let webShortTime: DateFormatter = { let f = DateFormatter(); f.dateStyle = .none; f.timeStyle = .short; return f }()
+    private static let webShortTime: DateFormatter = {
+        let f = DateFormatter(); f.timeZone = .autoupdatingCurrent; f.dateStyle = .none; f.timeStyle = .short; return f
+    }()
     private static let webISO = ISO8601DateFormatter()
 
     func webAPI(_ name: String, _ q: [String: String]) -> Data? {

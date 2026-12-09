@@ -199,13 +199,13 @@ function setPage(id) {
 
 let S = null;                 // the latest /api/state
 let clockOffset = 0;          // the Mac's clock minus this device's, ms
-let lastOK = 0, inflight = false;
+let lastOK = 0, inflight = false, reqStart = 0;
 const seen = {};              // versions already fetched, per resource
 
 async function refreshState() {
   if (inflight) return;
   inflight = true;
-  const t0 = Date.now();
+  const t0 = reqStart = Date.now();
   try {
     const s = await getJSON("/api/state", 4000);
     const t1 = Date.now();
@@ -220,9 +220,16 @@ async function refreshState() {
     checkOffline();
   } finally { inflight = false; }
 }
-/** No answer for a few seconds: say so, and dim what's shown (it's out of date). */
+/** A request failed with no answer for a few seconds: say so, and dim what's shown (it's out of
+ *  date). */
 function checkOffline() { if (Date.now() - lastOK > 4000) setOffline(true); }
+/** A request still waiting after 4 s counts as failed (its timeout is longer). */
+function checkStalled() { if (inflight && Date.now() - reqStart > 4000) checkOffline(); }
+/** Back from the background: dim what's shown until the Mac answers, but no "can't reach"
+ *  banner (the content would jump) unless a request actually fails: Wi-Fi is still waking. */
+function markStale() { if (Date.now() - lastOK > 4000) document.body.classList.add("stale"); }
 function setOffline(off) {
+  if (!off) document.body.classList.remove("stale");
   if ($("offline").hidden === !off) return;
   $("offline").hidden = !off;
   document.body.classList.toggle("stale", off);
@@ -552,7 +559,7 @@ async function loadWaterfall() {
   if (WF.busy) return;
   WF.busy = true;
   let d;
-  try { d = await getJSON("/api/waterfall?since=" + WF.seq, 4000); } catch { return; } finally { WF.busy = false; }
+  try { d = await getJSON("/api/waterfall?since=" + WF.seq, WF.seq ? 4000 : 12000); } catch { return; } finally { WF.busy = false; }
   if (!WF.img || d.columns !== WF.cols || d.seq < WF.seq) { wfReset(d.columns, d.rowsMax); if (d.seq < WF.seq) return; }
   WF.maxHz = d.maxHz;
   const rows = d.rows.filter((r) => r.seq == null || r.seq > WF.seq);
@@ -720,7 +727,7 @@ const HUE = { toMe: "#e07c0a", cq: "#2fa866", other: "#3a86ff", mine: "#0a84ff" 
 let MAPDATA = null, mapSig = "";
 async function loadMap() {
   let d;
-  try { d = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { return; }
+  try { d = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { delete seen.map; return; }
   // The same stations as last time: leave the markers be (no flicker, no work).
   const sig = JSON.stringify(d) + "|" + page;
   if (sig === mapSig) return;
@@ -961,7 +968,7 @@ function drawFullMap() {
 
 let DECODES = null;
 async function loadDecodes() {
-  try { DECODES = await getJSON("/api/decodes"); } catch { return; }
+  try { DECODES = await getJSON("/api/decodes"); } catch { delete seen.decodes; return; }
   renderDecodes();
 }
 
@@ -1047,7 +1054,7 @@ function decodeList(el, rows, emptyText) {
 
 let ROSTER = null;
 async function loadRoster() {
-  try { ROSTER = await getJSON("/api/roster"); } catch { return; }
+  try { ROSTER = await getJSON("/api/roster"); } catch { delete seen.roster; return; }
   renderRoster();
 }
 function renderRoster() {
@@ -1078,7 +1085,7 @@ async function loadLog() {
   const scope = pref("logScope", "today"), q = $("logSearch").value.trim();
   const mine = ++logSeq;
   let d;
-  try { d = await getJSON(`/api/log?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}`); } catch { return; }
+  try { d = await getJSON(`/api/log?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}`); } catch { delete seen.log; return; }
   if (mine !== logSeq) return;                    // a newer search (or scope) is on its way
   segment($("logScope"), [["today", "Today"], ["session", "This Session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false);
   $("logCaption").textContent = `${d.count} QSO${d.count === 1 ? "" : "s"}` + (d.count > d.entries.length ? ` · showing the latest ${d.entries.length}` : "");
@@ -1170,7 +1177,7 @@ const tilesEl = (tiles) => h("div", { class: "tiles" }, tiles.map((t) => h("div"
 
 async function loadStats() {
   let d;
-  try { d = await getJSON("/api/stats"); } catch { return; }
+  try { d = await getJSON("/api/stats"); } catch { delete seen.stats; return; }
   const el = $("statsBody");
   if (!d.total) { el.replaceChildren(h("div", { class: "empty", text: "No QSOs logged yet. Statistics come from your log." })); return; }
   const perDay = h("div", { class: "card" }, h("h3", null, "QSOs per day", h("small", { text: `Last ${d.perDay.length} days, UTC` })));
@@ -1192,7 +1199,7 @@ async function loadStats() {
 
 async function loadEvents() {
   let d;
-  try { d = await getJSON("/api/events"); } catch { return; }
+  try { d = await getJSON("/api/events"); } catch { delete seen.events; return; }
   fill($("actList"), JSON.stringify(d.events), () => d.events.map((e) =>
     h("div", { class: "a-item" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))));
 }
@@ -1204,7 +1211,7 @@ const bandStatus = (s) => ({ good: "good", fair: "warning" }[String(s).toLowerCa
 const kpStatus = (k) => (k < 4 ? "good" : k < 5 ? "warning" : k < 7 ? "serious" : "critical");
 async function loadProp() {
   let d;
-  try { d = await getJSON("/api/propagation"); } catch { return; }
+  try { d = await getJSON("/api/propagation"); } catch { delete seen.prop; return; }
   if (d.loading || (!d.kp.length && !d.error)) setTimeout(() => page === "prop" && loadProp(), 4000);   // still fetching
   const el = $("propBody");
   const chip = (st, text, now) => h("span", { class: "chipst", style: `background:${STATUS_COLOR[st]}` + (now ? ";outline:1px solid var(--text);outline-offset:1px" : ""), text });
@@ -1261,7 +1268,7 @@ async function loadProp() {
 
 async function loadSettings() {
   let d;
-  try { d = await getJSON("/api/settings"); } catch { return; }
+  try { d = await getJSON("/api/settings"); } catch { delete seen.settings; return; }
   const can = true;
   const set = (k, v) => act("set", `${k}=${v}`).then(() => setTimeout(loadSettings, 250));
   const row = (label, control, small) => h("div", { class: "set-row" }, h("div", { class: "lab" }, label, small ? h("small", { text: small }) : null), control);
@@ -1329,18 +1336,18 @@ requestAnimationFrame(periodFrame);
 refreshState().then(() => page === "dash" && loadWaterfall());
 setInterval(() => {
   if (document.hidden) return;
-  checkOffline();
+  checkStalled();
   refreshState();
   if (page === "dash") loadWaterfall();
 }, 1000);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   // Back from the background (or the lock screen): what's shown is old until the Mac answers.
-  checkOffline();
+  markStale();
   refreshState(); if (page === "dash") loadWaterfall();
 });
 // iOS can restore the page from its back/forward cache, timers and all, long after it was left.
-window.addEventListener("pageshow", (e) => { if (e.persisted) { checkOffline(); refreshState(); } });
+window.addEventListener("pageshow", (e) => { if (e.persisted) { markStale(); refreshState(); } });
 window.addEventListener("resize", () => {
   drawWF();
   for (const c of document.querySelectorAll(".page.on canvas.chart")) if (c._opts) drawChart(c);
