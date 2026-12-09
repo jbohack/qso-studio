@@ -62,6 +62,12 @@ struct DecodeRow: Identifiable, Equatable {
     var workedBand = false
     var lotw = false
     static func == (a: DecodeRow, b: DecodeRow) -> Bool { a.id == b.id }
+    /// "HHMMSS" as "HH:MM:SS".
+    static func clock(_ utc: String) -> String {
+        guard utc.count == 6 else { return utc }
+        let c = Array(utc)
+        return "\(c[0])\(c[1]):\(c[2])\(c[3]):\(c[4])\(c[5])"
+    }
 }
 
 /// A station heard recently (GridTracker's Call Roster).
@@ -531,11 +537,15 @@ final class Station: ObservableObject {
     }
     var band: String { Bands.name(dialHz) }
     var radioConnected: Bool { radio.state.isConnected }
-    /// Stations calling CQ in the last two periods of this mode and band, best first: new
-    /// countries, new countries on this band, new grids, then signal. One line per station.
+    /// Stations calling CQ in the latest period heard (this mode and band), best first: new
+    /// countries, new countries on this band, new grids, then signal. Each period's decodes
+    /// replace the list, so it's only who's calling now; while we transmit it keeps the last
+    /// period heard (the one to answer). Empty once nothing's been heard for two periods.
     var newCQs: [DecodeRow] {
-        let now = mode.slot(at: Date().timeIntervalSince1970)
-        return recentRows(.cq, since: now - 3, excluding: myCall).sorted { a, b in
+        let now = mode.slot(at: Date().timeIntervalSince1970), m = mode, b = band
+        guard let heard = rows.last(where: { $0.mode == m && $0.decode != nil && $0.kind != .mine && $0.band == b })?.slot,
+              heard >= now - 2 else { return [] }
+        return recentRows(.cq, since: heard, excluding: myCall).sorted { a, b in
             func rank(_ r: DecodeRow) -> Int { (r.workedBand ? 0 : 1) * 1000 + (r.newCountry ? 3 : r.newCountryBand ? 2 : r.newGrid ? 1 : 0) * 100 + (r.snr ?? -30) }
             return rank(a) > rank(b)
         }

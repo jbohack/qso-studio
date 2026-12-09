@@ -514,7 +514,7 @@ struct ContactPanel: View {
 
 // MARK: CQs now
 
-/// Everyone calling CQ in the last two periods, best first (new countries, new on this band, new
+/// Everyone calling CQ in the latest period heard (replaced each period), best first (new countries, new on this band, new
 /// grids, then signal). Call (or double-click) works that station.
 struct CQPanel: View {
     @EnvironmentObject var c: Station
@@ -574,6 +574,7 @@ struct CQPanel: View {
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
+            heard(r)
             if working {
                 Text("Working").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
             } else {
@@ -610,6 +611,7 @@ struct CQPanel: View {
                 Text(c.redact(r.message)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
+            heard(r)
             Button("Answer") { if let d = r.decode { c.call(d) } }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
@@ -622,6 +624,12 @@ struct CQPanel: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { if let d = r.decode { c.call(d) } }
         .help("\(r.call) is calling you: \(c.redact(r.message))")
+    }
+
+    /// When it was heard: the period's start, UTC to the second, as WSJT-X shows it.
+    private func heard(_ r: DecodeRow) -> some View {
+        Text(DecodeRow.clock(r.utc)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+            .help("Heard at \(DecodeRow.clock(r.utc)) UTC")
     }
 
     private func badge(_ r: DecodeRow) -> (String, Color)? {

@@ -462,6 +462,7 @@ function renderCQs() {
         h("div", { class: "l1" }, h("span", { class: "call", text: r.call }), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
           h("span", { class: "hint", text: join(r.snr != null ? signed(r.snr) + " dB" : "", r.country, r.region) })),
         h("div", { class: "l2 mono", text: r.message })),
+      h("span", { class: "heard mono", text: r.heard, title: `Heard at ${r.heard} UTC` }),
       h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
     for (const r of s.cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.working ? null : r.id, message: r.message, info: join(signed(r.snr) + " dB", r.country, r.region, r.workedBand ? "worked today" : "") }) },
       h("span", { class: "snr", text: signed(r.snr) }),
@@ -470,6 +471,7 @@ function renderCQs() {
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
           r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
         h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "") })),
+      h("span", { class: "heard mono", text: r.heard, title: `Heard at ${r.heard} UTC` }),
       r.working ? h("span", { class: "working-label", text: "Working" })
         : h("button", { class: "btn small", disabled: !can, onclick: () => act("call", r.id) }, "Call")));
     return rows;

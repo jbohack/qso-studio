@@ -167,7 +167,7 @@ extension Station {
          "region": region(of: r.call) ?? "", "workedBand": r.workedBand,
          "badge": r.newCountry ? "NEW" : r.newCountryBand ? "BAND" : r.newGrid ? "GRID" : "",
          "directed": CQInfo.parse(r.message)?.directed ?? "", "message": redact(r.message),
-         "working": Calls.same(r.call, qsoCall)]
+         "working": Calls.same(r.call, qsoCall), "heard": DecodeRow.clock(r.utc)]
     }
 
     private static func kindName(_ k: DecodeRow.Kind) -> String {
