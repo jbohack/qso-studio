@@ -165,6 +165,9 @@ final class Station: ObservableObject {
     @Published var depth: Int { didSet { save("depth", depth) } }
     @Published var writeWSJTXLog: Bool { didSet { save("writeWSJTXLog", writeWSJTXLog) } }
     @Published var autoClearFreq: Bool { didSet { save("autoClearFreq", autoClearFreq) } }
+    /// The highest Tx audio frequency to move to. Some radios cut high audio in DATA mode (an
+    /// FT-991A with DATA MODE "OTHERS" lost most of its power above about 2 kHz).
+    @Published var txMaxHz: Int { didSet { save("txMaxHz", txMaxHz) } }
     @Published var alertNewCountry: Bool { didSet { save("alertNewCountry", alertNewCountry) } }
     @Published var soundOnLog: Bool { didSet { save("soundOnLog", soundOnLog) } }
     @Published var logSound: String { didSet { save("logSound", logSound) } }
@@ -313,7 +316,7 @@ final class Station: ObservableObject {
             "myCall": "", "myGrid": "", "audioIn": "USB Audio CODEC", "audioOut": "USB Audio CODEC", "inRight": false,
             "serialPort": "", "baud": 38_400, "txFreq": 1500, "rxFreq": 1500, "attenuation": 0.0, "txDelay": 0.2,
             "mode": "FT8", "opMode": "auto", "cqWord": "", "txFirst": true, "maxCalls": 2, "maxCallsFT4": 2,
-            "skipWorked": true, "watchdogMinutes": 20, "depth": 3, "writeWSJTXLog": true, "autoClearFreq": true,
+            "skipWorked": true, "watchdogMinutes": 20, "depth": 3, "writeWSJTXLog": true, "autoClearFreq": true, "txMaxHz": 2600,
             "alertNewCountry": true, "soundOnLog": true, "logSound": "Hero", "manualBand": "20m", "webEnabled": true, "privacyMode": false, "rosterMinutes": 3,
             "lotwUpload": true, "connectAtLaunch": true, "mapClean": true, "mapShowQSOs": true, "manualControl": false,
             "lotwLocation": defaultLocation,
@@ -341,6 +344,7 @@ final class Station: ObservableObject {
         depth = defaults.integer(forKey: "depth")
         writeWSJTXLog = defaults.bool(forKey: "writeWSJTXLog")
         autoClearFreq = defaults.bool(forKey: "autoClearFreq")
+        txMaxHz = min(3000, max(1000, defaults.integer(forKey: "txMaxHz")))
         alertNewCountry = defaults.bool(forKey: "alertNewCountry")
         soundOnLog = defaults.bool(forKey: "soundOnLog")
         logSound = defaults.string(forKey: "logSound") ?? "Hero"
@@ -984,12 +988,29 @@ final class Station: ObservableObject {
     /// The radio's meters over the last transmission, e.g. "PO 64% · ALC 12% · SWR 1.2".
     @Published private(set) var lastTxReport = ""
     private var noPowerWarned = false
+    /// The strongest transmission this session at the current power setting, and its audio
+    /// frequency: a radio that filters high Tx audio shows up as much less power higher up.
+    private var bestPO: (po: Int, freq: Int, power: Int?)?
+    private var weakHighWarned = false
 
-    private func noteTxMeters() {
+    private func noteTxMeters(freq: Int) {
         guard !Self.simulate else { return }
         let p = radio.txPeaks
         guard p.readings > 0 else { lastTxReport = "no meter readings"; return }
         lastTxReport = "PO \(p.po)% · ALC \(p.alc)%" + (p.swr.map { String(format: " · SWR %.1f", $0) } ?? "")
+        if p.po >= 3 {
+            if let b = bestPO, b.power != radio.powerW { bestPO = nil }        // power changed: start over
+            if bestPO.map({ p.po > $0.po }) ?? true { bestPO = (p.po, freq, radio.powerW) }
+            if let b = bestPO, freq >= b.freq + 300, p.po * 2 < b.po {
+                if !weakHighWarned {
+                    weakHighWarned = true
+                    log("Low power at \(freq) Hz: PO \(p.po)%, against \(b.po)% at \(b.freq) Hz. The radio is cutting high Tx audio "
+                        + "(its DATA mode filter or shift): set Settings › Highest Tx audio below \(freq) Hz, or open the radio's filter.")
+                }
+            } else {
+                weakHighWarned = false                                    // a normal one: warn again next time
+            }
+        }
         if p.po < 3 {
             if !noPowerWarned {
                 noPowerWarned = true
@@ -1230,7 +1251,8 @@ final class Station: ObservableObject {
         }
         var text = plan.message
         if plan.kind == .cq, autoClearFreq, let f = clearFrequency() , abs(f - txFreq) > 0 {
-            log("Tx frequency \(txFreq) Hz is busy, moved to \(f) Hz")
+            log(txFreq > txMaxHz ? "Tx frequency \(txFreq) Hz is above the highest set (\(txMaxHz) Hz), moved to \(f) Hz"
+                : "Tx frequency \(txFreq) Hz is busy, moved to \(f) Hz")
             txFreq = f
         }
         guard let enc = FTXEncoder.tones(text, mode: mode) else {
@@ -1283,7 +1305,7 @@ final class Station: ObservableObject {
                 guard let self else { return }
                 self.transmitting = false
                 self.addOwnRow(slot: slot)
-                self.noteTxMeters()
+                self.noteTxMeters(freq: freq)
             }
         }
         let on = DispatchWorkItem { [weak self] in
@@ -1390,10 +1412,10 @@ final class Station: ObservableObject {
     func clearFrequency() -> Int? {
         let bw = mode.bandwidth
         let recent = rows.filter { $0.kind != .mine && $0.slot >= mode.slot(at: Date().timeIntervalSince1970) - 4 }
-        let busy = recent.contains { abs($0.freq - txFreq) < bw + 10 }
+        let busy = recent.contains { abs($0.freq - txFreq) < bw + 10 } || txFreq > txMaxHz
         guard busy else { return nil }
         var best: (f: Int, score: Double)?
-        for f in stride(from: 400, through: 2600, by: 10) {
+        for f in stride(from: 400, through: min(2600, txMaxHz), by: 10) {
             let nearest = recent.map { abs($0.freq - f) }.min() ?? 1000
             guard nearest >= bw + 15 else { continue }
             let score = Double(min(nearest, 200)) - Double(abs(f - txFreq)) * 0.05

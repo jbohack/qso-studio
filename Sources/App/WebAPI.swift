@@ -352,7 +352,7 @@ extension Station {
                       "canConnect": !serialPort.isEmpty && !wsjtxRunning, "connectAtLaunch": connectAtLaunch],
             "audio": ["in": audioIn, "right": inRight, "out": audioOut, "attenuation": attenuation, "txDelay": txDelay],
             "operating": ["txFirst": txFirst, "cqWord": cqWord, "maxCalls": maxCalls, "maxCallsFT4": maxCallsFT4,
-                          "skipWorked": skipWorked, "autoClearFreq": autoClearFreq, "watchdogMinutes": watchdogMinutes,
+                          "skipWorked": skipWorked, "autoClearFreq": autoClearFreq, "txMaxHz": txMaxHz, "watchdogMinutes": watchdogMinutes,
                           "depth": depth,
                           "decoder": decoderInUse.isEmpty ? (JT9Decoder.executable != nil ? "WSJT-X (jt9)" : "QSO Studio") : decoderInUse],
             "log": ["writeWSJTXLog": writeWSJTXLog, "soundOnLog": soundOnLog, "logSound": logSound, "sounds": Self.systemSounds],
@@ -444,6 +444,7 @@ extension Station {
         case "maxCalls": guard let n = int(1...20) else { return bad }; maxCalls = n
         case "maxCallsFT4": guard let n = int(1...30) else { return bad }; maxCallsFT4 = n
         case "watchdogMinutes": guard let n = int(0...60) else { return bad }; watchdogMinutes = n
+        case "txMaxHz": guard let n = int(1000...3000) else { return bad }; txMaxHz = n
         case "depth": guard let n = int(1...3) else { return bad }; depth = n
         case "attenuation": guard let d = dbl(0...30) else { return bad }; attenuation = (d * 2).rounded() / 2
         case "txDelay": guard let d = dbl(0...0.5) else { return bad }; txDelay = (d * 10).rounded() / 10

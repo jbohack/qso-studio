@@ -168,6 +168,10 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
   radio to another band by hand while operating also stops, so a QSO isn't logged on the wrong band.
 - **Tx watchdog:** stops after 20 minutes of transmitting with no answers. Time spent only
   listening doesn't count.
+- **Power by audio frequency:** some radios cut high audio in DATA mode (an FT-991A with DATA MODE
+  set to OTHERS loses most of its power above about 2 kHz). QSO Studio compares each transmission's
+  power meter with the best this session and says in Activity when a higher Tx frequency comes out
+  much weaker. Settings › Highest Tx audio keeps the automatic move off busy frequencies below it.
 - **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the
   period. A strict timer off the main thread keeps PTT within about 1 ms, and the display can't
   delay it.

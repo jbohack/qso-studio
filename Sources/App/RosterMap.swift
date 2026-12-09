@@ -327,6 +327,9 @@ struct SettingsPage: View {
                 Stepper("FT4: give up after \(c.maxCallsFT4) unanswered calls", value: $c.maxCallsFT4, in: 1...30)
                 Toggle("No repeat QSOs: skip stations already worked on this band today (UTC)", isOn: $c.skipWorked)
                 Toggle("Move off busy Tx frequencies automatically (CQ)", isOn: $c.autoClearFreq)
+                Stepper("Highest Tx audio: \(c.txMaxHz) Hz", value: $c.txMaxHz, in: 1000...3000, step: 100)
+                    .help("Moving off a busy frequency stays at or below this. Lower it if the radio loses power on high audio "
+                          + "(QSO Studio says so in Activity when it sees that).")
                 Stepper(c.watchdogMinutes == 0 ? "Tx watchdog: off" : "Tx watchdog: stop after \(c.watchdogMinutes) min with no replies",
                         value: $c.watchdogMinutes, in: 0...60, step: 5)
                 Picker("Decoding", selection: $c.depth) {
