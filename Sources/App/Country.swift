@@ -7,6 +7,8 @@ struct Entity: Equatable {
     let continent: String        // NA, SA, EU, AF, AS, OC, AN
 }
 
+/// Loaded once, then read-only, except the lookup cache (locked): used from the main thread and
+/// from the log loader's background queue.
 final class CountryFile {
     static let shared = CountryFile()
 
@@ -16,6 +18,8 @@ final class CountryFile {
     private var prefixes: [String: Entity] = [:]
     private var maxPrefix = 0
     private(set) var loadedFrom: String?
+    private var cache: [String: Entity?] = [:]          // call -> entity: the roster asks every tick
+    private let lock = NSLock()
 
     private init() {
         for path in Self.candidates where FileManager.default.fileExists(atPath: path) {
@@ -57,7 +61,9 @@ final class CountryFile {
 
     @discardableResult
     func load(_ text: String) -> Bool {
+        lock.withLock { cache = [:] }
         var current: (name: String, cont: String)?
+        var waeOnly = false
         var pending = ""
         for raw in text.split(whereSeparator: \.isNewline) {
             let line = String(raw)
@@ -67,13 +73,15 @@ final class CountryFile {
                 guard f.count >= 8 else { continue }
                 current = (f[0], f[3])
                 if let lat = Double(f[4]), let lonW = Double(f[5]) { centers[f[0]] = (lat, -lonW) }   // cty.dat: + is west
-                // The entity's primary prefix (field 8) may carry a "*" (WAE-only entity).
-                let primary = f[7].replacingOccurrences(of: "*", with: "")
-                if !primary.isEmpty { add(primary, Entity(name: f[0], continent: f[3])) }
+                // A "*" on the primary prefix marks a WAE-only entity (Sicily, Shetland, European
+                // Turkey…), not a DXCC one. Like WSJT-X (by default), skip them: their calls then
+                // fall through to the DXCC entity (Italy, Scotland, Asiatic Turkey).
+                waeOnly = f[7].hasPrefix("*")
+                if !waeOnly, !f[7].isEmpty { add(f[7], Entity(name: f[0], continent: f[3])) }
                 pending = ""
                 continue
             }
-            guard let cur = current else { continue }
+            guard let cur = current, !waeOnly else { continue }
             pending += line.trimmingCharacters(in: .whitespaces)
             let done = pending.hasSuffix(";")
             for item in pending.trimmingCharacters(in: CharacterSet(charactersIn: ";")).split(separator: ",") {
@@ -109,14 +117,24 @@ final class CountryFile {
     /// True if `word` is itself a listed prefix (e.g. "JA", "VK", "W"), and that prefix's entity.
     func entity(forPrefix word: String) -> Entity? { prefixes[word.uppercased()] }
 
+    private static let ignored: Set<String> = ["P", "M", "QRP", "R", "A", "LH", "B"]
+
     /// The entity of a callsign, handling portable forms (K1ABC/P, VP2E/K1ABC, K1ABC/KH6).
     func entity(forCall raw: String) -> Entity? {
-        let call = raw.uppercased().trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+        if let hit = lock.withLock({ cache[raw] }) { return hit }
+        let e = lookUp(Calls.clean(raw))
+        lock.withLock {
+            if cache.count > 20_000 { cache = [:] }             // a long session's worth; then start over
+            cache[raw] = e
+        }
+        return e
+    }
+
+    private func lookUp(_ call: String) -> Entity? {
         if let e = exact[call] { return e }
         let parts = call.split(separator: "/").map(String.init)
-        let ignored: Set<String> = ["P", "M", "QRP", "R", "A", "LH", "B"]
         if parts.contains("MM") || parts.contains("AM") { return nil }           // maritime / aeronautical
-        let kept = parts.filter { !ignored.contains($0) && !($0.count == 1 && $0.first!.isNumber) }
+        let kept = parts.filter { !Self.ignored.contains($0) && !($0.count == 1 && $0.first!.isNumber) }
         var base: String
         if kept.count >= 2 {
             base = kept.min(by: { $0.count < $1.count })!                        // the prefix part
@@ -127,8 +145,11 @@ final class CountryFile {
         if let e = exact[base] { return e }
         var n = min(base.count, maxPrefix)
         while n > 0 {
-            if let e = prefixes[String(base.prefix(n))] { return e }
+            let p = String(base.prefix(n))
             n -= 1
+            // KG4 + two letters is Guantanamo Bay; any other KG4 call is a US one (cty.dat can't say so).
+            if p == "KG4", base.count > 3, base.count != 5 { continue }
+            if let e = prefixes[p] { return e }
         }
         return nil
     }

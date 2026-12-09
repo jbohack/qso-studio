@@ -14,7 +14,7 @@ enum Bands {
     static let all: [Band] = [
         Band(name: "160m", range: 1.8...2.0, ft8: 1_840_000, ft4: nil),
         Band(name: "80m", range: 3.5...4.0, ft8: 3_573_000, ft4: 3_575_000),
-        Band(name: "60m", range: 5.3...5.41, ft8: 5_357_000, ft4: nil),
+        Band(name: "60m", range: 5.06...5.45, ft8: 5_357_000, ft4: nil),    // ADIF's 60m: every country's channels
         Band(name: "40m", range: 7.0...7.3, ft8: 7_074_000, ft4: 7_047_500),
         Band(name: "30m", range: 10.1...10.15, ft8: 10_136_000, ft4: 10_140_000),
         Band(name: "20m", range: 14.0...14.35, ft8: 14_074_000, ft4: 14_080_000),
@@ -33,8 +33,17 @@ enum Bands {
 
     static func name(_ hz: UInt64) -> String {
         guard hz > 0 else { return "" }
-        return band(hz)?.name ?? String(format: "%.3f MHz", Double(hz) / 1e6)
+        let mhz = Double(hz) / 1e6
+        return band(hz)?.name ?? otherBands.first { $0.1.contains(mhz) }?.0 ?? String(format: "%.3f MHz", mhz)
     }
+
+    /// ADIF's other bands (not operated from the app, but the radio can be on them): a QSO there
+    /// is logged with a valid ADIF band, not "70.154 MHz", which LoTW would refuse.
+    private static let otherBands: [(String, ClosedRange<Double>)] = [
+        ("2190m", 0.1357...0.1378), ("630m", 0.472...0.479), ("560m", 0.501...0.504), ("8m", 40...45),
+        ("5m", 54.000001...69.9), ("4m", 70...71), ("1.25m", 222...225), ("70cm", 420...450),
+        ("33cm", 902...928), ("23cm", 1240...1300),
+    ]
 
     static func dial(_ band: String, mode: FTXMode) -> UInt64? {
         guard let b = all.first(where: { $0.name == band }) else { return nil }
@@ -45,28 +54,43 @@ enum Bands {
 // MARK: - Calls and messages
 
 enum Calls {
+    static let brackets = CharacterSet(charactersIn: "<>")
+
+    // These run many times per UI tick, so the common case (already clean ASCII) skips the copies.
     static func clean(_ s: String) -> String {
-        s.uppercased().trimmingCharacters(in: CharacterSet(charactersIn: "<>"))
+        if s.utf8.allSatisfy({ $0 < 0x80 && $0 != 0x3C && $0 != 0x3E && !(0x61...0x7A).contains($0) }) { return s }
+        return s.uppercased().trimmingCharacters(in: brackets)
     }
 
     /// Base callsign (drops /P, VE3/ etc.): the longest "/"-separated part.
-    static func base(_ s: String) -> String {
-        let c = clean(s)
+    static func base(_ s: String) -> String { baseOfClean(clean(s)) }
+
+    private static func baseOfClean(_ c: String) -> String {
+        guard c.utf8.contains(0x2F) else { return c }
         return c.split(separator: "/").map(String.init).max { $0.count < $1.count } ?? c
     }
 
     static func same(_ a: String, _ b: String) -> Bool {
         let x = clean(a), y = clean(b)
-        return !x.isEmpty && !y.isEmpty && (x == y || base(x) == base(y))
+        guard !x.isEmpty, !y.isEmpty else { return false }
+        if x == y { return true }
+        guard x.utf8.contains(0x2F) || y.utf8.contains(0x2F) else { return false }
+        return baseOfClean(x) == baseOfClean(y)
     }
 
     static func isCallsign(_ s: String) -> Bool {
-        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/")
-        return (3...12).contains(s.count)
-            && !["RR73", "RRR", "73"].contains(s) && !Locator.isGrid(s)
-            && s.unicodeScalars.allSatisfy { allowed.contains($0) }
-            && s.contains(where: \.isNumber)
-            && s.contains(where: \.isLetter)
+        let u = s.utf8
+        guard (3...12).contains(u.count) else { return false }
+        var digit = false, letter = false
+        for b in u {
+            switch b {
+            case 0x30...0x39: digit = true
+            case 0x41...0x5A: letter = true
+            case 0x2F: break
+            default: return false                   // only A-Z, 0-9 and "/"
+            }
+        }
+        return digit && letter && s != "RR73" && !Locator.isGrid(s)
     }
 
     static func tokens(_ message: String) -> [String] {
@@ -75,13 +99,14 @@ enum Calls {
 }
 
 enum Locator {
+    /// A 4- or 6-character Maidenhead locator (either case); "RR73" is a sign-off, not a grid.
     static func isGrid(_ s: String) -> Bool {
-        let a = Array(s.uppercased())
-        guard a.count == 4 || a.count == 6, s.uppercased() != "RR73" else { return false }
-        guard ("A"..."R").contains(a[0]), ("A"..."R").contains(a[1]),
-              a[2].isNumber, a[3].isNumber else { return false }
-        if a.count == 6 { return ("A"..."X").contains(a[4]) && ("A"..."X").contains(a[5]) }
-        return true
+        let a = Array(s.utf8)
+        guard a.count == 4 || a.count == 6 else { return false }
+        func letter(_ b: UInt8, _ last: UInt8) -> Bool { (0x41...last).contains(b & 0xDF) }   // & 0xDF: uppercase
+        guard letter(a[0], 0x52), letter(a[1], 0x52), (0x30...0x39).contains(a[2]), (0x30...0x39).contains(a[3]),
+              !(a.count == 4 && a[0] & 0xDF == 0x52 && a[1] & 0xDF == 0x52 && a[2] == 0x37 && a[3] == 0x33) else { return false }
+        return a.count == 4 || (letter(a[4], 0x58) && letter(a[5], 0x58))
     }
 }
 
@@ -214,7 +239,10 @@ struct WSJTXSettings {
             if line.hasPrefix("[") { section = line; continue }
             guard ["[Configuration]", "[Common]", "[MainWindow]"].contains(section),
                   let eq = line.firstIndex(of: "=") else { continue }
-            let k = String(line[..<eq]), v = String(line[line.index(after: eq)...])
+            let k = String(line[..<eq])
+            var v = String(line[line.index(after: eq)...])
+            // Qt quotes values with commas or leading/trailing spaces ("USB Audio CODEC ").
+            if v.count >= 2, v.hasPrefix("\""), v.hasSuffix("\"") { v = String(v.dropFirst().dropLast()) }
             switch k {
             case "MyCall": s.call = v.uppercased()
             case "MyGrid": s.grid = v.uppercased()

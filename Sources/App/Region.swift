@@ -12,6 +12,7 @@ final class RegionLookup {
     var onChange: (() -> Void)?
     private let file: URL
     private var cache: [String: [Sample]] = [:]
+    private var answers: [String: String?] = [:]      // "grid|country" -> region: views ask on every redraw
     private var queue: [String] = []                  // grids waiting, first one next
     private var points: [(grid: String, coord: CLLocationCoordinate2D)] = []
     private var collected: [Sample] = []
@@ -31,6 +32,8 @@ final class RegionLookup {
         let g = grid.uppercased()
         guard Geo.isGrid(g) else { return nil }
         guard let samples = cache[g] else { request(g, urgent: urgent); return nil }
+        let key = g + "|" + country
+        if let known = answers[key] { return known }
         let inCountry = samples.filter { Self.sameCountry($0.country, country) }
         let pool = inCountry.isEmpty ? samples : inCountry
         var counts: [String: Int] = [:]
@@ -38,8 +41,9 @@ final class RegionLookup {
             counts[Self.fullName(s.area, country: s.country), default: 0] += 1
         }
         let ranked = counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.map(\.key)
-        guard !ranked.isEmpty else { return nil }
-        return ranked.prefix(2).joined(separator: " / ")
+        let answer = ranked.isEmpty ? nil : ranked.prefix(2).joined(separator: " / ")
+        answers[key] = answer
+        return answer
     }
 
     private func request(_ g: String, urgent: Bool) {
@@ -88,7 +92,7 @@ final class RegionLookup {
                     self.collected.append(Sample(country: m.country ?? "", area: m.administrativeArea ?? ""))
                 }
                 if self.points.isEmpty {
-                    self.cache[p.grid] = self.collected
+                    self.cache[p.grid] = self.collected; self.answers = [:]
                     self.save()
                     self.onChange?()
                 }
@@ -97,8 +101,14 @@ final class RegionLookup {
         }
     }
 
+    private static let saver = DispatchQueue(label: "regions.save", qos: .utility)
+
+    /// Off the main thread: the whole cache is rewritten after every grid. Serial, so writes land in order.
     private func save() {
-        if let d = try? JSONEncoder().encode(cache) { try? d.write(to: file, options: .atomic) }
+        let snapshot = cache, file = file
+        Self.saver.async {
+            if let d = try? JSONEncoder().encode(snapshot) { try? d.write(to: file, options: .atomic) }
+        }
     }
 
     /// cty.dat's country names against the geocoder's ("Fed. Rep. of Germany" and "Germany",

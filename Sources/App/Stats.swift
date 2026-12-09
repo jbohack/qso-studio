@@ -2,7 +2,9 @@ import Foundation
 
 /// One logged QSO, with its country and distance worked out.
 struct LogEntry: Identifiable {
-    let id = UUID()
+    /// Stable across reloads (a new UUID each time made the log tables rebuild every row). Unique:
+    /// merge keeps one entry per call, band and two minutes.
+    var id: String { "\(call)|\(band)|\(Int(date.timeIntervalSince1970))" }
     let call: String
     let date: Date               // UTC start time
     let band: String
@@ -17,15 +19,16 @@ struct LogEntry: Identifiable {
         guard let call = r["call"]?.uppercased(), !call.isEmpty,
               let d = r["qso_date"], d.count == 8 else { return nil }
         let t = (r["time_on"] ?? "000000").padding(toLength: 6, withPad: "0", startingAt: 0)
-        var c = DateComponents()
-        c.timeZone = TimeZone(identifier: "UTC")
-        c.year = Int(d.prefix(4)); c.month = Int(d.dropFirst(4).prefix(2)); c.day = Int(d.suffix(2))
-        c.hour = Int(t.prefix(2)); c.minute = Int(t.dropFirst(2).prefix(2)); c.second = Int(t.suffix(2))
-        guard let date = Calendar.utc.date(from: c) else { return nil }
+        // A malformed date or time would otherwise become year 1 or wrap into another day.
+        guard let y = Int(d.prefix(4)), let mo = Int(d.dropFirst(4).prefix(2)), let dd = Int(d.suffix(2)),
+              let h = Int(t.prefix(2)), let mi = Int(t.dropFirst(2).prefix(2)), let sec = Int(t.suffix(2)),
+              (1...12).contains(mo), (1...31).contains(dd), (0...23).contains(h), (0...59).contains(mi), (0...60).contains(sec),
+              let date = Calendar.utc.date(from: DateComponents(year: y, month: mo, day: dd, hour: h, minute: mi, second: sec))
+        else { return nil }
         self.call = call
         self.date = date
         self.band = (r["band"] ?? "").lowercased()
-        self.mode = (r["mode"] ?? "").uppercased()
+        self.mode = (r["submode"].flatMap { $0.isEmpty ? nil : $0 } ?? r["mode"] ?? "").uppercased()   // FT4, not MFSK
         self.grid = (r["gridsquare"] ?? "").uppercased()
         self.sent = r["rst_sent"] ?? ""
         self.rcvd = r["rst_rcvd"] ?? ""
@@ -91,7 +94,7 @@ struct LogStats {
 
         let byCont = Dictionary(grouping: entries.compactMap { $0.entity?.continent }, by: { $0 })
         continents = byCont.map { Count(label: Self.continentNames[$0.key] ?? $0.key, count: $0.value.count) }
-            .sorted { $0.count > $1.count }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.label < $1.label }   // ties: stable order
 
         var days: [DayCount] = []
         let byDay = Dictionary(grouping: entries, by: { cal.startOfDay(for: $0.date) })
@@ -107,7 +110,10 @@ struct LogStats {
         let bands = Dictionary(grouping: entries.map(\.band).filter { !$0.isEmpty }, by: { $0 })
         let order = Bands.all.map(\.name)
         byBand = bands.map { Count(label: $0.key, count: $0.value.count) }
-            .sorted { (order.firstIndex(of: $0.label) ?? 99) < (order.firstIndex(of: $1.label) ?? 99) }
+            .sorted { a, b in
+                let i = order.firstIndex(of: a.label) ?? 99, j = order.firstIndex(of: b.label) ?? 99
+                return i != j ? i < j : a.label < b.label                    // bands we don't list: stable order
+            }
 
         let hours = Dictionary(grouping: entries, by: { cal.component(.hour, from: $0.date) })
         byHour = (0..<24).map { Count(label: String(format: "%02d", $0), count: hours[$0]?.count ?? 0) }
@@ -122,14 +128,15 @@ struct LogStats {
 enum Maidenhead {
     /// Center of a 4- or 6-character Maidenhead locator, in degrees.
     static func coordinate(_ raw: String) -> (lat: Double, lon: Double)? {
-        let g = Array(raw.uppercased())
-        guard g.count >= 4,
-              let f0 = g[0].asciiValue, let f1 = g[1].asciiValue,
-              (65...82).contains(f0), (65...82).contains(f1),
-              let s0 = g[2].wholeNumberValue, let s1 = g[3].wholeNumberValue else { return nil }
+        let g = Array(raw.utf8.prefix(6))                      // bytes: this runs in map and roster redraws
+        guard g.count >= 4 else { return nil }
+        let f0 = g[0] & 0xDF, f1 = g[1] & 0xDF                 // & 0xDF: uppercase
+        guard (65...82).contains(f0), (65...82).contains(f1),
+              (48...57).contains(g[2]), (48...57).contains(g[3]) else { return nil }
+        let s0 = g[2] - 48, s1 = g[3] - 48
         var lon = Double(f0 - 65) * 20 - 180 + Double(s0) * 2
         var lat = Double(f1 - 65) * 10 - 90 + Double(s1)
-        if g.count >= 6, let a = g[4].asciiValue, let b = g[5].asciiValue,
+        if g.count >= 6, case let a = g[4] & 0xDF, case let b = g[5] & 0xDF,
            (65...88).contains(a), (65...88).contains(b) {
             lon += Double(a - 65) * (5.0 / 60) + 2.5 / 60
             lat += Double(b - 65) * (2.5 / 60) + 1.25 / 60

@@ -17,14 +17,7 @@ enum Geo {
         return CLLocationCoordinate2D(latitude: c.latitude + dy * 0.8, longitude: c.longitude + dx * 1.6)
     }
 
-    static func isGrid(_ s: String) -> Bool {
-        let a = Array(s.uppercased())
-        guard a.count == 4 || a.count == 6, s.uppercased() != "RR73" else { return false }
-        guard ("A"..."R").contains(a[0]), ("A"..."R").contains(a[1]),
-              a[2].isNumber, a[3].isNumber else { return false }
-        if a.count == 6 { return ("A"..."X").contains(a[4]) && ("A"..."X").contains(a[5]) }
-        return true
-    }
+    static func isGrid(_ s: String) -> Bool { Locator.isGrid(s) }
 
     /// Initial great-circle bearing from a to b, degrees from true north.
     static func bearing(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {
@@ -47,7 +40,13 @@ enum Geo {
         func vec(_ c: CLLocationCoordinate2D) -> (Double, Double, Double) {
             (cos(c.latitude * r) * cos(c.longitude * r), cos(c.latitude * r) * sin(c.longitude * r), sin(c.latitude * r))
         }
-        let p = vec(a), q = vec(b)
+        let p = vec(a)
+        var q = vec(b)
+        // Antipodes: every great circle joins them and the slerp below divides by ~0 (a zigzag
+        // across the map). Moving b by 0.1° picks one.
+        if p.0 * q.0 + p.1 * q.1 + p.2 * q.2 < -0.999999 {
+            q = vec(CLLocationCoordinate2D(latitude: b.latitude + (b.latitude > 0 ? -0.1 : 0.1), longitude: b.longitude))
+        }
         let dot = max(-1, min(1, p.0 * q.0 + p.1 * q.1 + p.2 * q.2))
         let omega = acos(dot)
         // Straight-line length in map degrees (longitude unwrapped), for the size of the bow.
@@ -87,7 +86,8 @@ enum Geo {
 
     static func compass(_ deg: Double) -> String {
         let names = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
-        return names[Int((deg / 22.5).rounded()) % 16]
+        guard deg.isFinite else { return "" }
+        return names[(Int((deg.truncatingRemainder(dividingBy: 360) / 22.5).rounded()) + 16) % 16]   // negative too
     }
 }
 

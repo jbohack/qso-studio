@@ -137,7 +137,14 @@ final class LoTW {
                 p.standardOutput = out
                 p.standardError = out
                 try p.run()
-                let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+                // A stuck TQSL (a dialog waiting for someone) is stopped, and killed if that's ignored,
+                // so `busy` can't stay set for good.
+                let killer = DispatchWorkItem {
+                    guard p.isRunning else { return }
+                    p.terminate()
+                    let pid = p.processIdentifier
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 10) { if p.isRunning { kill(pid, SIGKILL) } }
+                }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 180, execute: killer)
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()
@@ -146,13 +153,16 @@ final class LoTW {
                 let detail = text.split(whereSeparator: \.isNewline).map(String.init)
                     .last { !$0.hasPrefix("Final Status") && !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? ""
                 let n = records.count
+                // Killed by a signal, terminationStatus is the signal number: SIGKILL's 9 must not
+                // read as TQSL's 9 ("uploaded") and drop the queue.
                 switch p.terminationStatus {
+                case _ where p.terminationReason == .uncaughtSignal:
+                    message = "TQSL was stopped before it finished (it took too long, or was quit)"
                 case 0: ok = true; message = "uploaded \(n) QSO\(n == 1 ? "" : "s")"
                 case 8: ok = true; message = n == 1 ? "already on LoTW" : "all \(n) QSOs were already on LoTW"
                 case 9: ok = true; message = "uploaded the new QSOs (the rest were already on LoTW)"
                 case 11: message = "couldn't reach LoTW"
                 case 2: message = "LoTW rejected the upload: \(detail)"
-                case 15 where !p.isRunning: message = "TQSL took too long and was stopped"
                 default: message = "TQSL error \(p.terminationStatus): \(detail)"
                 }
                 if ok { try? fm.removeItem(at: file) }
@@ -172,12 +182,14 @@ final class LoTW {
         }
     }
 
+    private static let hhmm: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
+
+    /// Shown in Settings and sent to the web page on every refresh.
     var status: String {
         if busy { return "Uploading…" }
         if !queue.isEmpty { return "\(queue.count) QSO\(queue.count == 1 ? "" : "s") waiting" + (lastResult.isEmpty ? "" : " · \(lastResult)") }
         if let t = lastUpload {
-            let f = DateFormatter(); f.dateFormat = "HH:mm"
-            return "Up to date · last upload \(f.string(from: t))" + (lastResult.isEmpty ? "" : ", \(lastResult)")
+            return "Up to date · last upload \(Self.hhmm.string(from: t))" + (lastResult.isEmpty ? "" : ", \(lastResult)")
         }
         return "Up to date"
     }
