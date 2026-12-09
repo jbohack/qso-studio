@@ -78,6 +78,17 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
 
     private var session: AVCaptureSession?
     private let queue = DispatchQueue(label: "qsostudio.rx", qos: .userInteractive)
+    /// When audio last arrived, and when the input was (re)opened (uptime seconds). Guarded by `lock`.
+    private var lastAudio: TimeInterval = 0
+    private var openedAt: TimeInterval = 0
+
+    /// How long the open input has gone without delivering any audio. A capture session doesn't
+    /// notice its device going away (radio power-cycled, USB reset, the Mac waking): it just stops.
+    var silentFor: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        guard openedAt > 0 else { return 0 }
+        return ProcessInfo.processInfo.systemUptime - max(lastAudio, openedAt)
+    }
     private let lock = NSLock()
 
     // Audio queue state.
@@ -157,6 +168,7 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
         }
         session = s
         state = .running(dev.localizedName)
+        lock.lock(); openedAt = ProcessInfo.processInfo.systemUptime; lock.unlock()
         queue.async {
             self.channel = rightChannel ? 1 : 0
             self.converter = nil
@@ -237,6 +249,7 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
         let out = outBuf.floatChannelData![0]
 
         lock.lock()
+        lastAudio = ProcessInfo.processInfo.systemUptime
         // Keep a continuous sample count; re-sync to the clock only if it drifts by 40 ms.
         let measured = Int64((firstUTC * Self.rate).rounded())
         if writePos < 0 {

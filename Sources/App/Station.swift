@@ -420,6 +420,26 @@ final class Station: ObservableObject {
         rx.start(device: audioIn, rightChannel: inRight)
     }
 
+    private var audioRetryAt: TimeInterval = 0
+    /// Reopens the input when it has stopped delivering audio (the radio was power-cycled, USB
+    /// reset, the Mac woke), or when the device was missing and may be back: without this the app
+    /// stays deaf until it's restarted.
+    private func watchAudio() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now >= audioRetryAt else { return }
+        switch rx.state {
+        case .running(let name) where rx.silentFor > 5:
+            audioRetryAt = now + 10
+            log("No audio from \(name) for \(Int(rx.silentFor)) s: opened it again")
+            rx.start(device: audioIn, rightChannel: inRight)
+        case .noDevice, .failed:
+            audioRetryAt = now + 10
+            rx.start(device: audioIn, rightChannel: inRight)
+        default:
+            break
+        }
+    }
+
     private func shutdown() {
         haltTx()
         radio.disconnect()
@@ -562,6 +582,7 @@ final class Station: ObservableObject {
         } else { followedRx = nil }
         if transmitting != radio.transmitting { transmitting = radio.transmitting }
         trackTuner()
+        watchAudio()
         // Keep the app's idea of "running" in step with the sequencer (it can stop by itself).
         if running && !engine.running && !tuning {
             running = false
