@@ -527,17 +527,17 @@ struct CQPanel: View {
 
     var body: some View {
         let heard = c.newCQs
-        let cqs = c.callFilter.isEmpty ? heard : heard.filter { c.shows($0.call, message: $0.message) }
+        let cqs = c.callFilterKey.isEmpty ? heard : heard.filter { c.shows($0.call, message: $0.message) }
         let callers = c.callingMe
         let fresh = cqs.filter { $0.newCountry || $0.newCountryBand }.count
         Panel(title: callers.isEmpty ? "CQs Now" : "Calling You · CQs Now", trailing: AnyView(HStack(spacing: 8) {
             CallFilterField(width: 120)
-            Text(c.callFilter.isEmpty ? (fresh > 0 ? "\(cqs.count) · \(fresh) new" : "\(cqs.count)") : "\(cqs.count) of \(heard.count)")
+            Text(c.callFilterKey.isEmpty ? (fresh > 0 ? "\(cqs.count) · \(fresh) new" : "\(cqs.count)") : "\(cqs.count) of \(heard.count)")
                 .font(.caption).foregroundStyle(fresh > 0 ? Color.pink : .secondary).monospacedDigit()
         })) {
             if cqs.isEmpty && callers.isEmpty {
-                Text(c.callFilter.isEmpty ? "Stations calling CQ appear here after each period."
-                     : "No CQ from “\(c.callFilter)” in the latest period. It shows here when heard.")
+                Text(c.callFilterKey.isEmpty ? "Stations calling CQ appear here after each period."
+                     : "No CQ from “\(c.callFilterKey)” in the latest period. It shows here when heard.")
                     .font(.callout).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(16)

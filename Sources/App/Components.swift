@@ -108,7 +108,7 @@ struct CallFilterField: View {
     var width: CGFloat = 130
 
     var body: some View {
-        let on = !c.callFilter.isEmpty
+        let on = !c.callFilterKey.isEmpty
         HStack(spacing: 4) {
             Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(on ? Color.accentColor : .secondary)
             TextField("Call sign", text: $c.callFilter).textFieldStyle(.plain).font(.callout).autocorrectionDisabled()

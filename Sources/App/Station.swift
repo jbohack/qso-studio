@@ -221,8 +221,10 @@ final class Station: ObservableObject {
     @Published var rosterFilter = "all"           // all, cq, new
     /// The call sign filter shared by CQs Now, Band Activity and the Call Roster (not saved, so a
     /// forgotten filter can't hide stations after a restart).
-    @Published var callFilter = "" { didSet { let k = Calls.filterKey(callFilter); if k != callFilter { callFilter = k } } }
-    func shows(_ call: String, message: String = "") -> Bool { Calls.matches(callFilter, call: call, message: message) }
+    @Published var callFilter = "" { didSet { callFilterKey = Calls.filterKey(callFilter) } }
+    /// `callFilter` as matched: upper case, letters, digits and "/" (the field keeps what was typed).
+    private(set) var callFilterKey = ""
+    func shows(_ call: String, message: String = "") -> Bool { Calls.matches(callFilterKey, call: call, message: message) }
     @Published var mapAllBands = false
     @Published private(set) var rows: [DecodeRow] = []
     @Published private(set) var roster: [RosterEntry] = []
@@ -559,7 +561,7 @@ final class Station: ObservableObject {
     var newCQs: [DecodeRow] {
         let now = mode.slot(at: Date().timeIntervalSince1970), m = mode, b = band
         guard let heard = rows.last(where: { $0.mode == m && $0.decode != nil && $0.kind != .mine && $0.band == b })?.slot,
-              heard >= now - 2 else { return [] }
+              heard >= now - 3 else { return [] }       // a period's decodes can land just after the next starts
         return recentRows(.cq, since: heard, excluding: myCall).sorted { a, b in
             func rank(_ r: DecodeRow) -> Int { (r.workedBand ? 0 : 1) * 1000 + (r.newCountry ? 3 : r.newCountryBand ? 2 : r.newGrid ? 1 : 0) * 100 + (r.snr ?? -30) }
             return rank(a) > rank(b)
@@ -572,7 +574,8 @@ final class Station: ObservableObject {
     /// minutes (their repeats of the QSO you just finished) are left out.
     var callingMe: [DecodeRow] {
         let t = Date(), now = mode.slot(at: t.timeIntervalSince1970), b = band, me = myCall
-        let finished = qsos.suffix(30).filter { $0.band == b && t.timeIntervalSince($0.end) < 600 }.map(\.call)
+        let m = mode      // qsos is newest first
+        let finished = qsos.prefix { t.timeIntervalSince($0.end) < 600 }.filter { $0.band == b && $0.mode == m }.map(\.call)
         return recentRows(.toMe, since: now - 3, excluding: qsoCall).filter { r in
             !finished.contains { Calls.same($0, r.call) }
                 && !QSOEngine.directed(r.message).contains { Calls.same($0.to, me) && $0.isSignoff }
@@ -1021,8 +1024,9 @@ final class Station: ObservableObject {
     private var noPowerWarned = false
     /// The strongest transmission this session at the current power setting, and its audio
     /// frequency: a radio that filters high Tx audio shows up as much less power higher up.
-    private var bestPO: (po: Int, freq: Int, power: Int?)?
-    private var weakHighWarned = false
+    private var bestPO: (po: Int, freq: Int, setup: String)?
+    /// Weak transmissions higher up in a row: one could be fading or a bad moment, so it takes two.
+    private var weakHigh = 0
 
     private func noteTxMeters(freq: Int) {
         guard !Self.simulate else { return }
@@ -1030,16 +1034,19 @@ final class Station: ObservableObject {
         guard p.readings > 0 else { lastTxReport = "no meter readings"; return }
         lastTxReport = "PO \(p.po)% · ALC \(p.alc)%" + (p.swr.map { String(format: " · SWR %.1f", $0) } ?? "")
         if p.po >= 3 {
-            if let b = bestPO, b.power != radio.powerW { bestPO = nil }        // power changed: start over
-            if bestPO.map({ p.po > $0.po }) ?? true { bestPO = (p.po, freq, radio.powerW) }
+            // Power, band (antenna, SWR foldback) or drive level changed: start over.
+            let setup = "\(radio.powerW ?? -1)|\(band)|\(attenuation)"
+            if let b = bestPO, b.setup != setup { bestPO = nil; weakHigh = 0 }
+            if bestPO.map({ p.po > $0.po }) ?? true { bestPO = (p.po, freq, setup) }
             if let b = bestPO, freq >= b.freq + 300, p.po * 2 < b.po {
-                if !weakHighWarned {
-                    weakHighWarned = true
+                weakHigh += 1
+                if weakHigh == 2 {
                     log("Low power at \(freq) Hz: PO \(p.po)%, against \(b.po)% at \(b.freq) Hz. The radio is cutting high Tx audio "
-                        + "(its DATA mode filter or shift): set Settings › Highest Tx audio below \(freq) Hz, or open the radio's filter.")
+                        + "(its DATA mode filter or shift). Move your Tx frequency below \(freq) Hz and set Settings › Highest Tx audio "
+                        + "there (the automatic move then stays below it), or open the radio's filter.")
                 }
             } else {
-                weakHighWarned = false                                    // a normal one: warn again next time
+                weakHigh = 0
             }
         }
         if p.po < 3 {
@@ -1447,7 +1454,7 @@ final class Station: ObservableObject {
         let busy = recent.contains { abs($0.freq - txFreq) < bw + 10 } || txFreq > txMaxHz
         guard busy else { return nil }
         var best: (f: Int, score: Double)?
-        for f in stride(from: 400, through: min(2600, txMaxHz), by: 10) {
+        for f in stride(from: 400, through: min(2900, txMaxHz), by: 10) {
             let nearest = recent.map { abs($0.freq - f) }.min() ?? 1000
             guard nearest >= bw + 15 else { continue }
             let score = Double(min(nearest, 200)) - Double(abs(f - txFreq)) * 0.05

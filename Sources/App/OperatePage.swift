@@ -114,8 +114,8 @@ struct DecodePane: View {
         })) {
             if lines.isEmpty {
                 Text(rxOnly ? "Decodes on your Rx frequency, calls to you and your own transmissions appear here."
-                     : c.callFilter.isEmpty ? "Decodes appear here at the end of each period."
-                     : "Nothing heard with “\(c.callFilter)” yet. It shows here when heard.")
+                     : c.callFilterKey.isEmpty ? "Decodes appear here at the end of each period."
+                     : "Nothing heard with “\(c.callFilterKey)” yet. It shows here when heard.")
                     .font(.callout).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(20)

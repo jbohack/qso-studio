@@ -84,7 +84,7 @@ struct RosterPage: View {
     }
 
     private var filtered: [RosterEntry] {
-        let shown = c.callFilter.isEmpty ? c.roster : c.roster.filter { c.shows($0.call, message: $0.message) }
+        let shown = c.callFilterKey.isEmpty ? c.roster : c.roster.filter { c.shows($0.call, message: $0.message) }
         switch c.rosterFilter {
         case "cq": return shown.filter { $0.kind == .cq || $0.kind == .toMe }
         case "new": return shown.filter { $0.tag != nil }

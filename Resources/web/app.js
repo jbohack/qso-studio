@@ -199,7 +199,7 @@ function setPage(id) {
 
 let S = null;                 // the latest /api/state
 let clockOffset = 0;          // the Mac's clock minus this device's, ms
-let lastOK = 0, inflight = false, reqStart = 0;
+let lastOK = 0, inflight = false, reqStart = 0, graceUntil = 0;
 const seen = {};              // versions already fetched, per resource
 
 async function refreshState() {
@@ -222,12 +222,16 @@ async function refreshState() {
 }
 /** A request failed with no answer for a few seconds: say so, and dim what's shown (it's out of
  *  date). */
-function checkOffline() { if (Date.now() - lastOK > 4000) setOffline(true); }
+function checkOffline() { const n = Date.now(); if (n - lastOK > 4000 && n > graceUntil) setOffline(true); }
 /** A request still waiting after 4 s counts as failed (its timeout is longer). */
 function checkStalled() { if (inflight && Date.now() - reqStart > 4000) checkOffline(); }
 /** Back from the background: dim what's shown until the Mac answers, but no "can't reach"
  *  banner (the content would jump) unless a request actually fails: Wi-Fi is still waking. */
-function markStale() { if (Date.now() - lastOK > 4000) document.body.classList.add("stale"); }
+function markStale() {
+  if (Date.now() - lastOK <= 4000) return;
+  document.body.classList.add("stale");
+  graceUntil = Date.now() + 4000;        // the first requests after waking often fail at once, or were cut off asleep
+}
 function setOffline(off) {
   if (!off) document.body.classList.remove("stale");
   if ($("offline").hidden === !off) return;
@@ -375,7 +379,7 @@ function renderDash() {
   $("clearSpot").disabled = !can;
   $("metaMeters").textContent = s.meters;
   const cd = s.clockDT, dtBad = cd && Math.abs(cd.dt) > 1 ? " bad" : cd && Math.abs(cd.dt) > 0.5 ? " warn" : "";
-  fill($("metaCounts"), JSON.stringify([s.counts.today, s.counts.session, s.counts.lastHour, cd && cd.dt.toFixed(1)]), () => [
+  fill($("metaCounts"), JSON.stringify([s.counts.today, s.counts.session, s.counts.lastHour, cd && cd.dt.toFixed(1), cd && cd.count, dtBad]), () => [
     h("span", { text: `Today ${s.counts.today} · Session ${s.counts.session} · Last hour ${s.counts.lastHour}` }),
     cd ? h("span", { class: "clockdt" + dtBad, text: ` · DT ${cd.dt >= 0 ? "+" : "−"}${Math.abs(cd.dt).toFixed(1)} s`,
       title: `Time offset: the median DT of the ${cd.count} stations heard in the latest period. Near 0 means the Mac's clock is right.` }) : null,
