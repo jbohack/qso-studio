@@ -31,7 +31,8 @@ struct OverviewMap: View {
         OverviewMapLayer(c: c, key: OverviewMapLayer.Key(c))
             .equatable()
             .overlay(alignment: .topLeading) { if showPathCard { PathCard().padding(10) } }
-            .overlay(alignment: .bottomLeading) { legend.padding(10) }
+            // Clear of the Maps logo in the corner (it must stay visible).
+            .overlay(alignment: .bottomLeading) { legend.padding(.horizontal, 10).padding(.bottom, 30) }
             .onChange(of: c.overviewPosition.positionedByUser) { _, byUser in
                 if byUser && c.overviewAutoZoom { c.overviewAutoZoom = false }    // you moved it: leave it there
             }
@@ -49,29 +50,45 @@ struct OverviewMap: View {
         return top + bottom
     }()
 
+    /// One row when it fits; two on a narrow map (it was cut off at the window's smallest size).
     private var legend: some View {
-        HStack(spacing: 12) {
-            Picker("Map", selection: $c.mapClean) {
-                Text("Clean").tag(true)
-                Text("Detailed").tag(false)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) { controls; keys }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(.regularMaterial, in: Capsule())
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) { controls }
+                HStack(spacing: 10) { keys }
             }
-            .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
-            key(Circle().fill(Hue.callingMe), "Calling you")
-            key(Circle().fill(Hue.cq), "CQ")
-            Toggle(isOn: $c.mapShowQSOs) {
-                HStack(spacing: 4) {
-                    Capsule().fill(Hue.other).frame(width: 12, height: 2.5)
-                    Text("QSOs")
-                }
-            }
-            .toggleStyle(.checkbox)
-            .help("Lines between other stations working each other")
-            key(Circle().fill(Hue.other), "In a QSO")
-            key(RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.9)), "Worked today")
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .font(.caption)
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
+    }
+
+    @ViewBuilder private var controls: some View {
+        Picker("Map", selection: $c.mapClean) {
+            Text("Clean").tag(true)
+            Text("Detailed").tag(false)
+        }
+        .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
+        .help("Clean: dimmed satellite imagery, no labels. Detailed: the standard map.")
+        Toggle(isOn: $c.mapShowQSOs) {
+            HStack(spacing: 4) {
+                Capsule().fill(Hue.other).frame(width: 12, height: 2.5)
+                Text("QSOs")
+            }
+        }
+        .toggleStyle(.checkbox)
+        .help("Lines between other stations working each other")
+    }
+
+    @ViewBuilder private var keys: some View {
+        key(Circle().fill(Hue.callingMe), "Calling you")
+        key(Circle().fill(Hue.cq), "CQ")
+        key(Circle().fill(Hue.other), "In a QSO")
+        key(RoundedRectangle(cornerRadius: 2).fill(Color.white.opacity(0.9))
+                .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(.black.opacity(0.5), lineWidth: 0.5)), "Worked today")
     }
 
     private func key<S: View>(_ shape: S, _ text: String) -> some View {
@@ -92,6 +109,7 @@ private struct OverviewMapLayer: View, Equatable {
         let roster: [RosterEntry]
         let target: String
         let targetAt: [Double]
+        let myCall: String
         let myGrid: String
         let logCount: Int
         let utcDay: Int
@@ -104,6 +122,7 @@ private struct OverviewMapLayer: View, Equatable {
             roster = c.roster
             target = c.qsoCall
             targetAt = c.targetCoordinate.map { [$0.latitude, $0.longitude] } ?? []
+            myCall = c.myCall
             myGrid = c.myGrid
             logCount = c.stats.entries.count
             utcDay = Int(Date().timeIntervalSince1970 / 86_400)
@@ -178,7 +197,7 @@ private struct OverviewMapLayer: View, Equatable {
             ForEach(heard) { s in
                 if let p = Geo.place(call: s.call, grid: s.grid) {
                     Annotation(s.call, coordinate: p, anchor: .center) {
-                        HeardDot(s: s, isTarget: Calls.same(s.call, target), redact: c.privacyMode)
+                        HeardDot(s: s, isTarget: Calls.same(s.call, target), message: c.redact(s.message))
                             .onTapGesture(count: 2) { c.call(s.decode) }
                     }
                     .annotationTitles(.hidden)
@@ -223,7 +242,7 @@ private struct OverviewMapLayer: View, Equatable {
 struct HeardDot: View {
     let s: RosterEntry
     let isTarget: Bool
-    let redact: Bool
+    let message: String         // redacted in privacy mode
 
     var body: some View {
         let color = isTarget ? Color.accentColor : Hue.of(s.kind)
@@ -242,7 +261,7 @@ struct HeardDot: View {
         .offset(x: labelled ? labelWidth / 2 : 0)
         .help("\(s.call)\(s.country.isEmpty ? "" : " · \(s.country)") · \(s.snr) dB"
               + (s.km.map { " · \(LogPage.distance($0))" } ?? "") + (s.tag.map { " · \($0)" } ?? "")
-              + (s.workedBand ? " · worked today" : "") + "\n\(s.message)")
+              + (s.workedBand ? " · worked today" : "") + "\n\(message)")
     }
 
     private var labelWidth: CGFloat { CGFloat(s.call.count) * 6.6 + 14 }

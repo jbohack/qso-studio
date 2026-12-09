@@ -5,13 +5,12 @@ import SwiftUI
 struct OperatePage: View {
     @EnvironmentObject var c: Station
     @EnvironmentObject var radio: Radio
-    @EnvironmentObject var rx: RxAudio
 
     var body: some View {
         // Everything for operating is on the Dashboard; this page is the full decode lists, the
         // Rx frequency and Tune.
         VStack(alignment: .leading, spacing: 12) {
-            notices
+            DashboardNotices()      // its own view: it watches the audio, which changes twice a second
             controls
             HStack(alignment: .top, spacing: 12) {
                 DecodePane(title: "Band Activity", rxOnly: false)
@@ -19,27 +18,6 @@ struct OperatePage: View {
             }
         }
         .padding(16)
-    }
-
-    @ViewBuilder private var notices: some View {
-        if let n = c.notice {
-            Notice(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Heads up", text: n) {
-                Button("Dismiss") { c.clearNotice() }
-            }
-        }
-        if case .denied = rx.state {
-            Notice(symbol: "mic.slash.fill", tint: .red, title: "Microphone access is off",
-                   text: "QSO Studio reads the radio's audio to decode. Allow it in System Settings › Privacy & Security › Microphone.") {
-                Button("Open Settings…") {
-                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
-                }
-            }
-        }
-        if case .failed(let why) = radio.state {
-            Notice(symbol: "cable.connector.slash", tint: .red, title: "Radio", text: why) {
-                Button("Settings…") { c.page = .settings }
-            }
-        }
     }
 
     private var controls: some View {
@@ -128,6 +106,7 @@ struct DecodePane: View {
         let lines = rxOnly
             ? c.rows.filter { abs($0.freq - c.rxFreq) <= 10 || $0.kind == .toMe || $0.kind == .mine || Calls.same($0.call, c.qsoCall) }
             : c.rows.filter { $0.kind != .mine }
+        let shown = Array(lines.suffix(400))
         Panel(title: title, trailing: AnyView(
             Text(verbatim: rxOnly ? "\(c.rxFreq) Hz ±10" : "\(lines.count) lines")
                 .font(.caption).foregroundStyle(.secondary).monospacedDigit())) {
@@ -142,9 +121,8 @@ struct DecodePane: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(lines.suffix(400).enumerated()), id: \.element.id) { i, l in
-                                let shown = lines.suffix(400)
-                                if i == 0 || shown[shown.index(shown.startIndex, offsetBy: i - 1)].slot != l.slot {
+                            ForEach(Array(shown.enumerated()), id: \.element.id) { i, l in
+                                if i == 0 || shown[i - 1].slot != l.slot {
                                     separator(l)
                                 }
                                 row(l)
@@ -204,6 +182,10 @@ struct DecodePane: View {
 
 // MARK: - Waterfall
 
+final class FreqHover: ObservableObject {
+    @Published var hz: Double?
+}
+
 /// WSJT-X-style Wide Graph: scale, waterfall (newest on top, a line and the time at each period),
 /// spectrum, and the Rx (green) and Tx (red) markers. Click sets Tx, ⌥-click sets Rx.
 struct WaterfallPanel: View {
@@ -213,6 +195,9 @@ struct WaterfallPanel: View {
     private static let txColor = Color(red: 1.0, green: 0.2, blue: 0.2)
     private static let trace = Color(red: 0.3, green: 1.0, blue: 0.3)
     private static let specBack = Color(red: 0.02, green: 0.06, blue: 0.42)
+    /// The frequency under the mouse. Kept off the Station: set on every mouse move, it
+    /// redrew every view in the window; now only the hover line redraws.
+    private static let hover = FreqHover()
 
     var body: some View {
         Panel(title: "Waterfall", trailing: AnyView(header)) {
@@ -238,7 +223,7 @@ struct WaterfallPanel: View {
             let stripH: CGFloat = 22
             let scaleH: CGFloat = 20
             let specH = max(60, (g.size.height - stripH - scaleH) * 0.3)
-            let fallH = g.size.height - stripH - scaleH - specH
+            let fallH = max(0, g.size.height - stripH - scaleH - specH)
             let w = g.size.width
             let bw = Double(c.mode.bandwidth)
             let rx = Double(c.rxFreq), tx = Double(c.txFreq)
@@ -317,8 +302,12 @@ struct WaterfallPanel: View {
                             let start = Int(a * p) % 86_400
                             let txt = String(format: "%02d:%02d:%02d  ", start / 3600, start / 60 % 60, start % 60) + (i < bands.count ? bands[i] : "")
                             if y - 12 > scaleH {
-                                ctx.draw(Text(verbatim: txt).font(.system(size: 10, weight: .medium)).foregroundStyle(.white),
-                                         at: CGPoint(x: 4, y: y - 2), anchor: .bottomLeading)
+                                // On a dark backing: white on the busy waterfall was hard to read.
+                                let label = ctx.resolve(Text(verbatim: txt).font(.system(size: 10, weight: .medium)).foregroundStyle(.white))
+                                let sz = label.measure(in: CGSize(width: 200, height: 20))
+                                let r = CGRect(x: 2, y: y - 2 - sz.height, width: sz.width + 4, height: sz.height)
+                                ctx.fill(Path(roundedRect: r, cornerRadius: 3), with: .color(.black.opacity(0.45)))
+                                ctx.draw(label, at: CGPoint(x: 4, y: y - 2), anchor: .bottomLeading)
                             }
                         }
                     }
@@ -358,22 +347,17 @@ struct WaterfallPanel: View {
                     }
                     lines(rx, Self.rxColor, active: awaiting)
                     lines(tx, Self.txColor, active: txNow)
-
-                    if let h = c.freqHover {
-                        var l = Path()
-                        l.move(to: CGPoint(x: x(h), y: scaleH)); l.addLine(to: CGPoint(x: x(h), y: size.height))
-                        ctx.stroke(l, with: .color(.white.opacity(0.6)), lineWidth: 1)
-                        ctx.draw(Text(verbatim: "\(Int(h)) Hz").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white),
-                                 at: CGPoint(x: min(size.width - 30, x(h) + 6), y: scaleH + 10), anchor: .leading)
-                    }
                 }
+                .accessibilityLabel("Waterfall and spectrum")
+                .accessibilityHint("Click to set the Tx frequency, Option-click to set Rx")
+                HoverLine(hover: Self.hover, scaleH: scaleH)
                 overlayMessage
             }
             .contentShape(Rectangle())
             .onContinuousHover { phase in
                 switch phase {
-                case .active(let pt): c.freqHover = max(0, min(RxAudio.maxHz, Double(pt.x / w) * RxAudio.maxHz))
-                case .ended: c.freqHover = nil
+                case .active(let pt): Self.hover.hz = max(0, min(RxAudio.maxHz, Double(pt.x / w) * RxAudio.maxHz))
+                case .ended: Self.hover.hz = nil
                 }
             }
             .gesture(SpatialTapGesture().onEnded { e in
@@ -404,6 +388,25 @@ struct WaterfallPanel: View {
         .padding(16)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// The line and frequency under the mouse.
+    private struct HoverLine: View {
+        @ObservedObject var hover: FreqHover
+        let scaleH: CGFloat
+
+        var body: some View {
+            Canvas { ctx, size in
+                guard let h = hover.hz else { return }
+                let x = CGFloat(h / RxAudio.maxHz) * size.width
+                var l = Path()
+                l.move(to: CGPoint(x: x, y: scaleH)); l.addLine(to: CGPoint(x: x, y: size.height))
+                ctx.stroke(l, with: .color(.white.opacity(0.6)), lineWidth: 1)
+                ctx.draw(Text(verbatim: "\(Int(h)) Hz").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white),
+                         at: CGPoint(x: min(size.width - 50, x + 6), y: scaleH + 10), anchor: .leading)
+            }
+            .allowsHitTesting(false)
+        }
     }
 
     private func bracket(_ ctx: GraphicsContext, _ x0: CGFloat, _ x1: CGFloat, y: CGFloat, color: Color) {

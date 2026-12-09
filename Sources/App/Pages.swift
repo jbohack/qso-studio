@@ -21,33 +21,14 @@ struct LogPage: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
             Divider()
-            Table(rows) {
-                TableColumn("Time (UTC)") { e in Text(Self.time(e.date)).monospacedDigit().foregroundStyle(.secondary) }
-                    .width(min: 110, ideal: 120)
-                TableColumn("Call") { e in Text(e.call).fontWeight(.semibold) }
-                    .width(min: 70, ideal: 85)
-                TableColumn("Country") { e in Text(e.entity?.name ?? "—") }
-                    .width(min: 90, ideal: 140)
-                TableColumn("Grid") { e in Text(e.grid) }
-                    .width(min: 40, ideal: 50)
-                TableColumn("Band") { e in Text(e.band) }
-                    .width(min: 40, ideal: 48)
-                TableColumn("Mode") { e in Text(e.mode) }
-                    .width(min: 36, ideal: 44)
-                TableColumn("Sent") { e in Text(e.sent).monospacedDigit() }
-                    .width(min: 34, ideal: 40)
-                TableColumn("Rcvd") { e in Text(e.rcvd).monospacedDigit() }
-                    .width(min: 34, ideal: 40)
-                TableColumn("Distance") { e in Text(e.km.map(Self.distance) ?? "—").monospacedDigit() }
-                    .width(min: 60, ideal: 80)
-            }
-            .overlay {
-                if rows.isEmpty {
-                    ContentUnavailableView(c.logScope == .session ? "No QSOs This Session" : "No QSOs",
-                                           systemImage: "list.bullet.rectangle",
-                                           description: Text("Your logged contacts appear here."))
+            LogTable(rows: rows).equatable()
+                .overlay {
+                    if rows.isEmpty {
+                        ContentUnavailableView(c.logScope == .session ? "No QSOs This Session" : "No QSOs",
+                                               systemImage: "list.bullet.rectangle",
+                                               description: Text("Your logged contacts appear here."))
+                    }
                 }
-            }
         }
     }
 
@@ -64,6 +45,39 @@ struct LogPage: View {
     static func distance(_ km: Double) -> String {
         Measurement(value: km, unit: UnitLength.kilometers).converted(to: .miles)
             .formatted(.measurement(width: .abbreviated, usage: .asProvided, numberFormatStyle: .number.precision(.fractionLength(0))))
+    }
+}
+
+/// The log table, redrawn only when its rows change: a log runs to thousands of QSOs, and the
+/// page body runs on every Station change.
+private struct LogTable: View, Equatable {
+    let rows: [LogEntry]
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.rows.count == b.rows.count && zip(a.rows, b.rows).allSatisfy { $0.id == $1.id }
+    }
+
+    var body: some View {
+        Table(rows) {
+            TableColumn("Time (UTC)") { e in Text(LogPage.time(e.date)).monospacedDigit().foregroundStyle(.secondary) }
+                .width(min: 110, ideal: 120)
+            TableColumn("Call") { e in Text(e.call).fontWeight(.semibold) }
+                .width(min: 70, ideal: 85)
+            TableColumn("Country") { e in Text(e.entity?.name ?? "—") }
+                .width(min: 90, ideal: 140)
+            TableColumn("Grid") { e in Text(e.grid) }
+                .width(min: 40, ideal: 50)
+            TableColumn("Band") { e in Text(e.band) }
+                .width(min: 40, ideal: 48)
+            TableColumn("Mode") { e in Text(e.mode) }
+                .width(min: 36, ideal: 44)
+            TableColumn("Sent") { e in Text(e.sent).monospacedDigit() }
+                .width(min: 34, ideal: 40)
+            TableColumn("Rcvd") { e in Text(e.rcvd).monospacedDigit() }
+                .width(min: 34, ideal: 40)
+            TableColumn("Distance") { e in Text(e.km.map(LogPage.distance) ?? "—").monospacedDigit() }
+                .width(min: 60, ideal: 80)
+        }
     }
 }
 

@@ -20,7 +20,8 @@ struct DashboardPage: View {
             ControlBar()
             GeometryReader { g in
                 let side = min(440, max(340, g.size.width * 0.32))
-                let topH = max(260, g.size.height * 0.56)
+                // Leave the waterfall room even with notices showing at the smallest window size.
+                let topH = max(200, min(g.size.height - 170, max(260, g.size.height * 0.56)))
                 VStack(spacing: 10) {
                     HStack(spacing: 10) {
                         OverviewMap(showPathCard: false)
@@ -153,10 +154,13 @@ struct ControlBar: View {
                 HStack(spacing: 6) {
                     if let t = c.tunerStarted {
                         // The radio's tuner is tuning (it transmits a carrier): how long, the SWR it reads.
-                        Text("\(max(0, Int(Date().timeIntervalSince(t)))) s"
-                             + (c.tunerSWR.map { String(format: " · SWR %.1f", $0) } ?? "")
-                             + " · QSO Studio waits until it's done")
-                            .foregroundStyle(.secondary)
+                        // Counts by itself: nothing else redraws the bar every second now.
+                        TimelineView(.periodic(from: t, by: 1)) { tl in
+                            Text("\(max(0, Int(tl.date.timeIntervalSince(t)))) s"
+                                 + (c.tunerSWR.map { String(format: " · SWR %.1f", $0) } ?? "")
+                                 + " · QSO Studio waits until it's done")
+                                .foregroundStyle(.secondary)
+                        }
                     } else if let r = c.recentTunerResult, !c.transmitting {
                         Label(Station.tunerText(r), systemImage: (r.swr ?? 0) > 2 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                             .foregroundStyle((r.swr ?? 0) > 2 ? .orange : .green)
@@ -238,18 +242,19 @@ struct ControlBar: View {
 
 // MARK: Period bar
 
-/// The current period, drawn from the clock every frame (no animation lag, no backward sweep at
-/// the period start): red for a period we transmit in, green for one we listen in, the stretch the
+/// The current period: red for a period we transmit in, green for one we listen in, the stretch the
 /// signal is on the air (0.5 s in, 12.64 s FT8 / 5.04 s FT4), the decode point, and what's next.
+/// The moving bar is a Core Animation layer the render server sweeps by itself; SwiftUI redraws
+/// only once a second (a 30 fps TimelineView re-laid-out the whole window every frame).
 struct PeriodBar: View {
     @EnvironmentObject var c: Station
     static let txColor = Color(red: 0.95, green: 0.25, blue: 0.22)
     static let rxColor = Color(red: 0.2, green: 0.75, blue: 0.35)
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30)) { tl in
+        TimelineView(PeriodTicks(period: c.mode.period)) { tl in
             let m = c.mode
-            let now = tl.date.timeIntervalSince1970
+            let now = tl.date.timeIntervalSince1970 + 0.05     // a tick lands on the boundary: count it as the new period
             let slot = m.slot(at: now)
             let into = now - m.start(ofSlot: slot)
             let atu = c.tunerBusy
@@ -262,37 +267,125 @@ struct PeriodBar: View {
                     .frame(width: 40)
                     .padding(.vertical, 2)
                     .background(color, in: Capsule())
-                Canvas { ctx, size in
-                    let w = size.width, h = size.height
-                    let x = { (t: Double) in CGFloat(t / m.period) * w }
-                    let track = Path(roundedRect: CGRect(x: 0, y: 0, width: w, height: h), cornerRadius: h / 2)
-                    ctx.fill(track, with: .color(.secondary.opacity(0.18)))
-                    // Where a signal is on the air in this period.
-                    let sig = CGRect(x: x(FTXMode.txStart), y: 0, width: x(m.txDuration), height: h)
-                    ctx.fill(Path(sig), with: .color(color.opacity(0.16)))
-                    // Elapsed.
-                    var c2 = ctx
-                    c2.clip(to: track)
-                    c2.fill(Path(CGRect(x: 0, y: 0, width: x(into), height: h)), with: .color(color.opacity(0.9)))
-                    // Decode point (listening periods).
-                    if !tx {
-                        var d = Path()
-                        d.move(to: CGPoint(x: x(m.decodeAt), y: -2)); d.addLine(to: CGPoint(x: x(m.decodeAt), y: h + 2))
-                        ctx.stroke(d, with: .color(.primary.opacity(0.55)), lineWidth: 1.5)
-                    }
-                }
-                .frame(height: 8)
-                .help(atu ? "The radio's antenna tuner is tuning (it transmits a carrier); QSO Studio won't key until it's done"
-                      : tx ? "Transmitting this period (the shaded part is the signal on the air)"
-                         : "Listening this period; it's decoded at the mark (\(String(format: "%.1f", m.decodeAt)) s)")
-                Text(String(format: "%4.1f s", max(0, m.period - into)))
+                PeriodTrack(spec: .init(slotStart: m.start(ofSlot: slot), period: m.period,
+                                        sigStart: FTXMode.txStart, sigLength: m.txDuration,
+                                        decodeAt: tx ? nil : m.decodeAt, color: color))
+                    .frame(height: 8)
+                    .help(atu ? "The radio's antenna tuner is tuning (it transmits a carrier); QSO Studio won't key until it's done"
+                          : tx ? "Transmitting this period (the shaded part is the signal on the air)"
+                             : "Listening this period; it's decoded at the mark (\(String(format: "%.1f", m.decodeAt)) s)")
+                Text("\(Int(max(0, m.period - into).rounded(.up))) s")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     .frame(width: 44, alignment: .trailing)
+                    .accessibilityLabel("\(Int(max(0, m.period - into).rounded(.up))) seconds left in this period")
                 Text("Next: \(nextTx ? "Tx" : "Rx")")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(nextTx ? Self.txColor : .secondary)
                     .frame(width: 58, alignment: .leading)
             }
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
+
+/// Ticks each whole second counted from the period start, and at each period boundary (FT4's
+/// 7.5 s periods start on the half second).
+struct PeriodTicks: TimelineSchedule {
+    let period: Double
+
+    func entries(from start: Date, mode: TimelineScheduleMode) -> AnyIterator<Date> {
+        var t = start.timeIntervalSince1970
+        return AnyIterator {
+            defer {
+                let s = ((t + 0.001) / period).rounded(.down) * period
+                t = min(s + (t - s + 0.001).rounded(.down) + 1, s + period)
+            }
+            return Date(timeIntervalSince1970: t)
+        }
+    }
+}
+
+/// The period bar's track: the signal's stretch, the elapsed fill (animated by Core Animation
+/// from now to the period end) and the decode mark.
+struct PeriodTrack: NSViewRepresentable {
+    struct Spec: Equatable {
+        var slotStart: Double, period: Double, sigStart: Double, sigLength: Double
+        var decodeAt: Double?
+        var color: Color
+    }
+    let spec: Spec
+
+    func makeNSView(context: Context) -> TrackView { TrackView() }
+    func updateNSView(_ v: TrackView, context: Context) { v.spec = spec }
+
+    final class TrackView: NSView {
+        private let track = CALayer(), sig = CALayer(), fill = CALayer(), mark = CALayer()
+        var spec: Spec? {
+            didSet {
+                guard spec != oldValue else { return }
+                needsLayout = true
+                restart()
+            }
+        }
+
+        init() {
+            super.init(frame: .zero)
+            wantsLayer = true
+            track.masksToBounds = true
+            fill.anchorPoint = CGPoint(x: 0, y: 0.5)      // scales out from the left
+            track.addSublayer(sig)
+            track.addSublayer(fill)
+            layer?.addSublayer(track)
+            layer?.addSublayer(mark)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        // Display only: clicks and the tooltip belong to the SwiftUI view around it.
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func layout() {
+            super.layout()
+            guard let s = spec else { return }
+            let w = bounds.width, h = bounds.height
+            let x = { (t: Double) in CGFloat(t / s.period) * w }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            track.frame = bounds
+            track.cornerRadius = h / 2
+            sig.frame = CGRect(x: x(s.sigStart), y: 0, width: x(s.sigLength), height: h)
+            fill.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+            fill.position = CGPoint(x: 0, y: h / 2)
+            mark.isHidden = s.decodeAt == nil
+            mark.frame = CGRect(x: x(s.decodeAt ?? 0) - 0.75, y: -2, width: 1.5, height: h + 4)
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let tint = NSColor(s.color)
+                track.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.18).cgColor
+                mark.backgroundColor = NSColor.labelColor.withAlphaComponent(0.55).cgColor
+                sig.backgroundColor = tint.withAlphaComponent(0.16).cgColor
+                fill.backgroundColor = tint.withAlphaComponent(0.9).cgColor
+            }
+            CATransaction.commit()
+        }
+
+        override func viewDidChangeEffectiveAppearance() { needsLayout = true }
+
+        /// Sweeps the fill from where the period is now to its end, in the render server.
+        private func restart() {
+            guard let s = spec else { return }
+            let into = (Date().timeIntervalSince1970 - s.slotStart) / s.period
+            let p = max(0, min(1, into))
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            fill.removeAnimation(forKey: "sweep")
+            fill.transform = CATransform3DIdentity      // the end state: full
+            if p < 1 {
+                let a = CABasicAnimation(keyPath: "transform.scale.x")
+                a.fromValue = p
+                a.toValue = 1
+                a.duration = (1 - p) * s.period
+                fill.add(a, forKey: "sweep")
+            }
+            CATransaction.commit()
         }
     }
 }
@@ -311,8 +404,10 @@ struct ContactPanel: View {
               trailing: AnyView(trailing)) {
             VStack(alignment: .leading, spacing: 0) {
                 if call.isEmpty {
-                    Text(c.manualControl ? "Click Call next to a CQ (or double-click any decode) to work that station."
-                                         : "Press Start: the contact in progress shows here.")
+                    // Running with no contact yet (calling CQ, or waiting for one to answer): say so, not "Press Start".
+                    Text(c.running ? "No contact yet: the station that answers shows here."
+                         : c.manualControl ? "Click Call next to a CQ (or double-click any decode) to work that station."
+                         : "Press Start: the contact in progress shows here.")
                         .font(.callout).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(16)
@@ -373,12 +468,7 @@ struct ContactPanel: View {
     }
 
     private func exchange(call: String) -> some View {
-        let me = c.myCall.uppercased()
-        let lines = c.rows.filter { r in
-            let t = r.decode?.tokens ?? Calls.tokens(r.message)
-            if r.kind == .mine { return t.first.map { Calls.same($0, call) } ?? false }
-            return Calls.same(r.call, call) && (t.first.map { Calls.same($0, me) } ?? false)
-        }.suffix(12)
+        let lines = c.exchange(with: call)
         return ScrollView {
             VStack(alignment: .leading, spacing: 3) {
                 if lines.isEmpty {
@@ -497,7 +587,7 @@ struct CQPanel: View {
         .background(working ? Color.accentColor.opacity(0.12) : .clear)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { if let d = r.decode { c.call(d) } }
-        .help(r.message)
+        .help(c.redact(r.message))
     }
 
     /// Someone calling you: on top, in the "calling you" colour, with Answer. (Automatic answers
@@ -531,7 +621,7 @@ struct CQPanel: View {
         .background(Hue.callingMe.opacity(0.16))
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { if let d = r.decode { c.call(d) } }
-        .help("\(r.call) is calling you: \(r.message)")
+        .help("\(r.call) is calling you: \(c.redact(r.message))")
     }
 
     private func badge(_ r: DecodeRow) -> (String, Color)? {

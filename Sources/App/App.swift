@@ -132,9 +132,11 @@ struct SidebarStatus: View {
                                 .help("Privacy mode: your call is hidden (⇧⌘P)")
                         }
                     }
+                    // Serial names are long (cu.usbserial-01D5…): keep both ends.
                     Text(radio.state.isConnected ? "CAT · \(URL(fileURLWithPath: c.serialPort).lastPathComponent)"
                          : c.wsjtxDialHz > 0 ? "Following WSJT-X · \(c.band)" : "Listening only · \(c.band)")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .help(radio.state.isConnected ? c.serialPort : "")
                 }
                 Spacer(minLength: 0)
             }
@@ -144,8 +146,10 @@ struct SidebarStatus: View {
                     .frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(audioText).font(.callout.weight(.medium)).lineLimit(1)
-                    Text(audioOK ? String(format: "%.0f dBFS · decoded in %d ms", rx.levelDB, c.lastDecodeMs) : "Check Settings › Audio")
+                    // Short enough for the sidebar (it was cut off); the tooltip says what the numbers are.
+                    Text(audioOK ? String(format: "%.0f dBFS · %d ms", rx.levelDB, c.lastDecodeMs) : "Check Settings › Audio")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).monospacedDigit()
+                        .help(audioOK ? "Input level, and how long the last period took to decode" : "")
                 }
                 Spacer(minLength: 0)
             }

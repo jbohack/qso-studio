@@ -216,11 +216,11 @@ struct PropagationPage: View {
                 tiles
                 HStack(alignment: .top, spacing: 12) {
                     bandConditions
-                    kpChart
+                    SpaceChart(kind: .kp)
                 }
                 HStack(alignment: .top, spacing: 12) {
-                    fluxChart
-                    xrayChart
+                    SpaceChart(kind: .flux)
+                    SpaceChart(kind: .xray)
                 }
                 Text("Sources: N0NBH (hamqsl.com) for indices and band conditions, NOAA SWPC for the charts. "
                      + "Band conditions are N0NBH's estimates from the indices, not measurements. Refreshes every 15 minutes.")
@@ -379,6 +379,22 @@ struct PropagationPage: View {
                 .overlay(Capsule().strokeBorder(now ? Color.primary.opacity(0.5) : .clear, lineWidth: 1))
         } else {
             Text("—").foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// The three charts, in a view of their own that watches only the space weather: in the page they
+/// were rebuilt each time the Station changed (several times a second while operating).
+private struct SpaceChart: View {
+    enum Kind { case kp, flux, xray }
+    let kind: Kind
+    @EnvironmentObject var space: SpaceWeather
+
+    var body: some View {
+        switch kind {
+        case .kp: kpChart
+        case .flux: fluxChart
+        case .xray: xrayChart
         }
     }
 

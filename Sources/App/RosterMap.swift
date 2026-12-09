@@ -144,6 +144,7 @@ private struct MapPageLayer: View, Equatable {
     struct Key: Equatable {
         let roster: [RosterEntry]
         let target: String
+        let myCall: String
         let myGrid: String
         let band: String
         let allBands: Bool
@@ -153,6 +154,7 @@ private struct MapPageLayer: View, Equatable {
         init(_ c: Station) {
             roster = c.roster
             target = c.qsoCall
+            myCall = c.myCall
             myGrid = c.myGrid
             band = c.band
             allBands = c.mapAllBands
@@ -207,9 +209,37 @@ private struct MapPageLayer: View, Equatable {
 
 // MARK: - Settings
 
+/// The serial ports, audio devices and TQSL setup the Settings pickers offer. Looking them up
+/// (AVFoundation, CoreAudio, files) is slow, and the page redraws several times a second while
+/// operating, so they're read when the page opens and every few seconds after, not in its body.
+final class SettingsDevices: ObservableObject {
+    static let shared = SettingsDevices()
+    static let tick = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
+
+    struct Location: Equatable { let name: String; let call: String }
+    @Published private(set) var ports: [String] = []
+    @Published private(set) var inputs: [String] = []
+    @Published private(set) var outputs: [String] = []
+    @Published private(set) var locations: [Location] = []
+    @Published private(set) var tqsl: String?
+
+    private init() { refresh() }     // filled before the page first draws: no "(not connected)" flash
+
+    func refresh() {
+        // Only what changed: each set redraws the page.
+        func set<T: Equatable>(_ k: ReferenceWritableKeyPath<SettingsDevices, T>, _ v: T) { if self[keyPath: k] != v { self[keyPath: k] = v } }
+        set(\.ports, Radio.ports())
+        set(\.inputs, AudioDevices.inputs())
+        set(\.outputs, AudioDevices.outputs().map(\.name))
+        set(\.locations, LoTW.stationLocations().map { Location(name: $0.name, call: $0.call) })
+        set(\.tqsl, LoTW.findTQSL())
+    }
+}
+
 struct SettingsPage: View {
     @EnvironmentObject var c: Station
     @EnvironmentObject var radio: Radio
+    @ObservedObject private var dev = SettingsDevices.shared
 
     var body: some View {
         Form {
@@ -225,8 +255,8 @@ struct SettingsPage: View {
 
             Section {
                 Picker("Serial port", selection: $c.serialPort) {
-                    if !Radio.ports().contains(c.serialPort) { Text(c.serialPort.isEmpty ? "None" : "\(c.serialPort) (not connected)").tag(c.serialPort) }
-                    ForEach(Radio.ports(), id: \.self) { Text($0).tag($0) }
+                    if !dev.ports.contains(c.serialPort) { Text(c.serialPort.isEmpty ? "None" : "\(c.serialPort) (not connected)").tag(c.serialPort) }
+                    ForEach(dev.ports, id: \.self) { Text($0).tag($0) }
                 }
                 .disabled(radio.state.isConnected)
                 Picker("Baud rate", selection: $c.baud) {
@@ -264,8 +294,8 @@ struct SettingsPage: View {
 
             Section("Audio") {
                 Picker("Input (from radio)", selection: $c.audioIn) {
-                    if !AudioDevices.inputs().contains(c.audioIn) { Text(c.audioIn.isEmpty ? "None" : "\(c.audioIn) (not connected)").tag(c.audioIn) }
-                    ForEach(AudioDevices.inputs(), id: \.self) { Text($0).tag($0) }
+                    if !dev.inputs.contains(c.audioIn) { Text(c.audioIn.isEmpty ? "None" : "\(c.audioIn) (not connected)").tag(c.audioIn) }
+                    ForEach(dev.inputs, id: \.self) { Text($0).tag($0) }
                 }
                 Picker("Channel", selection: $c.inRight) {
                     Text("Left / Mono").tag(false)
@@ -273,9 +303,8 @@ struct SettingsPage: View {
                 }
                 .pickerStyle(.segmented)
                 Picker("Output (to radio)", selection: $c.audioOut) {
-                    let outs = AudioDevices.outputs().map(\.name)
-                    if !outs.contains(c.audioOut) { Text(c.audioOut.isEmpty ? "None" : "\(c.audioOut) (not connected)").tag(c.audioOut) }
-                    ForEach(outs, id: \.self) { Text($0).tag($0) }
+                    if !dev.outputs.contains(c.audioOut) { Text(c.audioOut.isEmpty ? "None" : "\(c.audioOut) (not connected)").tag(c.audioOut) }
+                    ForEach(dev.outputs, id: \.self) { Text($0).tag($0) }
                 }
                 LabeledContent("Tx level") {
                     HStack {
@@ -342,17 +371,17 @@ struct SettingsPage: View {
 
             Section {
                 Toggle("Upload each QSO to LoTW as it's logged", isOn: $c.lotwUpload)
-                    .disabled(LoTW.findTQSL() == nil)
+                    .disabled(dev.tqsl == nil)
                 Picker("TQSL station location", selection: $c.lotwLocation) {
-                    if !LoTW.stationLocations().contains(where: { $0.name == c.lotwLocation }) {
+                    if !dev.locations.contains(where: { $0.name == c.lotwLocation }) {
                         Text(c.lotwLocation.isEmpty ? "None" : "\(c.lotwLocation) (not in TQSL)").tag(c.lotwLocation)
                     }
-                    ForEach(LoTW.stationLocations(), id: \.name) { l in
+                    ForEach(dev.locations, id: \.name) { l in
                         Text(l.call.isEmpty ? l.name : "\(l.name) · \(l.call)").tag(l.name)
                     }
                 }
                 HStack {
-                    if LoTW.findTQSL() == nil {
+                    if dev.tqsl == nil {
                         Label("TQSL isn't installed. Get it from arrl.org/tqsl.", systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                     } else {
@@ -364,7 +393,7 @@ struct SettingsPage: View {
                         Button("Retry Now") { c.lotw.pump(location: c.lotwLocation, force: true) }.disabled(c.lotw.busy)
                     }
                     Button("Upload Whole Log") { c.lotw.uploadLog(Station.logURL, location: c.lotwLocation) }
-                        .disabled(c.lotw.busy || LoTW.findTQSL() == nil)
+                        .disabled(c.lotw.busy || dev.tqsl == nil)
                         .help("Sends every QSO in QSO Studio's log through TQSL. QSOs already on LoTW are skipped.")
                 }
             } header: {
@@ -396,5 +425,7 @@ struct SettingsPage: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { dev.refresh() }
+        .onReceive(SettingsDevices.tick) { _ in dev.refresh() }      // a radio or audio interface plugged in
     }
 }
