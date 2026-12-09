@@ -66,6 +66,9 @@ final class Radio: ObservableObject {
         return ownTx || (tunerSince.map { Date().timeIntervalSince($0) < 30 } ?? false)
     }
     private static var handlersInstalled = false
+    /// Bumped by every connect and disconnect (main thread): a connect that finishes after a
+    /// disconnect, or after a newer connect, mustn't mark the radio connected.
+    private var generation = 0
 
     static func ports() -> [String] {
         let dev = (try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? []
@@ -96,11 +99,14 @@ final class Radio: ObservableObject {
             return
         }
         Self.installSafetyHandlers()
+        generation += 1
+        let gen = generation
         queue.async { [weak self] in
             guard let self else { return }
             let result = self.open(port: port, baud: baud)
             let id = result == nil ? self.command("ID;") : nil
             DispatchQueue.main.async {
+                guard gen == self.generation else { return }    // superseded: its port is closed (or reused) by then
                 if let err = result {
                     self.state = .failed(err)
                 } else if id == nil {
@@ -117,6 +123,7 @@ final class Radio: ObservableObject {
 
     func disconnect() {
         if simulated { simulated = false; state = .disconnected; return }
+        generation += 1
         poll?.cancel(); poll = nil
         tunerTuning = false; transmittingOnItsOwn = false
         io.lock(); ownTx = false; tunerSince = nil; io.unlock()
@@ -139,7 +146,7 @@ final class Radio: ObservableObject {
             _ = self?.send(String(format: "FA%09llu;", hz))
             _ = self?.send("MD0C;")                       // DATA-USB
             let fa = self?.command("FA;")
-            DispatchQueue.main.async { if let fa, let v = Self.number(fa, "FA") { self?.dialHz = v } }
+            DispatchQueue.main.async { if let fa, let v = Self.number(fa, "FA"), v != self?.dialHz { self?.dialHz = v } }
         }
     }
 
@@ -165,7 +172,7 @@ final class Radio: ObservableObject {
         let update = { [weak self] in
             guard let self else { return }
             if on && !self.transmitting { self.txPeaks = TxPeaks() }
-            self.transmitting = on
+            if self.transmitting != on { self.transmitting = on }    // unkeyed several times per Tx: publish once
         }
         if Thread.isMainThread { update() } else { DispatchQueue.main.async(execute: update) }
     }
@@ -194,15 +201,16 @@ final class Radio: ObservableObject {
             let keyed = self.lineKeyed
             let settled = Date().timeIntervalSince(self.unkeyedAt) > 1.5   // our own Tx has fully ended
             self.io.unlock()
-            if expired { DispatchQueue.main.async { self.transmitting = false } }
+            if expired { DispatchQueue.main.async { if self.transmitting { self.transmitting = false } } }
             let fa = self.command("FA;").flatMap { Self.number($0, "FA") }
-            // The antenna tuner: "AC00x;", x = 0 off, 1 on, 2 tuning.
+            // The antenna tuner: "AC00x;", x = 0 off, 1 on, 2 tuning. A miss counts only when FA
+            // was answered: a radio that's off (or busy) for a few polls mustn't lose these for good.
             var tunerNow = false
             if acMisses < 3 {
                 if let r = self.command("AC;"), r.hasPrefix("AC"), r.count >= 6 {
                     acMisses = 0
                     tunerNow = Array(r)[4] == "2"
-                } else { acMisses += 1 }
+                } else if fa != nil { acMisses += 1 }
             }
             // Transmitting by itself: "TX2;" (radio Tx on, CAT Tx off). Asked only when QSO Studio
             // hasn't keyed it lately, and believed on two polls in a row (or with the tuner tuning).
@@ -210,7 +218,7 @@ final class Radio: ObservableObject {
                 if let r = self.command("TX;"), r.hasPrefix("TX") {
                     txMisses = 0
                     ownStreak = r == "TX2;" ? ownStreak + 1 : 0
-                } else { txMisses += 1 }
+                } else if fa != nil { txMisses += 1 }
             } else { ownStreak = 0 }
             let ownNow = ownStreak >= 2 || (ownStreak >= 1 && tunerNow)
             self.io.lock()
@@ -264,7 +272,8 @@ final class Radio: ObservableObject {
         poll?.cancel(); poll = nil
         tunerTuning = false; transmittingOnItsOwn = false
         io.lock(); ownTx = false; tunerSince = nil; io.unlock()
-        queue.async { self.closePort() }
+        // Unkey first, in case it can still hear us (a CAT hiccup mid-transmission).
+        queue.async { _ = self.send("TX0;"); self.closePort() }
         state = .failed("Lost contact with the radio")
         transmitting = false
     }
@@ -330,6 +339,8 @@ final class Radio: ObservableObject {
             if n > 0 {
                 out += buf[0..<n]
                 if out.last == UInt8(ascii: ";") { break }
+            } else if n < 0 && errno != EINTR && errno != EAGAIN {
+                break                                   // port gone (unplugged): don't spin for 0.4 s
             }
         }
         let s = String(decoding: out, as: UTF8.self)

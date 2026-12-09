@@ -78,6 +78,9 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
 
     private var session: AVCaptureSession?
     private let queue = DispatchQueue(label: "qsostudio.rx", qos: .userInteractive)
+    /// Starts and stops sessions: not on `queue`, where stopping a session from its own delivery
+    /// queue risks a deadlock, and a dead device's slow stop would hold up the audio.
+    private let sessionQueue = DispatchQueue(label: "qsostudio.rx-session", qos: .userInitiated)
     /// When audio last arrived, and when the input was (re)opened (uptime seconds). Guarded by `lock`.
     private var lastAudio: TimeInterval = 0
     private var openedAt: TimeInterval = 0
@@ -137,14 +140,14 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
     func stop() {
         let s = session
         session = nil
-        queue.async { s?.stopRunning() }
+        sessionQueue.async { s?.stopRunning() }
         state = .off
     }
 
     private func open(device: String, rightChannel: Bool) {
         let old = session
         session = nil
-        queue.async { old?.stopRunning() }
+        sessionQueue.async { old?.stopRunning() }
         let devs = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified).devices
         guard let dev = devs.first(where: { $0.localizedName == device }) ?? (device.isEmpty ? devs.first : nil) else {
             state = .noDevice(device)
@@ -169,10 +172,13 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
         session = s
         state = .running(dev.localizedName)
         lock.lock(); openedAt = ProcessInfo.processInfo.systemUptime; lock.unlock()
-        queue.async {
-            self.channel = rightChannel ? 1 : 0
-            self.converter = nil
-            self.writePos = -1
+        sessionQueue.async {
+            // After the old session's last buffer (already queued on `queue`), before the new one's first.
+            self.queue.sync {
+                self.channel = rightChannel ? 1 : 0
+                self.converter = nil
+                self.lock.lock(); self.writePos = -1; self.lock.unlock()   // read by samples() on other threads
+            }
             s.startRunning()
         }
     }
@@ -181,14 +187,24 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
 
     /// 12 kHz samples starting at UTC time `t` (seconds since 1970). Missing audio is silence.
     func samples(from t: TimeInterval, count: Int) -> [Float] {
-        lock.lock(); defer { lock.unlock() }
         let start = Int64((t * Self.rate).rounded())
-        var out = [Float](repeating: 0, count: count)
+        var out = [Float](repeating: 0, count: max(0, count))
+        lock.lock(); defer { lock.unlock() }
         guard writePos > 0 else { return out }
-        for i in 0..<count {
-            let idx = start + Int64(i)
-            guard idx < writePos, idx >= writePos - Int64(Self.ringSize), idx >= validFrom else { continue }
-            out[i] = ring[Int(idx % Int64(Self.ringSize))]
+        // The part the ring still holds, copied in at most two runs (the capture queue waits on
+        // this lock: no per-sample work for 13.9 s of audio).
+        let size = Int64(Self.ringSize)
+        let lo = max(start, writePos - size, validFrom), hi = min(start + Int64(out.count), writePos)
+        guard lo < hi else { return out }
+        out.withUnsafeMutableBufferPointer { o in
+            ring.withUnsafeBufferPointer { r in
+                var i = lo
+                while i < hi {
+                    let p = Int(i % size), run = Int(min(hi - i, size - Int64(p)))
+                    (o.baseAddress! + Int(i - start)).update(from: r.baseAddress! + p, count: run)
+                    i += Int64(run)
+                }
+            }
         }
         return out
     }
@@ -206,6 +222,7 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fd)?.pointee,
               asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 else { return }
         let chans = Int(asbd.mChannelsPerFrame)
+        guard chans > 0, asbd.mBitsPerChannel == 32 else { return }
         let ch = min(channel, chans - 1)
         var block: CMBlockBuffer?
         var abl = AudioBufferList()
@@ -225,7 +242,7 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
             inFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: asbd.mSampleRate, channels: 1, interleaved: false)
             converter = inFormat.flatMap { AVAudioConverter(from: $0, to: outFormat) }
             converter?.primeMethod = .none
-            writePos = -1
+            lock.lock(); writePos = -1; lock.unlock()
         }
         guard let converter, let inFormat,
               let inBuf = AVAudioPCMBuffer(pcmFormat: inFormat, frameCapacity: AVAudioFrameCount(frames)) else { return }
@@ -381,11 +398,13 @@ final class RxAudio: NSObject, ObservableObject, AVCaptureAudioDataOutputSampleB
     /// Waterfall rows newer than `since` (all of them, up to 2 minutes, for a new page), oldest
     /// first, and the current spectrum; for the web page. Any thread.
     func webWaterfall(since: Int) -> [String: Any] {
-        lock.lock(); defer { lock.unlock() }
-        let rows = webRows.filter { $0.seq > since }
-        return ["seq": webSeq, "columns": Self.columns, "maxHz": Self.maxHz, "rowsMax": Self.rows,
+        // Copy under the lock, encode outside it: the capture queue waits on this lock.
+        lock.lock()
+        let rows = webRows.filter { $0.seq > since }, seq = webSeq, spectrum = webSpectrum
+        lock.unlock()
+        return ["seq": seq, "columns": Self.columns, "maxHz": Self.maxHz, "rowsMax": Self.rows,
                 "rows": rows.map { ["seq": $0.seq, "t": $0.time, "band": $0.band, "px": $0.px.base64EncodedString()] },
-                "spectrum": webSpectrum.base64EncodedString()]
+                "spectrum": spectrum.base64EncodedString()]
     }
 
     private static func image(_ px: [UInt32]) -> CGImage? {

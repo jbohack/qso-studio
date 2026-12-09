@@ -103,7 +103,9 @@ enum FTXEncoder {
 
     /// The transmit audio, amplitude 1 (scale it for the output level).
     static func audio(tones: [UInt8], mode: FTXMode, baseHz: Double, sampleRate: Double) -> [Float] {
-        let max = Int(Double(tones.count) * (mode == .ft8 ? 0.16 : 0.048) * sampleRate) + 16
+        // Sized as qs_synth counts (whole samples per symbol, rounded): FT4 at 44.1 kHz has 2116.8,
+        // rounded up to 2117, and a buffer of the exact length was too short (no audio at all).
+        let max = tones.count * (Int((sampleRate * (mode == .ft8 ? 0.16 : 0.048)).rounded()) + 1) + 16
         var out = [Float](repeating: 0, count: max)
         let n = qs_synth(mode.proto, tones, Int32(tones.count), Float(baseHz), Int32(sampleRate.rounded()), &out, Int32(max))
         return Array(out.prefix(Int(n)))
@@ -172,16 +174,22 @@ final class JT9Decoder {
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
-        var data = Data()
-        let reader = DispatchQueue(label: "jt9.read")
-        let readDone = DispatchSemaphore(value: 0)
-        reader.async { data = out.fileHandleForReading.readDataToEndOfFile(); readDone.signal() }
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
+        // The reader starts only once jt9 has: if it can't launch, the pipe's write end stays open
+        // here and a reader would block for good (a thread lost every period).
         do { try p.run() } catch { return nil }
-        let deadline = Date().addingTimeInterval(timeout)
-        while p.isRunning && Date() < deadline { usleep(5_000) }
-        if p.isRunning { p.terminate(); _ = readDone.wait(timeout: .now() + 0.5); return nil }
-        _ = readDone.wait(timeout: .now() + 0.5)
-        guard p.terminationStatus == 0, let text = String(data: data, encoding: .utf8) else { return nil }
+        var data = Data()
+        let readDone = DispatchSemaphore(value: 0)
+        DispatchQueue(label: "jt9.read").async { data = out.fileHandleForReading.readDataToEndOfFile(); readDone.signal() }
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            // One that ignores SIGTERM mustn't run on beside the next (same folder, same files).
+            if exited.wait(timeout: .now() + 0.2) == .timedOut, p.isRunning { kill(p.processIdentifier, SIGKILL) }
+            return nil
+        }
+        guard readDone.wait(timeout: .now() + 0.5) == .success, p.terminationStatus == 0,
+              let text = String(data: data, encoding: .utf8) else { return nil }
         return text.split(separator: "\n").compactMap { Self.parse(String($0)) }
     }
 
