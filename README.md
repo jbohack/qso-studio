@@ -130,6 +130,7 @@ Switching to Manual while the automation is running lets the current contact fin
 | **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
 | **Map** | Stations on the air and the grids you've worked |
 | **Propagation** | Band conditions |
+| **PSK Reporter** | Who hears you, from [PSK Reporter](https://pskreporter.info): stations heard by in the last 15 minutes (the headline), receivers, countries, farthest, median SNR, a map coloured by SNR, receivers by band and continent, and "both ways": for stations that report you and that you decode, how well they hear you against how well you hear them. Asked every 5 minutes (PSK Reporter's limit) while you've transmitted in the last hour or the page is open; only your call sign is sent. Reports lag 5–10 minutes |
 | **Log** | Your log |
 | **Statistics** | Contact counts and other figures |
 | **Activity** | What the app did, and why |

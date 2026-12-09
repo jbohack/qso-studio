@@ -15,6 +15,7 @@ struct QSOStudioApp: App {
                 .environmentObject(station.rx)
                 .environmentObject(station.radio)
                 .environmentObject(station.space)
+                .environmentObject(station.psk)
         }
         .commands {
             CommandGroup(after: .help) {
@@ -90,6 +91,7 @@ struct RootView: View {
                 case .roster: RosterPage()
                 case .map: MapPage()
                 case .propagation: PropagationPage()
+                case .psk: PSKReporterPage()
                 case .log: LogPage()
                 case .stats: StatsPage()
                 case .activity: ActivityPage()

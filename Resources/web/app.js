@@ -45,6 +45,7 @@ const ICON = {
   band: svg('<path d="M3 12h2l2-6 3 12 3-9 2 5 2-2h4"/>'),
   roster: svg('<circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><circle cx="17" cy="9" r="2.6"/><path d="M16 14.2c2.9.2 5 2.6 5 5.8"/>'),
   map: svg('<path d="M9 4 3 6.5v13.5l6-2.5 6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>'),
+  psk: svg('<circle cx="12" cy="12" r="1.6"/><path d="M12 13.6V21M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>'),
   prop: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/>'),
   log: svg('<path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/>'),
   stats: svg('<path d="M5 20V10M12 20V4M19 20v-7"/>'),
@@ -166,6 +167,7 @@ const PAGES = [
   { id: "roster", title: "Call Roster", icon: "roster", tab: "Roster" },
   { id: "map", title: "Map", icon: "map" },
   { id: "prop", title: "Propagation", icon: "prop" },
+  { id: "psk", title: "PSK Reporter", icon: "psk" },
   { id: "log", title: "Log", icon: "log", tab: "Log" },
   { id: "stats", title: "Statistics", icon: "stats" },
   { id: "activity", title: "Activity", icon: "activity" },
@@ -261,6 +263,8 @@ function fetchForPage(force = false) {
   if (page === "stats" && changed("stats", v.log)) loadStats();
   if (page === "activity" && changed("events", v.events)) loadEvents();
   if (page === "prop" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
+  // New reports, or a minute on (the "ago" times, and it keeps the Mac asking while the page is open).
+  if (page === "psk" && changed("psk", v.psk + "|" + Math.floor(Date.now() / 60000))) loadPSK();
   if (page === "settings" && changed("settings", v.settings)) loadSettings();
 }
 
@@ -1266,6 +1270,77 @@ async function loadEvents() {
   try { d = await getJSON("/api/events"); } catch { delete seen.events; return; }
   fill($("actList"), JSON.stringify(d.events), () => d.events.map((e) =>
     h("div", { class: "a-item" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))));
+}
+
+// ---------------------------------------------------------------- PSK Reporter
+
+const SNR_HUE = (snr) => (snr == null ? "#8e8e93" : snr >= -10 ? STATUS_COLOR.good : snr >= -17 ? STATUS_COLOR.warning : STATUS_COLOR.serious);
+let pskMap = null, pskSeq = 0, pskFramed = "";
+async function loadPSK() {
+  const win = pref("pskWindow", 3600), all = pref("pskAll", false), sort = pref("pskSort", "latest");
+  const seq = ++pskSeq;
+  let d;
+  try { d = await getJSON(`/api/psk?window=${win}&all=${all ? 1 : 0}`); } catch { delete seen.psk; return; }
+  if (seq !== pskSeq) return;
+  const redo = () => { delete seen.psk; loadPSK(); };
+  segment($("pskWindow"), d.windows.map((w) => [w.s, w.label]), d.window, (v) => { setPref("pskWindow", +v); redo(); });
+  segment($("pskScope"), [[false, d.band], [true, "All bands"]], d.allBands, (v) => { setPref("pskAll", v === true || v === "true"); redo(); });
+
+  $("pskTop").replaceChildren(
+    h("div", { class: "card" },
+      h("div", { class: "summary", style: "align-items:center" },
+        h("div", { class: "sun st-" + d.status, html: ICON.psk }),
+        h("div", { class: "h", style: "flex:1;min-width:0", text: d.headline + (d.loading ? " …" : "") })),
+      h("div", { class: "summary-body" },
+        d.detail ? h("div", { class: "d", text: d.detail }) : null,
+        d.error ? h("div", { class: "d", text: d.error }) : null,
+        d.updated ? h("div", { class: "hint", style: "margin-top:4px", text: "Updated " + d.updated + " · checked every 5 minutes" }) : null)),
+    tilesEl(d.tiles));
+
+  // The map: made once, its dots redrawn.
+  if (!pskMap) { pskMap = newMap($("pskMap")); pskMap.setMinZoom(0); tiles(pskMap, false); }      // 0: the whole world fits a phone
+  const layer = pskMap._layer, homeLon = d.home ? d.home.at[1] : 0, pts = [];
+  layer.clearLayers();
+  for (const r of d.receivers.slice().reverse()) {          // newest drawn last, on top
+    if (!r.at) continue;
+    const at = near(r.at, homeLon); pts.push(at);
+    L.circleMarker(at, { radius: 4.5, color: "#fff", weight: 0.8, fillColor: SNR_HUE(r.snr), fillOpacity: 0.95 })
+      .bindPopup(`<b>${escapeHTML(r.call)}</b> ${escapeHTML(dB(r.snr))}<br>${escapeHTML(join(r.country, r.region))}<br>${escapeHTML(join(r.dist, r.band, r.ago))}`)
+      .addTo(layer);
+  }
+  if (d.home) { L.marker(d.home.at, { icon: homeIcon(), interactive: false }).addTo(layer); pts.push(d.home.at); }
+  pskMap.invalidateSize();                                  // its size, before framing (the page was hidden)
+  const frameKey = `${d.window}|${d.allBands}|${d.band}|${pts.length > 1}`;
+  if (pskFramed !== frameKey && pts.length) {
+    pskFramed = frameKey;
+    if (pts.length > 1) pskMap.fitBounds(pts, { padding: [24, 24], maxZoom: 6 }); else pskMap.setView(pts[0], 4);
+  }
+
+  const list = d.receivers.slice();
+  if (sort === "farthest") list.sort((a, b) => (b.km ?? -1) - (a.km ?? -1));
+  if (sort === "strongest") list.sort((a, b) => (b.snr ?? -99) - (a.snr ?? -99));
+  const sortSeg = h("div", { class: "seg seg-small" });
+  segment(sortSeg, [["latest", "Latest"], ["farthest", "Farthest"], ["strongest", "Strongest"]], sort, (v) => { setPref("pskSort", v); redo(); });
+  $("pskBody").replaceChildren(
+    h("div", { class: "two" },
+      h("div", { class: "card" }, h("h3", { text: "Receivers by band" }), d.byBand.length ? hbars(d.byBand) : h("div", { class: "hint", text: "—" })),
+      h("div", { class: "card" }, h("h3", { text: "By continent" }), d.byContinent.length ? hbars(d.byContinent) : h("div", { class: "hint", text: "—" }))),
+    h("div", { class: "card" }, h("h3", null, "Both ways", h("small", { text: "them hearing you vs. you hearing them" })),
+      h("div", { class: "d", style: "margin-bottom:8px", text: d.compareText }),
+      d.pairs.length ? h("table", { class: "pairs" },
+        h("tr", null, h("th", { text: "Station" }), h("th", { text: "They hear you" }), h("th", { text: "You hear them" }), h("th", { text: "Diff" })),
+        d.pairs.map((p) => h("tr", null, h("td", { class: "call", text: p.call }), h("td", { text: p.them + " dB" }), h("td", { text: p.me + " dB" }),
+          h("td", { class: p.them - p.me <= -6 ? "bad" : "", text: (p.them - p.me >= 0 ? "+" : "−") + Math.abs(p.them - p.me) + " dB" })))) : null),
+    h("div", { class: "psk-listhead" }, h("h3", { text: `Receivers (${d.total})` + (d.total > d.receivers.length ? `, latest ${d.receivers.length}` : "") }), sortSeg),
+    h("div", { class: "list cards" }, list.length ? list.map((r) => h("div", { class: "r-item" },
+      h("span", { class: "kbar", style: "background:" + SNR_HUE(r.snr) }),
+      h("div", { class: "mid" },
+        h("div", { class: "top" }, h("span", { class: "call", text: r.call })),
+        h("div", { class: "sub", text: join(r.country, r.region) }),
+        h("div", { class: "sub", text: join(r.dist, r.grid) })),
+      h("div", { class: "right" }, h("b", { style: "color:" + SNR_HUE(r.snr), text: dB(r.snr) }), h("div", { text: r.band }), h("div", { text: r.ago }))))
+      : h("div", { class: "empty", text: "No one has reported you in this time. Reports show 5–10 minutes after you transmit." })),
+    h("div", { class: "hint", style: "margin:10px 4px", text: "From PSK Reporter (pskreporter.info): reports uploaded by stations running WSJT-X, JTDX and skimmers. Only your call sign is sent." }));
 }
 
 // ---------------------------------------------------------------- Propagation

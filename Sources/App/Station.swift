@@ -8,18 +8,18 @@ import MapKit
 import Security
 
 enum Page: String, CaseIterable, Identifiable {
-    case overview, operate, roster, map, propagation, log, stats, activity, settings
+    case overview, operate, roster, map, propagation, psk, log, stats, activity, settings
     var id: String { rawValue }
     var title: String {
         switch self {
         case .overview: "Dashboard"; case .operate: "Band Activity"; case .roster: "Call Roster"; case .map: "Map"; case .propagation: "Propagation"
-        case .log: "Log"; case .stats: "Statistics"; case .activity: "Activity"; case .settings: "Settings"
+        case .psk: "PSK Reporter"; case .log: "Log"; case .stats: "Statistics"; case .activity: "Activity"; case .settings: "Settings"
         }
     }
     var symbol: String {
         switch self {
         case .overview: "square.grid.2x2"; case .operate: "dot.radiowaves.left.and.right"; case .roster: "person.3.sequence"; case .map: "map"
-        case .propagation: "sun.max"; case .log: "list.bullet.rectangle"; case .stats: "chart.bar.xaxis"
+        case .propagation: "sun.max"; case .psk: "antenna.radiowaves.left.and.right"; case .log: "list.bullet.rectangle"; case .stats: "chart.bar.xaxis"
         case .activity: "text.alignleft"; case .settings: "gearshape"
         }
     }
@@ -133,6 +133,10 @@ final class Station: ObservableObject {
     let regions = RegionLookup(dir: Station.supportDir)
     /// Space weather (the Propagation page, here and on the web page).
     let space: SpaceWeather = MainActor.assumeIsolated { SpaceWeather() }      // Station is made on the main thread
+    /// Who hears you (the PSK Reporter page, here and on the web page).
+    let psk: PSKReporter = MainActor.assumeIsolated { PSKReporter() }
+    /// The last time the radio was keyed for a transmission (not Tune).
+    private(set) var lastTxAt: Date?
     private let defaults = UserDefaults.standard
 
     // MARK: Settings
@@ -381,6 +385,13 @@ final class Station: ObservableObject {
         engine.setMode(opMode)
         syncEngine()
         radio.onSplitProblem = { [weak self] text in self?.log(text); self?.notice = text }
+        MainActor.assumeIsolated {
+            psk.context = { [weak self] in
+                guard let self else { return ("", "", false) }
+                return (Calls.clean(self.myCall).count >= 3 ? Calls.clean(self.myCall) : "", self.myGrid, self.transmittedLately)
+            }
+            psk.start()
+        }
         radioSink = radio.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.objectWillChange.send() }
         }
@@ -1425,6 +1436,7 @@ final class Station: ObservableObject {
                 return
             }
             radio.keyLine(true, maxSeconds: duration + 1.5, splitShift: shift)
+            DispatchQueue.main.async { self?.lastTxAt = Date() }
             Self.logTiming("PTT on", target: pttAt)
             Self.allLog([String(format: "%@ %9.3f Tx %@ %6d %4.1f %4d %@", Self.allStamp(Date(timeIntervalSince1970: m.start(ofSlot: slot))),
                                 Double(dial) / 1e6, m.rawValue.padding(toLength: 4, withPad: " ", startingAt: 0), 0, 0.0, freq, text)])

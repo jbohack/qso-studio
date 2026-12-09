@@ -36,6 +36,7 @@ extension Station {
         case "log": obj = webLog(scope: q["scope"] ?? "today", search: q["q"] ?? "")
         case "stats": obj = webStats()
         case "propagation": obj = webPropagation()
+        case "psk": obj = MainActor.assumeIsolated { pskJSON(window: Double(q["window"] ?? "") ?? 3600, allBands: q["all"] == "1") }
         case "settings": obj = webSettings()
         case "events": obj = webEvents()
         default: return nil
@@ -61,6 +62,7 @@ extension Station {
 
     private func webState() -> [String: Any] {
         let now = Date().timeIntervalSince1970
+        let pskVersion: Double = MainActor.assumeIsolated { psk.lastFetch?.timeIntervalSince1970 ?? 0 }
         let m = mode
         let slot = m.slot(at: now)
         let t = engine.target
@@ -128,7 +130,7 @@ extension Station {
             "station": ["call": shownCall, "grid": shownGrid],
             "versions": ["rows": rows.last?.id.uuidString ?? "",
                          "log": "\(stats.total)|\(qsos.count)|\(stats.entries.first?.date.timeIntervalSince1970 ?? 0)",
-                         "events": events.first?.id.uuidString ?? "", "settings": settingsVersion],
+                         "events": events.first?.id.uuidString ?? "", "settings": settingsVersion, "psk": pskVersion],
             "radio": ["state": radioState, "text": radioText],
             "connected": radioConnected,
             "followingWSJTX": wsjtxDialHz > 0 && !radioConnected,
@@ -291,6 +293,49 @@ extension Station {
     /// Called on the main thread (as every web request is answered).
     private func webPropagation() -> [String: Any] {
         MainActor.assumeIsolated { propagationJSON() }
+    }
+
+    /// The PSK Reporter page: who hears you.
+    @MainActor private func pskJSON(window: TimeInterval, allBands: Bool) -> [String: Any] {
+        psk.viewed()
+        let w = Self.pskWindows.contains { $0.0 == window } ? window : 3600
+        let s = pskSummary(window: w, allBands: allBands)
+        let home = homeCoordinate
+        func rnd(_ x: Double) -> Double { (x * 1000).rounded() / 1000 }
+        let tiles: [[String: String]] = [
+            ["title": "Receivers", "value": "\(s.latest.count)", "detail": "stations that decoded you"],
+            ["title": "Countries", "value": "\(s.countries)", "detail": s.byContinent.prefix(3).map(\.label).joined(separator: ", ")],
+            ["title": "Farthest", "value": s.farthest?.km.map(LogPage.distance) ?? "—",
+             "detail": s.farthest.map { "\($0.receiver) · \($0.country)" } ?? ""],
+            ["title": "Median SNR", "value": s.medianSNR.map { "\($0) dB" } ?? "—", "detail": s.bestSNR.map { "best \($0) dB" } ?? ""],
+            ["title": "Last report", "value": s.latest.first.map { Self.ago($0.time) } ?? "—", "detail": s.latest.first?.receiver ?? ""],
+        ]
+        return [
+            "status": Self.statusName(s.status), "headline": s.headline, "detail": s.detail,
+            "updated": psk.lastFetch.map { Self.webShortTime.string(from: $0) } ?? "",
+            "loading": psk.loading, "error": psk.lastFetch != nil ? (psk.error ?? "") : "",
+            "band": band, "window": w, "allBands": allBands,
+            "windows": Self.pskWindows.map { ["s": $0.0, "label": $0.1] },
+            "tiles": tiles,
+            "byBand": s.byBand.map { ["label": $0.label, "count": $0.count] },
+            "byContinent": s.byContinent.map { ["label": $0.label, "count": $0.count] },
+            "compareText": s.compareText,
+            "pairs": s.pairs.sorted { abs($0.theyHearMe - $0.iHearThem) > abs($1.theyHearMe - $1.iHearThem) }.prefix(12)
+                .map { ["call": $0.call, "them": $0.theyHearMe, "me": $0.iHearThem] },
+            "home": home.map { ["at": [rnd($0.latitude), rnd($0.longitude)], "call": shownCall] as [String: Any] } ?? NSNull(),
+            "total": s.latest.count,
+            "receivers": s.latest.prefix(800).map { x -> [String: Any] in
+                ["call": x.receiver, "country": x.country, "region": x.region, "grid": x.grid, "band": x.band, "mode": x.mode,
+                 "snr": x.snr.map { $0 as Any } ?? NSNull(), "ago": Self.ago(x.time), "t": x.time.timeIntervalSince1970,
+                 "km": x.km.map { $0 as Any } ?? NSNull(),
+                 "dist": x.km.map { LogPage.distance($0) + (x.bearing.map { " " + Geo.compass($0) } ?? "") } ?? "",
+                 "at": x.coordinate.map { [rnd($0.latitude), rnd($0.longitude)] as Any } ?? NSNull()]
+            },
+        ]
+    }
+
+    static func statusName(_ s: Status) -> String {
+        switch s { case .good: "good"; case .warning: "warning"; case .serious: "serious"; case .critical: "critical" }
     }
 
     @MainActor private func propagationJSON() -> [String: Any] {
