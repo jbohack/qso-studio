@@ -569,7 +569,7 @@ impl Inner {
             }
             "refreshPropagation" => self.space.refresh(),
             "importWSJTX" => {
-                if self.running || self.tuning {
+                if self.running || self.tuning || self.radio.transmitting() {
                     return ActionResult::fail("Stop operating first");
                 }
                 if !self.import_wsjtx() {
@@ -660,8 +660,12 @@ impl Inner {
             "connectAtLaunch" => self.s.connect_at_launch = on,
             // The desktop app sets these here too (the Mac app in its own window).
             "myCall" => {
+                // Privacy mode shows a mask in the field: an edit of it isn't the call.
+                if self.s.privacy_mode || !v.is_ascii() {
+                    return ActionResult::fail("Turn off Privacy mode to change your call");
+                }
                 let c: String = v.trim().to_uppercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '/').collect();
-                if !c.is_empty() && !Calls::is_callsign(&c) {
+                if !Calls::is_callsign(&c) {
                     return ActionResult::fail("That isn't a call sign");
                 }
                 if busy {
@@ -671,8 +675,11 @@ impl Inner {
                 sync = true;
             }
             "myGrid" => {
+                if self.s.privacy_mode || !v.is_ascii() {
+                    return ActionResult::fail("Turn off Privacy mode to change your grid");
+                }
                 let g = v.trim();
-                if !g.is_empty() && !qso_common::Locator::is_grid(g) {
+                if !qso_common::Locator::is_grid(g) {
                     return ActionResult::fail("A grid is 4 or 6 characters, like FN42 or FN42ab");
                 }
                 if busy {

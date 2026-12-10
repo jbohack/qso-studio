@@ -2141,10 +2141,22 @@ impl Inner {
             self.notice = Some("Couldn't read WSJT-X's settings.".into());
             return false;
         };
+        let (port, baud) = (self.s.serial_port.clone(), self.s.baud);
         self.s.apply_wsjtx(&w);
         self.save("import");
         self.sync_engine();
         self.restart_audio();
+        // The output may have changed: open the new one at the next transmission.
+        if self.tx.is_open() {
+            self.tx.close();
+        }
+        // Connected on the old port or speed: move to the new one.
+        if self.radio_connected() && (self.s.serial_port != port || self.s.baud != baud) {
+            self.radio.disconnect();
+            if !self.s.serial_port.is_empty() {
+                self.connect_radio();
+            }
+        }
         self.log("Imported settings from WSJT-X");
         true
     }
@@ -2447,6 +2459,16 @@ impl Station {
         spawn_decoder(jobs_tx, dec_rx);
         let st = Arc::new(Station { inner, web: Mutex::new(None), _awake: awake, port });
         st.update_web();
+        {
+            // Windows logging off or shutting down under the app: after the radio's raw unkey,
+            // close everything properly.
+            let weak = Arc::downgrade(&st);
+            qso_radio::safety::on_session_end(move || {
+                if let Some(s) = weak.upgrade() {
+                    s.shutdown();
+                }
+            });
+        }
         st
     }
 
@@ -2458,8 +2480,11 @@ impl Station {
             // The desktop window uses the server too: it always runs, on localhost at least.
             let handler: Arc<dyn crate::web::Handler> = Arc::new(crate::api::Api { inner: self.inner.clone() });
             let w = crate::web::WebServer::new(self.port, handler);
+            w.set_local_only(!enabled);
             w.start();
             *web = Some(w);
+        } else if let Some(w) = web.as_ref() {
+            w.set_local_only(!enabled);
         }
         let urls = if enabled { crate::web::addresses().into_iter().map(|a| format!("http://{a}:{}/", self.port)).collect() } else { vec![] };
         self.inner.lock().unwrap().web_urls = urls;

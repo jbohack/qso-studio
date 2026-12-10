@@ -191,7 +191,8 @@ pub fn import_wsjtx_log() -> Option<usize> {
     }
     let data = fs::read(paths::wsjtx_log()).ok()?;
     let text = String::from_utf8_lossy(&data);
-    let lower = text.to_lowercase();
+    // ASCII-only lowercasing keeps byte offsets the same as in `text`.
+    let lower = text.to_ascii_lowercase();
     let body = match lower.find("<eoh>") {
         Some(i) => &text[i + 5..],
         None => &text[..],

@@ -57,8 +57,7 @@ fn main() {
 
     // Already running (this or the Mac app): only one may own the radio. Show that one.
     if already_running(port) {
-        eprintln!("QSO Studio is already running: showing it");
-        show(ui, url, || {});
+        show_existing(ui, &url);
         return;
     }
 
@@ -108,6 +107,29 @@ fn open_browser(url: &str) {
 }
 
 /// Runs until Ctrl-C (or the system ends the process).
+/// Shows the copy that's already running, then returns (never parks: there's nothing to keep
+/// alive here).
+fn show_existing(ui: Ui, url: &str) {
+    match ui {
+        #[cfg(feature = "window")]
+        Ui::Window => {
+            eprintln!("QSO Studio is already running: showing it");
+            if let Err(e) = window::run(url.to_string(), || {}) {
+                eprintln!("No window ({e}): opening the browser instead");
+                open_browser(url);
+            }
+        }
+        Ui::Headless => {
+            eprintln!("QSO Studio is already running on {url}");
+            std::process::exit(1);
+        }
+        _ => {
+            eprintln!("QSO Studio is already running: opening it in the browser");
+            open_browser(url);
+        }
+    }
+}
+
 fn park() -> ! {
     loop {
         std::thread::park();

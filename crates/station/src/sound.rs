@@ -23,15 +23,52 @@ pub const ALERT: &str = "Bell";
 
 /// The computer's default sound output, by name.
 pub fn default_output_name() -> Option<String> {
-    cpal::default_host().default_output_device().and_then(|d| d.description().ok()).map(|d| d.name().to_string())
+    qso_audio::AudioDevices::default_output_name()
 }
 
-/// Is `name` (a device name as saved in Settings) the default output? Compared loosely: a saved
-/// "USB Audio CODEC" matches Windows' "Speakers (USB Audio CODEC)".
+/// Is `name` (the radio's output, as saved in Settings) where system sounds would play? When
+/// that can't be told, yes: a chime on the air is worse than a missing one.
 pub fn is_default_output(name: &str) -> bool {
-    let Some(def) = default_output_name() else { return true }; // unknown: assume the worst
+    let Some(def) = default_output_name() else { return true };
+    if name.trim().is_empty() {
+        return false;
+    }
+    if qso_audio::AudioDevices::same_device(&def, name) {
+        return true;
+    }
+    // Compared loosely too: a saved "USB Audio CODEC" matches Windows' "Speakers (USB Audio CODEC)".
     let (a, b) = (def.trim().to_lowercase(), name.trim().to_lowercase());
-    !b.is_empty() && (a == b || a.contains(&b) || b.contains(&a))
+    if a == b || a.contains(&b) || b.contains(&a) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(a.as_str(), "default" | "pulse" | "pipewire" | "sysdefault") {
+        // ALSA's "default" goes through PulseAudio / PipeWire to a sink this name doesn't reveal.
+        return linux_default_sink_is(name);
+    }
+    false
+}
+
+/// Linux: whether the sound server's default sink is the radio's card. Unknown (no pactl): yes.
+#[cfg(target_os = "linux")]
+fn linux_default_sink_is(radio_out: &str) -> bool {
+    let Some(sink) = std::process::Command::new("pactl")
+        .arg("get-default-sink")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    let squash = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+    let sink_sq = squash(&sink);
+    // The card id from a PCM name ("plughw:CARD=CODEC,DEV=0" -> "codec"), and the device's name.
+    let card = radio_out.split("CARD=").nth(1).map(|r| r.split([',', ':']).next().unwrap_or("")).unwrap_or("");
+    let card = squash(card);
+    let whole = squash(radio_out);
+    (card.len() >= 3 && sink_sq.contains(&card)) || (whole.len() >= 6 && sink_sq.contains(&whole))
 }
 
 /// Plays `name` on the default output, unless that's `radio_out`. Returns false if not played

@@ -1417,8 +1417,8 @@ async function loadSettings() {
   const body = $("setBody");
   // Don't wipe what's being typed (Directed CQ): try again once it's done.
   const typing = document.activeElement;
-  if (typing && body.contains(typing) && typing.tagName === "INPUT" && typing.type === "text") { delete seen.settings; return; }
   body.classList.remove("busy");
+  if (typing && body.contains(typing) && typing.tagName === "INPUT" && typing.type === "text") { delete seen.settings; return; }
   const can = true;
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
@@ -1436,7 +1436,8 @@ async function loadSettings() {
   const section = (title, rows, foot) => h("div", { class: "set-section" }, h("h4", { text: title }), h("div", { class: "set-group" }, rows), foot ? h("div", { class: "foot", text: foot }) : null);
   // Text that's saved when it's done (Enter or leaving the field), and lists to pick from.
   const text = (k, v, ph, max) => h("input", { type: "text", value: v || "", placeholder: ph, maxlength: max, disabled: !can,
-    autocapitalize: "characters", spellcheck: false, onchange: (e) => set(k, e.target.value.trim()) });
+    autocapitalize: "characters", autocorrect: "off", autocomplete: "off", spellcheck: "false",
+    onchange: (e) => { e.target.blur(); set(k, e.target.value.trim()); } });
   const pick = (k, v, items, none) => {
     const list = (items || []).slice();
     if (v && !list.some((x) => x.id === v)) list.unshift({ id: v, label: v + " (not found)" });
@@ -1450,8 +1451,9 @@ async function loadSettings() {
     // The desktop app (Windows, macOS, Linux) sets everything here; the Mac app sets the station,
     // the serial port and the audio devices in its own window.
     ed ? section("Station", [
-      row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),
-      row("Grid", text("myGrid", d.station.grid, "FN42", 6)),
+      // Privacy mode shows masks, not the call and grid: nothing to edit there.
+      d.alerts.privacyMode ? ro("Callsign", d.station.call) : row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),
+      d.alerts.privacyMode ? ro("Grid", d.station.grid) : row("Grid", text("myGrid", d.station.grid, "FN42", 6)),
       ...(d.wsjtxFound ? [row("Copy station, radio and audio settings from WSJT-X",
         h("button", { class: "btn small", disabled: !can, onclick: () => act("importWSJTX", null, { title: "Copy WSJT-X's settings?", ok: "Copy" }).then(() => setTimeout(loadSettings, 300)) }, "Import"))] : []),
     ]) : section("Station", [ro("Callsign", d.station.call), ro("Grid", d.station.grid)], `Your call and grid, the serial port and the audio devices are set on ${host}.`),
@@ -1477,7 +1479,8 @@ async function loadSettings() {
     section("Operating", [
       seg("Call CQ on", "txFirst", o.txFirst ? 1 : 0, [[1, "Even (first)"], [0, "Odd (second)"]]),
       row("Directed CQ", h("input", { type: "text", value: o.cqWord, placeholder: "DX, NA, POTA", maxlength: 4, disabled: !can,
-        onchange: (e) => set("cqWord", e.target.value.trim()) }), "optional"),
+        autocapitalize: "characters", autocorrect: "off", spellcheck: "false",
+        onchange: (e) => { e.target.blur(); set("cqWord", e.target.value.trim()); } }), "optional"),
       step("FT8: give up after", "maxCalls", o.maxCalls, 1, 20, 1, (v) => `${v} calls`),
       step("FT4: give up after", "maxCallsFT4", o.maxCallsFT4, 1, 30, 1, (v) => `${v} calls`),
       toggle("No repeat QSOs", "skipWorked", o.skipWorked, "skip stations already worked on this band today (UTC)"),

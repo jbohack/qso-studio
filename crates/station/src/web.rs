@@ -150,7 +150,12 @@ pub struct WebServer {
     files: Mutex<(Arc<HashMap<String, File>>, String)>,
     running: AtomicBool,
     open: AtomicUsize,
-    /// The address actually listened on (all interfaces, or localhost only if that failed).
+    /// "Web page on the local network" off: listen on localhost only (the desktop window still
+    /// needs the server), and refuse anything that isn't from this computer.
+    local_only: AtomicBool,
+    /// Bumped when `local_only` changes, so the accept loop rebinds.
+    generation: std::sync::atomic::AtomicU64,
+    /// The address actually listened on.
     pub bound: Mutex<Option<SocketAddr>>,
 }
 
@@ -163,6 +168,8 @@ impl WebServer {
             files: Mutex::new((Arc::new(f), v)),
             running: AtomicBool::new(false),
             open: AtomicUsize::new(0),
+            local_only: AtomicBool::new(false),
+            generation: std::sync::atomic::AtomicU64::new(0),
             bound: Mutex::new(None),
         })
     }
@@ -178,10 +185,13 @@ impl WebServer {
             .spawn(move || {
                 let mut warned = false;
                 while me.running.load(Ordering::SeqCst) {
-                    match TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), me.port)) {
+                    let gen = me.generation.load(Ordering::SeqCst);
+                    let ip = if me.local_only.load(Ordering::SeqCst) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+                    match TcpListener::bind(SocketAddr::new(IpAddr::V4(ip), me.port)) {
                         Ok(l) => {
+                            warned = false;
                             *me.bound.lock().unwrap() = l.local_addr().ok();
-                            me.serve(l);
+                            me.serve(l, gen);
                         }
                         Err(e) => {
                             if !warned {
@@ -198,16 +208,32 @@ impl WebServer {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
-        // Wake the accept loop.
+        self.wake();
+    }
+
+    /// Only this computer (the setting is off), or the local network too. Takes effect at once:
+    /// the server moves to the new address.
+    pub fn set_local_only(&self, local: bool) {
+        if self.local_only.swap(local, Ordering::SeqCst) != local {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.wake();
+        }
+    }
+
+    /// Wakes the accept loop so it sees a change.
+    fn wake(&self) {
         let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], self.port)), Duration::from_millis(200));
     }
 
-    fn serve(self: &Arc<Self>, l: TcpListener) {
+    fn serve(self: &Arc<Self>, l: TcpListener, gen: u64) {
         for s in l.incoming() {
-            if !self.running.load(Ordering::SeqCst) {
+            if !self.running.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != gen {
                 return;
             }
             let Ok(s) = s else { continue };
+            if self.local_only.load(Ordering::SeqCst) && !s.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+                continue;
+            }
             if self.open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                 drop(s);
                 continue;

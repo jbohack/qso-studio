@@ -3,9 +3,12 @@
 //! mid-transmission, the radio is still unkeyed and, if the dial was moved for split, put back.
 //!
 //! Unix: signal handlers (SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGABRT, SIGSEGV, SIGBUS, SIGILL,
-//! SIGTRAP, SIGFPE, SIGSYS) and atexit. Windows: the console control handler (Ctrl-C, close,
-//! logoff, shutdown), the unhandled-exception filter and atexit. Both: a panic hook.
-//! Everything they use is in atomics, so the handlers neither lock nor allocate.
+//! SIGTRAP, SIGFPE, SIGSYS) and atexit. A handler the app installed before (Ctrl-C's clean
+//! shutdown) still runs after the unkey for SIGINT, SIGTERM and SIGHUP.
+//! Windows: the console control handler (Ctrl-C, close; logoff and shutdown only with a console),
+//! a hidden window for logoff and shutdown (the release app has no console), the
+//! unhandled-exception filter and atexit. Both: a panic hook.
+//! Everything the handlers use is in atomics, so they neither lock nor allocate.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
@@ -24,6 +27,15 @@ static RESTORE_BYTES: [AtomicU8; 12] = [const { AtomicU8::new(0) }; 12];
 static RESTORE_ARMED: AtomicBool = AtomicBool::new(false);
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Run when Windows logs off or shuts down, after the unkey (the app's clean shutdown).
+static SESSION_END: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// What to do, after the unkey, when the computer logs off or shuts down under the app (Windows;
+/// elsewhere that arrives as SIGTERM / SIGHUP). Set once.
+pub fn on_session_end(f: impl Fn() + Send + Sync + 'static) {
+    let _ = SESSION_END.set(Box::new(f));
+}
 
 pub(crate) fn set_cat_handle(h: Option<i64>) {
     CAT_FD.store(h.unwrap_or(-1), Ordering::SeqCst);
@@ -124,8 +136,27 @@ mod os {
         }
     }
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The handler each signal had before ours (0: none worth calling), so the app's own Ctrl-C
+    /// shutdown still runs after the unkey.
+    static PREVIOUS: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+
+    /// Signals that ask the app to quit (rather than report a crash): passed on to the app's own
+    /// handler when it has one.
+    fn graceful(sig: libc::c_int) -> bool {
+        sig == libc::SIGINT || sig == libc::SIGTERM || sig == libc::SIGHUP
+    }
+
     extern "C" fn unkey_and_exit(sig: libc::c_int) {
         super::write_unkey();
+        let prev = PREVIOUS.get(sig as usize).map(|p| p.load(Ordering::SeqCst)).unwrap_or(0);
+        if graceful(sig) && prev != 0 {
+            // The app's handler (Ctrl-C: stop, let go of the radio, exit).
+            let f: extern "C" fn(libc::c_int) = unsafe { std::mem::transmute(prev) };
+            f(sig);
+            return;
+        }
         unsafe {
             libc::signal(sig, libc::SIG_DFL);
             libc::raise(sig);
@@ -154,7 +185,20 @@ mod os {
         let handler = unkey_and_exit as extern "C" fn(libc::c_int) as libc::sighandler_t;
         for s in sigs {
             unsafe {
-                libc::signal(s, handler);
+                let mut new: libc::sigaction = std::mem::zeroed();
+                new.sa_sigaction = handler;
+                new.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut new.sa_mask);
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(s, &new, &mut old) == 0 {
+                    let h = old.sa_sigaction;
+                    // Only a plain handler can be called on: not SIG_DFL / SIG_IGN, nor a
+                    // three-argument SA_SIGINFO one.
+                    let callable = h != libc::SIG_DFL && h != libc::SIG_IGN && h != handler && old.sa_flags & libc::SA_SIGINFO == 0;
+                    if let Some(p) = PREVIOUS.get(s as usize) {
+                        p.store(if callable { h } else { 0 }, Ordering::SeqCst);
+                    }
+                }
             }
         }
         unsafe {
@@ -209,7 +253,66 @@ mod os {
         super::write_unkey();
     }
 
+    /// A hidden top-level window: the only way a program without a console hears that Windows
+    /// is logging off or shutting down (WM_ENDSESSION). Unkeys, then runs the app's shutdown,
+    /// before Windows ends the process.
+    fn watch_session_end() {
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage, MSG,
+            WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
+        };
+
+        unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            match msg {
+                WM_QUERYENDSESSION => 1,
+                WM_ENDSESSION => {
+                    if w != 0 {
+                        super::write_unkey();
+                        if let Some(f) = super::SESSION_END.get() {
+                            f();
+                        }
+                    }
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, w, l),
+            }
+        }
+
+        let _ = std::thread::Builder::new().name("qso-session-end".into()).spawn(|| unsafe {
+            let class: Vec<u16> = "QSOStudioSessionEnd\0".encode_utf16().collect();
+            let module = GetModuleHandleW(std::ptr::null());
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: module,
+                hIcon: 0,
+                hCursor: 0,
+                hbrBackground: 0,
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class.as_ptr(),
+            };
+            if RegisterClassW(&wc) == 0 {
+                return;
+            }
+            // Not a message-only window: those don't get WM_ENDSESSION. Never shown.
+            let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, 0, 0, module, std::ptr::null());
+            if hwnd == 0 {
+                return;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+    }
+
     pub fn install() {
+        watch_session_end();
         unsafe {
             SetConsoleCtrlHandler(Some(ctrl), TRUE);
             SetUnhandledExceptionFilter(Some(crashed));
@@ -230,6 +333,25 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app's own handler (Ctrl-C's clean shutdown) still runs after the unkey, instead of
+    /// the process being killed.
+    #[cfg(unix)]
+    #[test]
+    fn quit_signal_passes_on_to_the_apps_handler() {
+        static APP_SAW: AtomicBool = AtomicBool::new(false);
+        extern "C" fn app_handler(_sig: libc::c_int) {
+            APP_SAW.store(true, Ordering::SeqCst);
+        }
+        unsafe {
+            libc::signal(libc::SIGHUP, app_handler as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        }
+        os::install(); // over the app's handler, as when the radio connects after launch
+        unsafe {
+            libc::raise(libc::SIGHUP);
+        }
+        assert!(APP_SAW.load(Ordering::SeqCst), "the app's handler should run after the unkey");
+    }
 
     #[test]
     fn restore_bytes_round_trip() {
