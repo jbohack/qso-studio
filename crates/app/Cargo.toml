@@ -25,5 +25,11 @@ wry = { version = "0.58", optional = true }
 tao = { version = "0.38", optional = true }
 ctrlc = "3.5.4"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The Dock icon when run as a bare program (outside QSO Studio.app, which has AppIcon.icns).
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+
 [build-dependencies]
 winresource = "0.1"

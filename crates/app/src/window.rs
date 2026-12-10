@@ -15,6 +15,22 @@ fn icon() -> Option<Icon> {
     Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
+/// macOS: the Dock and app-switcher icon. Inside QSO Studio.app it comes from AppIcon.icns; run
+/// as a bare program (from a build folder) macOS would show a blank one, and ignores the window
+/// icon, so it's set here.
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+    const ICNS: &[u8] = include_bytes!("../../../Resources/AppIcon.icns");
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let data = NSData::with_bytes(ICNS);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    unsafe { app.setApplicationIconImage(Some(&image)) };
+}
+
 /// Shows `url` in a window until it's closed, then runs `on_close` (on the main thread, which this
 /// must be called on). Returns an error if the window or web view can't be made (no WebView2 on
 /// an old Windows, no WebKitGTK on Linux): the caller opens the browser instead.
@@ -60,6 +76,11 @@ pub fn run(url: String, on_close: impl FnOnce() + 'static) -> Result<(), String>
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         let _keep = &webview;
+        // Once the app has finished launching: set earlier, macOS puts its own blank icon back.
+        #[cfg(target_os = "macos")]
+        if let Event::NewEvents(tao::event::StartCause::Init) = event {
+            set_dock_icon();
+        }
         if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
             if let Some(f) = on_close.take() {
                 f();

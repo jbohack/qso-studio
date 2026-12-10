@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Packages a release build of QSO Studio for the OS it runs on, into dist/:
 #   macOS:   QSO Studio.app (ad hoc signed), zipped
-#   Linux:   qso-studio-<version>-linux-<arch>.tar.gz (binary, .desktop file, icon, install notes)
+#   Linux:   qso-studio-<version>-linux-<arch>.tar.gz (binary, .desktop file, icons, install.sh)
 #   Windows: qso-studio-<version>-windows-<arch>.zip (run from Git Bash; the .exe has its icon)
 # Usage: packaging/package.sh [cargo target triple]
 set -euo pipefail
@@ -30,8 +30,8 @@ Linux)
     D="dist/qso-studio-$VERSION-linux-$ARCH"
     mkdir -p "$D"
     cp "$BIN/qso-studio" "$D/"
-    cp packaging/linux/qso-studio.desktop "$D/"
-    cp Resources/icons/icon-256.png "$D/qso-studio.png"
+    cp packaging/linux/qso-studio.desktop packaging/linux/install.sh "$D/"
+    mkdir -p "$D/icons" && cp Resources/icons/hicolor/*.png "$D/icons/"
     cp packaging/linux/INSTALL.txt Sources/FTX/LICENSE-ft8_lib.txt "$D/"
     tar -C dist -czf "$D.tar.gz" "$(basename "$D")"
     ;;
