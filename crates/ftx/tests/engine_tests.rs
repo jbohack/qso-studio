@@ -955,3 +955,20 @@ fn dx_only_calls_cq_dx() {
     e.settings.cq_word = "POTA".into();
     assert_eq!(e.cq_text(), "CQ POTA KD0TST DM79", "a directed CQ of your own stays");
 }
+
+#[test]
+fn cq_word_must_be_sendable() {
+    use qso_ftx::engine::cq_word_ok;
+    for ok in ["", "DX", "POTA", "NA", "290"] {
+        assert!(cq_word_ok(ok), "{ok}");
+    }
+    for bad in ["ÄB", "A1", "SOTAX", "12", "1234", "dx"] {
+        assert!(!cq_word_ok(bad), "{bad}");
+    }
+    // One FT8 can't send (a hand-edited settings file) is left out rather than failing every CQ.
+    let mut e = bare();
+    e.settings.cq_word = "A1".into();
+    assert_eq!(e.cq_text(), "CQ KD0TST DM79");
+    e.settings.dx_only = true;
+    assert_eq!(e.cq_text(), "CQ DX KD0TST DM79");
+}

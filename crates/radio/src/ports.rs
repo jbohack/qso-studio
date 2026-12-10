@@ -267,7 +267,9 @@ pub fn open_path_for(port: &str, windows: bool) -> String {
 }
 
 fn is_com_name(p: &str) -> bool {
-    p.len() > 3 && p[..3].eq_ignore_ascii_case("COM") && p[3..].bytes().all(|b| b.is_ascii_digit())
+    // By bytes: a name with a multi-byte character near the start must not panic.
+    let b = p.as_bytes();
+    b.len() > 3 && b[..3].eq_ignore_ascii_case(b"COM") && b[3..].iter().all(|c| c.is_ascii_digit())
 }
 
 /// A port name as saved by us or by WSJT-X (`CATSerialPort`), reduced to one spelling so
@@ -363,6 +365,17 @@ mod tests {
             ],
             &|_| vec![],
         )
+    }
+
+    #[test]
+    fn com_names_never_panic() {
+        assert!(is_com_name("COM5") && is_com_name("com12"));
+        assert!(!is_com_name("COM") && !is_com_name("COMx") && !is_com_name("/dev/cu.usbserial"));
+        // A multi-byte character across byte 3 must not panic.
+        for p in ["abé", "abéd", "é", "COMé", "日本語"] {
+            assert!(!is_com_name(p), "{p}");
+            let _ = normalize(p);
+        }
     }
 
     #[test]

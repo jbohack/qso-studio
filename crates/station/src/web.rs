@@ -445,15 +445,38 @@ fn host_allowed(r: &Request) -> bool {
     } else {
         h
     };
-    if ["localhost", "127.0.0.1", "::1"].contains(&h.as_str()) || h.ends_with(".local") {
+    if ["localhost", "127.0.0.1", "::1"].contains(&h.as_str()) || own_names().contains(&h) {
         return true;
     }
-    if let Some(name) = host_name() {
-        if h == name.to_ascii_lowercase() {
-            return true;
-        }
-    }
     all_addresses().contains(&h)
+}
+
+/// This computer's names, lowercase, each with and without ".local" (its Bonjour / Avahi name):
+/// only these, not every ".local" name, as a LAN's DNS can serve ".local" names of its own.
+fn own_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let run = |cmd: &str, args: &[&str]| {
+            std::process::Command::new(cmd)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        };
+        let bonjour = if cfg!(target_os = "macos") { run("/usr/sbin/scutil", &["--get", "LocalHostName"]) } else { None };
+        let found = [host_name(), run("hostname", &[]), bonjour];
+        let mut names = Vec::new();
+        for n in found.into_iter().flatten().map(|n| n.to_ascii_lowercase()).filter(|n| !n.is_empty()) {
+            let short = n.strip_suffix(".local").unwrap_or(&n).to_string();
+            for v in [format!("{short}.local"), short] {
+                if !names.contains(&v) {
+                    names.push(v);
+                }
+            }
+        }
+        names
+    })
 }
 
 /// This computer's name (Windows NetBIOS names and Linux host names work on most home networks).
@@ -512,6 +535,12 @@ mod tests {
         assert!(bad.method.is_empty());
         let evil = parse(b"GET / HTTP/1.1\r\nHost: evil.example.com\r\n\r\n").unwrap();
         assert!(!host_allowed(&evil));
+        // This computer's own .local name only, not any name under .local.
+        let host = |h: &str| parse(format!("GET / HTTP/1.1\r\nHost: {h}\r\n\r\n").as_bytes()).unwrap();
+        assert!(!host_allowed(&host("attacker.corp.local:8075")));
+        if let Some(own) = own_names().iter().find(|n| n.ends_with(".local")) {
+            assert!(host_allowed(&host(&format!("{own}:8075"))), "{own}");
+        }
     }
 
     #[test]

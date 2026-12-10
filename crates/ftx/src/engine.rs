@@ -120,6 +120,13 @@ pub type TierFn = Arc<dyn Fn(&str, Option<&str>) -> i32 + Send + Sync>;
 pub type DirectedForMeFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 pub type IsDxFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// A directed CQ word FT8 and FT4 can send ("CQ DX", "CQ POTA", "CQ 290"): empty, 1 to 4
+/// letters A–Z, or 3 digits.
+pub fn cq_word_ok(w: &str) -> bool {
+    let n = w.len();
+    n == 0 || (n <= 4 && w.bytes().all(|b| b.is_ascii_uppercase())) || (n == 3 && w.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// What the station knows that the sequencer needs (the log, country lookups and settings).
 #[derive(Clone)]
 pub struct EngineContext {
@@ -1235,6 +1242,10 @@ impl QSOEngine {
 
     pub fn cq_text(&self) -> String {
         let mut w = trim_ws(&self.settings.cq_word).to_uppercase();
+        // One FT8 can't send (from a hand-edited settings file) would make every CQ fail to encode.
+        if !cq_word_ok(&w) {
+            w.clear();
+        }
         // DX only: "CQ DX", unless a directed CQ of its own is set.
         if w.is_empty() && self.settings.dx_only {
             w = "DX".into();

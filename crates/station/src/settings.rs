@@ -104,6 +104,15 @@ impl Default for Settings {
     }
 }
 
+/// The copy of a settings file that couldn't be read, beside it.
+pub const UNREADABLE: &str = "settings.unreadable.json";
+static DAMAGED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Why the saved settings couldn't be read on this run, if they couldn't.
+pub fn damaged() -> Option<&'static str> {
+    DAMAGED.get().map(String::as_str)
+}
+
 /// Where the settings came from on this run (logged once at start).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -120,9 +129,17 @@ impl Settings {
 
     /// The saved settings, else the Swift app's (macOS), else WSJT-X's, else the defaults.
     pub fn load() -> (Settings, Origin) {
-        if let Ok(text) = std::fs::read_to_string(Self::path()) {
-            if let Ok(s) = serde_json::from_str::<Settings>(&text) {
-                return (s.clamped(), Origin::Saved);
+        let path = Self::path();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            match serde_json::from_str::<Settings>(&text) {
+                Ok(s) => return (s.clamped(), Origin::Saved),
+                // Damaged (a hand edit gone wrong): a copy is kept before it's written over.
+                Err(e) => {
+                    let copy = path.with_file_name(UNREADABLE);
+                    let _ = std::fs::copy(&path, &copy);
+                    eprintln!("QSO Studio: {} can't be read ({e}); copied to {}", path.display(), copy.display());
+                    let _ = DAMAGED.set(e.to_string());
+                }
             }
         }
         if let Some(s) = Self::from_swift_app() {

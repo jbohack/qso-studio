@@ -201,6 +201,8 @@ impl Drop for FtxDecoder {
 
 /// A fixed C char buffer as text (Swift's `String(cString:)`: up to the NUL, invalid UTF-8 repaired).
 fn text_of(buf: &[c_char]) -> String {
+    // c_char is i8 on x86 and macOS but u8 on ARM Linux, where the cast is a no-op.
+    #[allow(clippy::unnecessary_cast)]
     let bytes: Vec<u8> = buf.iter().map(|&c| c as u8).collect();
     match CStr::from_bytes_until_nul(&bytes) {
         Ok(s) => s.to_string_lossy().into_owned(),

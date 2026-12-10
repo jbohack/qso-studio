@@ -448,6 +448,14 @@ impl Inner {
                 let _ = jobs.send(Box::new(move |me: &mut Inner| me.log(text)));
             }));
         }
+        if let Some(why) = crate::settings::damaged() {
+            let text = format!(
+                "The saved settings couldn't be read ({why}), so they were set up again. The old file is kept as {} in the data folder.",
+                crate::settings::UNREADABLE
+            );
+            me.log(text.clone());
+            me.notice = Some(text);
+        }
         match origin {
             Origin::Wsjtx => me.log("Imported station, radio and audio settings from WSJT-X"),
             Origin::SwiftApp => me.log("Settings carried over from QSO Studio for Mac"),

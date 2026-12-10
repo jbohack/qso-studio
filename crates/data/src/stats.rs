@@ -350,7 +350,6 @@ pub fn log_entries<'a>(stats: &'a LogStats, scope: LogScope, search: &str, sessi
 
 // MARK: The web page's JSON (WebAPI.swift)
 
-/// `/api/log?scope=&q=`: `scope` as the page sent it ("today" if missing or unknown).
 /// The log's order for `/api/log`: a column (time, call, country, grid, band, mode, sent, rcvd,
 /// dist), `-` first for descending. Ties keep the newest first; a missing value (no grid, no
 /// distance) goes last either way. Anything else: newest first.
@@ -360,6 +359,8 @@ fn sort_entries(list: &mut [&LogEntry], sort: &str) {
         Some(k) => (true, k),
         None => (false, sort),
     };
+    // An unknown column is newest first whatever its "-".
+    let desc = desc && matches!(key, "time" | "call" | "country" | "grid" | "band" | "mode" | "sent" | "rcvd" | "dist");
     /// A report as a number ("-07", "+05", "R-12"); unreadable ones aren't values.
     fn report(s: &str) -> Option<i64> {
         s.trim_start_matches('R').trim_start_matches('+').parse().ok()
@@ -423,6 +424,8 @@ fn sort_entries(list: &mut [&LogEntry], sort: &str) {
     });
 }
 
+/// `/api/log?scope=&q=&sort=`: `scope` as the page sent it ("today" if missing or unknown),
+/// `sort` as for `sort_entries`.
 pub fn log_json(stats: &LogStats, scope: &str, search: &str, sort: &str, session: &SessionInfo, now: f64) -> Value {
     let s = LogScope::parse(scope).unwrap_or_default();
     let mut list = log_entries(stats, s, search, session, now);
@@ -564,6 +567,7 @@ mod tests {
         let dist = col("dist", "dist");
         assert!(dist.iter().skip_while(|d| !d.is_empty()).all(|d| d.is_empty()), "no distance goes last: {dist:?}");
         assert_eq!(col("", "time"), col("-time", "time"));
+        assert_eq!(col("-bogus", "time"), col("-time", "time"), "an unknown column is newest first, with or without -");
 
         let j = log_json(&st, "bogus", "", "", &session, NOW);
         assert_eq!(j["scope"], "today");

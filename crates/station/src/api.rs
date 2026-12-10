@@ -649,9 +649,9 @@ impl Inner {
                 sync = true;
             }
             "cqWord" => {
-                let w: String = v.to_uppercase().chars().filter(|c| c.is_alphanumeric()).collect();
-                if w.chars().count() > 4 {
-                    return ActionResult::fail("A directed CQ is at most 4 letters (DX, NA, POTA…)");
+                let w: String = v.to_uppercase().chars().filter(|c| !c.is_whitespace()).collect();
+                if !qso_ftx::engine::cq_word_ok(&w) {
+                    return ActionResult::fail("A directed CQ is 1 to 4 letters A–Z (DX, NA, POTA…) or 3 digits");
                 }
                 self.s.cq_word = w;
                 sync = true;

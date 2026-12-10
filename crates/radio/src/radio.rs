@@ -623,6 +623,11 @@ impl Radio {
                             io.ptt_locked(false);
                             thread::sleep(Duration::from_millis(100));
                         }
+                        // Armed before the move: a crash just after it still puts the dial back.
+                        if shift != 0 {
+                            let rx = io.rx_dial;
+                            io.arm_restore(Some(rx));
+                        }
                         let cmd = cat::fa_command(shifted(io.rx_dial, shift));
                         io.send_locked(&cmd);
                         io.split_shift = shift;
@@ -632,8 +637,10 @@ impl Radio {
                     }
                     io.ptt_locked(true);
                     if moving {
-                        let rx = io.rx_dial;
-                        io.arm_restore(if shift != 0 { Some(rx) } else { None });
+                        // Back on the receive dial: nothing to restore any more.
+                        if shift == 0 {
+                            io.arm_restore(None);
+                        }
                         io.schedule(Duration::from_millis(80), Task::VerifyMove(shift, 1));
                     }
                 } else {
