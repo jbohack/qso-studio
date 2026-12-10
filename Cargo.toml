@@ -1,0 +1,22 @@
+# QSO Studio, cross-platform (Windows, macOS, Linux). The Swift app in Sources/App is the macOS
+# original; these crates are its port. The FT8/FT4 engine (Sources/FTX, C) and the web page
+# (Resources/web) are shared by both.
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# The DSP (decoder, waterfall) is too slow unoptimized; keep debug builds usable.
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev]
+opt-level = 1

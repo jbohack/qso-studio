@@ -1,0 +1,14 @@
+[package]
+name = "qso-data"
+description = "Data services: countries (cty.dat), regions, LoTW uploads, log statistics, PSK Reporter, space weather"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qso-common = { path = "../common" }
+chrono = "0.4"
+quick-xml = "0.42"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "2"

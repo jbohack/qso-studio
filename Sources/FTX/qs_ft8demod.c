@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fft/kiss_fft.h>
+#include "qs_port.h"
 #include <fft/kiss_fftr.h>
 #include <ft8/constants.h>
 #include <ft8/crc.h>
@@ -225,8 +226,8 @@ int qs_ft8demod_prepare(qs_ft8demod_t* d, double f0, double t0)
     ibest = i2;
 
     // 2. Symbol spectra.
-    static __thread kiss_fft_cpx cs[NN][8];
-    static __thread float s8[NN][8];
+    static QS_TLS kiss_fft_cpx cs[NN][8];
+    static QS_TLS float s8[NN][8];
     for (int k = 0; k < NN; ++k) {
         int i1 = ibest + k * NSPS2;
         for (int t = 0; t < 8; ++t) {
@@ -255,7 +256,7 @@ int qs_ft8demod_prepare(qs_ft8demod_t* d, double f0, double t0)
     // 3. Soft bits.
     float *bmeta = d->bmet[0], *bmetb = d->bmet[1], *bmetc = d->bmet[2], *bmetd = d->bmet[3];
     memset(d->bmet, 0, sizeof d->bmet);
-    static __thread float s2[512];
+    static QS_TLS float s2[512];
     for (int nsym = 1; nsym <= 3; ++nsym) {
         int nt = 1 << (3 * nsym);
         int ibmax = nsym == 1 ? 2 : nsym == 2 ? 5 : 8;

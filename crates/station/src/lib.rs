@@ -1,0 +1,41 @@
+//! QSO Studio's station (Station.swift, WebAPI.swift, WebServer.swift): settings, decoding,
+//! sequencing, transmitting, logging, and the web page's API and server.
+
+pub mod api;
+pub mod core;
+pub mod files;
+pub mod fmt;
+pub mod platform;
+pub mod settings;
+pub mod sound;
+pub mod timer;
+pub mod web;
+
+pub use crate::core::Station;
+
+/// The country file (AD1C's cty.dat), built in.
+const CTY: &[u8] = include_bytes!("../../../Resources/cty.dat");
+
+/// A folder holding cty.dat: QSO_STUDIO_RESOURCES, or a newer cty.dat next to the program (a
+/// user can drop one in), else the built-in one, written once to the cache folder.
+pub fn resources_dir() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("QSO_STUDIO_RESOURCES") {
+        return p.into();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for d in [dir.to_path_buf(), dir.join("../Resources"), dir.join("resources")] {
+                if d.join("cty.dat").exists() {
+                    return d;
+                }
+            }
+        }
+    }
+    let dir = qso_common::paths::cache_dir().join("resources");
+    let path = dir.join("cty.dat");
+    if std::fs::read(&path).map(|b| b != CTY).unwrap_or(true) {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&path, CTY);
+    }
+    dir
+}

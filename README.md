@@ -256,9 +256,39 @@ Each contact is signed and uploaded with TQSL as soon as it's logged. If TQSL or
 unavailable, uploads are queued, survive restarts, and are retried every 5 minutes. Pick the TQSL
 station location in **Settings › LoTW**.
 
+## Windows, Linux and macOS (cross-platform version)
+
+A second version of QSO Studio, written in Rust, runs on Windows 10/11, Linux (x86-64 and ARM64)
+and macOS. It shares the decoder (`Sources/FTX`), the sequencer's rules and the web page with the
+Mac app. The window shows the same pages as the phone page.
+
+```sh
+cargo build --release -p qso-studio     # needs Rust (rustup.rs) and a C compiler
+packaging/package.sh                    # a .zip (Windows), .tar.gz (Linux) or .app (macOS) in dist/
+```
+
+- **Windows** needs the WebView2 runtime (already part of Windows 11). The radio's CAT port is the
+  CP210x **Enhanced** COM port. Keep the clock synced (`w32tm /resync`). See
+  `packaging/windows/README.txt`.
+- **Linux** needs `libwebkit2gtk-4.1`, `libgtk-3` and `libasound2`, plus membership of the
+  `dialout` group for the serial port. See `packaging/linux/INSTALL.txt`.
+- **`jt9`** is used when WSJT-X is installed (or `jt9` is next to the app, or `QSO_STUDIO_JT9`
+  points to it). Without it, the built-in decoder does the work.
+- **Without a window:** `qso-studio --headless` runs only the web page, for a radio computer with
+  no screen. `--browser` opens it in the default browser instead of a window, and `--port` sets
+  the port (default 8075).
+- **Files** live in `%APPDATA%\QSO Studio` (Windows), `~/.local/share/qso-studio` (Linux), or the
+  same folder as the Mac app on macOS, so both versions share one log. On first launch it takes
+  its settings from the Mac app or from WSJT-X.
+- **Differences from the Mac app:** state and region names come from OpenStreetMap (only grid
+  coordinates are sent), the contact sounds on Windows and Linux are built in, and the radio is
+  unkeyed even if the app crashes or is killed.
+
+`.github/workflows/build.yml` builds and tests all four platforms and uploads the packages.
+
 ## Files
 
-All in `~/Library/Application Support/QSO Studio/`:
+The Mac app keeps everything in `~/Library/Application Support/QSO Studio/`:
 
 | File | |
 |---|---|

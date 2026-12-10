@@ -1,0 +1,501 @@
+//! The log and its statistics (ported from Sources/App/Stats.swift: `LogEntry`, `Count`,
+//! `DayCount`, `LogStats`), the log scopes and search (Station.swift's `LogScope` and
+//! `logEntries`), and the web page's log and statistics JSON (WebAPI.swift's `webLog` and
+//! `webStats`).
+
+use crate::country::{CountryFile, Entity};
+use crate::util::{self, distance_text, start_of_utc_day};
+use chrono::{NaiveDate, Timelike};
+use qso_common::{adif, Bands, Maidenhead};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+const DAY: f64 = 86_400.0;
+
+/// One logged QSO, with its country and distance worked out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogEntry {
+    pub call: String,
+    /// UTC start time, seconds since 1970.
+    pub date: f64,
+    pub band: String,
+    pub mode: String,
+    pub grid: String,
+    pub sent: String,
+    pub rcvd: String,
+    pub entity: Option<Entity>,
+    pub km: Option<f64>,
+}
+
+impl LogEntry {
+    /// Stable across reloads (a new UUID each time made the log tables rebuild every row). Unique:
+    /// merge keeps one entry per call, band and two minutes.
+    pub fn id(&self) -> String {
+        format!("{}|{}|{}", self.call, self.band, self.date as i64)
+    }
+
+    /// From an ADIF record (lowercased field names, as `qso_common::adif::records` gives them).
+    pub fn from_record(r: &HashMap<String, String>, cty: &CountryFile) -> Option<LogEntry> {
+        let call = r.get("call")?.to_uppercase();
+        if call.is_empty() {
+            return None;
+        }
+        let d = r.get("qso_date")?;
+        if d.chars().count() != 8 {
+            return None;
+        }
+        // A malformed date can't be placed: skip it (it would become year 1). A malformed time
+        // ("12:34:56", "2460") keeps the QSO, at what's readable of it: dropping it would hide a
+        // contact from worked-before, and the same station could be worked again that day.
+        let mut t: String = r.get("time_on").map(String::as_str).unwrap_or("").chars().filter(char::is_ascii_digit).take(6).collect();
+        while t.len() < 6 {
+            t.push('0');
+        }
+        let (mut h, mut mi, mut sec): (i64, i64, i64) =
+            (t[0..2].parse().unwrap_or(0), t[2..4].parse().unwrap_or(0), t[4..6].parse().unwrap_or(0));
+        if !(0..=23).contains(&h) {
+            (h, mi, sec) = (0, 0, 0);
+        } else if !(0..=59).contains(&mi) {
+            (mi, sec) = (0, 0);
+        } else if !(0..=59).contains(&sec) {
+            sec = 0;
+        }
+        let y: i32 = util::prefix(d, 4).parse().ok()?;
+        let mo: u32 = d.chars().skip(4).take(2).collect::<String>().parse().ok()?;
+        let dd: i64 = d.chars().skip(6).collect::<String>().parse().ok()?;
+        if !(1..=12).contains(&mo) || !(1..=31).contains(&dd) {
+            return None;
+        }
+        // Like Calendar.date(from:), a day past the month's end runs into the next month.
+        let first = NaiveDate::from_ymd_opt(y, mo, 1)?;
+        let day0 = first.and_hms_opt(0, 0, 0)?.and_utc().timestamp() as f64;
+        let date = day0 + (dd - 1) as f64 * DAY + (h * 3600 + mi * 60 + sec) as f64;
+
+        let get = |k: &str| r.get(k).cloned().unwrap_or_default();
+        let grid = get("gridsquare").to_uppercase();
+        let km = match (Maidenhead::coordinate(&get("my_gridsquare")), Maidenhead::coordinate(&grid)) {
+            (Some(a), Some(b)) => Some(Maidenhead::distance_km(a, b)),
+            _ => None,
+        };
+        // FT4, not MFSK
+        let mode = r.get("submode").filter(|s| !s.is_empty()).or_else(|| r.get("mode")).cloned().unwrap_or_default().to_uppercase();
+        Some(LogEntry {
+            entity: cty.entity(&call),
+            call,
+            date,
+            band: get("band").to_lowercase(),
+            mode,
+            grid,
+            sent: get("rst_sent"),
+            rcvd: get("rst_rcvd"),
+            km,
+        })
+    }
+
+    /// Combines logs (QSO Studio's own and WSJT-X's), dropping the same QSO logged twice.
+    pub fn merge(all: Vec<LogEntry>) -> Vec<LogEntry> {
+        let mut seen = HashSet::new();
+        all.into_iter()
+            .filter(|e| seen.insert(format!("{}|{}|{}", e.call, e.band, (e.date / 120.0) as i64)))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Count {
+    pub label: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayCount {
+    /// Midnight UTC.
+    pub day: f64,
+    pub count: usize,
+}
+
+/// NA → "North America"…
+pub const CONTINENT_NAMES: [(&str, &str); 7] = [
+    ("NA", "North America"),
+    ("SA", "South America"),
+    ("EU", "Europe"),
+    ("AF", "Africa"),
+    ("AS", "Asia"),
+    ("OC", "Oceania"),
+    ("AN", "Antarctica"),
+];
+
+/// A continent's name from its code (the code itself if it isn't one).
+pub fn continent_name(code: &str) -> String {
+    CONTINENT_NAMES.iter().find(|(c, _)| *c == code).map(|(_, n)| n.to_string()).unwrap_or_else(|| code.to_string())
+}
+
+/// Biggest first; ties by label (a stable order).
+fn by_count(m: HashMap<String, usize>) -> Vec<Count> {
+    let mut v: Vec<Count> = m.into_iter().map(|(label, count)| Count { label, count }).collect();
+    v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+    v
+}
+
+/// The bands in band-plan order; others after them, by name.
+pub(crate) fn band_order(label: &str) -> usize {
+    Bands::all().iter().position(|b| b.name == label).unwrap_or(99)
+}
+
+/// Totals and breakdowns of the whole log.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LogStats {
+    /// newest first
+    pub entries: Vec<LogEntry>,
+    pub total: usize,
+    pub today: usize,
+    pub last7: usize,
+    pub entities: usize,
+    pub continents: Vec<Count>,
+    pub grids: usize,
+    pub best: Option<LogEntry>,
+    /// up to 30 UTC days, oldest first, zeros included
+    pub per_day: Vec<DayCount>,
+    pub by_band: Vec<Count>,
+    /// "00"..."23" UTC
+    pub by_hour: Vec<Count>,
+    pub top_countries: Vec<Count>,
+}
+
+impl LogStats {
+    /// Every QSO of these ADIF logs (QSO Studio's own and WSJT-X's), as of now.
+    pub fn load(paths: &[PathBuf], cty: &CountryFile) -> LogStats {
+        Self::load_at(paths, cty, qso_common::now())
+    }
+
+    pub fn load_at(paths: &[PathBuf], cty: &CountryFile, now: f64) -> LogStats {
+        let all: Vec<LogEntry> = paths
+            .iter()
+            .flat_map(|p| adif::records(p))
+            .filter_map(|r| LogEntry::from_record(&r, cty))
+            .collect();
+        LogStats::new(LogEntry::merge(all), now)
+    }
+
+    /// From one ADIF file's bytes (tests, imports).
+    pub fn from_adif(bytes: &[u8], cty: &CountryFile, now: f64) -> LogStats {
+        let all = adif::parse(bytes).iter().filter_map(|r| LogEntry::from_record(r, cty)).collect();
+        LogStats::new(LogEntry::merge(all), now)
+    }
+
+    pub fn new(raw: Vec<LogEntry>, now: f64) -> LogStats {
+        let mut s = LogStats::default();
+        let mut entries = raw;
+        entries.sort_by(|a, b| b.date.total_cmp(&a.date));
+        s.total = entries.len();
+        let today0 = start_of_utc_day(now);
+        s.today = entries.iter().filter(|e| e.date >= today0).count();
+        let week0 = today0 - 6.0 * DAY;
+        s.last7 = entries.iter().filter(|e| e.date >= week0).count();
+
+        s.entities = entries.iter().filter_map(|e| e.entity.as_ref().map(|x| &x.name)).collect::<HashSet<_>>().len();
+        s.grids = entries
+            .iter()
+            .map(|e| util::prefix(&e.grid, 4))
+            .filter(|g| g.chars().count() == 4)
+            .collect::<HashSet<_>>()
+            .len();
+        // The last of equal maxima, as Swift's max(by:).
+        for e in entries.iter().filter(|e| e.km.is_some()) {
+            let better = match &s.best {
+                Some(b) => e.km >= b.km,
+                None => true,
+            };
+            if better {
+                s.best = Some(e.clone());
+            }
+        }
+
+        let mut by_cont: HashMap<String, usize> = HashMap::new();
+        for e in entries.iter().filter_map(|e| e.entity.as_ref()) {
+            *by_cont.entry(continent_name(&e.continent)).or_default() += 1;
+        }
+        s.continents = by_count(by_cont);
+
+        let mut by_day: HashMap<i64, usize> = HashMap::new();
+        for e in &entries {
+            *by_day.entry(start_of_utc_day(e.date) as i64).or_default() += 1;
+        }
+        // From the first QSO, at least a week and at most 30 days.
+        let first = entries.last().map(|e| start_of_utc_day(e.date)).unwrap_or(today0);
+        let days = ((today0 - first) / DAY).round() as i64;
+        let span = (days + 1).clamp(7, 30);
+        s.per_day = (0..span)
+            .rev()
+            .map(|back| {
+                let d = today0 - back as f64 * DAY;
+                DayCount { day: d, count: by_day.get(&(d as i64)).copied().unwrap_or(0) }
+            })
+            .collect();
+
+        let mut bands: HashMap<String, usize> = HashMap::new();
+        for e in entries.iter().filter(|e| !e.band.is_empty()) {
+            *bands.entry(e.band.clone()).or_default() += 1;
+        }
+        let mut by_band: Vec<Count> = bands.into_iter().map(|(label, count)| Count { label, count }).collect();
+        // bands we don't list: stable order
+        by_band.sort_by(|a, b| band_order(&a.label).cmp(&band_order(&b.label)).then_with(|| a.label.cmp(&b.label)));
+        s.by_band = by_band;
+
+        let mut hours = [0usize; 24];
+        for e in &entries {
+            let h = chrono::DateTime::from_timestamp(e.date.floor() as i64, 0).map(|d| d.hour()).unwrap_or(0);
+            hours[h as usize] += 1;
+        }
+        s.by_hour = (0..24).map(|h| Count { label: format!("{h:02}"), count: hours[h] }).collect();
+
+        let mut countries: HashMap<String, usize> = HashMap::new();
+        for e in entries.iter().filter_map(|e| e.entity.as_ref()) {
+            *countries.entry(e.name.clone()).or_default() += 1;
+        }
+        s.top_countries = by_count(countries).into_iter().take(8).collect();
+        s.entries = entries;
+        s
+    }
+}
+
+// MARK: Scopes and search (Station.swift)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogScope {
+    Session,
+    #[default]
+    Today,
+    All,
+}
+
+impl LogScope {
+    pub fn raw(self) -> &'static str {
+        match self {
+            LogScope::Session => "session",
+            LogScope::Today => "today",
+            LogScope::All => "all",
+        }
+    }
+    pub fn parse(s: &str) -> Option<LogScope> {
+        match s {
+            "session" => Some(LogScope::Session),
+            "today" => Some(LogScope::Today),
+            "all" => Some(LogScope::All),
+            _ => None,
+        }
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            LogScope::Session => "This Session",
+            LogScope::Today => "Today",
+            LogScope::All => "All",
+        }
+    }
+}
+
+/// The session as the web page's statistics show it (Station's counters).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionInfo {
+    pub session_start: f64,
+    /// Every QSO logged this session: call and start time.
+    pub qsos: Vec<(String, f64)>,
+    pub run_qsos: usize,
+    pub hunt_qsos: usize,
+    pub manual_qsos: usize,
+    pub last_hour_qsos: usize,
+    pub answers_sent: usize,
+}
+
+/// The log as a scope and a search show it, newest first.
+pub fn log_entries<'a>(stats: &'a LogStats, scope: LogScope, search: &str, session: &SessionInfo, now: f64) -> Vec<&'a LogEntry> {
+    let all: Vec<&LogEntry> = match scope {
+        LogScope::All => stats.entries.iter().collect(),
+        // Entries are newest first: read only as far back as the scope goes (the log page redraws
+        // often, and a whole log can be many thousands).
+        LogScope::Today => {
+            let d0 = start_of_utc_day(now);
+            stats.entries.iter().take_while(|e| e.date >= d0).collect()
+        }
+        LogScope::Session => {
+            let calls: HashSet<String> =
+                session.qsos.iter().map(|(c, start)| format!("{}|{}", c, (start / 60.0) as i64)).collect();
+            let since = session.session_start - 180.0;
+            if calls.is_empty() {
+                Vec::new()
+            } else {
+                stats
+                    .entries
+                    .iter()
+                    .take_while(|e| e.date >= since)
+                    .filter(|e| (-2..=2).any(|k| calls.contains(&format!("{}|{}", e.call, (e.date / 60.0) as i64 + k))))
+                    .collect()
+            }
+        }
+    };
+    let q = search.trim().to_uppercase();
+    if q.is_empty() {
+        return all;
+    }
+    all.into_iter()
+        .filter(|e| {
+            e.call.contains(&q)
+                || e.grid.contains(&q)
+                || e.entity.as_ref().is_some_and(|x| x.name.to_uppercase().contains(&q))
+                || e.band.to_uppercase() == q
+        })
+        .collect()
+}
+
+// MARK: The web page's JSON (WebAPI.swift)
+
+/// `/api/log?scope=&q=`: `scope` as the page sent it ("today" if missing or unknown).
+pub fn log_json(stats: &LogStats, scope: &str, search: &str, session: &SessionInfo, now: f64) -> Value {
+    let s = LogScope::parse(scope).unwrap_or_default();
+    let list = log_entries(stats, s, search, session, now);
+    let entries: Vec<Value> = list
+        .iter()
+        .take(2000)
+        .map(|e| {
+            json!({
+                "time": util::utc_date_time(e.date), "call": e.call,
+                "country": e.entity.as_ref().map(|x| x.name.as_str()).unwrap_or(""), "grid": e.grid,
+                "band": e.band, "mode": e.mode, "sent": e.sent, "rcvd": e.rcvd,
+                "dist": e.km.map(distance_text).unwrap_or_default(),
+            })
+        })
+        .collect();
+    json!({ "scope": s.raw(), "count": list.len(), "entries": entries })
+}
+
+fn counts(c: &[Count]) -> Value {
+    Value::Array(c.iter().map(|x| json!({ "label": x.label, "count": x.count })).collect())
+}
+
+/// `/api/stats`.
+pub fn stats_json(st: &LogStats, session: &SessionInfo, now: f64) -> Value {
+    let up = ((now - session.session_start) / 60.0) as i64;
+    let tiles = json!([
+        { "title": "Total QSOs", "value": st.total.to_string(), "detail": "in your logs" },
+        { "title": "Today", "value": st.today.to_string(), "detail": "UTC" },
+        { "title": "Last 7 days", "value": st.last7.to_string(), "detail": "QSOs" },
+        { "title": "Countries", "value": st.entities.to_string(), "detail": "DXCC entities" },
+        { "title": "Continents", "value": format!("{} of 6", st.continents.len()),
+          "detail": st.continents.iter().take(3).map(|c| c.label.as_str()).collect::<Vec<_>>().join(", ") },
+        { "title": "Grids", "value": st.grids.to_string(), "detail": "4-character squares" },
+        { "title": "Best DX", "value": st.best.as_ref().and_then(|b| b.km).map(distance_text).unwrap_or_else(|| "—".into()),
+          "detail": st.best.as_ref().map(|b| format!("{} · {}", b.call, b.entity.as_ref().map(|e| e.name.as_str()).unwrap_or(&b.grid))).unwrap_or_default() },
+    ]);
+    let answered = if session.answers_sent == 0 {
+        "—".to_string()
+    } else {
+        format!(
+            "{}, {}% logged",
+            session.answers_sent,
+            (session.hunt_qsos as f64 / session.answers_sent as f64 * 100.0).round() as i64
+        )
+    };
+    let session_rows = json!([
+        ["Started", util::short_time(session.session_start)],
+        ["Running for", if up >= 60 { format!("{} hr {} min", up / 60, up % 60) } else { format!("{up} min") }],
+        ["QSOs logged", format!("{}  ({} calling CQ, {} hunting, {} by hand)", session.qsos.len(), session.run_qsos, session.hunt_qsos, session.manual_qsos)],
+        ["Last hour", format!("{} QSOs", session.last_hour_qsos)],
+        ["Stations answered", answered],
+    ]);
+    json!({
+        "total": st.total, "tiles": tiles,
+        "perDay": st.per_day.iter().map(|d| json!({ "day": util::utc_day(d.day), "count": d.count })).collect::<Vec<_>>(),
+        "byBand": counts(&st.by_band), "continents": counts(&st.continents), "byHour": counts(&st.by_hour),
+        "topCountries": counts(&st.top_countries), "session": session_rows,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn cty() -> CountryFile {
+        CountryFile::open(&[Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Resources/cty.dat")])
+    }
+
+    const ADIF: &str = "QSO Studio log\n<adif_ver:5>3.1.4 <programid:10>QSO Studio <eoh>\n\
+<call:5>K1ABC <qso_date:8>20240501 <time_on:6>134500 <band:3>20M <mode:4>MFSK <submode:3>FT4 <gridsquare:4>fn42 <my_gridsquare:4>FN31 <rst_sent:3>-10 <rst_rcvd:3>-12 <eor>\n\
+<call:6>JA1XYZ <qso_date:8>20240501 <time_on:4>0915 <band:3>20m <mode:3>FT8 <gridsquare:4>PM95 <my_gridsquare:4>FN31 <eor>\n\
+<call:6>VE3XYZ <qso_date:8>20240430 <time_on:6>235959 <band:3>40m <mode:3>FT8 <gridsquare:4>FN03 <eor>\n\
+<call:6>DL1ABC <qso_date:8>20240425 <time_on:8>12:34:56 <band:5>2190m <mode:3>FT8 <eor>\n\
+<call:5>K1ABC <qso_date:8>20240501 <time_on:6>134530 <band:3>20m <mode:3>FT8 <eor>\n\
+<call:5>W9XYZ <qso_date:8>2024051 <time_on:6>120000 <band:3>20m <eor>\n\
+<call:5>W9XYZ <qso_date:8>20240231 <time_on:6>996000 <band:3>17m <eor>\n";
+
+    // 2024-05-01 18:00 UTC
+    const NOW: f64 = 1_714_586_400.0;
+
+    #[test]
+    fn stats_on_a_small_log() {
+        let st = LogStats::from_adif(ADIF.as_bytes(), &cty(), NOW);
+        // The second K1ABC (same call, band, two minutes) is a duplicate; the bad date is skipped.
+        assert_eq!(st.total, 5);
+        assert_eq!(st.entries[0].call, "K1ABC");
+        assert_eq!(st.entries[0].mode, "FT4");
+        assert_eq!(st.entries[0].band, "20m");
+        assert_eq!(st.entries[0].grid, "FN42");
+        assert_eq!(st.entries[0].id(), "K1ABC|20m|1714571100");
+        // Feb 31 runs into March (as Calendar did); "996000" becomes midnight.
+        let feb = st.entries.iter().find(|e| e.band == "17m").unwrap();
+        assert_eq!(util::utc_date_time(feb.date), "2024-03-02 00:00");
+        // "12:34:56" -> 123456
+        let dl = st.entries.iter().find(|e| e.call == "DL1ABC").unwrap();
+        assert_eq!(util::utc_date_time(dl.date), "2024-04-25 12:34");
+        assert_eq!(st.today, 2);
+        assert_eq!(st.last7, 4);
+        assert_eq!(st.entities, 4);
+        assert_eq!(st.grids, 3);
+        assert_eq!(st.best.as_ref().unwrap().call, "JA1XYZ");
+        assert_eq!(st.continents[0], Count { label: "North America".into(), count: 3 });
+        assert_eq!(st.by_band.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["40m", "20m", "17m", "2190m"]);
+        assert_eq!(st.by_hour[13].count, 1);
+        assert_eq!(st.by_hour[0].count, 1);
+        assert_eq!(st.by_hour.len(), 24);
+        assert_eq!(st.per_day.len(), 30);
+        assert_eq!(st.per_day.last().unwrap().count, 2);
+        assert_eq!(util::utc_day(st.per_day.last().unwrap().day), "2024-05-01");
+        assert_eq!(st.top_countries[0].label, "United States");
+
+        let session = SessionInfo {
+            session_start: NOW - 5.0 * 3600.0,
+            qsos: vec![("K1ABC".into(), 1_714_571_100.0 + 30.0)],
+            hunt_qsos: 1,
+            answers_sent: 3,
+            ..Default::default()
+        };
+        assert_eq!(log_entries(&st, LogScope::Today, "", &session, NOW).len(), 2);
+        assert_eq!(log_entries(&st, LogScope::Session, "", &session, NOW).len(), 1);
+        assert_eq!(log_entries(&st, LogScope::All, "japan", &session, NOW).len(), 1);
+        assert_eq!(log_entries(&st, LogScope::All, "40M", &session, NOW).len(), 1);
+
+        let j = log_json(&st, "bogus", "", &session, NOW);
+        assert_eq!(j["scope"], "today");
+        assert_eq!(j["count"], 2);
+        assert_eq!(j["entries"][0]["time"], "2024-05-01 13:45");
+        assert_eq!(j["entries"][0]["country"], "United States");
+        assert!(j["entries"][0]["dist"].as_str().unwrap().ends_with(" mi"));
+
+        let s = stats_json(&st, &session, NOW);
+        assert_eq!(s["total"], 5);
+        assert_eq!(s["tiles"][4]["value"], "3 of 6");
+        assert_eq!(s["session"][1][1], "5 hr 0 min");
+        assert_eq!(s["session"][2][1], "1  (0 calling CQ, 1 hunting, 0 by hand)");
+        assert_eq!(s["session"][4][1], "3, 33% logged");
+        assert_eq!(s["perDay"][29]["day"], "2024-05-01");
+        assert_eq!(s["byHour"][0]["label"], "00");
+    }
+
+    #[test]
+    fn short_log_shows_a_week() {
+        let st = LogStats::new(Vec::new(), NOW);
+        assert_eq!(st.per_day.len(), 7);
+        assert!(st.best.is_none());
+    }
+}

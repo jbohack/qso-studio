@@ -1,0 +1,13 @@
+[package]
+name = "qso-ftx"
+description = "FT8/FT4: the C engine (Sources/FTX), WSJT-X's jt9, and the QSO sequencer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qso-common = { path = "../common" }
+serde = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+cc = "1"

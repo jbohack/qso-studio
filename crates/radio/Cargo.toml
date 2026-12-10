@@ -1,0 +1,32 @@
+[package]
+name = "qso-radio"
+description = "CAT control of Yaesu radios (FT-991A and friends): PTT, dial, split, meters, tuner, serial ports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qso-common = { path = "../common" }
+serde = { version = "1", features = ["derive"] }
+# No libudev (it isn't on every Linux, and serialport's udev listing opens 8250 ports to probe
+# them): /sys is read instead, which still gives USB vid/pid/serial/product and, with
+# usbportinfo-interface, the interface number that tells a CP2105's two ports apart.
+serialport = { version = "4.10", default-features = false, features = ["usbportinfo-interface"] }
+# Crash-time unkey (signal handlers, atexit) and the WSJT-X process check on macOS.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Same version serialport uses; for the crash-time unkey and the WSJT-X process check.
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Devices_Communication",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+serde_json = "1"

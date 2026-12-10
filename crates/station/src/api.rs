@@ -1,0 +1,748 @@
+//! The web page's data and controls (WebAPI.swift). The page (Resources/web) asks for these as
+//! JSON: /api/state every second (what the Dashboard shows), the rest when it opens a page or when
+//! `versions` says something changed. Private mode is honoured.
+
+use crate::core::{tuner_text, DecodeRow, Inner, Kind, TUNE_LIMIT};
+use crate::web::{ActionResult, Handler};
+use crate::{fmt, sound};
+use qso_audio::RxState;
+use qso_common::{Bands, Calls, CqInfo, FtxMode, Geo};
+use qso_ftx::OpMode;
+use qso_radio::State as RadioState;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+pub struct Api {
+    pub inner: Arc<Mutex<Inner>>,
+}
+
+impl Handler for Api {
+    fn api(&self, name: &str, q: &HashMap<String, String>) -> Option<Vec<u8>> {
+        let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let v = match name {
+            "state" => me.web_state(),
+            "decodes" => me.web_decodes(),
+            "roster" => me.web_roster(),
+            "map" => me.web_map(q.get("all").map(String::as_str) == Some("1")),
+            "waterfall" => me.rx.web_waterfall(q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0)),
+            "log" => me.web_log(q.get("scope").map(String::as_str).unwrap_or("today"), q.get("q").map(String::as_str).unwrap_or("")),
+            "stats" => me.web_stats(),
+            "propagation" => me.web_propagation(),
+            "psk" => me.web_psk(q.get("window").and_then(|s| s.parse().ok()).unwrap_or(3600.0), q.get("all").map(String::as_str) == Some("1")),
+            "settings" => me.web_settings(),
+            "events" => me.web_events(),
+            _ => return None,
+        };
+        // serde_json writes NaN and infinity as null, so a bad number can't break the page.
+        serde_json::to_vec(&v).ok()
+    }
+
+    fn perform(&self, action: &str, value: Option<&str>) -> ActionResult {
+        let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        me.web_perform(action, value)
+    }
+}
+
+fn opt<T: Into<Value>>(v: Option<T>) -> Value {
+    v.map(Into::into).unwrap_or(Value::Null)
+}
+
+/// The computer, as the page names it ("plays on this computer").
+fn host_name() -> &'static str {
+    "this computer"
+}
+
+impl Inner {
+    // MARK: State (the Dashboard, every second)
+
+    fn web_state(&self) -> Value {
+        let now = qso_common::now();
+        let m = self.mode();
+        let slot = m.slot(now);
+        let t = self.engine.target().cloned();
+        let contact_call = t.as_ref().map(|t| t.call.clone()).or_else(|| self.qsos.first().map(|q| q.call.clone())).unwrap_or_default();
+        let band = self.band();
+        let dial = self.dial_hz();
+
+        let (radio_state, radio_text) = match self.radio.state() {
+            RadioState::Connected(rig) => ("connected", rig),
+            RadioState::Failed(why) => ("failed", why),
+            _ => (
+                "disconnected",
+                if self.wsjtx_running { "WSJT-X is running and owns the radio".into() } else { "Not connected".into() },
+            ),
+        };
+
+        let mut audio = json!({"ok": false, "title": "", "detail": "", "name": "", "level": self.rx.level_db()});
+        match self.rx.state() {
+            RxState::Running(name) => {
+                audio["ok"] = true.into();
+                audio["name"] = name.into();
+            }
+            RxState::Off => {
+                audio["title"] = "Audio is off".into();
+                audio["detail"] = "Pick the radio's audio input in Settings › Audio.".into();
+            }
+            RxState::Asking => {
+                audio["title"] = "Waiting for microphone permission…".into();
+                audio["detail"] = "The system asks once, on this computer.".into();
+            }
+            RxState::Denied => {
+                audio["title"] = "Microphone access is off".into();
+                audio["detail"] = permission_hint().into();
+            }
+            RxState::NoDevice(n) => {
+                audio["title"] = "Audio input not found".into();
+                audio["detail"] = if n.is_empty() { "Pick an input in Settings › Audio.".to_string() } else { format!("“{n}” isn't connected.") }.into();
+            }
+            RxState::Failed(why) => {
+                audio["title"] = why.into();
+                audio["detail"] = "Pick another input in Settings › Audio.".into();
+            }
+        }
+
+        let headline = if self.tuner_started.is_some() {
+            if self.radio.tuner_tuning() { "Antenna tuner tuning…".to_string() } else { "Radio transmitting by itself".into() }
+        } else if self.running {
+            self.redact(&self.phase)
+        } else if !self.radio_connected() {
+            self.source_line()
+        } else if self.s.manual_control {
+            "Manual · pick a station to call".into()
+        } else {
+            "Ready".into()
+        };
+        let mut sub = vec![m.name().to_string(), band.clone(), format!("{:.3} MHz", dial as f64 / 1e6)];
+        if let (Some(p), true) = (self.radio.power_w(), self.radio_connected()) {
+            sub.push(format!("{} W", p as i64));
+        }
+        let meters = if self.radio.transmitting() || self.tuner_busy() {
+            let mut bits = vec![];
+            if let Some(po) = self.radio.po_meter() {
+                bits.push(format!("PO {po}%"));
+            }
+            if let Some(alc) = self.radio.alc_meter() {
+                bits.push(format!("ALC {alc}%"));
+            }
+            if let Some(s) = self.radio.swr() {
+                bits.push(format!("SWR {s:.1}"));
+            }
+            bits.join(" · ")
+        } else {
+            self.last_tx_report.clone()
+        };
+        let mut split = vec![format!("{} run", self.run_qsos), format!("{} hunt", self.hunt_qsos)];
+        if self.manual_qsos > 0 {
+            split.push(format!("{} manual", self.manual_qsos));
+        }
+
+        let mut contact = json!({
+            "title": if t.is_some() { "Working" } else if contact_call.is_empty() { "Contact" } else { "Last contact" },
+            "call": contact_call, "working": t.is_some(),
+        });
+        if !contact_call.is_empty() {
+            contact["country"] = self.cty.entity(&contact_call).map(|e| e.name.clone()).unwrap_or_default().into();
+            contact["region"] = self.region(&contact_call, true).unwrap_or_default().into();
+        }
+        if let Some(t) = &t {
+            contact["step"] = Self::step_text(t.step).into();
+            contact["path"] = self.target_path_line().unwrap_or_default().into();
+            contact["sent"] = t.sent.clone().into();
+            contact["rcvd"] = t.rcvd.clone().into();
+            contact["manual"] = t.manual.into();
+            contact["tries"] = t.tries.into();
+            contact["freq"] = t.freq.into();
+        }
+        let exchange: Vec<Value> = if contact_call.is_empty() {
+            vec![]
+        } else {
+            self.exchange(&contact_call, 12)
+                .iter()
+                .map(|r| json!({"sent": r.kind == Kind::Mine, "utc": r.utc, "message": self.redact(&r.message), "snr": opt(r.snr)}))
+                .collect()
+        };
+        let tune_left = (TUNE_LIMIT - (now - self.tune_started.unwrap_or(now))).max(0.0) as i64;
+        let recent = self.recent_tuner_result();
+        let tb = self.tuner_busy();
+        let stats = &self.stats;
+        let clock = self.clock_dt().map(|(dt, count)| json!({"dt": dt, "count": count})).unwrap_or(Value::Null);
+        let psk_version = self.psk.last_fetch().unwrap_or(0.0);
+        json!({
+            "now": now, "privacy": self.s.privacy_mode,
+            "station": {"call": self.shown_call(), "grid": self.shown_grid()},
+            "versions": {
+                "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
+                "log": format!("{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0)),
+                "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
+                "settings": self.settings_version, "psk": psk_version,
+            },
+            "radio": {"state": radio_state, "text": radio_text},
+            "connected": self.radio_connected(),
+            "followingWSJTX": self.wsjtx_dial_hz > 0 && !self.radio_connected(),
+            "running": self.running, "manual": self.s.manual_control, "opMode": self.op_mode().id(),
+            "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
+            "canStart": self.can_start(),
+            "startWhy": if self.can_start() { "" } else if self.radio_connected() { "Set your callsign and grid in Settings" } else { "Connect the radio to transmit" },
+            "headline": headline, "subline": sub.join(" · "),
+            "txText": self.redact(&self.tx_text), "transmitting": self.transmitting, "tuning": self.tuning, "tuneLeft": tune_left,
+            "tuner": {
+                "busy": tb, "atu": self.radio.tuner_tuning(), "starting": self.tuner_requested_at.is_some() && !tb,
+                "seconds": self.tuner_started.map(|s| (now - s).max(0.0) as i64).unwrap_or(0),
+                "swr": if tb || self.tuning { self.radio.swr().unwrap_or(-1.0) } else { -1.0 },
+                "po": if tb || self.tuning { self.radio.po_meter().map(|p| p as i64).unwrap_or(-1) } else { -1 },
+                "result": recent.map(|r| tuner_text(&r)).unwrap_or_default(),
+                "resultSWR": recent.and_then(|r| r.swr).unwrap_or(-1.0),
+                "resultWarn": recent.and_then(|r| r.swr).unwrap_or(0.0) > 2.0,
+            },
+            "mode": {"name": m.name(), "period": m.period(), "txStart": FtxMode::TX_START, "txDuration": m.tx_duration(),
+                     "decodeAt": m.decode_at(), "bandwidth": m.bandwidth()},
+            "modes": FtxMode::ALL.iter().map(|m| m.name()).collect::<Vec<_>>(),
+            "slot": slot, "txSlots": (-1..=2).map(|d| self.is_tx_slot(slot + d)).collect::<Vec<_>>(),
+            "band": band, "bands": Bands::all().iter().map(|b| b.name).collect::<Vec<_>>(), "bandKnown": Bands::band(dial).is_some(),
+            "txFreq": self.s.tx_freq, "rxFreq": self.s.rx_freq,
+            "meters": meters,
+            "clockDT": clock,
+            "counts": {"today": stats.today, "session": self.qsos.len(), "lastHour": self.last_hour_qsos(),
+                       "split": split.join(" · "), "total": stats.total, "countries": stats.entities},
+            "notice": self.notice.clone().unwrap_or_default(),
+            "audio": audio,
+            "qsoCall": self.qso_call(),
+            "contact": contact,
+            "exchange": exchange,
+            "events": self.events.iter().take(20).map(|e| json!({"t": fmt::local(e.time, "%H:%M"), "text": self.redact(&e.text)})).collect::<Vec<_>>(),
+            "callers": self.calling_me().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
+            "cqs": self.new_cqs().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
+        })
+    }
+
+    /// A line in Calling You / CQs Now.
+    fn web_row(&self, r: &DecodeRow) -> Value {
+        json!({
+            "id": r.id.to_string(), "call": r.call, "snr": opt(r.snr), "country": r.country,
+            "region": self.region(&r.call, false).unwrap_or_default(), "workedBand": r.worked_band,
+            "badge": if r.new_country { "NEW" } else if r.new_country_band { "BAND" } else if r.new_grid { "GRID" } else { "" },
+            "directed": CqInfo::parse(&r.message).and_then(|c| c.directed).unwrap_or_default(),
+            "message": self.redact(&r.message),
+            "working": Calls::same(&r.call, &self.qso_call()), "heard": DecodeRow::clock(&r.utc), "dt": opt(r.dt),
+        })
+    }
+
+    // MARK: Band Activity
+
+    fn web_decodes(&self) -> Value {
+        let rx = self.s.rx_freq;
+        let q = self.qso_call();
+        let n = self.rows.len();
+        let rows: Vec<Value> = self
+            .rows
+            .iter()
+            .skip(n.saturating_sub(400))
+            .map(|r| {
+                json!({
+                    "id": r.id.to_string(), "slot": r.slot, "utc": r.utc, "band": r.band, "mode": r.mode.name(),
+                    "snr": opt(r.snr), "dt": opt(r.dt), "freq": r.freq,
+                    "message": self.redact(&r.message), "kind": r.kind.name(), "call": if r.kind == Kind::Mine { "" } else { r.call.as_str() },
+                    "country": r.country, "newCountry": r.new_country, "newCountryBand": r.new_country_band, "workedBand": r.worked_band,
+                    "rx": (r.freq - rx).abs() <= 10 || r.kind == Kind::ToMe || r.kind == Kind::Mine || Calls::same(&r.call, &q),
+                    "canCall": r.decode.is_some(),
+                })
+            })
+            .collect();
+        json!({"rxFreq": rx, "rows": rows})
+    }
+
+    // MARK: Call Roster
+
+    fn web_roster(&self) -> Value {
+        json!({
+            "minutes": self.s.roster_minutes, "band": self.band(), "mode": self.mode().name(),
+            "entries": self.roster.iter().map(|e| json!({
+                "call": e.call, "kind": e.kind.name(), "tag": e.tag().unwrap_or(""), "newCountry": e.new_country,
+                "newCountryBand": e.new_country_band, "newGrid": e.new_grid, "country": e.country,
+                "region": self.region(&e.call, false).unwrap_or_default(),
+                "grid": e.grid, "dist": e.km.map(fmt::distance).unwrap_or_default(),
+                "heading": e.bearing.map(|b| format!("{}° {}", b.round() as i64, Geo::compass(b))).unwrap_or_default(),
+                "snr": e.snr, "freq": e.freq, "lotw": e.lotw, "message": self.redact(&e.message), "workedBand": e.worked_band,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    // MARK: Map
+
+    fn web_map(&self, all_bands: bool) -> Value {
+        let ll = |c: qso_common::Coord| json!([c.lat, c.lon]);
+        let target = self.qso_call();
+        let band = self.band();
+        let heard: Vec<_> = self.roster.iter().filter(|e| !e.grid.is_empty()).collect();
+        let heard_calls: HashSet<&str> = heard.iter().map(|e| e.call.as_str()).collect();
+        let mut out = Map::new();
+        out.insert("band".into(), band.clone().into());
+        out.insert("grids".into(), self.worked_grids(if all_bands { None } else { Some(&band) }).into());
+        if let Some(h) = self.home() {
+            out.insert("home".into(), json!({"call": self.shown_call(), "at": ll(h)}));
+        }
+        if let (Some(t), Some(p)) = (self.engine.target(), self.target_coordinate()) {
+            out.insert("target".into(), json!({"call": t.call, "at": ll(p)}));
+        }
+        let heard_v: Vec<Value> = heard
+            .iter()
+            .filter_map(|s| {
+                let p = Geo::place(&s.call, &s.grid)?;
+                let is_target = Calls::same(&s.call, &target);
+                let mut info = format!("{}{} · {} dB", s.call, if s.country.is_empty() { String::new() } else { format!(" · {}", s.country) }, s.snr);
+                if let Some(km) = s.km {
+                    info += &format!(" · {}", fmt::distance(km));
+                }
+                if let Some(t) = s.tag() {
+                    info += &format!(" · {t}");
+                }
+                if s.worked_band {
+                    info += " · worked today";
+                }
+                Some(json!({
+                    "call": s.call, "at": ll(p), "kind": s.kind.name(), "workedBand": s.worked_band,
+                    "ringed": s.tag().is_some(), "isTarget": is_target,
+                    "labelled": is_target || s.kind == Kind::ToMe || s.new_country || s.new_country_band,
+                    "info": info, "message": self.redact(&s.message),
+                }))
+            })
+            .collect();
+        out.insert("heard".into(), heard_v.into());
+        let others: Vec<Value> = self
+            .other_qsos()
+            .iter()
+            .map(|q| {
+                json!({"a": q.a, "b": q.b, "aAt": ll(q.a_at), "bAt": ll(q.b_at), "bExact": q.b_exact,
+                       "bHeard": heard_calls.contains(q.b.as_str()), "message": self.redact(&q.message)})
+            })
+            .collect();
+        out.insert("others".into(), others.into());
+        let pins: Vec<Value> = self
+            .todays_contacts()
+            .iter()
+            .filter(|p| !heard_calls.contains(p.call.as_str()) && !Calls::same(&p.call, &target))
+            .map(|p| {
+                let mut bits = vec![format!("{} · worked {} UTC on {}", p.call, fmt::utc(p.time, "%H:%M"), p.band)];
+                if !p.country.is_empty() {
+                    bits.push(p.country.clone());
+                }
+                if let Some(km) = p.km {
+                    bits.push(fmt::distance(km) + &p.bearing.map(|b| format!(" {}", Geo::compass(b))).unwrap_or_default());
+                }
+                bits.push(format!("sent {}, rcvd {}", p.sent, p.rcvd));
+                json!({"call": p.call, "at": ll(p.at), "info": bits.join(" · ")})
+            })
+            .collect();
+        out.insert("pins".into(), pins.into());
+        Value::Object(out)
+    }
+
+    // MARK: Log, statistics, propagation, PSK Reporter
+
+    fn web_log(&self, scope: &str, search: &str) -> Value {
+        qso_data::log_json(&self.stats, scope, search, &self.session_info(), qso_common::now())
+    }
+
+    fn web_stats(&self) -> Value {
+        qso_data::stats_json(&self.stats, &self.session_info(), qso_common::now())
+    }
+
+    fn session_info(&self) -> qso_data::SessionInfo {
+        qso_data::SessionInfo {
+            session_start: self.session_start,
+            qsos: self.qsos.iter().map(|q| (q.call.clone(), q.start)).collect(),
+            run_qsos: self.run_qsos as usize,
+            hunt_qsos: self.hunt_qsos as usize,
+            manual_qsos: self.manual_qsos as usize,
+            last_hour_qsos: self.last_hour_qsos(),
+            answers_sent: self.answers_sent as usize,
+        }
+    }
+
+    fn web_propagation(&self) -> Value {
+        qso_data::propagation_json(&self.space, self.home(), &self.band())
+    }
+
+    fn web_psk(&self, window: f64, all_bands: bool) -> Value {
+        // Our own decodes and transmissions, for "both ways": who we hear, and how well.
+        let rows: Vec<qso_data::OwnDecode> = self
+            .rows
+            .iter()
+            .map(|r| qso_data::OwnDecode { call: r.call.clone(), band: r.band.clone(), snr: r.snr, slot: r.slot, mode: r.mode, mine: r.kind == Kind::Mine })
+            .collect();
+        let band = self.band();
+        let st = qso_data::PskStation { my_call: &self.s.my_call, band: &band, rows: &rows, last_tx_at: self.last_tx_at };
+        qso_data::psk_json(&self.psk, &st, window, all_bands, self.home(), &self.shown_call())
+    }
+
+    // MARK: Activity
+
+    fn web_events(&self) -> Value {
+        json!({"events": self.events.iter().map(|e| json!({"t": fmt::local(e.time, "%H:%M:%S"), "text": self.redact(&e.text)})).collect::<Vec<_>>()})
+    }
+
+    // MARK: Settings
+
+    fn web_settings(&self) -> Value {
+        let radio_text = match self.radio.state() {
+            RadioState::Connected(rig) => format!("{rig} connected · {:.3} MHz", self.radio.dial_hz() as f64 / 1e6),
+            RadioState::Failed(why) => why,
+            _ => {
+                if self.wsjtx_running {
+                    "WSJT-X is running and owns the radio. Quit it and QSO Studio connects.".into()
+                } else {
+                    "Not connected".into()
+                }
+            }
+        };
+        let ports: Vec<Value> = qso_radio::ports::port_infos().into_iter().map(|p| json!({"id": p.name, "label": p.label})).collect();
+        let inputs: Vec<Value> = qso_audio::AudioDevices::inputs().into_iter().map(|n| json!({"id": n, "label": n})).collect();
+        let outputs: Vec<Value> = qso_audio::AudioDevices::outputs().into_iter().map(|n| json!({"id": n, "label": n})).collect();
+        let decoder = if self.decoder_in_use.is_empty() {
+            if qso_ftx::JT9Decoder::executable().is_some() { "WSJT-X (jt9)".to_string() } else { "QSO Studio".into() }
+        } else {
+            self.decoder_in_use.clone()
+        };
+        json!({
+            "editable": true, "hostName": host_name(),
+            "wsjtxFound": qso_common::paths::wsjtx_ini().exists(),
+            "station": {"call": if self.s.privacy_mode { self.shown_call() } else { self.s.my_call.clone() },
+                        "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
+            "radio": {"connected": self.radio_connected(), "text": radio_text, "port": self.s.serial_port, "baud": self.s.baud,
+                      "ports": ports, "portHint": port_hint(),
+                      "canConnect": !self.s.serial_port.is_empty() && !self.wsjtx_running, "connectAtLaunch": self.s.connect_at_launch},
+            "audio": {"in": self.s.audio_in, "right": self.s.in_right, "out": self.s.audio_out, "attenuation": self.s.attenuation,
+                      "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs},
+            "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4,
+                          "skipWorked": self.s.skip_worked, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
+                          "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
+                          "depth": self.s.depth, "decoder": decoder},
+            "log": {"writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
+            "lotw": {"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
+                     "locations": qso_data::LoTW::station_locations().into_iter().map(|l| l.name).collect::<Vec<_>>()},
+            "alerts": {"alertNewCountry": self.s.alert_new_country, "privacyMode": self.s.privacy_mode},
+            "web": {"urls": self.web_urls},
+        })
+    }
+
+    // MARK: Controls
+
+    pub fn web_perform(&mut self, action: &str, value: Option<&str>) -> ActionResult {
+        let not_connected = "The radio isn't connected";
+        let cant_start = if !self.radio_connected() {
+            not_connected
+        } else if self.tuning {
+            "Tuning: stop it first"
+        } else if self.tuner_busy() {
+            "The antenna tuner is tuning"
+        } else {
+            "Set your call and grid first"
+        };
+        let following = self.wsjtx_dial_hz > 0 && !self.radio_connected();
+        match action {
+            "start" => {
+                // The phone's picture can be a second old: don't restart what's running, or start
+                // the automation after another screen switched to Manual.
+                if self.running {
+                    return ActionResult::ok();
+                }
+                if self.s.manual_control {
+                    return ActionResult::fail("Switched to Manual: pick a station, or Call CQ");
+                }
+                if !self.can_start() {
+                    return ActionResult::fail(cant_start);
+                }
+                self.start();
+            }
+            "callCQ" => {
+                if self.running {
+                    return ActionResult::ok();
+                }
+                if !self.s.manual_control {
+                    return ActionResult::fail("Switched to Automatic: press Start");
+                }
+                if !self.can_start() {
+                    return ActionResult::fail(cant_start);
+                }
+                self.call_cq_once();
+            }
+            "stop" => self.stop(),
+            "halt" => self.halt_tx(),
+            "skip" => {
+                // For the station the phone showed: if it's moved on since, don't skip the new one.
+                let Some(t) = self.engine.target().cloned() else { return ActionResult::ok() };
+                if let Some(v) = value.filter(|v| !v.is_empty()) {
+                    if !Calls::same(v, &t.call) {
+                        return ActionResult::fail(format!("Already moved on from {v}"));
+                    }
+                }
+                self.skip();
+            }
+            "manual" => self.set_manual_control(value == Some("1")),
+            "strategy" => {
+                let Some(m) = value.and_then(OpMode::from_id) else { return ActionResult::fail("Unknown strategy") };
+                self.set_op_mode(m);
+            }
+            "mode" | "band" if following => return ActionResult::fail("Following WSJT-X: change it there"),
+            "mode" => {
+                let Some(m) = value.and_then(|v| v.parse::<FtxMode>().ok()) else { return ActionResult::fail("Unknown mode") };
+                self.set_mode(m);
+            }
+            "band" => {
+                let Some(v) = value.filter(|v| Bands::dial(v, self.mode()).is_some()) else { return ActionResult::fail("Unknown band") };
+                let v = v.to_string();
+                self.set_band(&v);
+            }
+            "txFreq" | "rxFreq" => {
+                let Some(f) = value.and_then(|v| v.parse::<i32>().ok()).filter(|f| (200..=2900).contains(f)) else {
+                    return ActionResult::fail("Out of range (200–2900 Hz)");
+                };
+                if action == "txFreq" {
+                    self.s.tx_freq = f;
+                } else {
+                    self.s.rx_freq = f;
+                }
+                self.save(action);
+            }
+            "clearSpot" => match self.clear_frequency(false, None, None) {
+                Some(f) => {
+                    self.s.tx_freq = f;
+                    self.save("txFreq");
+                }
+                None => {
+                    return if self.tx_freq_busy() { ActionResult::fail("No clear spot found") } else { ActionResult::ok_with("Tx is already on a clear spot") };
+                }
+            },
+            "call" => {
+                // A decode, by its id (Band Activity, CQs Now, Calling You).
+                if !self.can_start() {
+                    return ActionResult::fail(cant_start);
+                }
+                let id: Option<u64> = value.and_then(|v| v.parse().ok());
+                let Some(d) = id.and_then(|id| self.rows.iter().rev().find(|r| r.id == id)).and_then(|r| r.decode.clone()) else {
+                    return ActionResult::fail("That decode is gone: pick a newer one");
+                };
+                self.call(d);
+            }
+            "callStation" => {
+                // A station in the roster or on the map, by call: its latest message.
+                if !self.can_start() {
+                    return ActionResult::fail(cant_start);
+                }
+                let Some(d) = value.and_then(|c| self.roster.iter().find(|e| e.call == c)).map(|e| e.decode.clone()) else {
+                    return ActionResult::fail("Not heard recently");
+                };
+                self.call(d);
+            }
+            "tune" => {
+                // "1" start, "0" stop: a stale or double tap on Stop must never start a tune.
+                if !self.radio_connected() {
+                    return ActionResult::fail(not_connected);
+                }
+                let want = value == Some("1");
+                if want != self.tuning {
+                    self.toggle_tune();
+                }
+            }
+            "autotune" => {
+                if !self.radio_connected() {
+                    return ActionResult::fail(not_connected);
+                }
+                self.auto_tune();
+            }
+            "dismissNotice" => self.clear_notice(),
+            "connect" => {
+                if self.radio_connected() {
+                    return ActionResult::ok();
+                }
+                if self.s.serial_port.is_empty() {
+                    return ActionResult::fail("Choose the radio's serial port first");
+                }
+                self.connect_radio();
+            }
+            "disconnect" => {
+                if self.running || self.tuning || self.radio.transmitting() {
+                    return ActionResult::fail("Stop operating first");
+                }
+                self.disconnect_radio();
+            }
+            "refreshPropagation" => self.space.refresh(),
+            "importWSJTX" => {
+                if self.running || self.tuning {
+                    return ActionResult::fail("Stop operating first");
+                }
+                if !self.import_wsjtx() {
+                    return ActionResult::fail("Couldn't read WSJT-X's settings");
+                }
+            }
+            "testSound" => self.play_log_sound(),
+            "set" => return self.web_set(value.unwrap_or("")),
+            _ => return ActionResult::fail("Unknown action"),
+        }
+        ActionResult::ok()
+    }
+
+    /// A setting, as "key=value".
+    fn web_set(&mut self, kv: &str) -> ActionResult {
+        let Some((k, v)) = kv.split_once('=') else { return ActionResult::fail("Bad setting") };
+        let on = v == "1" || v == "true";
+        let int = |lo: i32, hi: i32| v.parse::<i32>().ok().filter(|n| (lo..=hi).contains(n));
+        let dbl = |lo: f64, hi: f64| v.parse::<f64>().ok().filter(|d| (lo..=hi).contains(d));
+        let bad = || ActionResult::fail("Out of range");
+        let busy = self.running || self.tuning || self.radio.transmitting();
+        let mut sync = false;
+        match k {
+            "txFirst" => {
+                self.s.tx_first = on;
+                sync = true;
+            }
+            "cqWord" => {
+                let w: String = v.to_uppercase().chars().filter(|c| c.is_alphanumeric()).collect();
+                if w.chars().count() > 4 {
+                    return ActionResult::fail("A directed CQ is at most 4 letters (DX, NA, POTA…)");
+                }
+                self.s.cq_word = w;
+                sync = true;
+            }
+            "maxCalls" => {
+                let Some(n) = int(1, 20) else { return bad() };
+                self.s.max_calls = n;
+                sync = true;
+            }
+            "maxCallsFT4" => {
+                let Some(n) = int(1, 30) else { return bad() };
+                self.s.max_calls_ft4 = n;
+                sync = true;
+            }
+            "watchdogMinutes" => {
+                let Some(n) = int(0, 60) else { return bad() };
+                self.s.watchdog_minutes = n;
+                sync = true;
+            }
+            "rosterMinutes" => {
+                let Some(n) = int(1, 15) else { return bad() };
+                self.s.roster_minutes = n;
+            }
+            "txMaxHz" => {
+                let Some(n) = int(1000, 3000) else { return bad() };
+                self.s.tx_max_hz = n;
+            }
+            "depth" => {
+                let Some(n) = int(1, 3) else { return bad() };
+                self.s.depth = n;
+            }
+            "attenuation" => {
+                let Some(d) = dbl(0.0, 30.0) else { return bad() };
+                self.s.attenuation = (d * 2.0).round() / 2.0;
+            }
+            "txDelay" => {
+                let Some(d) = dbl(0.0, 0.5) else { return bad() };
+                self.s.tx_delay = (d * 10.0).round() / 10.0;
+            }
+            "skipWorked" => {
+                self.s.skip_worked = on;
+                sync = true;
+            }
+            "autoClearFreq" => self.s.auto_clear_freq = on,
+            "splitFakeIt" => self.s.split_fake_it = on,
+            "writeWSJTXLog" => self.s.write_wsjtx_log = on,
+            "soundOnLog" => self.s.sound_on_log = on,
+            "logSound" => {
+                if !sound::NAMES.contains(&v) {
+                    return bad();
+                }
+                self.s.log_sound = v.to_string();
+            }
+            "lotwUpload" => self.s.lotw_upload = on,
+            "alertNewCountry" => self.s.alert_new_country = on,
+            "privacyMode" => self.s.privacy_mode = on,
+            "connectAtLaunch" => self.s.connect_at_launch = on,
+            // The desktop app sets these here too (the Mac app in its own window).
+            "myCall" => {
+                let c: String = v.trim().to_uppercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '/').collect();
+                if !c.is_empty() && !Calls::is_callsign(&c) {
+                    return ActionResult::fail("That isn't a call sign");
+                }
+                if busy {
+                    return ActionResult::fail("Stop operating first");
+                }
+                self.s.my_call = c;
+                sync = true;
+            }
+            "myGrid" => {
+                let g = v.trim();
+                if !g.is_empty() && !qso_common::Locator::is_grid(g) {
+                    return ActionResult::fail("A grid is 4 or 6 characters, like FN42 or FN42ab");
+                }
+                if busy {
+                    return ActionResult::fail("Stop operating first");
+                }
+                let g = if g.len() == 6 { format!("{}{}", g[..4].to_uppercase(), g[4..].to_lowercase()) } else { g.to_uppercase() };
+                self.s.my_grid = g;
+                sync = true;
+            }
+            "serialPort" | "baud" => {
+                if self.radio_connected() {
+                    return ActionResult::fail("Disconnect the radio first");
+                }
+                if k == "baud" {
+                    let Some(b) = v.parse::<u32>().ok().filter(|b| [4800, 9600, 19200, 38400].contains(b)) else { return bad() };
+                    self.s.baud = b;
+                } else {
+                    self.s.serial_port = v.to_string();
+                }
+            }
+            "audioIn" | "inRight" => {
+                if k == "audioIn" {
+                    self.s.audio_in = v.to_string();
+                } else {
+                    self.s.in_right = on;
+                }
+                self.save(k);
+                self.restart_audio();
+                return ActionResult::ok();
+            }
+            "audioOut" => {
+                if busy {
+                    return ActionResult::fail("Stop operating first");
+                }
+                self.s.audio_out = v.to_string();
+                self.save(k);
+                if self.tx.is_open() {
+                    self.tx.close();
+                }
+                return ActionResult::ok();
+            }
+            "lotwLocation" => self.s.lotw_location = v.to_string(),
+            _ => return ActionResult::fail("Can't change that here"),
+        }
+        self.save(k);
+        if sync {
+            self.sync_engine();
+        }
+        ActionResult::ok()
+    }
+}
+
+/// Where to allow microphone access, per system.
+fn permission_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Allow QSO Studio in System Settings › Privacy & Security › Microphone."
+    } else if cfg!(windows) {
+        "Allow desktop apps to use the microphone in Settings › Privacy & security › Microphone."
+    } else {
+        "Check that your user may use the sound device (the audio group) and that nothing else holds it."
+    }
+}
+
+/// Which serial port is the radio's, per system.
+fn port_hint() -> &'static str {
+    if cfg!(windows) {
+        "Yaesu: the Enhanced COM port (Device Manager › Ports)"
+    } else if cfg!(target_os = "linux") {
+        "Yaesu: the first of its two ports. Your user needs the dialout group."
+    } else {
+        "Yaesu: the first of its two ports (the Enhanced one)"
+    }
+}

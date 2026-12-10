@@ -1434,18 +1434,43 @@ async function loadSettings() {
   const seg = (label, k, v, opts) => row(label, h("div", { class: "seg seg-small" }, opts.map(([ov, ol]) =>
     h("button", { class: ov === v ? "on" : "", disabled: !can, onclick: () => ov !== v && set(k, ov) }, ol))));
   const section = (title, rows, foot) => h("div", { class: "set-section" }, h("h4", { text: title }), h("div", { class: "set-group" }, rows), foot ? h("div", { class: "foot", text: foot }) : null);
+  // Text that's saved when it's done (Enter or leaving the field), and lists to pick from.
+  const text = (k, v, ph, max) => h("input", { type: "text", value: v || "", placeholder: ph, maxlength: max, disabled: !can,
+    autocapitalize: "characters", spellcheck: false, onchange: (e) => set(k, e.target.value.trim()) });
+  const pick = (k, v, items, none) => {
+    const list = (items || []).slice();
+    if (v && !list.some((x) => x.id === v)) list.unshift({ id: v, label: v + " (not found)" });
+    const sel = h("select", { class: "select", disabled: !can, onchange: (e) => set(k, e.target.value) },
+      v ? null : new Option(none, "", true, true), list.map((x) => new Option(x.label, x.id, false, x.id === v)));
+    return sel;
+  };
+  const ed = !!d.editable, host = d.hostName || "the Mac";
   const o = d.operating, a = d.audio;
   $("setBody").replaceChildren(
-    section("Station", [ro("Callsign", d.station.call), ro("Grid", d.station.grid)], "Your call and grid, the serial port and the audio devices are set on the Mac."),
+    // The desktop app (Windows, macOS, Linux) sets everything here; the Mac app sets the station,
+    // the serial port and the audio devices in its own window.
+    ed ? section("Station", [
+      row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),
+      row("Grid", text("myGrid", d.station.grid, "FN42", 6)),
+      ...(d.wsjtxFound ? [row("Copy station, radio and audio settings from WSJT-X",
+        h("button", { class: "btn small", disabled: !can, onclick: () => act("importWSJTX", null, { title: "Copy WSJT-X's settings?", ok: "Copy" }).then(() => setTimeout(loadSettings, 300)) }, "Import"))] : []),
+    ]) : section("Station", [ro("Callsign", d.station.call), ro("Grid", d.station.grid)], `Your call and grid, the serial port and the audio devices are set on ${host}.`),
     section("Radio (Yaesu CAT)", [
       row(d.radio.text, d.radio.connected
         ? h("button", { class: "btn small", disabled: !can, onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
         : h("button", { class: "btn small primary", disabled: !can || !d.radio.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
-      ro("Serial port", d.radio.port), ro("Baud rate", String(d.radio.baud)),
+      ...(ed ? [
+        row("Serial port", pick("serialPort", d.radio.port, d.radio.ports, "Choose the radio's port"), d.radio.portHint),
+        row("Baud rate", pick("baud", String(d.radio.baud), ["4800", "9600", "19200", "38400"].map((b) => ({ id: b, label: b })))),
+      ] : [ro("Serial port", d.radio.port), ro("Baud rate", String(d.radio.baud))]),
       toggle("Connect at launch, and when WSJT-X quits", "connectAtLaunch", d.radio.connectAtLaunch),
     ], "Connecting only reads the radio; nothing is sent on the air until you press Start."),
     section("Audio", [
-      ro("Input (from radio)", d.audio.in), ro("Channel", a.right ? "Right" : "Left / Mono"), ro("Output (to radio)", a.out),
+      ...(ed ? [
+        row("Input (from radio)", pick("audioIn", a.in, a.inputs, "Choose the radio's audio input")),
+        seg("Channel", "inRight", a.right ? 1 : 0, [[0, "Left / Mono"], [1, "Right"]]),
+        row("Output (to radio)", pick("audioOut", a.out, a.outputs, "Choose the radio's audio output")),
+      ] : [ro("Input (from radio)", d.audio.in), ro("Channel", a.right ? "Right" : "Left / Mono"), ro("Output (to radio)", a.out)]),
       step("Tx level", "attenuation", a.attenuation, 0, 30, 0.5, (v) => (v === 0 ? "Full" : `−${v.toFixed(1)} dB`)),
       step("PTT to audio delay", "txDelay", a.txDelay, 0, 0.5, 0.1, (v) => `${v.toFixed(1)} s`),
     ]),
@@ -1466,7 +1491,7 @@ async function loadSettings() {
     ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
     section("Log", [
       toggle("Also add QSOs to WSJT-X's log", "writeWSJTXLog", d.log.writeWSJTXLog),
-      toggle("Play a sound when a QSO is logged", "soundOnLog", d.log.soundOnLog, "plays on the Mac"),
+      toggle("Play a sound when a QSO is logged", "soundOnLog", d.log.soundOnLog, `plays on ${host}`),
       row("Sound", (() => {
         const sel = h("select", { class: "select", disabled: !can || !d.log.soundOnLog, onchange: (e) => set("logSound", e.target.value) },
           d.log.sounds.map((x) => new Option(x, x, false, x === d.log.logSound)));
@@ -1475,10 +1500,15 @@ async function loadSettings() {
     ]),
     section("LoTW", [
       toggle("Upload each QSO to LoTW as it's logged", "lotwUpload", d.lotw.upload),
-      ro("TQSL station location", d.lotw.location), ro("Status", d.lotw.status),
+      ed && d.lotw.locations && d.lotw.locations.length
+        ? row("TQSL station location", pick("lotwLocation", d.lotw.location, d.lotw.locations.map((x) => ({ id: x, label: x })), "Choose"))
+        : ro("TQSL station location", d.lotw.location),
+      ro("Status", d.lotw.status),
     ]),
+    ...(d.web && d.web.urls && d.web.urls.length ? [section("On your phone or tablet", d.web.urls.map((u) => ro("Open", u)),
+      "On the same network, open this address in the phone's browser (Add to Home Screen makes it an app). Anyone on the network can use it, controls included.")] : []),
     section("Alerts and privacy", [
-      toggle("Sound when a new country calls CQ", "alertNewCountry", d.alerts.alertNewCountry, "plays on the Mac"),
+      toggle("Sound when a new country calls CQ", "alertNewCountry", d.alerts.alertNewCountry, `plays on ${host}`),
       toggle("Privacy mode", "privacyMode", d.alerts.privacyMode, "hides your call and grid on screen"),
     ]),
     section("Support", [

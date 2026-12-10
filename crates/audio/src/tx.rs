@@ -1,0 +1,728 @@
+//! Transmit audio (`TxAudio` in Sources/App/Audio.swift).
+//!
+//! Plays transmit audio to the rig's input (the USB codec) at an exact UTC time. Opened only for
+//! transmitting with the radio connected; nothing plays otherwise.
+//!
+//! Callers synthesize at `sample_rate()` (the device's own rate, as the Swift's
+//! `FTXEncoder.audio(..., sampleRate: tx.sampleRate)` did) and call `play(samples, at, gain)`.
+//! Timing: the stream runs continuously (silence when idle). Each output callback knows, from
+//! cpal's timestamps, when its first frame reaches the device (`playback - callback`, the
+//! output latency); the callback that contains the requested UTC time starts the audio at the
+//! exact frame, and later buffers continue it sample by sample. If the start is already past
+//! (a busy system, a long ALSA buffer), the part already gone is skipped so the rest stays on
+//! time (`last_play()` reports it). `latency()` is the device's current output latency.
+//!
+//! Threads: the cpal stream lives on an owner thread ("qso-tx-audio"); `open`/`close` wait for it.
+//! The real-time callback never blocks: it takes a newly scheduled transmission with `try_lock`
+//! and learns of `stop` from an atomic counter.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, StreamTrait};
+
+use crate::devices::AudioDevices;
+use crate::{ChangeCallback, LogCallback};
+
+/// How a transmission actually started (for the log's timing lines).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayReport {
+    /// The UTC time asked for, and when the first sample played reached the device.
+    pub requested: f64,
+    pub started: f64,
+    /// Samples dropped from the start because their time had already gone.
+    pub skipped_samples: usize,
+    /// The output latency the start was computed with, seconds.
+    pub latency: f64,
+}
+
+/// A snapshot of the transmitter for the UI and the web page.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxStatus {
+    pub open: bool,
+    /// The name it was opened with (what the settings say), and the device that matched it.
+    pub device_name: String,
+    pub device: String,
+    pub sample_rate: f64,
+    pub channels: u16,
+    pub latency_ms: f64,
+    pub playing: bool,
+    /// The stream died or moved off its device since it was opened: `open` again.
+    pub stale: bool,
+    pub last_error: Option<String>,
+    pub last_play: Option<PlayReport>,
+}
+
+/// A transmission waiting for, or being played by, the callback.
+pub(crate) struct Scheduled {
+    pub(crate) seq: u64,
+    pub(crate) samples: Vec<f32>,
+    pub(crate) at: f64,
+}
+
+struct Playing {
+    s: Scheduled,
+    /// The next sample to play, once started.
+    pos: Option<usize>,
+}
+
+/// The callback's own state: what's playing.
+#[derive(Default)]
+pub(crate) struct Player {
+    current: Option<Playing>,
+}
+
+impl Player {
+    /// Takes a newly scheduled transmission (replacing what was playing) and drops anything a
+    /// `stop` since its scheduling has cancelled.
+    pub(crate) fn update(&mut self, new: Option<Scheduled>, stop_seq: u64) {
+        if let Some(s) = new {
+            self.current = Some(Playing { s, pos: None });
+        }
+        if self.current.as_ref().is_some_and(|c| c.s.seq < stop_seq) {
+            self.current = None;
+        }
+    }
+
+    pub(crate) fn is_playing(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// Fills `out` (mono, zeroed) for a buffer whose first frame reaches the device at UTC
+    /// `utc0`. Returns a report when the transmission starts in this buffer.
+    pub(crate) fn render(&mut self, out: &mut [f32], utc0: f64, sr: f64, latency: f64) -> Option<PlayReport> {
+        let c = self.current.as_mut()?;
+        let n = out.len();
+        let mut report = None;
+        let mut o = 0usize;
+        if c.pos.is_none() {
+            let offset = ((c.s.at - utc0) * sr).round() as i64;
+            if offset >= n as i64 {
+                return None; // not yet
+            }
+            let (start_frame, skip) = if offset >= 0 { (offset as usize, 0) } else { (0, (-offset) as usize) };
+            c.pos = Some(skip);
+            o = start_frame;
+            report = Some(PlayReport {
+                requested: c.s.at,
+                started: utc0 + start_frame as f64 / sr,
+                skipped_samples: skip.min(c.s.samples.len()),
+                latency,
+            });
+        }
+        let pos = c.pos.unwrap_or(0);
+        let avail = c.s.samples.len().saturating_sub(pos);
+        let k = avail.min(n - o);
+        out[o..o + k].copy_from_slice(&c.s.samples[pos..pos + k]);
+        c.pos = Some(pos + k);
+        if pos + k >= c.s.samples.len() {
+            self.current = None;
+        }
+        report
+    }
+}
+
+struct TxData {
+    device_name: String,
+    device: String,
+    sample_rate: f64,
+    channels: u16,
+    open: bool,
+    /// The stream reconfigured itself, died or moved since it was opened.
+    stale: bool,
+    /// It moved to another device (the system's default output): where it went is `stray`.
+    moved: bool,
+    opened_at: Option<Instant>,
+    last_error: Option<String>,
+}
+
+struct Shared {
+    data: Mutex<TxData>,
+    pending: Mutex<Option<Scheduled>>,
+    stop_seq: AtomicU64,
+    report: Mutex<Option<PlayReport>>,
+    /// Nanoseconds since `base` of the last callback, plus one (0: none yet).
+    heartbeat: AtomicU64,
+    latency_bits: AtomicU64,
+    playing: AtomicBool,
+    base: Instant,
+    version: AtomicU64,
+    gen: AtomicU64,
+    on_change: Mutex<Option<ChangeCallback>>,
+    on_log: Mutex<Option<LogCallback>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A stream that hasn't called back for this long has stopped.
+const DEAD_AFTER: f64 = 1.0;
+
+impl Shared {
+    fn changed(&self) {
+        self.version.fetch_add(1, Ordering::SeqCst);
+        let cb = lock(&self.on_change).clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn log(&self, msg: &str) {
+        let cb = lock(&self.on_log).clone();
+        if let Some(cb) = cb {
+            cb(msg);
+        }
+    }
+
+    fn since_callback(&self) -> Option<f64> {
+        let hb = self.heartbeat.load(Ordering::Relaxed);
+        if hb == 0 {
+            return None;
+        }
+        let now = self.base.elapsed().as_nanos() as u64;
+        Some(now.saturating_sub(hb - 1) as f64 / 1e9)
+    }
+
+    /// Open, running, and still playing to the device it was opened on.
+    fn is_open(&self) -> bool {
+        let d = lock(&self.data);
+        if !d.open || d.stale {
+            return false;
+        }
+        // Stopped calling back (died without saying so): not open. Allow the first second.
+        match (d.opened_at, self.since_callback()) {
+            (Some(at), None) => at.elapsed().as_secs_f64() < DEAD_AFTER * 2.0,
+            (_, Some(s)) => s < DEAD_AFTER,
+            _ => false,
+        }
+    }
+
+    /// The stream's error callback. A configuration change is reported whenever an output
+    /// isn't the system's default (macOS did it right after every start), with nothing actually
+    /// wrong: only a real change counts (the stream stopped, or moved to another device).
+    fn stream_error(&self, gen: u64, err: cpal::Error) {
+        if gen != self.gen.load(Ordering::SeqCst) {
+            return;
+        }
+        let kind = err.kind();
+        let real = matches!(
+            kind,
+            cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::DeviceChanged
+        );
+        let msg = err.to_string();
+        let name = {
+            let mut d = lock(&self.data);
+            d.last_error = Some(msg.clone());
+            if real {
+                d.stale = true;
+                d.moved |= kind == cpal::ErrorKind::DeviceChanged;
+            }
+            d.device_name.clone()
+        };
+        self.changed();
+        if real {
+            self.log(&format!("Tx audio to {name}: {msg}"));
+        }
+    }
+}
+
+enum Cmd {
+    Open { device: String, reply: mpsc::Sender<Result<(), String>> },
+    Close { reply: mpsc::Sender<()> },
+    Shutdown,
+}
+
+/// Plays transmit audio; see the module doc.
+pub struct TxAudio {
+    shared: Arc<Shared>,
+    cmds: Mutex<Option<mpsc::Sender<Cmd>>>,
+}
+
+impl Default for TxAudio {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TxAudio {
+    pub fn new() -> TxAudio {
+        TxAudio {
+            shared: Arc::new(Shared {
+                data: Mutex::new(TxData {
+                    device_name: String::new(),
+                    device: String::new(),
+                    sample_rate: 48_000.0,
+                    channels: 0,
+                    open: false,
+                    stale: false,
+                    moved: false,
+                    opened_at: None,
+                    last_error: None,
+                }),
+                pending: Mutex::new(None),
+                stop_seq: AtomicU64::new(0),
+                report: Mutex::new(None),
+                heartbeat: AtomicU64::new(0),
+                latency_bits: AtomicU64::new(0f64.to_bits()),
+                playing: AtomicBool::new(false),
+                base: Instant::now(),
+                version: AtomicU64::new(1),
+                gen: AtomicU64::new(1),
+                on_change: Mutex::new(None),
+                on_log: Mutex::new(None),
+            }),
+            cmds: Mutex::new(None),
+        }
+    }
+
+    /// The gain for an attenuation setting in dB below full scale (Station's `gain`, without
+    /// the dry run's 0): 10^(-dB/20) * 0.98.
+    pub fn gain_for_attenuation(db: f64) -> f32 {
+        (10f64.powf(-db.max(0.0) / 20.0) * 0.98) as f32
+    }
+
+    /// Called (no lock held) whenever `version` bumps.
+    pub fn set_on_change(&self, f: Option<ChangeCallback>) {
+        *lock(&self.shared.on_change) = f;
+    }
+
+    /// Called with a line for the station's log when the output dies or moves.
+    pub fn set_on_log(&self, f: Option<LogCallback>) {
+        *lock(&self.shared.on_log) = f;
+    }
+
+    /// The name it was opened with ("" when closed).
+    pub fn device_name(&self) -> String {
+        lock(&self.shared.data).device_name.clone()
+    }
+
+    /// The device's rate: synthesize transmit audio at this rate.
+    pub fn sample_rate(&self) -> f64 {
+        lock(&self.shared.data).sample_rate
+    }
+
+    /// The output latency (a buffer's queueing to the device), seconds; 0 before the first callback.
+    pub fn latency(&self) -> f64 {
+        f64::from_bits(self.shared.latency_bits.load(Ordering::Relaxed))
+    }
+
+    /// Open, running, and still playing to the device it was opened on. An output following the
+    /// system's default can move to a new default output when one appears (AirPods connecting,
+    /// say): the radio would then be keyed with its audio going to the headphones. Checked before
+    /// every transmission; when it's false, the device is opened again.
+    pub fn is_open(&self) -> bool {
+        self.shared.is_open()
+    }
+
+    /// Where the audio went, when it's no longer on the device it was opened on (for the log).
+    pub fn stray_device_name(&self) -> Option<String> {
+        let moved = {
+            let d = lock(&self.shared.data);
+            d.open && d.moved
+        };
+        if moved {
+            AudioDevices::default_output_name()
+        } else {
+            None
+        }
+    }
+
+    /// Whether a transmission is scheduled or playing.
+    pub fn is_playing(&self) -> bool {
+        self.shared.playing.load(Ordering::Relaxed) || lock(&self.shared.pending).is_some()
+    }
+
+    /// How the last transmission started.
+    pub fn last_play(&self) -> Option<PlayReport> {
+        lock(&self.shared.report).clone()
+    }
+
+    fn send(&self, cmd: Cmd) -> bool {
+        let mut g = lock(&self.cmds);
+        if g.is_none() {
+            let (tx, rx) = mpsc::channel::<Cmd>();
+            let shared = self.shared.clone();
+            if std::thread::Builder::new()
+                .name("qso-tx-audio".into())
+                .spawn(move || owner_loop(shared, rx))
+                .is_err()
+            {
+                return false;
+            }
+            *g = Some(tx);
+        }
+        g.as_ref().is_some_and(|tx| tx.send(cmd).is_ok())
+    }
+
+    /// Opens the output device by name (matched as in `AudioDevices::rank`, best match only).
+    /// Returns an error message.
+    pub fn open(&self, device: &str) -> Result<(), String> {
+        let (reply, answer) = mpsc::channel();
+        if !self.send(Cmd::Open { device: device.to_string(), reply }) {
+            return Err("Can't use the audio output".into());
+        }
+        let r = answer
+            .recv_timeout(Duration::from_secs(6))
+            .unwrap_or_else(|_| Err(format!("Audio output “{device}” didn't respond")));
+        self.shared.changed();
+        r
+    }
+
+    pub fn close(&self) {
+        self.stop();
+        let (reply, done) = mpsc::channel();
+        if self.send(Cmd::Close { reply }) {
+            let _ = done.recv_timeout(Duration::from_secs(3));
+        }
+        self.shared.changed();
+    }
+
+    /// Plays `samples` (at `sample_rate`) starting at UTC time `at`, scaled by `gain` (0...1).
+    /// Replaces anything scheduled or playing. False when the output isn't open.
+    pub fn play(&self, samples: &[f32], at: f64, gain: f32) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        let g = gain.clamp(0.0, 1.0);
+        let scaled: Vec<f32> = samples.iter().map(|v| v * g).collect();
+        let seq = self.shared.stop_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&self.shared.pending) = Some(Scheduled { seq, samples: scaled, at });
+        true
+    }
+
+    /// Stops what's playing (and what's scheduled).
+    pub fn stop(&self) {
+        self.shared.stop_seq.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.shared.pending) = None;
+    }
+
+    pub fn status(&self) -> TxStatus {
+        let open = self.is_open();
+        let playing = self.is_playing();
+        let last_play = self.last_play();
+        let latency = self.latency();
+        let d = lock(&self.shared.data);
+        TxStatus {
+            open,
+            device_name: d.device_name.clone(),
+            device: d.device.clone(),
+            sample_rate: d.sample_rate,
+            channels: d.channels,
+            latency_ms: latency * 1000.0,
+            playing,
+            stale: d.stale,
+            last_error: d.last_error.clone(),
+            last_play,
+        }
+    }
+
+    /// Bumps whenever `status()` changes through open/close or a stream error.
+    pub fn version(&self) -> u64 {
+        self.shared.version.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for TxAudio {
+    fn drop(&mut self) {
+        self.shared.stop_seq.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = lock(&self.cmds).take() {
+            let _ = tx.send(Cmd::Shutdown);
+        }
+    }
+}
+
+fn reset(shared: &Shared) {
+    shared.gen.fetch_add(1, Ordering::SeqCst);
+    shared.heartbeat.store(0, Ordering::SeqCst);
+    shared.playing.store(false, Ordering::SeqCst);
+    let mut d = lock(&shared.data);
+    d.open = false;
+    d.stale = false;
+    d.moved = false;
+    d.device_name.clear();
+    d.device.clear();
+    d.opened_at = None;
+}
+
+/// The owner thread: holds the cpal stream; every few seconds while open, checks the device is
+/// still there and the stream still running.
+fn owner_loop(shared: Arc<Shared>, cmds: mpsc::Receiver<Cmd>) {
+    let mut stream: Option<cpal::Stream> = None;
+    loop {
+        match cmds.recv_timeout(Duration::from_secs(5)) {
+            Ok(Cmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Cmd::Close { reply }) => {
+                drop(stream.take());
+                reset(&shared);
+                let _ = reply.send(());
+            }
+            Ok(Cmd::Open { device, reply }) => {
+                drop(stream.take());
+                reset(&shared);
+                let r = match open_output(&shared, &device) {
+                    Ok(s) => {
+                        stream = Some(s);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(r);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stream.is_some() {
+                    watch(&shared);
+                }
+            }
+        }
+    }
+    drop(stream);
+}
+
+/// Device-gone and stream-died checks between transmissions (the Swift's configuration-change
+/// handler, which only counted a real change).
+fn watch(shared: &Shared) {
+    let (open, stale, device, name, opened_at) = {
+        let d = lock(&shared.data);
+        (d.open, d.stale, d.device.clone(), d.device_name.clone(), d.opened_at)
+    };
+    if !open || stale {
+        return;
+    }
+    let gone = !AudioDevices::outputs().contains(&device);
+    let silent = opened_at.is_some_and(|t| t.elapsed().as_secs_f64() > 2.0 * DEAD_AFTER)
+        && !matches!(shared.since_callback(), Some(s) if s <= 2.0 * DEAD_AFTER);
+    if gone || silent {
+        lock(&shared.data).stale = true;
+        shared.changed();
+        shared.log(&if gone {
+            format!("Tx audio: {name} was disconnected")
+        } else {
+            format!("Tx audio to {name} stopped")
+        });
+    }
+}
+
+fn open_output(shared: &Arc<Shared>, device: &str) -> Result<cpal::Stream, String> {
+    let gen = shared.gen.load(Ordering::SeqCst);
+    let Some((dev, info)) = AudioDevices::find(device, false).into_iter().next() else {
+        return Err(format!("Audio output “{device}” isn't connected"));
+    };
+    let (cfg, fmt) = crate::rx::choose_config(&dev, false).map_err(|_| format!("“{device}” has no output format"))?;
+    if cfg.sample_rate == 0 || cfg.channels == 0 {
+        return Err(format!("“{device}” has no output format"));
+    }
+    macro_rules! build {
+        ($t:ty) => {
+            build_output::<$t>(shared, &dev, cfg, gen)
+        };
+    }
+    let stream = match fmt {
+        cpal::SampleFormat::F32 => build!(f32),
+        cpal::SampleFormat::F64 => build!(f64),
+        cpal::SampleFormat::I16 => build!(i16),
+        cpal::SampleFormat::I32 => build!(i32),
+        cpal::SampleFormat::I24 => build!(cpal::I24),
+        cpal::SampleFormat::I8 => build!(i8),
+        cpal::SampleFormat::I64 => build!(i64),
+        cpal::SampleFormat::U8 => build!(u8),
+        cpal::SampleFormat::U16 => build!(u16),
+        cpal::SampleFormat::U24 => build!(cpal::U24),
+        cpal::SampleFormat::U32 => build!(u32),
+        cpal::SampleFormat::U64 => build!(u64),
+        _ => return Err(format!("“{device}” has no output format")),
+    }
+    .map_err(|e| format!("Couldn't start audio output: {e}"))?;
+    stream.play().map_err(|e| format!("Couldn't start audio output: {e}"))?;
+    let mut d = lock(&shared.data);
+    d.open = true;
+    d.device_name = device.to_string();
+    d.device = info.name;
+    d.sample_rate = cfg.sample_rate as f64;
+    d.channels = cfg.channels;
+    d.opened_at = Some(Instant::now());
+    d.last_error = None;
+    Ok(stream)
+}
+
+fn build_output<T>(shared: &Arc<Shared>, dev: &cpal::Device, cfg: cpal::StreamConfig, gen: u64) -> Result<cpal::Stream, cpal::Error>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let s = shared.clone();
+    let err_shared = shared.clone();
+    let chans = cfg.channels.max(1) as usize;
+    let sr = cfg.sample_rate as f64;
+    let mut player = Player::default();
+    let mut mono: Vec<f32> = Vec::new();
+    dev.build_output_stream::<T, _, _>(
+        cfg,
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            if s.gen.load(Ordering::Relaxed) != gen {
+                for x in data.iter_mut() {
+                    *x = T::EQUILIBRIUM;
+                }
+                return;
+            }
+            s.heartbeat.store(s.base.elapsed().as_nanos() as u64 + 1, Ordering::Relaxed);
+            // When this buffer's first frame reaches the device, in UTC.
+            let ts = info.timestamp();
+            let latency = ts.playback.duration_since(ts.callback).as_secs_f64();
+            s.latency_bits.store(latency.to_bits(), Ordering::Relaxed);
+            let utc0 = qso_common::now() + latency;
+            let new = s.pending.try_lock().ok().and_then(|mut p| p.take());
+            player.update(new, s.stop_seq.load(Ordering::SeqCst));
+            let frames = data.len() / chans;
+            mono.clear();
+            mono.resize(frames, 0.0);
+            if let Some(rep) = player.render(&mut mono, utc0, sr, latency) {
+                if let Ok(mut r) = s.report.try_lock() {
+                    *r = Some(rep);
+                }
+            }
+            s.playing.store(player.is_playing(), Ordering::Relaxed);
+            // Mono to every channel (the Swift's mixer did the same).
+            for (frame, v) in data.chunks_mut(chans).zip(&mono) {
+                let x = T::from_sample(*v);
+                for o in frame {
+                    *o = x;
+                }
+            }
+        },
+        move |e| err_shared.stream_error(gen, e),
+        Some(Duration::from_secs(5)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sched(seq: u64, n: usize, at: f64) -> Scheduled {
+        Scheduled { seq, samples: (1..=n).map(|i| i as f32).collect(), at }
+    }
+
+    /// Runs the player over buffers of `frames` starting at `utc0`, returning the whole output.
+    fn run(p: &mut Player, utc0: f64, sr: f64, frames: usize, buffers: usize) -> (Vec<f32>, Vec<PlayReport>) {
+        let mut out = vec![];
+        let mut reps = vec![];
+        for b in 0..buffers {
+            let mut buf = vec![0f32; frames];
+            if let Some(r) = p.render(&mut buf, utc0 + (b * frames) as f64 / sr, sr, 0.01) {
+                reps.push(r);
+            }
+            out.extend(buf);
+        }
+        (out, reps)
+    }
+
+    #[test]
+    fn starts_on_the_exact_frame() {
+        // FT8: the audio starts 0.5 s into the period.
+        let sr = 48_000.0;
+        let t0 = 1_765_000_005.0; // a period start
+        let mut p = Player::default();
+        p.update(Some(sched(1, 1000, t0 + qso_common::FtxMode::TX_START)), 1);
+        let (out, reps) = run(&mut p, t0, sr, 441, 100);
+        let first = out.iter().position(|v| *v != 0.0).unwrap();
+        assert_eq!(first, 24_000);
+        assert_eq!(out[first], 1.0);
+        assert_eq!(out[first + 999], 1000.0);
+        assert_eq!(out[first + 1000], 0.0);
+        assert_eq!(out.iter().filter(|v| **v != 0.0).count(), 1000, "continuous across buffers");
+        assert_eq!(reps.len(), 1);
+        assert!((reps[0].started - (t0 + 0.5)).abs() < 1e-6);
+        assert_eq!(reps[0].skipped_samples, 0);
+        assert!(!p.is_playing());
+    }
+
+    #[test]
+    fn late_start_skips_what_is_gone() {
+        let sr = 12_000.0;
+        let t0 = 1_765_000_020.0;
+        let mut p = Player::default();
+        p.update(Some(sched(1, 2400, t0)), 1);
+        // The first buffer reaches the device 0.1 s after the requested start.
+        let (out, reps) = run(&mut p, t0 + 0.1, sr, 256, 20);
+        assert_eq!(out[0], 1201.0, "1200 samples (0.1 s) skipped: still on time");
+        assert_eq!(reps[0].skipped_samples, 1200);
+        assert_eq!(out.iter().filter(|v| **v != 0.0).count(), 1200);
+    }
+
+    #[test]
+    fn stop_and_replace() {
+        let sr = 12_000.0;
+        let t0 = 1_765_000_035.0;
+        let mut p = Player::default();
+        p.update(Some(sched(5, 10_000, t0)), 5);
+        let (out, _) = run(&mut p, t0, sr, 100, 2);
+        assert_eq!(out[199], 200.0);
+        assert!(p.is_playing());
+        // A stop after it was scheduled cancels it.
+        p.update(None, 6);
+        assert!(!p.is_playing());
+        let (out, _) = run(&mut p, t0 + 200.0 / sr, sr, 100, 1);
+        assert!(out.iter().all(|v| *v == 0.0));
+        // A newer schedule replaces the old; one scheduled before a later stop doesn't play.
+        p.update(Some(sched(7, 10, t0 + 1.0)), 7);
+        assert!(p.is_playing());
+        p.update(None, 8);
+        assert!(!p.is_playing());
+        p.update(Some(sched(8, 10, t0 + 1.0)), 8);
+        let (out, _) = run(&mut p, t0 + 1.0, sr, 100, 1);
+        assert_eq!(&out[..3], &[1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn closed_output_refuses_to_play() {
+        let tx = TxAudio::new();
+        assert!(!tx.is_open());
+        assert_eq!(tx.sample_rate(), 48_000.0);
+        assert_eq!(tx.device_name(), "");
+        assert!(!tx.play(&[0.1; 10], qso_common::now() + 1.0, 1.0));
+        assert!(!tx.is_playing());
+        assert_eq!(tx.stray_device_name(), None);
+        let st = tx.status();
+        assert!(!st.open && !st.stale);
+        assert_eq!(serde_json::to_value(&st).unwrap()["sampleRate"], 48_000.0);
+    }
+
+    #[test]
+    fn attenuation_gain() {
+        assert!((TxAudio::gain_for_attenuation(0.0) - 0.98).abs() < 1e-6);
+        assert!((TxAudio::gain_for_attenuation(6.0) - 0.98 * 0.501_187).abs() < 1e-5);
+        assert!((TxAudio::gain_for_attenuation(-3.0) - 0.98).abs() < 1e-6);
+    }
+
+    #[test]
+    fn real_changes_only() {
+        let tx = TxAudio::new();
+        {
+            let mut d = lock(&tx.shared.data);
+            d.open = true;
+            d.opened_at = Some(Instant::now());
+            d.device_name = "USB Audio CODEC".into();
+        }
+        tx.shared.heartbeat.store(tx.shared.base.elapsed().as_nanos() as u64 + 1, Ordering::SeqCst);
+        assert!(tx.is_open());
+        let gen = tx.shared.gen.load(Ordering::SeqCst);
+        // An underrun isn't a reason to reopen.
+        tx.shared.stream_error(gen, cpal::Error::new(cpal::ErrorKind::Xrun));
+        assert!(tx.is_open());
+        // An old stream's error is ignored.
+        tx.shared.stream_error(gen - 1, cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(tx.is_open());
+        // Moved to another device: reopen.
+        let logs = Arc::new(Mutex::new(vec![]));
+        let l = logs.clone();
+        tx.set_on_log(Some(Arc::new(move |m: &str| l.lock().unwrap().push(m.to_string()))));
+        tx.shared.stream_error(gen, cpal::Error::new(cpal::ErrorKind::DeviceChanged));
+        assert!(!tx.is_open());
+        assert!(tx.status().stale);
+        assert_eq!(logs.lock().unwrap().len(), 1);
+    }
+}

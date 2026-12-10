@@ -1,0 +1,510 @@
+//! QSO Studio on the local network (WebServer.swift): http://<this computer>:8075 is the app, for
+//! the desktop window and for a phone or tablet: the same pages and controls. The page itself is
+//! Resources/web, built into the program; its data comes from /api/... (JSON).
+//!
+//! Anyone on the network can use it, controls included. What keeps other web sites (open in a
+//! browser on the network) out: requests must name this computer as their Host (no DNS
+//! rebinding), and actions must be JSON from this page's own origin, which a page elsewhere can't
+//! send (no CORS here, so the browser's preflight fails).
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub struct ActionResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+impl ActionResult {
+    pub fn ok() -> ActionResult {
+        ActionResult { ok: true, message: String::new() }
+    }
+    pub fn ok_with(m: impl Into<String>) -> ActionResult {
+        ActionResult { ok: true, message: m.into() }
+    }
+    pub fn fail(m: impl Into<String>) -> ActionResult {
+        ActionResult { ok: false, message: m.into() }
+    }
+}
+
+/// What the server asks the station for.
+pub trait Handler: Send + Sync + 'static {
+    /// JSON for GET /api/<name>; None: not found.
+    fn api(&self, name: &str, query: &HashMap<String, String>) -> Option<Vec<u8>>;
+    /// Runs a control action.
+    fn perform(&self, action: &str, value: Option<&str>) -> ActionResult;
+}
+
+struct File {
+    kind: &'static str,
+    data: Vec<u8>,
+}
+
+// The page, built in. (QSOSTUDIO_WEB_DIR serves it from a folder instead, read on every request,
+// for working on it.)
+const BUILT_IN: &[(&str, &[u8])] = &[
+    ("/index.html", include_bytes!("../../../Resources/web/index.html")),
+    ("/app.js", include_bytes!("../../../Resources/web/app.js")),
+    ("/app.css", include_bytes!("../../../Resources/web/app.css")),
+    ("/manifest.webmanifest", include_bytes!("../../../Resources/web/manifest.webmanifest")),
+    ("/vendor/leaflet.js", include_bytes!("../../../Resources/web/vendor/leaflet.js")),
+    ("/vendor/leaflet.css", include_bytes!("../../../Resources/web/vendor/leaflet.css")),
+    ("/vendor/LICENSE-leaflet.txt", include_bytes!("../../../Resources/web/vendor/LICENSE-leaflet.txt")),
+    ("/icon-180.png", include_bytes!("../../../Resources/icons/icon-180.png")),
+    ("/icon-512.png", include_bytes!("../../../Resources/icons/icon-512.png")),
+    ("/icon-32.png", include_bytes!("../../../Resources/icons/icon-32.png")),
+];
+
+fn content_type(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "png" => "image/png",
+        "svg" => "image/svg+xml",
+        "webmanifest" => "application/manifest+json",
+        "json" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        _ => return None,
+    })
+}
+
+/// The page's files, and its version stamp: index.html gets it on its script and style links
+/// ("?v=…", from the files' contents), so a phone never runs a stale copy after an update.
+fn load_files() -> (HashMap<String, File>, String) {
+    let mut raw: Vec<(String, Vec<u8>)> = Vec::new();
+    if let Some(dir) = dev_dir() {
+        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else if let Ok(d) = std::fs::read(&p) {
+                    let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    out.push((format!("/{rel}"), d));
+                }
+            }
+        }
+        walk(&dir, &dir, &mut raw);
+        for (p, d) in BUILT_IN.iter().filter(|(p, _)| p.starts_with("/icon-")) {
+            raw.push((p.to_string(), d.to_vec()));
+        }
+    } else {
+        raw = BUILT_IN.iter().map(|(p, d)| (p.to_string(), d.to_vec())).collect();
+    }
+    raw.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut stamp: u64 = 1469598103934665603;
+    let mut out = HashMap::new();
+    for (p, d) in raw {
+        let Some(kind) = content_type(&p) else { continue };
+        for b in &d {
+            stamp = (stamp ^ *b as u64).wrapping_mul(1099511628211);
+        }
+        out.insert(p, File { kind, data: d });
+    }
+    let v = radix36(stamp % 0xFFFF_FFFF);
+    if let Some(page) = out.get_mut("/index.html") {
+        let html = String::from_utf8_lossy(&page.data).replace("{{v}}", &v);
+        page.data = html.into_bytes();
+    }
+    (out, v)
+}
+
+fn radix36(mut n: u64) -> String {
+    const D: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if n == 0 {
+        return "0".into();
+    }
+    let mut s = Vec::new();
+    while n > 0 {
+        s.push(D[(n % 36) as usize]);
+        n /= 36;
+    }
+    s.reverse();
+    String::from_utf8(s).unwrap()
+}
+
+fn dev_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("QSOSTUDIO_WEB_DIR").map(std::path::PathBuf::from)
+}
+
+/// The page runs only its own scripts and talks only to this server; map tiles come from Esri.
+/// No other site may show it in a frame (so it can't be overlaid to trick a tap on a control).
+const PAGE_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: https://server.arcgisonline.com; connect-src 'self'; object-src 'none'; \
+base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Connections open at once; past this new ones are refused, so a device on the network can't
+/// tie the server up with idle connections.
+const MAX_CONNECTIONS: usize = 32;
+
+pub struct WebServer {
+    port: u16,
+    handler: Arc<dyn Handler>,
+    files: Mutex<(Arc<HashMap<String, File>>, String)>,
+    running: AtomicBool,
+    open: AtomicUsize,
+    /// The address actually listened on (all interfaces, or localhost only if that failed).
+    pub bound: Mutex<Option<SocketAddr>>,
+}
+
+impl WebServer {
+    pub fn new(port: u16, handler: Arc<dyn Handler>) -> Arc<WebServer> {
+        let (f, v) = load_files();
+        Arc::new(WebServer {
+            port,
+            handler,
+            files: Mutex::new((Arc::new(f), v)),
+            running: AtomicBool::new(false),
+            open: AtomicUsize::new(0),
+            bound: Mutex::new(None),
+        })
+    }
+
+    /// Listens (on a thread of its own), trying again every 5 s if the port is taken.
+    pub fn start(self: &Arc<Self>) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("web".into())
+            .spawn(move || {
+                let mut warned = false;
+                while me.running.load(Ordering::SeqCst) {
+                    match TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), me.port)) {
+                        Ok(l) => {
+                            *me.bound.lock().unwrap() = l.local_addr().ok();
+                            me.serve(l);
+                        }
+                        Err(e) => {
+                            if !warned {
+                                eprintln!("QSO Studio: can't listen on port {}: {e} (trying again every 5 s)", me.port);
+                                warned = true;
+                            }
+                            std::thread::sleep(Duration::from_secs(5));
+                        }
+                    }
+                }
+            })
+            .expect("web thread");
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        // Wake the accept loop.
+        let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], self.port)), Duration::from_millis(200));
+    }
+
+    fn serve(self: &Arc<Self>, l: TcpListener) {
+        for s in l.incoming() {
+            if !self.running.load(Ordering::SeqCst) {
+                return;
+            }
+            let Ok(s) = s else { continue };
+            if self.open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                drop(s);
+                continue;
+            }
+            self.open.fetch_add(1, Ordering::SeqCst);
+            let me = self.clone();
+            let spawned = std::thread::Builder::new().name("web-conn".into()).spawn(move || {
+                me.connection(s);
+                me.open.fetch_sub(1, Ordering::SeqCst);
+            });
+            if spawned.is_err() {
+                self.open.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn connection(&self, mut s: TcpStream) {
+        // Never hold a connection open.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+        let _ = s.set_nodelay(true);
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 16_384];
+        let req = loop {
+            match parse(&buf) {
+                Some(r) => break r,
+                None => {
+                    if buf.len() > 32_768 {
+                        return;
+                    }
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+            }
+        };
+        if req.method.is_empty() {
+            self.send(&mut s, "400 Bad Request", "text/plain", b"Bad request\n", false, "no-store", None);
+        } else if req.too_large {
+            self.send(&mut s, "413 Content Too Large", "text/plain", b"Too large\n", false, "no-store", None);
+        } else {
+            self.respond(&mut s, &req);
+        }
+    }
+
+    fn respond(&self, s: &mut TcpStream, r: &Request) {
+        if !host_allowed(r) {
+            self.send(s, "421 Misdirected Request", "text/plain", b"Use this computer's address or name\n", false, "no-store", None);
+            return;
+        }
+        if dev_dir().is_some() {
+            let (f, v) = load_files();
+            *self.files.lock().unwrap() = (Arc::new(f), v);
+        }
+        let files = self.files.lock().unwrap().0.clone();
+        let path = if r.path == "/" { "/index.html" } else { r.path.as_str() };
+        let m = r.method.as_str();
+        if (m == "GET" || m == "HEAD") && files.contains_key(path) {
+            let f = &files[path];
+            // The page itself is always fetched fresh; its scripts and styles carry a version
+            // stamp, so they can be kept.
+            let html = f.kind.starts_with("text/html");
+            let cache = if html { "no-store" } else { "max-age=86400" };
+            self.send(s, "200 OK", f.kind, &f.data, m == "HEAD", cache, if html { Some(PAGE_POLICY) } else { None });
+        } else if m == "GET" && r.path.starts_with("/api/") && r.path != "/api/action" {
+            let name = &r.path[5..];
+            match self.handler.api(name, &r.query) {
+                Some(body) => self.send(s, "200 OK", "application/json", &body, false, "no-store", None),
+                None => self.send(s, "404 Not Found", "text/plain", b"Not found\n", false, "no-store", None),
+            }
+        } else if m == "POST" && r.path == "/api/action" {
+            if !from_own_page(r) {
+                let out = serde_json::json!({"ok": false, "message": "Not from this page"}).to_string();
+                self.send(s, "403 Forbidden", "application/json", out.as_bytes(), false, "no-store", None);
+                return;
+            }
+            let json: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null);
+            let action = json.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let value = json.get("value").and_then(|v| v.as_str());
+            let res = self.handler.perform(action, value);
+            let out = serde_json::json!({"ok": res.ok, "message": res.message}).to_string();
+            self.send(s, if res.ok { "200 OK" } else { "403 Forbidden" }, "application/json", out.as_bytes(), false, "no-store", None);
+        } else if r.path == "/" || r.path == "/api/action" {
+            self.send(s, "405 Method Not Allowed", "text/plain", b"Method not allowed\n", false, "no-store", None);
+        } else {
+            self.send(s, "404 Not Found", "text/plain", b"Not found\n", false, "no-store", None);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send(&self, s: &mut TcpStream, status: &str, kind: &str, body: &[u8], head: bool, cache: &str, csp: Option<&str>) {
+        let version = self.files.lock().unwrap().1.clone();
+        let mut h = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n", body.len());
+        h += &format!("Cache-Control: {cache}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n");
+        h += "X-Frame-Options: DENY\r\n";
+        if let Some(c) = csp {
+            h += &format!("Content-Security-Policy: {c}\r\n");
+        }
+        h += &format!("X-Page-Version: {version}\r\nConnection: close\r\n\r\n");
+        let mut out = h.into_bytes();
+        if !head {
+            out.extend_from_slice(body);
+        }
+        let _ = s.write_all(&out);
+        let _ = s.flush();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub too_large: bool,
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn unescape(s: &str) -> String {
+    let plus = s.replace('+', " ");
+    percent_encoding::percent_decode_str(&plus).decode_utf8_lossy().into_owned()
+}
+
+/// A complete request (head and, per Content-Length, body), or None if more is needed. A
+/// malformed one comes back with no method; one with a body over 16 kB, as `too_large`.
+pub fn parse(buf: &[u8]) -> Option<Request> {
+    let end = find(buf, b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let mut lines = head.split("\r\n");
+    let mut r = Request::default();
+    let first: Vec<&str> = lines.next().unwrap_or("").split(' ').filter(|s| !s.is_empty()).collect();
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with('/') {
+        return Some(r);
+    }
+    let method = first[0].to_string();
+    let target = first[1];
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    let path = path.to_string();
+    if let Some(q) = query {
+        for pair in q.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            r.query.insert(unescape(k), unescape(v));
+        }
+    }
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            r.headers.insert(k.to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    // A negative or unreadable length is malformed.
+    let Some(length) = r.headers.get("content-length").map(|s| s.parse::<i64>().ok()).unwrap_or(Some(0)) else {
+        return Some(Request::default());
+    };
+    if length < 0 || r.headers.contains_key("transfer-encoding") {
+        return Some(Request::default());
+    }
+    r.method = method;
+    r.path = path;
+    if length > 16_384 {
+        r.too_large = true;
+        return Some(r);
+    }
+    let body = &buf[end + 4..];
+    if (body.len() as i64) < length {
+        return None;
+    }
+    r.body = body[..length as usize].to_vec();
+    Some(r)
+}
+
+/// An action from this page: JSON (a cross-site page would need CORS for that), and if the
+/// browser names the page it came from, it's this server's own.
+fn from_own_page(r: &Request) -> bool {
+    let ct = r.headers.get("content-type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    if !ct.starts_with("application/json") {
+        return false;
+    }
+    if let Some(site) = r.headers.get("sec-fetch-site").map(|s| s.to_ascii_lowercase()) {
+        if site != "same-origin" && site != "none" {
+            return false;
+        }
+    }
+    let Some(origin) = r.headers.get("origin").filter(|o| !o.is_empty()) else { return true };
+    let host = r.headers.get("host").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    origin.to_ascii_lowercase() == format!("http://{host}")
+}
+
+/// The Host header names this computer (localhost, one of its addresses, or its .local name), so
+/// a web page on some other site can't reach the server through a DNS name it controls.
+fn host_allowed(r: &Request) -> bool {
+    let Some(h) = r.headers.get("host").map(|s| s.to_ascii_lowercase()).filter(|s| !s.is_empty()) else { return false };
+    let h = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("").to_string()
+    } else if let Some(i) = h.rfind(':') {
+        h[..i].to_string()
+    } else {
+        h
+    };
+    if ["localhost", "127.0.0.1", "::1"].contains(&h.as_str()) || h.ends_with(".local") {
+        return true;
+    }
+    if let Some(name) = host_name() {
+        if h == name.to_ascii_lowercase() {
+            return true;
+        }
+    }
+    all_addresses().contains(&h)
+}
+
+/// This computer's name (Windows NetBIOS names and Linux host names work on most home networks).
+fn host_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
+}
+
+/// Every IPv4 address of this computer except loopback (Wi-Fi, Ethernet, and VPNs such as
+/// Tailscale, so a phone on the VPN works too).
+fn all_addresses() -> Vec<String> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .filter_map(|i| match i.ip() {
+            IpAddr::V4(v4) => Some(v4.to_string()),
+            IpAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+/// The addresses to show for a phone to use: the local network's (private ranges) first.
+pub fn addresses() -> Vec<String> {
+    let mut v: Vec<(u8, String)> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .filter_map(|i| match i.ip() {
+            IpAddr::V4(a) if !a.is_link_local() => {
+                let rank = if a.is_private() { 0 } else if a.octets()[0] == 100 { 1 } else { 2 };
+                Some((rank, a.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    v.sort();
+    v.dedup_by(|a, b| a.1 == b.1);
+    v.into_iter().map(|(_, a)| a).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_requests() {
+        let r = parse(b"GET /api/log?scope=today&q=K1%20AB HTTP/1.1\r\nHost: localhost:8075\r\n\r\n").unwrap();
+        assert_eq!(r.method, "GET");
+        assert_eq!(r.path, "/api/log");
+        assert_eq!(r.query["q"], "K1 AB");
+        assert!(host_allowed(&r));
+        assert!(parse(b"GET / HTTP/1.1\r\nHost: x").is_none());
+        let p = parse(b"POST /api/action HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\n{\"a\"").is_none();
+        assert!(p);
+        let bad = parse(b"POST /api/action HTTP/1.1\r\nContent-Length: -1\r\n\r\n").unwrap();
+        assert!(bad.method.is_empty());
+        let evil = parse(b"GET / HTTP/1.1\r\nHost: evil.example.com\r\n\r\n").unwrap();
+        assert!(!host_allowed(&evil));
+    }
+
+    #[test]
+    fn own_page_only() {
+        let mk = |h: &[(&str, &str)]| {
+            let mut r = Request::default();
+            for (k, v) in h {
+                r.headers.insert(k.to_string(), v.to_string());
+            }
+            r
+        };
+        assert!(from_own_page(&mk(&[("content-type", "application/json"), ("host", "localhost:8075"), ("origin", "http://localhost:8075")])));
+        assert!(!from_own_page(&mk(&[("content-type", "text/plain")])));
+        assert!(!from_own_page(&mk(&[("content-type", "application/json"), ("sec-fetch-site", "cross-site")])));
+        assert!(!from_own_page(&mk(&[("content-type", "application/json"), ("host", "localhost:8075"), ("origin", "http://evil.com")])));
+    }
+
+    #[test]
+    fn built_in_page_has_a_version() {
+        let (f, v) = load_files();
+        assert!(!v.is_empty());
+        let html = String::from_utf8_lossy(&f["/index.html"].data).to_string();
+        assert!(!html.contains("{{v}}"));
+        assert!(f.contains_key("/app.js") && f.contains_key("/icon-180.png"));
+    }
+}

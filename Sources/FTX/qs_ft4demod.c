@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fft/kiss_fft.h>
+#include "qs_port.h"
 #include <fft/kiss_fftr.h>
 #include <ft8/constants.h>
 #include <ft8/crc.h>
@@ -241,7 +242,7 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
     ibest = i2;
 
     // 2. Symbol spectra.
-    static __thread kiss_fft_cpx cs[NN][4];
+    static QS_TLS kiss_fft_cpx cs[NN][4];
     for (int k = 0; k < NN; ++k) {
         int i1 = ibest + k * NSS;
         for (int t = 0; t < 4; ++t) {
@@ -266,8 +267,8 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
 
     // 3. Soft bits for all 103 symbols (206 bits), from 1, 2 and 4 symbols at a time, as
     //    get_ft4_bitmetrics; the data bits are then taken out between the Costas arrays.
-    static __thread float bm[3][2 * NN];
-    static __thread float s2[256];
+    static QS_TLS float bm[3][2 * NN];
+    static QS_TLS float s2[256];
     memset(bm, 0, sizeof bm);
     for (int seq = 0; seq < 3; ++seq) {
         int nsym = seq == 0 ? 1 : seq == 1 ? 2 : 4;

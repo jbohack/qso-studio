@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=QSO Studio
+Comment=FT8 and FT4 with your radio on CAT
+Exec=qso-studio
+Icon=qso-studio
+Terminal=false
+Categories=HamRadio;Network;AudioVideo;
+Keywords=FT8;FT4;WSJT-X;ham;radio;

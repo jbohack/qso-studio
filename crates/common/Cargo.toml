@@ -1,0 +1,9 @@
+[package]
+name = "qso-common"
+description = "Shared helpers: bands, calls, locators, reports, ADIF, WSJT-X settings, geography"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs = "6"

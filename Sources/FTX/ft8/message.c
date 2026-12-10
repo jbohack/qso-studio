@@ -1101,7 +1101,8 @@ static int unpackgrid(uint16_t igrid4, uint8_t ir, char* extra, ftx_field_t* ext
         if (ir > 0)
         {
             // In case of ir=1 add an "R " before grid
-            dst = stpcpy(dst, "R ");
+            *dst++ = 'R'; // QSO Studio: was stpcpy(dst, "R "), which MSVC and MinGW lack
+            *dst++ = ' ';
         }
 
         uint16_t n = igrid4;

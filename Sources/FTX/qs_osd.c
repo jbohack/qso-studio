@@ -7,10 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <pthread.h>
 #include <ft8/constants.h>
 #include <ft8/crc.h>
 #include "qs_osd.h"
+#include "qs_port.h"
 
 enum { N = FTX_LDPC_N, K = FTX_LDPC_K, W = 3 };            // 174 bits in 3 64-bit words
 
@@ -22,7 +22,7 @@ static inline void xorr(row_t* a, const row_t* b) { for (int k = 0; k < W; ++k) 
 
 /// The systematic generator: row j (message bit j) is e_j followed by its parity contributions.
 static row_t g_gen[K];
-static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+static qs_once_t g_once = QS_ONCE_INIT;
 
 static void init_gen(void)
 {
@@ -57,12 +57,12 @@ static int crc_ok(const uint8_t* cw)
 
 int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_out, int* hard_errors, float* dmin_out)
 {
-    static __thread row_t g[K];                              // permuted, then reduced
-    static __thread rel_t rel[N];
-    static __thread int perm[N];                             // permuted position -> original bit
-    static __thread float wt[N];                             // reliability, permuted
-    static __thread uint8_t cw[N];
-    pthread_once(&g_once, init_gen);
+    static QS_TLS row_t g[K];                              // permuted, then reduced
+    static QS_TLS rel_t rel[N];
+    static QS_TLS int perm[N];                             // permuted position -> original bit
+    static QS_TLS float wt[N];                             // reliability, permuted
+    static QS_TLS uint8_t cw[N];
+    qs_once(&g_once, init_gen);
 
     for (int i = 0; i < N; ++i) { rel[i].a = fabsf(llr[i]); rel[i].i = i; }
     qsort(rel, N, sizeof rel[0], by_rel);
@@ -126,7 +126,7 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
         float d = 0;
         for (int k = 0; k < W && d < best; ++k) {
             uint64_t x = c.w[k] ^ hard.w[k];
-            while (x) { int b = __builtin_ctzll(x); d += wt[k * 64 + b]; x &= x - 1; }
+            while (x) { int b = qs_ctz64(x); d += wt[k * 64 + b]; x &= x - 1; }
         }
         if (d >= best) continue;
         for (int k = 0; k < N; ++k) cw[perm[k]] = (uint8_t)getb(&c, k);

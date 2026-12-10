@@ -1,0 +1,19 @@
+[package]
+name = "qso-audio"
+description = "Radio audio: device enumeration and matching, receive (12 kHz ring, waterfall), transmit at an exact UTC time"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# JACK as an extra host on Linux (and others where cpal supports it). Off by default.
+jack = ["cpal/jack"]
+
+[dependencies]
+qso-common = { path = "../common" }
+cpal = "0.18"
+realfft = "3"
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

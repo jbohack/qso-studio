@@ -39,6 +39,8 @@ typedef struct
     // KISS FFT housekeeping variables
     void* fft_work;        ///< Work area required by Kiss FFT
     kiss_fftr_cfg fft_cfg; ///< Kiss FFT housekeeping object
+    kiss_fft_scalar* timedata; ///< FFT input scratch (nfft samples)
+    kiss_fft_cpx* freqdata;    ///< FFT output scratch (nfft / 2 + 1 bins)
 #ifdef WATERFALL_USE_PHASE
     int nifft;             ///< iFFT size
     void* ifft_work;       ///< Work area required by inverse Kiss FFT

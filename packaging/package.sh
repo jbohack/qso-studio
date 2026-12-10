@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Packages a release build of QSO Studio for the OS it runs on, into dist/:
+#   macOS:   QSO Studio.app (ad hoc signed), zipped
+#   Linux:   qso-studio-<version>-linux-<arch>.tar.gz (binary, .desktop file, icon, install notes)
+#   Windows: qso-studio-<version>-windows-<arch>.zip (run from Git Bash; the .exe has its icon)
+# Usage: packaging/package.sh [cargo target triple]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+TARGET="${1:-}"
+VERSION="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+if [[ -n "$TARGET" ]]; then
+    cargo build --release -p qso-studio --target "$TARGET"; BIN="target/$TARGET/release"
+else
+    cargo build --release -p qso-studio; BIN="target/release"
+fi
+ARCH="$(uname -m)"; [[ -n "$TARGET" ]] && ARCH="${TARGET%%-*}"
+rm -rf dist && mkdir -p dist
+case "$(uname -s)" in
+Darwin)
+    APP="dist/QSO Studio.app"
+    mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+    cp "$BIN/qso-studio" "$APP/Contents/MacOS/qso-studio"
+    sed "s/VERSION/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+    cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+    cp Sources/FTX/LICENSE-ft8_lib.txt "$APP/Contents/Resources/"
+    codesign --force --deep --sign - "$APP"
+    (cd dist && ditto -c -k --keepParent "QSO Studio.app" "qso-studio-$VERSION-macos-$ARCH.zip")
+    ;;
+Linux)
+    D="dist/qso-studio-$VERSION-linux-$ARCH"
+    mkdir -p "$D"
+    cp "$BIN/qso-studio" "$D/"
+    cp packaging/linux/qso-studio.desktop "$D/"
+    cp Resources/icons/icon-256.png "$D/qso-studio.png"
+    cp packaging/linux/INSTALL.txt Sources/FTX/LICENSE-ft8_lib.txt "$D/"
+    tar -C dist -czf "$D.tar.gz" "$(basename "$D")"
+    ;;
+MINGW*|MSYS*|CYGWIN*)
+    D="dist/qso-studio-$VERSION-windows-$ARCH"
+    mkdir -p "$D"
+    cp "$BIN/qso-studio.exe" "$D/QSO Studio.exe"
+    cp packaging/windows/README.txt Sources/FTX/LICENSE-ft8_lib.txt "$D/"
+    (cd dist && 7z a -tzip "$(basename "$D").zip" "$(basename "$D")" >/dev/null)
+    ;;
+esac
+ls -la dist

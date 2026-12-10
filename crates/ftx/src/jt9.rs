@@ -1,0 +1,427 @@
+//! WSJT-X's own decoder, the `jt9` program (ports JT9Decoder in Sources/App/FTX.swift).
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use qso_common::{paths, Calls, FtxMode};
+
+use crate::ftx::{trim_ws, FtxEncoder, Raw};
+
+/// What WSJT-X tells jt9 about the QSO in progress, for its AP decoding (JT9Decoder.Context).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JT9Context {
+    pub my_call: String,
+    pub my_grid: String,
+    pub dx_call: String,
+    pub dx_grid: String,
+    pub rx_freq: i32,
+    /// WSJT-X's QSO progress: 0 calling CQ, 1 replying, 2 report, 3 R-report, 4 RR73, 5 73.
+    pub progress: i32,
+}
+
+impl Default for JT9Context {
+    fn default() -> Self {
+        JT9Context {
+            my_call: String::new(),
+            my_grid: String::new(),
+            dx_call: String::new(),
+            dx_grid: String::new(),
+            rx_freq: 1500,
+            progress: 0,
+        }
+    }
+}
+
+/// WSJT-X's own decoder: the `jt9` program (bundled next to QSO Studio, or WSJT-X's), run on each
+/// period as WSJT-X's "Decode" does with a saved file. Its decodes are WSJT-X's decodes, AP
+/// included.
+///
+/// One decode runs at a time per instance (they share the work folder); concurrent calls wait.
+pub struct JT9Decoder {
+    dir: PathBuf,
+    busy: Mutex<()>,
+}
+
+impl JT9Decoder {
+    /// The jt9 to use (the first of `paths::jt9_candidates()` that can be run). None: not available.
+    pub fn executable() -> Option<PathBuf> {
+        static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+        EXE.get_or_init(|| {
+            paths::jt9_candidates()
+                .into_iter()
+                .find(|p| is_executable(p))
+        })
+        .clone()
+    }
+
+    /// None when jt9 isn't available.
+    pub fn new() -> Option<JT9Decoder> {
+        Self::executable()?;
+        // A folder per process (jt9 writes its files there), so two copies never share one;
+        // those of processes that are gone are removed.
+        let root = paths::cache_dir().join("jt9");
+        let me = std::process::id();
+        if let Ok(rd) = fs::read_dir(&root) {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                if let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) {
+                    if pid != me && process_gone(pid) {
+                        let _ = fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+        }
+        let dir = root.join(me.to_string());
+        let _ = fs::create_dir_all(&dir);
+        Some(JT9Decoder {
+            dir,
+            busy: Mutex::new(()),
+        })
+    }
+
+    /// The work folder (one per process).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Decodes one period (12 kHz from its start). None if jt9 failed or ran out of time
+    /// (`timeout`, seconds).
+    pub fn decode(
+        &self,
+        samples: &[f32],
+        mode: FtxMode,
+        depth: i32,
+        c: &JT9Context,
+        timeout: f64,
+    ) -> Option<Vec<Raw>> {
+        let exe = Self::executable()?;
+        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let wav = self.dir.join("000000.wav");
+        let full = (mode.period() * 12_000.0) as usize;
+        if !Self::write_wav(samples, full, &wav) {
+            return None;
+        }
+        let dir = self.dir.to_string_lossy().into_owned();
+        let mut args: Vec<String> = vec![
+            if mode == FtxMode::Ft8 { "-8" } else { "-5" }.into(),
+            "-d".into(),
+            depth.clamp(1, 3).to_string(),
+            "-q".into(),
+            "-L".into(),
+            "100".into(),
+            "-H".into(),
+            "3100".into(),
+            "-f".into(),
+            c.rx_freq.to_string(),
+            "-a".into(),
+            dir.clone(),
+            "-t".into(),
+            dir,
+        ];
+        if Calls::is_callsign(&c.my_call) {
+            args.extend(["-c".into(), c.my_call.to_uppercase()]);
+        }
+        if c.my_grid.chars().count() >= 4 {
+            args.extend(["-G".into(), prefix4(&c.my_grid).to_uppercase()]);
+        }
+        if !c.dx_call.is_empty() {
+            args.extend(["-x".into(), c.dx_call.to_uppercase()]);
+        }
+        if c.dx_grid.chars().count() >= 4 {
+            args.extend(["-g".into(), prefix4(&c.dx_grid).to_uppercase()]);
+        }
+        args.extend(["-Q".into(), c.progress.to_string(), "000000.wav".into()]);
+
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args)
+            .current_dir(&self.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().ok()?;
+        // The reader runs beside the wait, so a full pipe never stalls jt9.
+        let mut out = child.stdout.take()?;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut data = Vec::new();
+            let ok = out.read_to_end(&mut data).is_ok();
+            let _ = tx.send(ok.then_some(data));
+        });
+        let status = match wait_timeout(&mut child, Duration::from_secs_f64(timeout.max(0.0))) {
+            Some(s) => s,
+            None => {
+                terminate(&mut child);
+                // One that ignores SIGTERM mustn't run on beside the next (same folder, same files).
+                if wait_timeout(&mut child, Duration::from_millis(200)).is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return None;
+            }
+        };
+        let data = rx.recv_timeout(Duration::from_millis(500)).ok()??;
+        if !status.success() {
+            return None;
+        }
+        let text = String::from_utf8(data).ok()?;
+        Some(text.lines().filter_map(Self::parse).collect())
+    }
+
+    /// "000000 -12  0.1 1234 ~  CQ K1ABC FN42                          a1"
+    pub fn parse(line: &str) -> Option<Raw> {
+        let f: Vec<&str> = line.split(' ').filter(|s| !s.is_empty()).collect();
+        if f.len() < 6 || f[0].chars().count() != 6 || f[0].parse::<i64>().is_err() {
+            return None;
+        }
+        let snr: i32 = f[1].parse().ok()?;
+        let dt: f64 = f[2].parse().ok()?;
+        let freq: i32 = f[3].parse().ok()?;
+        if !["~", "+", ":", "#", "@", "&", "`"].contains(&f[4]) {
+            return None;
+        }
+        // The message, then WSJT-X's flags after a wide gap: "?" (doubtful) and aN (AP type).
+        let mark = format!(" {} ", f[4]);
+        let at = line.find(&mark)?;
+        let rest = &line[at + mark.len()..];
+        let parts: Vec<&str> = rest
+            .split("   ")
+            .map(trim_ws)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let msg = *parts.first()?;
+        if msg.is_empty() {
+            return None;
+        }
+        let mut ap = 0;
+        let flags = parts[1..].join(" ");
+        for flag in flags.split(' ').filter(|s| !s.is_empty()) {
+            if let Some(n) = flag.strip_prefix('a') {
+                ap = n.parse().unwrap_or(ap);
+            }
+        }
+        Some(Raw {
+            text: msg.to_string(),
+            freq,
+            dt,
+            snr,
+            ap,
+        })
+    }
+
+    /// 16-bit mono 12 kHz WAV of `s`, zero-padded to `pad_to` samples, written atomically.
+    pub fn write_wav(s: &[f32], pad_to: usize, path: &Path) -> bool {
+        let count = pad_to.max(s.len());
+        let mut d: Vec<u8> = Vec::with_capacity(44 + count * 2);
+        let u32le = |d: &mut Vec<u8>, v: u32| d.extend_from_slice(&v.to_le_bytes());
+        let u16le = |d: &mut Vec<u8>, v: u16| d.extend_from_slice(&v.to_le_bytes());
+        d.extend_from_slice(b"RIFF");
+        u32le(&mut d, (36 + count * 2) as u32);
+        d.extend_from_slice(b"WAVEfmt ");
+        u32le(&mut d, 16);
+        u16le(&mut d, 1);
+        u16le(&mut d, 1);
+        u32le(&mut d, 12_000);
+        u32le(&mut d, 24_000);
+        u16le(&mut d, 2);
+        u16le(&mut d, 16);
+        d.extend_from_slice(b"data");
+        u32le(&mut d, (count * 2) as u32);
+        for i in 0..count {
+            let v = if i < s.len() {
+                (s[i] * 32767.0).clamp(-32767.0, 32767.0) as i16
+            } else {
+                0
+            };
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        // Atomic: written beside, then renamed over.
+        let tmp = path.with_extension("wav.tmp");
+        if fs::write(&tmp, &d).is_err() {
+            return false;
+        }
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
+    /// jt9 shows hashed calls it hasn't heard in full as <...>; QSO Studio's own decoder (run on
+    /// the same audio, remembering calls across periods) often knows them. Same message, same
+    /// frequency: take its text.
+    /// One period's decodes: everything WSJT-X (jt9) decoded, hashed calls named from QSO Studio's
+    /// own decoder, plus what only QSO Studio's found (some weak FT4 signals). Calls jt9 heard in
+    /// full are remembered, so later hashed references to them resolve.
+    pub fn merge(jt9: &[Raw], own: &[Raw]) -> Vec<Raw> {
+        let named = Self::resolve_hashes(jt9, own);
+        let key = |r: &Raw| -> Vec<String> {
+            Calls::tokens(&r.text)
+                .into_iter()
+                .filter(|t| !t.starts_with('<'))
+                .collect()
+        };
+        let extra: Vec<Raw> = own
+            .iter()
+            .filter(|o| {
+                !named
+                    .iter()
+                    .any(|n| (n.freq - o.freq).abs() <= 20 && key(n) == key(o))
+            })
+            .cloned()
+            .collect();
+        for r in jt9 {
+            for t in Calls::tokens(&r.text) {
+                if !t.starts_with('<') && Calls::is_callsign(&t) {
+                    FtxEncoder::remember(&t);
+                }
+            }
+        }
+        let mut all = named;
+        all.extend(extra);
+        all
+    }
+
+    pub fn resolve_hashes(jt9: &[Raw], own: &[Raw]) -> Vec<Raw> {
+        let rest_of = |text: &str| -> Vec<String> {
+            Calls::tokens(text)
+                .into_iter()
+                .filter(|t| !t.starts_with('<'))
+                .collect()
+        };
+        jt9.iter()
+            .map(|r| {
+                if !r.text.contains("<...>") {
+                    return r.clone();
+                }
+                let rest = rest_of(&r.text);
+                match own.iter().find(|o| {
+                    (o.freq - r.freq).abs() <= 10
+                        && !o.text.contains("<...>")
+                        && rest_of(&o.text) == rest
+                }) {
+                    Some(m) => Raw {
+                        text: m.text.clone(),
+                        freq: r.freq,
+                        dt: r.dt,
+                        snr: r.snr,
+                        ap: r.ap,
+                    },
+                    None => r.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+fn prefix4(s: &str) -> String {
+    s.chars().take(4).collect()
+}
+
+fn is_executable(p: &Path) -> bool {
+    let Ok(m) = fs::metadata(p) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        m.is_file() && m.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        m.is_file()
+    }
+}
+
+/// Waits up to `limit` for the child to exit.
+fn wait_timeout(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let end = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Some(s),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        let now = Instant::now();
+        if now >= end {
+            return None;
+        }
+        thread::sleep((end - now).min(Duration::from_millis(5)));
+    }
+}
+
+/// Asks the child to stop (SIGTERM on Unix, as Swift's Process.terminate; Windows has no such
+/// request: TerminateProcess).
+fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGTERM: i32 = 15;
+        // SAFETY: plain syscall on our own (not yet reaped) child.
+        unsafe {
+            kill(child.id() as i32, SIGTERM);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+}
+
+/// Whether process `pid` certainly no longer exists.
+#[cfg(unix)]
+fn process_gone(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const ESRCH: i32 = 3; // the same on Linux, macOS and the BSDs
+    let Ok(p) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the process exists.
+    let r = unsafe { kill(p, 0) };
+    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+}
+
+/// Whether process `pid` certainly no longer exists.
+#[cfg(windows)]
+fn process_gone(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(h: *mut c_void, code: *mut u32) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const STILL_ACTIVE: u32 = 259;
+    // SAFETY: plain Win32 calls; the handle is closed.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER; // no such process (else: exists, not ours)
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code != STILL_ACTIVE
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn process_gone(_pid: u32) -> bool {
+    false
+}

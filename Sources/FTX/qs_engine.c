@@ -4,7 +4,6 @@
 #include <math.h>
 #include <stdio.h>
 #include <ctype.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -29,8 +28,7 @@ static int dm_try(int ft4, void* d, int iters, const uint8_t* b, const uint8_t* 
 {
     return ft4 ? qs_ft4demod_try(d, iters, b, m, msg, herr, NULL, NULL) : qs_ft8demod_try(d, iters, b, m, msg, herr, NULL, NULL);
 }
-#include <dispatch/dispatch.h>
-#include <sys/sysctl.h>
+#include "qs_port.h"
 #include <ft8/message.h>
 #include <fft/kiss_fftr.h>
 
@@ -40,16 +38,16 @@ static int dm_try(int ft4, void* d, int iters, const uint8_t* b, const uint8_t* 
 typedef struct { char call[12]; uint32_t hash; } hash_entry_t;
 static hash_entry_t g_hash[HASH_SIZE]; // hash: 8 MSB age, 22 LSB hash
 static int g_hash_count = 0;
-static pthread_mutex_t g_hash_lock = PTHREAD_MUTEX_INITIALIZER;
+static qs_mutex_t g_hash_lock = QS_MUTEX_INIT;
 
 static void hash_save(const char* call, uint32_t hash)
 {
-    pthread_mutex_lock(&g_hash_lock);
+    qs_mutex_lock(&g_hash_lock);
     int idx = (int)((((hash >> 12) & 0x3FFu) * 23u) % HASH_SIZE);
     for (int probes = 0; probes < HASH_SIZE && g_hash[idx].call[0] != '\0'; ++probes) {
         if ((g_hash[idx].hash & 0x3FFFFFu) == hash && strcmp(g_hash[idx].call, call) == 0) {
             g_hash[idx].hash &= 0x3FFFFFu; // seen again: age 0
-            pthread_mutex_unlock(&g_hash_lock);
+            qs_mutex_unlock(&g_hash_lock);
             return;
         }
         idx = (idx + 1) % HASH_SIZE;
@@ -60,23 +58,23 @@ static void hash_save(const char* call, uint32_t hash)
         g_hash[idx].hash = hash & 0x3FFFFFu;
         g_hash_count++;
     }
-    pthread_mutex_unlock(&g_hash_lock);
+    qs_mutex_unlock(&g_hash_lock);
 }
 
 static bool hash_lookup(ftx_callsign_hash_type_t type, uint32_t hash, char* call)
 {
     uint8_t shift = (type == FTX_CALLSIGN_HASH_10_BITS) ? 12 : (type == FTX_CALLSIGN_HASH_12_BITS ? 10 : 0);
-    pthread_mutex_lock(&g_hash_lock);
+    qs_mutex_lock(&g_hash_lock);
     int idx = (int)((((hash >> (12 - shift)) & 0x3FFu) * 23u) % HASH_SIZE);
     for (int probes = 0; probes < HASH_SIZE && g_hash[idx].call[0] != '\0'; ++probes) {
         if (((g_hash[idx].hash & 0x3FFFFFu) >> shift) == hash) {
             strcpy(call, g_hash[idx].call);
-            pthread_mutex_unlock(&g_hash_lock);
+            qs_mutex_unlock(&g_hash_lock);
             return true;
         }
         idx = (idx + 1) % HASH_SIZE;
     }
-    pthread_mutex_unlock(&g_hash_lock);
+    qs_mutex_unlock(&g_hash_lock);
     call[0] = '\0';
     return false;
 }
@@ -87,7 +85,7 @@ static bool hash_lookup(ftx_callsign_hash_type_t type, uint32_t hash, char* call
 static void hash_age(uint8_t max_age)
 {
     static hash_entry_t keep[HASH_SIZE];
-    pthread_mutex_lock(&g_hash_lock);
+    qs_mutex_lock(&g_hash_lock);
     int nkeep = 0;
     for (int i = 0; i < HASH_SIZE; ++i) {
         if (g_hash[i].call[0] == '\0') continue;
@@ -105,7 +103,7 @@ static void hash_age(uint8_t max_age)
         g_hash[idx] = keep[k];
         g_hash_count++;
     }
-    pthread_mutex_unlock(&g_hash_lock);
+    qs_mutex_unlock(&g_hash_lock);
 }
 
 static ftx_callsign_hash_interface_t g_hash_if = { .lookup_hash = hash_lookup, .save_hash = hash_save };
@@ -212,9 +210,7 @@ qs_decoder_t* qs_decoder_new(int protocol, float f_min, float f_max)
     };
     monitor_init(&d->mon, &cfg);
     if (!getenv("QS_NO_DEMOD")) d->demod = dm_new(protocol == QS_FT4);
-    int ncpu = 4;
-    size_t len = sizeof ncpu;
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &ncpu, &len, NULL, 0) != 0) sysctlbyname("hw.physicalcpu", &ncpu, &len, NULL, 0);
+    int ncpu = qs_cpu_count();
     if (getenv("QS_THREADS")) ncpu = atoi(getenv("QS_THREADS"));
     d->nworkers = ncpu < 1 ? 1 : ncpu > 16 ? 16 : ncpu;
     if (d->demod)
@@ -540,6 +536,16 @@ typedef struct {
     int ldpc_iterations, depth, ap_limit, ap_max_hard_errors;
 } cand_ctx_t;
 
+static float osd_thr = -1, osd_herr = -1;
+static int osd_order2 = -1;
+static qs_once_t g_osd_once = QS_ONCE_INIT;
+static void osd_settings(void)
+{
+    osd_thr = getenv("QS_OSD_THR") ? (float)atof(getenv("QS_OSD_THR")) : 50.0f;
+    osd_herr = getenv("QS_OSD_HERR") ? (float)atof(getenv("QS_OSD_HERR")) : 36.0f;
+    osd_order2 = getenv("QS_OSD_ORDER2") ? atoi(getenv("QS_OSD_ORDER2")) : -1;   // off: jt9 is the main decoder
+}
+
 /// Decodes candidate i into ctx->res[i]: WSJT-X-style demodulation, then ft8_lib's decoder, then
 /// AP (strongest assumption first, for the better candidates only). Safe to run in parallel,
 /// one demodulator each.
@@ -568,13 +574,7 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
     if (r->ok || ctx->depth < 2 || i >= ctx->ap_limit || (dm && !prepared)) return;
     // Deep: ordered-statistics decoding when BP failed (WSJT-X's osd174_91), accepted only when
     // close to what was received: hard errors plus weighted distance under a limit.
-    static float osd_thr = -1, osd_herr = -1;
-    static int osd_order2 = -1;
-    if (osd_thr < 0) {
-        osd_thr = getenv("QS_OSD_THR") ? (float)atof(getenv("QS_OSD_THR")) : 50.0f;
-        osd_herr = getenv("QS_OSD_HERR") ? (float)atof(getenv("QS_OSD_HERR")) : 36.0f;
-        osd_order2 = getenv("QS_OSD_ORDER2") ? atoi(getenv("QS_OSD_ORDER2")) : -1;   // off: jt9 is the main decoder
-    }
+    qs_once(&g_osd_once, osd_settings);     // read once (candidates run on several threads)
     if (dm && ctx->depth >= 3 && osd_order2 >= 0) {
         int herr = 0;
         float dmin = 0;
@@ -601,6 +601,15 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
         r->ap = type;
         return;
     }
+}
+
+/// Worker w of a parallel pass: candidates w, w + nw, w + 2 nw...
+typedef struct { const cand_ctx_t* ctx; int ncand, nw; } cand_par_t;
+static void cand_worker(void* p, size_t w)
+{
+    const cand_par_t* par = (const cand_par_t*)p;
+    qs_decoder_t* d = par->ctx->d;
+    for (int i = (int)w; i < par->ncand; i += par->nw) cand_work(par->ctx, i, d->demod ? d->workers[w] : NULL);
 }
 
 int qs_decode(qs_decoder_t* d, const float* samples, int n, int depth, qs_decode_t* out, int max_out)
@@ -646,9 +655,8 @@ int qs_decode(qs_decoder_t* d, const float* samples, int n, int depth, qs_decode
         // FT8 workers each have a demodulator; FT4 uses ft8_lib's decoder (thread-safe) in parallel.
         const int nw = d->nworkers;
         if (nw > 1) {
-            dispatch_apply((size_t)nw, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
-                for (int i = (int)w; i < ncand; i += nw) cand_work(&ctx, i, d->demod ? d->workers[w] : NULL);
-            });
+            cand_par_t par = { &ctx, ncand, nw };
+            qs_parallel_apply((size_t)nw, &par, cand_worker);
         } else {
             for (int i = 0; i < ncand; ++i) cand_work(&ctx, i, d->demod);
         }

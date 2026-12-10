@@ -1,0 +1,265 @@
+//! Decodes and the engine (ports Sources/App/FTX.swift: Decode, FTXDecoder, FTXEncoder; FTXMode
+//! is `qso_common::FtxMode`).
+
+use std::ffi::{CStr, CString};
+use std::hash::{Hash, Hasher};
+use std::os::raw::c_char;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use qso_common::{Bands, Calls, FtxMode};
+
+use crate::ffi;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One decoded message.
+///
+/// Like the Swift struct, two decodes are equal (and hash alike) only when they are the same
+/// decode (`id`); a clone keeps the id.
+#[derive(Debug, Clone)]
+pub struct Decode {
+    pub id: u64,
+    pub slot: i64,
+    pub mode: FtxMode,
+    pub snr: i32,
+    pub dt: f64,
+    pub freq: i32,
+    pub message: String,
+    pub dial_hz: u64,
+    /// 0, or how it was decoded with a-priori help (WSJT-X's a1 CQ, a2 your call, a3 your QSO).
+    pub ap: i32,
+}
+
+impl Decode {
+    pub fn new(
+        slot: i64,
+        mode: FtxMode,
+        snr: i32,
+        dt: f64,
+        freq: i32,
+        message: impl Into<String>,
+        dial_hz: u64,
+    ) -> Decode {
+        Decode {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            slot,
+            mode,
+            snr,
+            dt,
+            freq,
+            message: message.into(),
+            dial_hz,
+            ap: 0,
+        }
+    }
+
+    pub fn parity(&self) -> i64 {
+        self.slot & 1
+    }
+    /// The period's start, seconds since 1970.
+    pub fn time(&self) -> f64 {
+        self.mode.start_of_slot(self.slot)
+    }
+    pub fn tokens(&self) -> Vec<String> {
+        Calls::tokens(&self.message)
+    }
+    pub fn band(&self) -> String {
+        Bands::name(self.dial_hz)
+    }
+
+    /// "HHMMSS" UTC, as WSJT-X shows it.
+    pub fn utc(&self) -> String {
+        let t = (self.mode.start_of_slot(self.slot).round() as i64) % 86_400;
+        format!("{:02}{:02}{:02}", t / 3600, t / 60 % 60, t % 60)
+    }
+}
+
+impl PartialEq for Decode {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+impl Eq for Decode {}
+impl Hash for Decode {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.id.hash(h)
+    }
+}
+
+/// One message as a decoder reports it (FTXDecoder.Raw).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Raw {
+    pub text: String,
+    pub freq: i32,
+    pub dt: f64,
+    pub snr: i32,
+    pub ap: i32,
+}
+
+/// Swift's `trimmingCharacters(in: .whitespaces)`: spaces and tabs (not line breaks).
+pub(crate) fn trim_ws(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        c.is_whitespace()
+            && !matches!(
+                c,
+                '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            )
+    })
+}
+
+/// The engine's protocol number for a mode.
+fn proto(mode: FtxMode) -> i32 {
+    match mode {
+        FtxMode::Ft8 => ffi::QS_FT8,
+        FtxMode::Ft4 => ffi::QS_FT4,
+    }
+}
+
+/// A C string for the engine (`None` if it holds a NUL).
+fn c_upper(s: &str) -> Option<CString> {
+    CString::new(s.to_uppercase()).ok()
+}
+
+/// Decodes periods of 12 kHz audio.
+///
+/// Thread safety: each decoder owns all of its working state (spectrum, demodulators, worker
+/// scratch); the engine's shared state (the callsign hash table) is behind a mutex, its per-thread
+/// scratch is thread-local, and its settings are read once. So a decoder may be moved to another
+/// thread (`Send`), and different decoders may decode at the same time. Decoding mutates the
+/// decoder, so it takes `&mut self` (share one behind a `Mutex`).
+pub struct FtxDecoder {
+    mode: FtxMode,
+    ptr: *mut ffi::qs_decoder_t,
+}
+
+// SAFETY: see the type's documentation: the C decoder has no thread affinity, and every call that
+// touches it goes through `&mut self`.
+unsafe impl Send for FtxDecoder {}
+
+impl FtxDecoder {
+    pub fn new(mode: FtxMode) -> FtxDecoder {
+        // SAFETY: plain constructor; returns NULL only when out of memory.
+        let ptr = unsafe { ffi::qs_decoder_new(proto(mode), 100.0, 3100.0) };
+        assert!(!ptr.is_null(), "qs_decoder_new: out of memory");
+        FtxDecoder { mode, ptr }
+    }
+
+    pub fn mode(&self) -> FtxMode {
+        self.mode
+    }
+
+    /// A-priori decoding, as WSJT-X does: replies to `my_call` (and weak CQs) decode a couple of
+    /// dB weaker; with `dx_call`, so do that station's messages to you near `dx_freq`.
+    pub fn set_ap(&mut self, my_call: &str, dx_call: &str, dx_freq: Option<i32>) {
+        let my = c_upper(my_call).unwrap_or_default();
+        let dx = c_upper(dx_call).unwrap_or_default();
+        // SAFETY: valid decoder; both strings are NUL-terminated and outlive the call.
+        unsafe {
+            ffi::qs_set_ap(
+                self.ptr,
+                my.as_ptr(),
+                dx.as_ptr(),
+                dx_freq.unwrap_or(-1) as f32,
+            )
+        }
+    }
+
+    /// `samples`: 12000 Hz audio from the start of the period. Depth 1-3 (Swift's default: 2).
+    pub fn decode(&mut self, samples: &[f32], depth: i32) -> Vec<Raw> {
+        let mut out = vec![ffi::qs_decode_t::default(); 200];
+        let n = samples.len().min(i32::MAX as usize) as i32;
+        // SAFETY: valid decoder; `samples` has `n` floats and `out` has room for `out.len()`.
+        let k = unsafe {
+            ffi::qs_decode(
+                self.ptr,
+                samples.as_ptr(),
+                n,
+                depth,
+                out.as_mut_ptr(),
+                out.len() as i32,
+            )
+        };
+        out.iter()
+            .take(k.max(0) as usize)
+            .map(|r| Raw {
+                text: trim_ws(&text_of(&r.text)).to_string(),
+                freq: r.freq_hz.round() as i32,
+                dt: r.dt as f64,
+                snr: r.snr,
+                ap: r.ap,
+            })
+            .collect()
+    }
+}
+
+impl Drop for FtxDecoder {
+    fn drop(&mut self) {
+        // SAFETY: created by qs_decoder_new, freed once.
+        unsafe { ffi::qs_decoder_free(self.ptr) }
+    }
+}
+
+/// A fixed C char buffer as text (Swift's `String(cString:)`: up to the NUL, invalid UTF-8 repaired).
+fn text_of(buf: &[c_char]) -> String {
+    let bytes: Vec<u8> = buf.iter().map(|&c| c as u8).collect();
+    match CStr::from_bytes_until_nul(&bytes) {
+        Ok(s) => s.to_string_lossy().into_owned(),
+        Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+    }
+}
+
+pub struct FtxEncoder;
+
+impl FtxEncoder {
+    /// Channel tones for a message, and the message as it will be received (None if it can't be
+    /// sent).
+    pub fn tones(text: &str, mode: FtxMode) -> Option<(Vec<u8>, String)> {
+        let mut tones = [0u8; ffi::QS_FT4_TONES];
+        let mut norm = [0 as c_char; ffi::QS_MAX_TEXT];
+        let t = c_upper(text)?;
+        // SAFETY: `tones` holds the longest (FT4) tone sequence, `norm` QS_MAX_TEXT bytes.
+        let n = unsafe {
+            ffi::qs_encode(
+                proto(mode),
+                t.as_ptr(),
+                tones.as_mut_ptr(),
+                norm.as_mut_ptr(),
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        Some((tones[..n as usize].to_vec(), text_of(&norm)))
+    }
+
+    /// The transmit audio, amplitude 1 (scale it for the output level).
+    pub fn audio(tones: &[u8], mode: FtxMode, base_hz: f64, sample_rate: f64) -> Vec<f32> {
+        // Sized as qs_synth counts (whole samples per symbol, rounded): FT4 at 44.1 kHz has 2116.8,
+        // rounded up to 2117, and a buffer of the exact length was too short (no audio at all).
+        let sym = if mode == FtxMode::Ft8 { 0.16 } else { 0.048 };
+        let max = tones.len() * ((sample_rate * sym).round() as usize + 1) + 16;
+        let mut out = vec![0f32; max];
+        // SAFETY: `tones` has `tones.len()` entries; `out` has room for `max` samples.
+        let n = unsafe {
+            ffi::qs_synth(
+                proto(mode),
+                tones.as_ptr(),
+                tones.len() as i32,
+                base_hz as f32,
+                sample_rate.round() as i32,
+                out.as_mut_ptr(),
+                max as i32,
+            )
+        };
+        out.truncate(n.max(0) as usize);
+        out
+    }
+
+    /// Lets hashed calls (`<K1ABC>`) be resolved and sent.
+    pub fn remember(call: &str) {
+        if let Some(c) = c_upper(call) {
+            // SAFETY: NUL-terminated string; the engine copies what it keeps.
+            unsafe { ffi::qs_remember_call(c.as_ptr()) }
+        }
+    }
+}

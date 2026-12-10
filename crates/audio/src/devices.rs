@@ -1,0 +1,455 @@
+//! Audio devices: listing inputs and outputs, and finding the one a saved setting names
+//! (`AudioDevices` in Sources/App/Audio.swift).
+//!
+//! The Swift matched names exactly (Core Audio's names, which WSJT-X also stores, e.g. the TI
+//! PCM2903's "USB Audio CODEC " with its trailing space). Settings now travel between systems
+//! and come from WSJT-X on each, so matching here is forgiving, best match first:
+//! - macOS: "USB Audio CODEC " (trailing space and all).
+//! - Windows (WASAPI): "Microphone (USB Audio CODEC )", "Speakers (2- USB Audio CODEC )".
+//! - Linux (ALSA): device names are PCM ids ("plughw:CARD=CODEC,DEV=0", "hw:CARD=CODEC,DEV=0",
+//!   "sysdefault:CARD=CODEC", "default", "pulse", "pipewire"), each with ALSA's description
+//!   ("USB Audio CODEC, USB Audio" / "Hardware device with all software conversions"), which is
+//!   what a friendly name like "USB Audio CODEC" or a PulseAudio/PipeWire source name
+//!   ("alsa_input.usb-Burr-Brown_from_TI_USB_Audio_CODEC-00.analog-stereo") is matched against.
+//!
+//! Listing devices never opens a stream.
+
+use cpal::traits::{DeviceTrait, HostTrait};
+
+/// One input or output, as listed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeviceInfo {
+    /// The name settings store and `start`/`open` take. Unique on its host: on Linux the ALSA
+    /// PCM id, elsewhere the system's device name.
+    pub name: String,
+    /// A human-readable label for pickers (the same as `name` on macOS and Windows).
+    pub label: String,
+    /// Other names the device answers to when matching (descriptions, the card's name).
+    #[serde(skip)]
+    pub aliases: Vec<String>,
+    /// The system's default device in this direction.
+    pub is_default: bool,
+}
+
+impl DeviceInfo {
+    pub fn new(name: &str) -> DeviceInfo {
+        DeviceInfo { name: name.to_string(), label: name.to_string(), aliases: vec![], is_default: false }
+    }
+}
+
+pub enum AudioDevices {}
+
+/// Lower case, `_` as a space, runs of white space as one, trimmed: "USB Audio CODEC " and
+/// "usb_audio_codec" both become "usb audio codec".
+pub fn normalize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split(|c: char| c.is_whitespace() || c == '_').filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(word.chars().flat_map(|c| c.to_lowercase()));
+    }
+    out
+}
+
+/// Windows' "Microphone (2- USB Audio CODEC )": the part in brackets without the "2- " that
+/// Windows adds to a second device of the same name.
+pub fn windows_inner_name(s: &str) -> Option<String> {
+    let open = s.find('(')?;
+    let close = s.rfind(')')?;
+    if close <= open + 1 {
+        return None;
+    }
+    let inner = s[open + 1..close].trim();
+    let digits = inner.chars().take_while(|c| c.is_ascii_digit()).count();
+    let inner = if digits > 0 && inner[digits..].starts_with("- ") { &inner[digits + 2..] } else { inner };
+    let inner = inner.trim();
+    (!inner.is_empty()).then(|| inner.to_string())
+}
+
+/// "plughw:CARD=CODEC,DEV=0" -> ("plughw", Some("CODEC")).
+pub fn alsa_pcm_parts(name: &str) -> (Option<&str>, Option<&str>) {
+    let Some(colon) = name.find(':') else { return (None, None) };
+    let prefix = &name[..colon];
+    if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return (None, None);
+    }
+    let card = name[colon + 1..].split(',').find_map(|kv| kv.strip_prefix("CARD="));
+    (Some(prefix), card)
+}
+
+/// Names too general to identify a device by being contained in, or containing, another.
+fn generic(n: &str) -> bool {
+    n.len() < 4
+        || matches!(
+            n,
+            "default" | "sysdefault" | "pulse" | "pipewire" | "jack" | "null" | "usb audio" | "speakers"
+                | "microphone" | "line in" | "line out" | "headphones" | "digital"
+        )
+}
+
+/// `hay` contains `needle` starting and ending at word boundaries.
+fn contains_word(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(needle) {
+        let s = from + i;
+        let e = s + needle.len();
+        let before = !matches!(hay[..s].chars().next_back(), Some(c) if c.is_alphanumeric());
+        let after = !matches!(hay[e..].chars().next(), Some(c) if c.is_alphanumeric());
+        if before && after {
+            return true;
+        }
+        from = s + needle.chars().next().map_or(1, |c| c.len_utf8());
+    }
+    false
+}
+
+/// How well `dev` matches the saved name `wanted` (0: not at all). Tiers of 100: exact name,
+/// the same name give or take case and spaces, a description that is the name, the name inside
+/// the device's name or a description, the device's name inside the saved one.
+pub fn match_score(wanted: &str, dev: &DeviceInfo) -> u32 {
+    if wanted.is_empty() {
+        return 0;
+    }
+    if dev.name == wanted {
+        return 1000;
+    }
+    let w = normalize(wanted);
+    if w.is_empty() {
+        return 0;
+    }
+    let n = normalize(&dev.name);
+    if n == w {
+        return 900;
+    }
+    let mut names: Vec<String> = vec![];
+    if let Some(inner) = windows_inner_name(&dev.name) {
+        names.push(normalize(&inner));
+    }
+    for a in &dev.aliases {
+        names.push(normalize(a));
+        // ALSA's "USB Audio CODEC, USB Audio": the card's own name is the first part.
+        if let Some((card, _)) = a.split_once(", ") {
+            names.push(normalize(card));
+        }
+    }
+    names.retain(|a| !a.is_empty());
+    if names.contains(&w) {
+        return 800;
+    }
+    // The saved name is a Windows-style one ("Microphone (USB Audio CODEC )"): its inner name.
+    if let Some(inner) = windows_inner_name(wanted).map(|s| normalize(&s)) {
+        if inner == n || names.contains(&inner) {
+            return 700;
+        }
+    }
+    if !generic(&w) && (contains_word(&n, &w) || names.iter().any(|a| contains_word(a, &w))) {
+        return 600;
+    }
+    if (!generic(&n) && contains_word(&w, &n)) || names.iter().any(|a| !generic(a) && contains_word(&w, a)) {
+        return 400;
+    }
+    0
+}
+
+/// Among equally good matches on Linux, which ALSA PCM to prefer: plughw converts any rate and
+/// format, sysdefault is the card's own default, hw is the bare device, dsnoop/dmix share it.
+fn alsa_preference(name: &str) -> i32 {
+    match alsa_pcm_parts(name).0 {
+        Some("plughw") => 5,
+        Some("sysdefault") => 4,
+        Some("hw") => 3,
+        Some("dsnoop") | Some("dmix") => 2,
+        Some("front") => 1,
+        _ => 0,
+    }
+}
+
+/// Is `b` the same physical device as `a` (another ALSA PCM on the same card)?
+fn same_physical(a: &str, b: &str) -> bool {
+    match (alsa_pcm_parts(a).1, alsa_pcm_parts(b).1) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+impl AudioDevices {
+    /// Indexes of `devices` that match `wanted`, best first. An empty `wanted` means the default
+    /// device (the Swift took the first input then). Only devices tied with the best match and on
+    /// the same physical device are included: never a different device as a fallback (Tx audio
+    /// into another radio's codec would be wrong, quietly).
+    pub fn rank(wanted: &str, devices: &[DeviceInfo]) -> Vec<usize> {
+        if wanted.is_empty() {
+            let d = devices.iter().position(|d| d.is_default).or(if devices.is_empty() { None } else { Some(0) });
+            return d.into_iter().collect();
+        }
+        let mut scored: Vec<(u32, i32, usize, usize)> = devices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| {
+                let s = match_score(wanted, d);
+                (s > 0).then(|| (s, alsa_preference(&d.name), d.name.len(), i))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+        let Some(&(top, _, _, first)) = scored.first() else { return vec![] };
+        let first_name = &devices[first].name;
+        scored
+            .iter()
+            .filter(|s| s.0 / 100 == top / 100 && same_physical(first_name, &devices[s.3].name))
+            .map(|s| s.3)
+            .collect()
+    }
+
+    /// The best match for `wanted`, if any.
+    pub fn best_match(wanted: &str, devices: &[DeviceInfo]) -> Option<usize> {
+        Self::rank(wanted, devices).first().copied()
+    }
+
+    /// Whether two saved names likely mean the same device (for "is the system's sound output
+    /// the radio?" checks, which the Swift did with ==).
+    pub fn same_device(a: &str, b: &str) -> bool {
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        let da = DeviceInfo::new(a);
+        let db = DeviceInfo::new(b);
+        match_score(a, &db) >= 700 || match_score(b, &da) >= 700
+    }
+
+    /// Input device names (what the Swift's `inputs()` listed).
+    pub fn inputs() -> Vec<String> {
+        Self::input_devices().into_iter().map(|d| d.name).collect()
+    }
+
+    /// Output device names.
+    pub fn outputs() -> Vec<String> {
+        Self::output_devices().into_iter().map(|d| d.name).collect()
+    }
+
+    pub fn input_devices() -> Vec<DeviceInfo> {
+        enumerate(true).into_iter().map(|(_, i)| i).collect()
+    }
+
+    pub fn output_devices() -> Vec<DeviceInfo> {
+        enumerate(false).into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// The name of the system's default output (where system sounds play).
+    pub fn default_output_name() -> Option<String> {
+        let host = cpal::default_host();
+        let d = host.default_output_device()?;
+        Some(info_for(&host, &d, true).name)
+    }
+
+    /// The name of the system's default input.
+    pub fn default_input_name() -> Option<String> {
+        let host = cpal::default_host();
+        let d = host.default_input_device()?;
+        Some(info_for(&host, &d, true).name)
+    }
+
+    /// The cpal device for `wanted`, with its listing, best first (see `rank`).
+    pub(crate) fn find(wanted: &str, input: bool) -> Vec<(cpal::Device, DeviceInfo)> {
+        let mut all = enumerate(input);
+        let infos: Vec<DeviceInfo> = all.iter().map(|(_, i)| i.clone()).collect();
+        let order = Self::rank(wanted, &infos);
+        let mut slots: Vec<Option<(cpal::Device, DeviceInfo)>> = all.drain(..).map(Some).collect();
+        order.into_iter().filter_map(|i| slots[i].take()).collect()
+    }
+}
+
+fn is_alsa(host: &cpal::Host) -> bool {
+    host.id().name().eq_ignore_ascii_case("alsa")
+}
+
+/// ALSA PCMs that are never a radio's audio (or need settings of their own).
+fn alsa_listed(pcm: &str, input: bool) -> bool {
+    let prefix = alsa_pcm_parts(pcm).0.unwrap_or(pcm);
+    let never = ["null", "surround21", "surround40", "surround41", "surround50", "surround51", "surround71",
+        "iec958", "hdmi", "usbstream", "upmix", "vdownmix", "samplerate", "speexrate", "lavrate", "speex", "lavcrate"];
+    if never.contains(&prefix) {
+        return false;
+    }
+    if input && prefix == "dmix" {
+        return false;
+    }
+    if !input && prefix == "dsnoop" {
+        return false;
+    }
+    true
+}
+
+fn info_for(host: &cpal::Host, dev: &cpal::Device, is_default: bool) -> DeviceInfo {
+    let Ok(desc) = dev.description() else {
+        return DeviceInfo { is_default, ..DeviceInfo::new("") };
+    };
+    let shown = desc.name().to_string();
+    let extended: Vec<String> = desc.extended().map(|s| s.to_string()).collect();
+    if is_alsa(host) {
+        let pcm = desc.driver().map(|s| s.to_string()).unwrap_or_else(|| shown.clone());
+        let mut label = shown.clone();
+        if let Some(purpose) = extended.get(1) {
+            label = format!("{label} ({purpose})");
+        }
+        if pcm != shown {
+            label = format!("{label}: {pcm}");
+        }
+        let mut aliases = vec![shown];
+        aliases.extend(extended);
+        aliases.dedup();
+        DeviceInfo { name: pcm, label, aliases, is_default }
+    } else {
+        let mut aliases = extended;
+        aliases.retain(|a| *a != shown);
+        DeviceInfo { label: shown.clone(), name: shown, aliases, is_default }
+    }
+}
+
+/// Lists the default host's inputs or outputs, with their cpal devices. Never opens a stream.
+fn enumerate(input: bool) -> Vec<(cpal::Device, DeviceInfo)> {
+    let host = cpal::default_host();
+    let default_id = if input { host.default_input_device() } else { host.default_output_device() }
+        .and_then(|d| d.id().ok());
+    let devices: Vec<cpal::Device> = if input {
+        host.input_devices().map(|d| d.collect()).unwrap_or_default()
+    } else {
+        host.output_devices().map(|d| d.collect()).unwrap_or_default()
+    };
+    let alsa = is_alsa(&host);
+    let mut out: Vec<(cpal::Device, DeviceInfo)> = vec![];
+    for d in devices {
+        let is_default = default_id.is_some() && d.id().ok() == default_id;
+        let info = info_for(&host, &d, is_default);
+        if info.name.is_empty() || (alsa && !alsa_listed(&info.name, input)) {
+            continue;
+        }
+        if out.iter().any(|(_, i)| i.name == info.name) {
+            continue;
+        }
+        out.push((d, info));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(name: &str, aliases: &[&str]) -> DeviceInfo {
+        DeviceInfo { aliases: aliases.iter().map(|s| s.to_string()).collect(), ..DeviceInfo::new(name) }
+    }
+
+    fn mac() -> Vec<DeviceInfo> {
+        vec![dev("MacBook Pro Microphone", &[]), dev("USB Audio CODEC ", &[]), dev("BlackHole 2ch", &[])]
+    }
+
+    fn windows() -> Vec<DeviceInfo> {
+        vec![
+            dev("Microphone (Realtek(R) Audio)", &[]),
+            dev("Microphone (2- USB Audio CODEC )", &[]),
+            dev("Microphone (USB Audio CODEC )", &[]),
+            dev("Line In (Realtek(R) Audio)", &[]),
+        ]
+    }
+
+    fn linux() -> Vec<DeviceInfo> {
+        vec![
+            dev("default", &["Default ALSA Output (currently PulseAudio Sound Server)"]),
+            dev("pipewire", &["PipeWire Sound Server"]),
+            dev("sysdefault:CARD=PCH", &["HDA Intel PCH, ALC293 Analog", "Default Audio Device"]),
+            dev("hw:CARD=CODEC,DEV=0", &["USB Audio CODEC, USB Audio", "Direct hardware device without any conversions"]),
+            dev("plughw:CARD=CODEC,DEV=0", &["USB Audio CODEC, USB Audio", "Hardware device with all software conversions"]),
+            dev("sysdefault:CARD=CODEC", &["USB Audio CODEC, USB Audio", "Default Audio Device"]),
+            dev("dsnoop:CARD=CODEC,DEV=0", &["USB Audio CODEC, USB Audio", "Direct sample snooping device"]),
+        ]
+    }
+
+    fn best<'a>(wanted: &str, d: &'a [DeviceInfo]) -> Option<&'a str> {
+        AudioDevices::best_match(wanted, d).map(|i| d[i].name.as_str())
+    }
+
+    #[test]
+    fn mac_names() {
+        let d = mac();
+        assert_eq!(best("USB Audio CODEC ", &d), Some("USB Audio CODEC "));
+        // WSJT-X's trailing space missing (the app's own default), or different case.
+        assert_eq!(best("USB Audio CODEC", &d), Some("USB Audio CODEC "));
+        assert_eq!(best("usb audio codec", &d), Some("USB Audio CODEC "));
+        // A Windows setting on the Mac.
+        assert_eq!(best("Microphone (USB Audio CODEC )", &d), Some("USB Audio CODEC "));
+        assert_eq!(best("IC-7300", &d), None);
+        assert_eq!(best("", &d), Some("MacBook Pro Microphone"));
+    }
+
+    #[test]
+    fn windows_names() {
+        let d = windows();
+        assert_eq!(best("Microphone (2- USB Audio CODEC )", &d), Some("Microphone (2- USB Audio CODEC )"));
+        assert_eq!(best("Microphone (USB Audio CODEC )", &d), Some("Microphone (USB Audio CODEC )"));
+        // A Mac or default setting: the first radio's codec, not the "2-" one.
+        assert_eq!(best("USB Audio CODEC ", &d), Some("Microphone (USB Audio CODEC )"));
+        assert_eq!(best("USB Audio CODEC", &d), Some("Microphone (USB Audio CODEC )"));
+        // Only one candidate: two radios' codecs are different devices.
+        assert_eq!(AudioDevices::rank("USB Audio CODEC", &d).len(), 1);
+        // Two Realtek inputs: one, never both (different devices).
+        assert_eq!(AudioDevices::rank("Realtek", &d).len(), 1);
+        let outs = vec![dev("Speakers (Realtek(R) Audio)", &[]), dev("Speakers (USB Audio CODEC )", &[])];
+        assert_eq!(best("USB Audio CODEC ", &outs), Some("Speakers (USB Audio CODEC )"));
+        assert_eq!(windows_inner_name("Speakers (2- USB Audio CODEC )").as_deref(), Some("USB Audio CODEC"));
+        assert_eq!(windows_inner_name("Microphone (Realtek(R) Audio)").as_deref(), Some("Realtek(R) Audio"));
+    }
+
+    #[test]
+    fn linux_names() {
+        let d = linux();
+        // A friendly name: plughw first, then the card's other PCMs, never another card.
+        let r = AudioDevices::rank("USB Audio CODEC", &d);
+        let names: Vec<&str> = r.iter().map(|&i| d[i].name.as_str()).collect();
+        assert_eq!(names[0], "plughw:CARD=CODEC,DEV=0");
+        assert!(names.iter().all(|n| n.contains("CARD=CODEC")), "{names:?}");
+        assert_eq!(names.len(), 4);
+        // WSJT-X (Qt, ALSA) stores the PCM id: exact.
+        assert_eq!(best("hw:CARD=CODEC,DEV=0", &d), Some("hw:CARD=CODEC,DEV=0"));
+        // A PulseAudio/PipeWire source name.
+        assert_eq!(
+            best("alsa_input.usb-Burr-Brown_from_TI_USB_Audio_CODEC-00.analog-stereo", &d),
+            Some("plughw:CARD=CODEC,DEV=0")
+        );
+        // The Mac's name with its trailing space.
+        assert_eq!(best("USB Audio CODEC ", &d), Some("plughw:CARD=CODEC,DEV=0"));
+        assert_eq!(best("pipewire", &d), Some("pipewire"));
+        assert_eq!(best("Default", &d), Some("default"));
+        assert_eq!(best("IC-705", &d), None);
+        assert_eq!(alsa_pcm_parts("plughw:CARD=CODEC,DEV=0"), (Some("plughw"), Some("CODEC")));
+        assert_eq!(alsa_pcm_parts("USB Audio CODEC"), (None, None));
+        assert!(alsa_listed("dsnoop:CARD=CODEC,DEV=0", true));
+        assert!(!alsa_listed("dsnoop:CARD=CODEC,DEV=0", false));
+        assert!(!alsa_listed("surround51:CARD=PCH,DEV=0", false));
+    }
+
+    #[test]
+    fn generic_names_do_not_match_by_containment() {
+        let d = vec![dev("Microphone (USB Audio CODEC )", &[]), dev("USB Audio", &[])];
+        assert_eq!(best("Microphone", &d), None);
+        assert_eq!(best("USB", &d), None);
+    }
+
+    #[test]
+    fn same_device() {
+        assert!(AudioDevices::same_device("USB Audio CODEC ", "USB Audio CODEC"));
+        assert!(AudioDevices::same_device("Speakers (USB Audio CODEC )", "USB Audio CODEC "));
+        assert!(!AudioDevices::same_device("MacBook Pro Speakers", "USB Audio CODEC "));
+        assert!(!AudioDevices::same_device("", "USB Audio CODEC"));
+    }
+
+    #[test]
+    fn normalizing() {
+        assert_eq!(normalize("  USB_Audio   CODEC "), "usb audio codec");
+        assert!(contains_word("microphone (usb audio codec )", "usb audio codec"));
+        assert!(!contains_word("usb audio codecx", "usb audio codec"));
+    }
+}

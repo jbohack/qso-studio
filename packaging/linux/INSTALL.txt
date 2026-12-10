@@ -1,0 +1,23 @@
+QSO Studio for Linux
+====================
+
+Run ./qso-studio. It opens in its own window (WebKitGTK) and is also on your network at
+http://<this computer>:8075 for a phone or tablet. On a computer without a screen (a Raspberry Pi
+in the shack), run ./qso-studio --headless and use it from a phone or browser.
+
+Install for your user (menu entry and icon):
+    install -Dm755 qso-studio ~/.local/bin/qso-studio
+    install -Dm644 qso-studio.desktop ~/.local/share/applications/qso-studio.desktop
+    install -Dm644 qso-studio.png ~/.local/share/icons/hicolor/256x256/apps/qso-studio.png
+
+It needs (Debian, Ubuntu, Raspberry Pi OS):
+    sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0 libasound2
+Fedora: webkit2gtk4.1 gtk3 alsa-lib. Arch: webkit2gtk-4.1 gtk3 alsa-lib.
+
+Serial port: your user must be allowed to open it (once, then log out and in again):
+    sudo usermod -aG dialout $USER        (Arch: uucp)
+The radio shows up as /dev/ttyUSB0 and /dev/ttyUSB1 (Yaesu: the first, "Enhanced", is CAT);
+Settings > Radio lists them by name (/dev/serial/by-id/...), which doesn't change between boots.
+
+Audio: pick the radio's "USB Audio CODEC" in Settings > Audio (ALSA, PulseAudio and PipeWire all
+work). Clock: keep it synced (chrony or systemd-timesyncd); FT8 needs it within about a second.

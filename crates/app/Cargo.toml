@@ -1,0 +1,29 @@
+[package]
+name = "qso-studio"
+description = "QSO Studio: FT8/FT4 with your radio on CAT, for Windows, macOS and Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "qso-studio"
+
+[[bin]]
+name = "qso-studio"
+path = "src/main.rs"
+
+[features]
+default = ["window"]
+# A native window (the system web view: WebView2 on Windows, WebKit on macOS, WebKitGTK on Linux).
+# Without it QSO Studio opens the page in the default browser, or runs headless.
+window = ["dep:wry", "dep:tao"]
+
+[dependencies]
+qso-common = { path = "../common" }
+qso-station = { path = "../station" }
+webbrowser = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+wry = { version = "0.58", optional = true }
+tao = { version = "0.38", optional = true }
+ctrlc = "3.5.4"
+
+[build-dependencies]
+winresource = "0.1"
