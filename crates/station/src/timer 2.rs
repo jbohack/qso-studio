@@ -1,0 +1,173 @@
+//! PTT timing: work items run at a UTC time on their own thread, within about a millisecond, so a
+//! busy station (a web request, a decode) can never make PTT late. Items can be cancelled until
+//! they run.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// A piece of work to run once at a set time, unless cancelled first.
+pub struct WorkItem {
+    cancelled: AtomicBool,
+    job: Mutex<Option<Job>>,
+}
+
+impl WorkItem {
+    pub fn new(f: impl FnOnce() + Send + 'static) -> Arc<WorkItem> {
+        Arc::new(WorkItem { cancelled: AtomicBool::new(false), job: Mutex::new(Some(Box::new(f))) })
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, AtOrd::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(AtOrd::SeqCst)
+    }
+    /// Runs it now (once), unless cancelled.
+    pub fn perform(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let job = self.job.lock().unwrap().take();
+        if let Some(j) = job {
+            j();
+        }
+    }
+}
+
+struct Entry {
+    at: f64,
+    seq: u64,
+    item: Arc<WorkItem>,
+}
+impl PartialEq for Entry {
+    fn eq(&self, o: &Self) -> bool {
+        self.at == o.at && self.seq == o.seq
+    }
+}
+impl Eq for Entry {}
+impl PartialOrd for Entry {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Entry {
+    // Earliest first in a max-heap.
+    fn cmp(&self, o: &Self) -> Ordering {
+        o.at.partial_cmp(&self.at).unwrap_or(Ordering::Equal).then(o.seq.cmp(&self.seq))
+    }
+}
+
+struct Queue {
+    heap: Mutex<(BinaryHeap<Entry>, u64)>,
+    wake: Condvar,
+}
+
+fn queue() -> &'static Arc<Queue> {
+    static Q: OnceLock<Arc<Queue>> = OnceLock::new();
+    Q.get_or_init(|| {
+        fine_timer_resolution();
+        let q = Arc::new(Queue { heap: Mutex::new((BinaryHeap::new(), 0)), wake: Condvar::new() });
+        let q2 = q.clone();
+        std::thread::Builder::new()
+            .name("ptt-timing".into())
+            .spawn(move || run(&q2))
+            .expect("timing thread");
+        q
+    })
+}
+
+/// Runs `item` (unless cancelled by then) at `t` (Unix seconds) on the timing thread.
+pub fn run_at(t: f64, item: Arc<WorkItem>) {
+    let q = queue();
+    let mut h = q.heap.lock().unwrap();
+    h.1 += 1;
+    let seq = h.1;
+    h.0.push(Entry { at: t, seq, item });
+    drop(h);
+    q.wake.notify_one();
+}
+
+/// Runs `f` on the timing thread as soon as it's free (after anything already due): PTT-off after
+/// a PTT-on already in flight.
+pub fn run_soon(f: impl FnOnce() + Send + 'static) {
+    run_at(0.0, WorkItem::new(f));
+}
+
+fn run(q: &Queue) {
+    let mut h = q.heap.lock().unwrap();
+    loop {
+        let now = qso_common::now();
+        let next = h.0.peek().map(|e| e.at);
+        match next {
+            None => {
+                h = q.wake.wait(h).unwrap();
+            }
+            Some(at) if at <= now => {
+                let e = h.0.pop().unwrap();
+                drop(h);
+                e.item.perform();
+                h = q.heap.lock().unwrap();
+            }
+            Some(at) => {
+                let wait = at - now;
+                if wait > 0.003 {
+                    // Sleep until just before, then spin the last bit: sleeps can overshoot.
+                    let (g, _) = q.wake.wait_timeout(h, Duration::from_secs_f64(wait - 0.002)).unwrap();
+                    h = g;
+                } else {
+                    drop(h);
+                    std::thread::yield_now();
+                    h = q.heap.lock().unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// Windows sleeps in 15.6 ms steps unless asked for 1 ms: PTT and the audio start would wander.
+#[cfg(windows)]
+fn fine_timer_resolution() {
+    unsafe {
+        windows_sys::Win32::Media::timeBeginPeriod(1);
+    }
+}
+#[cfg(not(windows))]
+fn fine_timer_resolution() {}
+
+/// Logs when PTT fires noticeably late (the system was busy).
+pub fn log_timing(what: &str, target: f64) {
+    let late = qso_common::now() - target;
+    if late > 0.08 {
+        eprintln!("QSO Studio: {what} {:.0} ms late", late * 1000.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn runs_in_order_on_time_and_honours_cancel() {
+        let (tx, rx) = mpsc::channel();
+        let t0 = qso_common::now();
+        let mk = |n: u32, tx: mpsc::Sender<(u32, f64)>| WorkItem::new(move || tx.send((n, qso_common::now())).unwrap());
+        let a = mk(1, tx.clone());
+        let b = mk(2, tx.clone());
+        let c = mk(3, tx.clone());
+        run_at(t0 + 0.10, b.clone());
+        run_at(t0 + 0.05, a.clone());
+        run_at(t0 + 0.07, c.clone());
+        c.cancel();
+        let (n1, at1) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (n2, at2) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!((n1, n2), (1, 2));
+        assert!((at1 - (t0 + 0.05)).abs() < 0.01, "late {}", at1 - t0);
+        assert!((at2 - (t0 + 0.10)).abs() < 0.01, "late {}", at2 - t0);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+}

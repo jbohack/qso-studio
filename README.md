@@ -352,8 +352,11 @@ cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
 - **Web page:** `Resources/web` (plain HTML, CSS and JavaScript; no build step; built into the
   app). With `QSOSTUDIO_WEB_DIR=$PWD/Resources/web`, the app serves the files from there, so a
   page reload picks up edits. The data comes from `/api/<name>` (`crates/station/src/api.rs`).
-- **CI:** `.github/workflows/build.yml` builds, tests and packages Windows, macOS and Linux (x86-64
-  and ARM64).
+- **Releases:** `.github/workflows/build.yml` runs only on a version tag. It tests and packages
+  Windows, macOS and Linux (x86-64 and ARM64), then publishes a GitHub Release with the four
+  packages. To release, set `version` in Cargo.toml, commit, then
+  `git tag v<version> && git push origin v<version>` (a tag that doesn't match the version stops
+  before anything builds).
 
 ### Layout
 
