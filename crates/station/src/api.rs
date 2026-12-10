@@ -26,7 +26,11 @@ impl Handler for Api {
             "roster" => me.web_roster(),
             "map" => me.web_map(q.get("all").map(String::as_str) == Some("1")),
             "waterfall" => me.rx.web_waterfall(q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0)),
-            "log" => me.web_log(q.get("scope").map(String::as_str).unwrap_or("today"), q.get("q").map(String::as_str).unwrap_or("")),
+            "log" => me.web_log(
+                q.get("scope").map(String::as_str).unwrap_or("today"),
+                q.get("q").map(String::as_str).unwrap_or(""),
+                q.get("sort").map(String::as_str).unwrap_or(""),
+            ),
             "stats" => me.web_stats(),
             "propagation" => me.web_propagation(),
             "psk" => me.web_psk(q.get("window").and_then(|s| s.parse().ok()).unwrap_or(3600.0), q.get("all").map(String::as_str) == Some("1")),
@@ -354,8 +358,8 @@ impl Inner {
 
     // MARK: Log, statistics, propagation, PSK Reporter
 
-    fn web_log(&self, scope: &str, search: &str) -> Value {
-        qso_data::log_json(&self.stats, scope, search, &self.session_info(), qso_common::now())
+    fn web_log(&self, scope: &str, search: &str, sort: &str) -> Value {
+        qso_data::log_json(&self.stats, scope, search, sort, &self.session_info(), qso_common::now())
     }
 
     fn web_stats(&self) -> Value {

@@ -351,9 +351,82 @@ pub fn log_entries<'a>(stats: &'a LogStats, scope: LogScope, search: &str, sessi
 // MARK: The web page's JSON (WebAPI.swift)
 
 /// `/api/log?scope=&q=`: `scope` as the page sent it ("today" if missing or unknown).
-pub fn log_json(stats: &LogStats, scope: &str, search: &str, session: &SessionInfo, now: f64) -> Value {
+/// The log's order for `/api/log`: a column (time, call, country, grid, band, mode, sent, rcvd,
+/// dist), `-` first for descending. Ties keep the newest first; a missing value (no grid, no
+/// distance) goes last either way. Anything else: newest first.
+fn sort_entries(list: &mut [&LogEntry], sort: &str) {
+    use std::cmp::Ordering;
+    let (desc, key) = match sort.strip_prefix('-') {
+        Some(k) => (true, k),
+        None => (false, sort),
+    };
+    /// A report as a number ("-07", "+05", "R-12"); unreadable ones aren't values.
+    fn report(s: &str) -> Option<i64> {
+        s.trim_start_matches('R').trim_start_matches('+').parse().ok()
+    }
+    /// The band's wavelength in metres ("40m", "70cm"): lower bands are longer.
+    fn wavelength(b: &str) -> Option<f64> {
+        let b = b.to_ascii_lowercase();
+        if let Some(n) = b.strip_suffix("cm") {
+            n.parse::<f64>().ok().map(|v| v / 100.0)
+        } else if let Some(n) = b.strip_suffix("mm") {
+            n.parse::<f64>().ok().map(|v| v / 1000.0)
+        } else {
+            b.strip_suffix('m').and_then(|n| n.parse().ok())
+        }
+    }
+    let text = |a: &str, b: &str| -> Option<Ordering> {
+        match (a.is_empty(), b.is_empty()) {
+            (false, false) => Some(a.to_ascii_uppercase().cmp(&b.to_ascii_uppercase())),
+            _ => None,
+        }
+    };
+    let num = |a: Option<f64>, b: Option<f64>| -> Option<Ordering> { a?.partial_cmp(&b?) };
+    let cmp = |a: &&LogEntry, b: &&LogEntry| -> Option<Ordering> {
+        match key {
+            "time" => a.date.partial_cmp(&b.date),
+            "call" => text(&a.call, &b.call),
+            "country" => text(a.entity.as_ref().map_or("", |e| &e.name), b.entity.as_ref().map_or("", |e| &e.name)),
+            "grid" => text(&a.grid, &b.grid),
+            // Up the bands: 160m first.
+            "band" => num(wavelength(&b.band), wavelength(&a.band)),
+            "mode" => text(&a.mode, &b.mode),
+            "sent" => num(report(&a.sent).map(|v| v as f64), report(&b.sent).map(|v| v as f64)),
+            "rcvd" => num(report(&a.rcvd).map(|v| v as f64), report(&b.rcvd).map(|v| v as f64)),
+            "dist" => num(a.km, b.km),
+            _ => b.date.partial_cmp(&a.date),
+        }
+    };
+    let missing = |e: &&LogEntry| -> bool {
+        match key {
+            "country" => e.entity.is_none(),
+            "grid" => e.grid.is_empty(),
+            "band" => wavelength(&e.band).is_none(),
+            "sent" => report(&e.sent).is_none(),
+            "rcvd" => report(&e.rcvd).is_none(),
+            "dist" => e.km.is_none(),
+            "call" => e.call.is_empty(),
+            "mode" => e.mode.is_empty(),
+            _ => false,
+        }
+    };
+    // Newest first underneath, so equal values stay in time order.
+    list.sort_by(|a, b| b.date.partial_cmp(&a.date).unwrap_or(Ordering::Equal));
+    list.sort_by(|a, b| match (missing(a), missing(b)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        _ => {
+            let o = cmp(a, b).unwrap_or(Ordering::Equal);
+            if desc { o.reverse() } else { o }
+        }
+    });
+}
+
+pub fn log_json(stats: &LogStats, scope: &str, search: &str, sort: &str, session: &SessionInfo, now: f64) -> Value {
     let s = LogScope::parse(scope).unwrap_or_default();
-    let list = log_entries(stats, s, search, session, now);
+    let mut list = log_entries(stats, s, search, session, now);
+    sort_entries(&mut list, sort);
     let entries: Vec<Value> = list
         .iter()
         .take(2000)
@@ -475,7 +548,24 @@ mod tests {
         assert_eq!(log_entries(&st, LogScope::All, "japan", &session, NOW).len(), 1);
         assert_eq!(log_entries(&st, LogScope::All, "40M", &session, NOW).len(), 1);
 
-        let j = log_json(&st, "bogus", "", &session, NOW);
+        // Sorted by a column: up the bands, by call, farthest first (no distance last).
+        let col = |sort: &str, k: &str| -> Vec<String> {
+            let j = log_json(&st, "all", "", sort, &session, NOW);
+            j["entries"].as_array().unwrap().iter().map(|e| e[k].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(col("band", "band"), ["2190m", "40m", "20m", "20m", "17m"]);
+        assert_eq!(col("-band", "band"), ["17m", "20m", "20m", "40m", "2190m"]);
+        let calls = col("call", "call");
+        let mut sorted = calls.clone();
+        sorted.sort();
+        assert_eq!(calls, sorted);
+        assert_eq!(col("-call", "call"), sorted.iter().rev().cloned().collect::<Vec<_>>());
+        assert_eq!(col("-dist", "call")[0], "JA1XYZ");
+        let dist = col("dist", "dist");
+        assert!(dist.iter().skip_while(|d| !d.is_empty()).all(|d| d.is_empty()), "no distance goes last: {dist:?}");
+        assert_eq!(col("", "time"), col("-time", "time"));
+
+        let j = log_json(&st, "bogus", "", "", &session, NOW);
         assert_eq!(j["scope"], "today");
         assert_eq!(j["count"], 2);
         assert_eq!(j["entries"][0]["time"], "2024-05-01 13:45");

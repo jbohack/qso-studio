@@ -668,3 +668,7 @@ html.desk {
 .desk .leaflet-control-scale-line { font-size: 10px; padding: 0 4px; background: color-mix(in srgb, var(--card) 70%, transparent); color: var(--text); border-color: var(--muted); }
 .desk .form-grid .seg { justify-self: start; }
 .decodes .empty { font-family: -apple-system, system-ui, sans-serif; }
+.tbl th.sortable { cursor: default; user-select: none; -webkit-user-select: none; }
+.tbl th.sortable:hover { color: var(--text); }
+.tbl th.sorted { color: var(--text); font-weight: 600; }
+.tbl th .sort-arrow { font-size: 8.5px; color: var(--muted); }

@@ -1247,16 +1247,26 @@ async function loadLog() {
   const scope = pref("logScope", "today"), q = $("logSearch").value.trim();
   const mine = ++logSeq;
   let d;
-  try { d = await getJSON(`/api/log?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}`); } catch { delete seen.log; return; }
+  // On a computer, sorted by the column picked (by the app, so it's the whole log, not just the
+  // part sent); the phone's list stays newest first.
+  const sort = desk() ? pref("logSort", "-time") : "";
+  try { d = await getJSON(`/api/log?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`); } catch { delete seen.log; return; }
   if (mine !== logSeq) return;                    // a newer search (or scope) is on its way
   segment($("logScope"), [["today", "Today"], ["session", "This Session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false);
   $("logCaption").textContent = `${d.count} QSO${d.count === 1 ? "" : "s"}` + (d.count > d.entries.length ? ` · showing the latest ${d.entries.length}` : "");
   if (desk()) {
     // On a computer, a table with the Mac log's columns.
-    fill($("logList"), JSON.stringify([d.entries, "t"]), () => d.entries.length ? table(
-      ["Time (UTC)", "Call", "Country", "Grid", "Band", "Mode", ["Sent", "num"], ["Rcvd", "num"], ["Distance", "num"]],
+    const key = sort.replace(/^-/, ""), desc = sort.startsWith("-");
+    const sorting = { key, desc, onSort: (k) => {
+      // The same column again: the other way. Another: A→Z, low to high (time: newest first).
+      setPref("logSort", k === key ? (desc ? k : "-" + k) : k === "time" ? "-time" : k);
+      loadLog();
+    } };
+    fill($("logList"), JSON.stringify([d.entries, "t", sort]), () => d.entries.length ? table(
+      [["Time (UTC)", "", "time"], ["Call", "", "call"], ["Country", "", "country"], ["Grid", "", "grid"], ["Band", "", "band"],
+        ["Mode", "", "mode"], ["Sent", "num", "sent"], ["Rcvd", "num", "rcvd"], ["Distance", "num", "dist"]],
       d.entries.map((e) => ({ cells: [[e.time, "muted mono-digits"], h("b", { text: e.call }), e.country || "—", e.grid, e.band, e.mode,
-        [e.sent, "num"], [e.rcvd, "num"], [e.dist || "—", "num"]] })))
+        [e.sent, "num"], [e.rcvd, "num"], [e.dist || "—", "num"]] })), sorting)
       : h("div", { class: "empty", text: "No QSOs" }));
     return;
   }
@@ -1269,15 +1279,24 @@ async function loadLog() {
 }
 $("logSearch").addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(loadLog, 300); });
 
-/** A table, as the Mac app's: `cols` are titles (or [title, class]); each row's cells are text, an
- *  element, or [either, class]. */
-function table(cols, rows) {
+/** A table, as the Mac app's: `cols` are titles (or [title, class, sort key]); each row's cells are
+ *  text, an element, or [either, class]. With `sorting` ({key, desc, onSort}), a column with a
+ *  sort key sorts when its title is clicked, and shows which way. */
+function table(cols, rows, sorting) {
   const cell = (tag, c) => {
     const [v, cls] = Array.isArray(c) ? c : [c, ""];
     return h(tag, { class: cls }, v instanceof Node ? v : String(v ?? ""));
   };
+  const head = (c) => {
+    const [title, cls = "", key] = Array.isArray(c) ? c : [c];
+    if (!sorting || !key) return cell("th", [title, cls]);
+    const on = sorting.key === key;
+    return h("th", { class: `${cls} sortable${on ? " sorted" : ""}`, title: `Sort by ${title}`, onclick: () => sorting.onSort(key),
+      "aria-sort": on ? (sorting.desc ? "descending" : "ascending") : "none" },
+      title, h("span", { class: "sort-arrow", text: on ? (sorting.desc ? " ▼" : " ▲") : "" }));
+  };
   return h("table", { class: "tbl" },
-    h("thead", null, h("tr", null, ...cols.map((c) => cell("th", c)))),
+    h("thead", null, h("tr", null, ...cols.map(head))),
     h("tbody", null, ...rows.map((r) => h("tr", { class: r.onclick ? "tappable" : "", onclick: r.onclick }, ...r.cells.map((c) => cell("td", c))))));
 }
 
