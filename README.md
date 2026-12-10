@@ -112,8 +112,9 @@ Switching to Manual while the automation is running lets the current contact fin
 - **Skipped**: stations already worked on this band today (UTC), contest CQs, and CQs directed
   somewhere you're not (`CQ DX`, `CQ JA` and so on).
 - **DX only** (the button on the Dashboard, Band Activity and Call Roster): Hunt and Auto answer
-  only CQs from other countries than yours, and the lists and maps show only those. A station
-  calling you is still shown and answered, whatever its country.
+  only CQs from other countries than yours, CQs go out as `CQ DX` (unless Settings › Directed CQ
+  has a word of its own), and the lists and maps show only DX. A station calling you is still
+  shown and answered, whatever its country.
 - **Gives up** after 2 unanswered calls (configurable), or 4 repeats once a contact is under way,
   then leaves that station alone for 10 minutes.
   - Based on WSJT-X history: a third call was answered 4–7% of the time, a fourth almost never.

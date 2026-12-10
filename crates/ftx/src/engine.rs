@@ -1234,7 +1234,11 @@ impl QSOEngine {
     }
 
     pub fn cq_text(&self) -> String {
-        let w = trim_ws(&self.settings.cq_word).to_uppercase();
+        let mut w = trim_ws(&self.settings.cq_word).to_uppercase();
+        // DX only: "CQ DX", unless a directed CQ of its own is set.
+        if w.is_empty() && self.settings.dx_only {
+            w = "DX".into();
+        }
         let mut parts: Vec<String> = vec!["CQ".to_string()];
         if !w.is_empty() {
             parts.push(w);

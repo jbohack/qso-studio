@@ -297,7 +297,7 @@ function renderShell() {
   const dx = dxOn();
   for (const b of document.querySelectorAll(".dx-toggle")) {
     b.classList.toggle("on", dx);
-    b.title = `Show and hunt only stations outside ${s.myCountry || "your country"}. Stations calling you are still shown and answered.`;
+    b.title = `Show and hunt only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
   if (renderShell._dx !== dx) {
     const changed = renderShell._dx !== undefined;
@@ -1680,7 +1680,7 @@ async function loadSettings() {
     ]),
     section("Operating", [
       seg("Call CQ on", "txFirst", o.txFirst ? 1 : 0, [[1, "Even (first)"], [0, "Odd (second)"]]),
-      row("Directed CQ", h("input", { type: "text", value: o.cqWord, placeholder: "DX, NA, POTA", maxlength: 4, disabled: !can,
+      row("Directed CQ", h("input", { type: "text", value: o.cqWord, placeholder: S && S.dxOnly ? "DX (DX only is on)" : "DX, NA, POTA", maxlength: 4, disabled: !can,
         autocapitalize: "characters", autocorrect: "off", spellcheck: "false",
         onchange: (e) => { e.target.blur(); set("cqWord", e.target.value.trim()); } }), "optional"),
       step("FT8: give up after", "maxCalls", o.maxCalls, 1, 20, 1, (v) => `${v} calls`),

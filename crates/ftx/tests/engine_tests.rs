@@ -944,3 +944,14 @@ fn dx_only_hunts_only_dx() {
     e.process(100, &[ds(100, "CQ W9XYZ EN52", 5), ds(100, "CQ EA8TL IL18", -15)], true, &c, at(100));
     assert_eq!(msg(&e).as_deref(), Some("W9XYZ KD0TST DM79"), "off: as before");
 }
+
+// DX only calls "CQ DX" (unless a directed CQ is set); off, a plain CQ.
+#[test]
+fn dx_only_calls_cq_dx() {
+    let mut e = bare();
+    assert_eq!(e.cq_text(), "CQ KD0TST DM79");
+    e.settings.dx_only = true;
+    assert_eq!(e.cq_text(), "CQ DX KD0TST DM79");
+    e.settings.cq_word = "POTA".into();
+    assert_eq!(e.cq_text(), "CQ POTA KD0TST DM79", "a directed CQ of your own stays");
+}
