@@ -142,7 +142,9 @@ pub fn wsjtx_following() -> Option<(u64, String)> {
 }
 
 /// LoTW users active in the last year, from ARRL's list (downloaded weekly) or WSJT-X's copy.
-pub fn lotw_users() -> HashSet<String> {
+/// Downloads ARRL's list of LoTW users when the copy here is over a week old. True if a new one
+/// came.
+pub fn refresh_lotw_users() -> bool {
     let own = support_dir().join("lotw-user-activity.csv");
     let fresh = fs::metadata(&own)
         .and_then(|m| m.modified())
@@ -159,12 +161,18 @@ pub fn lotw_users() -> HashSet<String> {
             let mut body = Vec::new();
             if resp.into_reader().take(64 << 20).read_to_end(&mut body).is_ok() && !body.is_empty() {
                 let tmp = own.with_extension("csv.tmp");
-                if fs::write(&tmp, &body).is_ok() {
-                    let _ = fs::rename(&tmp, &own);
+                if fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &own).is_ok() {
+                    return true;
                 }
             }
         }
     }
+    false
+}
+
+/// The LoTW users (active in the last year), from the copy here (or WSJT-X's).
+pub fn lotw_users() -> HashSet<String> {
+    let own = support_dir().join("lotw-user-activity.csv");
     let path = if own.exists() { own } else { paths::wsjtx_data().join("lotw-user-activity.csv") };
     let Ok(text) = fs::read_to_string(path) else { return HashSet::new() };
     let cutoff = Utc

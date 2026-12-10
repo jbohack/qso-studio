@@ -33,7 +33,8 @@
         <div class="top-station" id="topStation"></div>
       </div>
       <div class="top-right">
-        <button class="icon-btn" id="mapZoomBtn" hidden title="Auto Zoom"></button>
+        <button class="btn small" id="topSkip" hidden></button>
+        <button class="btn small danger-outline" id="topHalt" hidden>Halt Tx</button>
         <span class="txbadge" id="txBadge"></span>
       </div>
     </header>
@@ -207,6 +208,7 @@
 
       <!-- Activity -->
       <section class="page" id="p-activity">
+        <div class="act-bar"><button class="btn small" id="actCopy">Copy</button></div>
         <div class="list cards" id="actList"></div>
       </section>
 

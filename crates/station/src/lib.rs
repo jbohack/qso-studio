@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! QSO Studio's station (Station.swift, WebAPI.swift, WebServer.swift): settings, decoding,
 //! sequencing, transmitting, logging, and the web page's API and server.
 

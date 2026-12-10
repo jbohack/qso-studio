@@ -387,6 +387,12 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 .set-row .lab { flex: 1; min-width: 0; font-size: 14.5px; }
 .set-row .lab small { display: block; color: var(--muted); font-size: 12px; }
 .set-row .val { color: var(--muted); font-size: 14px; text-align: right; max-width: 62%; overflow-wrap: anywhere; }
+.set-row .val.warn { color: var(--warn); }
+.set-row .btn-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.set-row .slider-row { display: flex; align-items: center; gap: 10px; }
+.set-row .slider { width: 160px; accent-color: var(--accent); }
+.set-row .slider-val { min-width: 64px; text-align: right; color: var(--muted); font-size: 13.5px; }
+.set-note { padding: 8px 12px 10px; color: var(--muted); font-size: 12px; border-bottom: 0.5px solid var(--line); }
 .set-row input[type=text] { border: 0; background: var(--seg); border-radius: 8px; padding: 7px 10px; width: 120px; font-size: 15px; text-transform: uppercase; }
 .switch { position: relative; width: 51px; height: 31px; flex: none; }
 .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
@@ -459,3 +465,18 @@ table.pairs td.call { font-weight: 700; }
 table.pairs td.bad { color: #f18a59; font-weight: 600; }
 .psk-listhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 16px 4px 8px; }
 .psk-listhead h3 { margin: 0; }
+
+/* Activity: Copy */
+.act-bar { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+.a-item { user-select: text; -webkit-user-select: text; }
+
+/* Sidebar status (radio, audio), as on the Mac */
+.side-status .ss-row { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 8px; }
+.side-status .ss-row b { display: block; color: var(--text); font-weight: 600; font-size: 12.5px; overflow-wrap: anywhere; }
+.side-status .ss-row small { display: block; font-size: 11.5px; }
+.side-status .ss-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex: none; background: var(--muted); }
+.side-status .ss-dot.ok { background: var(--good); }
+.side-status .ss-dot.bad { background: var(--danger); }
+.side-status .ss-btn { width: 100%; margin: -2px 0 10px; }
+.side-status .ss-foot { margin-top: 4px; }
+.r-item .right .newcall { color: var(--muted); font-size: 11.5px; }

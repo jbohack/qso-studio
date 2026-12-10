@@ -4,7 +4,7 @@
 
 use crate::core::{tuner_text, DecodeRow, Inner, Kind, TUNE_LIMIT};
 use crate::web::{ActionResult, Handler};
-use crate::{fmt, sound};
+use crate::{files, fmt, sound};
 use qso_audio::RxState;
 use qso_common::{Bands, Calls, CqInfo, FtxMode, Geo};
 use qso_ftx::OpMode;
@@ -76,6 +76,18 @@ impl Inner {
 
         let mut audio = json!({"ok": false, "title": "", "detail": "", "name": "", "level": self.rx.level_db()});
         match self.rx.state() {
+            // Only exact zeros since it opened: on macOS that's what an input gives an app that
+            // isn't allowed the microphone (a real radio codec always has some noise).
+            RxState::Running(name) if self.rx.status().all_zero => {
+                audio["name"] = name.into();
+                if cfg!(target_os = "macos") {
+                    audio["title"] = "Microphone access is off".into();
+                    audio["detail"] = permission_hint().into();
+                } else {
+                    audio["title"] = "No sound from the radio".into();
+                    audio["detail"] = "The input is open but silent: check the radio's USB audio and the input level.".into();
+                }
+            }
             RxState::Running(name) => {
                 audio["ok"] = true.into();
                 audio["name"] = name.into();
@@ -177,7 +189,8 @@ impl Inner {
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
                 "settings": self.settings_version, "psk": psk_version,
             },
-            "radio": {"state": radio_state, "text": radio_text},
+            "radio": {"state": radio_state, "text": radio_text, "port": qso_radio::ports::display_name(&self.s.serial_port)},
+            "decodeMs": self.last_decode_ms,
             "connected": self.radio_connected(),
             "followingWSJTX": self.wsjtx_dial_hz > 0 && !self.radio_connected(),
             "running": self.running, "manual": self.s.manual_control, "opMode": self.op_mode().id(),
@@ -264,6 +277,7 @@ impl Inner {
                 "grid": e.grid, "dist": e.km.map(fmt::distance).unwrap_or_default(),
                 "heading": e.bearing.map(|b| format!("{}° {}", b.round() as i64, Geo::compass(b))).unwrap_or_default(),
                 "snr": e.snr, "freq": e.freq, "lotw": e.lotw, "message": self.redact(&e.message), "workedBand": e.worked_band,
+                "workedAny": e.worked_any, "heard": fmt::local(e.last_heard, "%H:%M:%S"),
             })).collect::<Vec<_>>(),
         })
     }
@@ -418,11 +432,14 @@ impl Inner {
                           "skipWorked": self.s.skip_worked, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
                           "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
                           "depth": self.s.depth, "decoder": decoder},
-            "log": {"writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
+            "log": {"path": files::log_path().display().to_string(), "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
             "lotw": {"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
-                     "locations": qso_data::LoTW::station_locations().into_iter().map(|l| l.name).collect::<Vec<_>>()},
+                     "busy": self.lotw.busy(), "tqsl": qso_data::LoTW::find_tqsl().is_some(),
+                     "locations": qso_data::LoTW::station_locations().into_iter()
+                        .map(|l| json!({"id": l.name, "label": if l.call.is_empty() { l.name.clone() } else { format!("{} · {}", l.name, l.call) }}))
+                        .collect::<Vec<_>>()},
             "alerts": {"alertNewCountry": self.s.alert_new_country, "privacyMode": self.s.privacy_mode},
-            "web": {"urls": self.web_urls},
+            "web": {"urls": self.web_urls, "enabled": self.s.web_enabled},
         })
     }
 
@@ -577,6 +594,32 @@ impl Inner {
                 }
             }
             "testSound" => self.play_log_sound(),
+            "reloadLog" => {
+                self.reload_log();
+                return ActionResult::ok_with("Reloading the log");
+            }
+            "openLogFolder" => {
+                let path = files::log_path();
+                if !open_folder(&path) {
+                    return ActionResult::fail("Couldn't open the folder");
+                }
+            }
+            "lotwRetry" => {
+                if self.lotw.busy() {
+                    return ActionResult::fail("LoTW is already uploading");
+                }
+                self.lotw.pump(&self.s.lotw_location, true);
+            }
+            "lotwUploadLog" => {
+                if qso_data::LoTW::find_tqsl().is_none() {
+                    return ActionResult::fail("TQSL isn't installed. Get it from arrl.org/tqsl.");
+                }
+                if self.lotw.busy() {
+                    return ActionResult::fail("LoTW is already uploading");
+                }
+                self.lotw.upload_log(&files::log_path(), &self.s.lotw_location);
+                return ActionResult::ok_with("Uploading the whole log through TQSL");
+            }
             "set" => return self.web_set(value.unwrap_or("")),
             _ => return ActionResult::fail("Unknown action"),
         }
@@ -658,6 +701,10 @@ impl Inner {
             "alertNewCountry" => self.s.alert_new_country = on,
             "privacyMode" => self.s.privacy_mode = on,
             "connectAtLaunch" => self.s.connect_at_launch = on,
+            "webEnabled" => {
+                self.s.web_enabled = on;
+                self.apply_web_enabled();
+            }
             // The desktop app sets these here too (the Mac app in its own window).
             "myCall" => {
                 // Privacy mode shows a mask in the field: an edit of it isn't the call.
@@ -730,6 +777,25 @@ impl Inner {
         }
         ActionResult::ok()
     }
+}
+
+/// Shows `file` in the system's file manager, on this computer (selected, where the system can).
+fn open_folder(file: &std::path::Path) -> bool {
+    let dir = file.parent().unwrap_or(file);
+    let mut c = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("/usr/bin/open");
+        if file.exists() { c.arg("-R").arg(file) } else { c.arg(dir) };
+        c
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("explorer.exe");
+        if file.exists() { c.arg(format!("/select,{}", file.display())) } else { c.arg(dir) };
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(dir);
+        c
+    };
+    c.spawn().is_ok()
 }
 
 /// Where to allow microphone access, per system.

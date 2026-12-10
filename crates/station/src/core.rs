@@ -287,6 +287,8 @@ pub struct Inner {
     pub last_decode_ms: i64,
     pub notice: Option<String>,
     pub web_urls: Vec<String>,
+    /// The page's server, so "Web page on the local network" takes effect at once.
+    pub web_server: Option<Arc<crate::web::WebServer>>,
     pub last_tx_report: String,
     no_power_warned: bool,
     best_po: Option<(i32, i32, String)>,
@@ -376,6 +378,7 @@ impl Inner {
             last_decode_ms: 0,
             notice: None,
             web_urls: Vec::new(),
+            web_server: None,
             last_tx_report: String::new(),
             no_power_warned: false,
             best_po: None,
@@ -456,7 +459,7 @@ impl Inner {
             me.psk.set_context(Arc::new(move || ctx.lock().unwrap().clone()));
         }
         me.psk.start();
-        me.space.start();
+        // Space weather starts when Propagation is first opened (as in the Mac app).
         me.rx.start(&me.s.audio_in, me.s.in_right);
         // Standalone: take the radio straight away (never while WSJT-X has it). Operating still
         // waits for Start.
@@ -1343,6 +1346,15 @@ impl Inner {
         out
     }
 
+    /// "Web page on the local network": on, the page is on every address of this computer; off,
+    /// on this computer only (the window still needs it).
+    pub fn apply_web_enabled(&mut self) {
+        let enabled = self.s.web_enabled;
+        let Some(w) = self.web_server.clone() else { return };
+        w.set_local_only(!enabled);
+        self.web_urls = if enabled { crate::web::addresses().into_iter().map(|a| format!("http://{a}:{}/", w.port())).collect() } else { vec![] };
+    }
+
     /// A transmission that was scheduled for `slot` didn't go out: the period is an ordinary
     /// receive period again (decoded, and no "sent" row for a message nobody heard).
     fn not_sent(&mut self, slot: i64) {
@@ -1661,7 +1673,13 @@ impl Inner {
         }
         let ctx = self.context();
         let earliest = self.earliest_tx_slot();
-        let events = self.engine.call_manually(&d, &ctx, qso_common::now(), Some(earliest));
+        let mut events = self.engine.call_manually(&d, &ctx, qso_common::now(), Some(earliest));
+        // A QSO this finishes at once (a double-click on their R-report or RR73) was by hand.
+        for e in events.iter_mut() {
+            if let Event::Logged(q) = e {
+                q.manual = true;
+            }
+        }
         let started = events.iter().any(|e| matches!(e, Event::Started(_)));
         if !started || !self.engine.running() || self.engine.target().is_none() {
             // Nothing to answer in that message (or no sensible reply): stay as we were.
@@ -1778,6 +1796,11 @@ impl Inner {
             return if self.tx.is_open() && self.tx.device_name() == dev { None } else { self.tx.open(&dev).err() };
         }
         let out = self.s.audio_out.clone();
+        // No output chosen: never fall back to the computer's default (its speakers) with the
+        // radio keyed.
+        if out.trim().is_empty() {
+            return Some("Choose the radio's audio output in Settings › Audio".into());
+        }
         if self.tx.is_open() && self.tx.device_name() == out {
             return None;
         }
@@ -2373,8 +2396,13 @@ impl Inner {
     fn load_lotw(&self) {
         let jobs = self.jobs.clone();
         std::thread::spawn(move || {
+            // The copy here at once, then a fresh one if it was over a week old.
             let users = files::lotw_users();
             let _ = jobs.send(Box::new(move |me: &mut Inner| me.lotw_users = users));
+            if files::refresh_lotw_users() {
+                let users = files::lotw_users();
+                let _ = jobs.send(Box::new(move |me: &mut Inner| me.lotw_users = users));
+            }
         });
     }
 
@@ -2468,7 +2496,7 @@ impl Station {
             .idle(true)
             .reason("QSO Studio is listening and transmitting on schedule")
             .app_name("QSO Studio")
-            .app_reverse_domain("io.github.jbohack.qso-studio")
+            .app_reverse_domain("local.nyanbook.qso-studio")
             .create()
             .ok();
         crate::platform::latency_critical();
@@ -2486,6 +2514,19 @@ impl Station {
                 }
             });
         }
+        {
+            // About to sleep: stop transmitting first (it waits for this), as the Mac app did.
+            let weak = Arc::downgrade(&st);
+            crate::platform::on_will_sleep(move || {
+                if let Some(s) = weak.upgrade() {
+                    let mut me = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if me.running || me.tuning || me.radio.transmitting() || me.tx_queued() {
+                        me.halt_tx();
+                        me.log("The computer is going to sleep: stopped transmitting");
+                    }
+                }
+            });
+        }
         st
     }
 
@@ -2499,12 +2540,11 @@ impl Station {
             let w = crate::web::WebServer::new(self.port, handler);
             w.set_local_only(!enabled);
             w.start();
+            self.inner.lock().unwrap().web_server = Some(w.clone());
             *web = Some(w);
-        } else if let Some(w) = web.as_ref() {
-            w.set_local_only(!enabled);
         }
-        let urls = if enabled { crate::web::addresses().into_iter().map(|a| format!("http://{a}:{}/", self.port)).collect() } else { vec![] };
-        self.inner.lock().unwrap().web_urls = urls;
+        drop(web);
+        self.inner.lock().unwrap().apply_web_enabled();
     }
 
     pub fn web_urls(&self) -> Vec<String> {

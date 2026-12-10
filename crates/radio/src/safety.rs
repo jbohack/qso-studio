@@ -31,6 +31,14 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Run when Windows logs off or shuts down, after the unkey (the app's clean shutdown).
 static SESSION_END: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
+/// Run when Windows is about to suspend, after the unkey (the app stops transmitting).
+static SUSPEND: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// What to do, after the unkey, just before Windows suspends (sleep or hibernate). Set once.
+pub fn on_suspend(f: impl Fn() + Send + Sync + 'static) {
+    let _ = SUSPEND.set(Box::new(f));
+}
+
 /// What to do, after the unkey, when the computer logs off or shuts down under the app (Windows;
 /// elsewhere that arrives as SIGTERM / SIGHUP). Set once.
 pub fn on_session_end(f: impl Fn() + Send + Sync + 'static) {
@@ -261,12 +269,20 @@ mod os {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage, MSG,
-            WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
+            PBT_APMSUSPEND, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW,
         };
 
         unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             match msg {
                 WM_QUERYENDSESSION => 1,
+                // About to sleep or hibernate: never sleep with the radio keyed.
+                WM_POWERBROADCAST if w == PBT_APMSUSPEND as usize => {
+                    super::write_unkey();
+                    if let Some(f) = super::SUSPEND.get() {
+                        f();
+                    }
+                    1
+                }
                 WM_ENDSESSION => {
                     if w != 0 {
                         super::write_unkey();

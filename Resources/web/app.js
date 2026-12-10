@@ -265,7 +265,10 @@ function fetchForPage(force = false) {
   if (page === "prop" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
   // New reports, or a minute on (the "ago" times, and it keeps the Mac asking while the page is open).
   if (page === "psk" && changed("psk", v.psk + "|" + Math.floor(Date.now() / 60000))) loadPSK();
-  if (page === "settings" && changed("settings", v.settings)) loadSettings();
+  // Also every 3 s while open (as on the Mac): a radio or sound device plugged in shows up, and
+  // the radio and LoTW lines stay current. Not while a control here is in use.
+  const idle = !$("setBody").contains(document.activeElement);
+  if (page === "settings" && (changed("settings", v.settings) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
 }
 
 function onPageShown() {
@@ -289,7 +292,25 @@ function renderShell() {
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
   b.className = "txbadge " + cls;
   b.replaceChildren(h("span", { class: "dot" }), text);
-  $("sideStatus").textContent = join(s.mode.name, s.band, s.counts.today + " today");
+  // Halt and Skip on every page, as in the Mac toolbar (the Dashboard has its own, bigger ones).
+  const onDash = page === "dash";
+  $("topHalt").hidden = onDash;
+  $("topHalt").disabled = !s.connected;
+  const sk = $("topSkip"), skip = s.running && s.contact.working && s.qsoCall;
+  sk.hidden = onDash || !skip;
+  if (skip) sk.textContent = "Skip " + s.qsoCall;
+  // As in the Mac sidebar: the radio and the audio, each with a dot, and Connect when it isn't.
+  const r = s.radio, au = s.audio;
+  const radioLine = r.state === "connected" ? `CAT · ${r.port}` : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
+  fill($("sideStatus"), JSON.stringify([r, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today]), () => [
+    h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
+      h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
+    r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
+    h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (au.ok ? "ok" : "bad") }),
+      h("div", null, h("b", { text: au.name || "Audio" }),
+        h("small", { text: au.ok ? join(`${Math.round(au.level)} dBFS`, s.decodeMs > 0 ? `decode ${s.decodeMs} ms` : "") : "Check Settings › Audio" }))),
+    h("div", { class: "ss-foot", text: join(s.mode.name, s.band, s.counts.today + " today", s.privacy ? "privacy on" : "") }),
+  ]);
 }
 
 /** Heads up, audio, radio, and the antenna tuner: above everything (Dashboard, Band Activity). */
@@ -320,7 +341,7 @@ function renderNotices(el) {
   }
   if (s.notice) out.push(notice("", ICON.warn, "Heads up", s.notice,
     h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss")));
-  if (!s.audio.ok && s.audio.title === "Microphone access is off") out.push(notice("red", ICON.micOff, s.audio.title, s.audio.detail));
+  if (!s.audio.ok && (s.audio.title === "Microphone access is off" || s.audio.title === "No sound from the radio")) out.push(notice("red", ICON.micOff, s.audio.title, s.audio.detail));
   if (s.radio.state === "failed") out.push(notice("red", ICON.cable, "Radio", s.radio.text,
     h("button", { class: "btn small", onclick: () => act("connect") }, "Connect")));
   fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio]), () => out);
@@ -444,7 +465,8 @@ function renderContact() {
     h("button", { class: "btn small", onclick: () => act("skip", who) }, "Skip"),
   ] : []);
   fill($("cBody"), JSON.stringify([c, s.manual]), () => {
-    if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station." : "Press Start: the contact in progress shows here." });
+    if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station."
+      : s.running ? "No contact yet: the station that answers shows here." : "Press Start: the contact in progress shows here." });
     const kids = [h("div", { class: "c-call" }, h("b", { text: c.call }), h("span", { class: "where", text: join(c.country, c.region) }))];
     if (c.working) {
       kids.push(h("div", { class: "c-step", text: c.step }));
@@ -599,7 +621,7 @@ const PALETTE = (() => {
   }
   return out;
 })();
-const WF = { seq: 0, cols: 600, rowsMax: 240, maxHz: 3000, img: null, meta: [], spec: null, preview: null, tap: pref("wfTap", "rx") };
+const WF = { seq: 0, cols: 600, rowsMax: 240, maxHz: 3000, img: null, meta: [], spec: null, preview: null, hover: null, tap: pref("wfTap", "rx") };
 function wfReset(cols, rowsMax) {
   WF.cols = cols; WF.rowsMax = rowsMax; WF.seq = 0; WF.meta = [];
   WF.img = document.createElement("canvas");
@@ -645,7 +667,10 @@ async function loadWaterfall() {
 function renderWFHeader() {
   const a = S.audio, lv = $("wfLevel");
   const txing = S.transmitting || S.tuning;
-  lv.textContent = !a.ok || txing ? "" : `${Math.round(a.level)} dBFS`;
+  // The device too where there's room (as on the Mac), and the level to aim for.
+  const wide = window.innerWidth > 760;
+  lv.textContent = !a.ok || txing ? "" : (wide && a.name ? `${a.name} · ` : "") + `${Math.round(a.level)} dBFS`;
+  lv.title = a.name ? `${a.name}: aim for −40 to −20 dBFS` : "Aim for −40 to −20 dBFS";
   lv.className = "wf-level" + (txing ? "" : a.level > -10 ? " hot" : a.level < -60 ? " low" : "");
   segment($("wfTap"), [["rx", "Tap: Rx"], ["tx", "Tx"]], WF.tap, (v) => { WF.tap = v; setPref("wfTap", v); renderWFHeader(); }, false);
   const msg = $("wfMsg");
@@ -759,6 +784,15 @@ function drawWF() {
     const label = `${WF.tap === "rx" ? "Rx" : "Tx"} ${WF.preview} Hz`;
     const lw = g.measureText(label).width;
     g.fillText(label, Math.min(W - lw - 4, xx + 6), y0 + 6);
+  } else if (WF.hover != null) {
+    // A mouse over the waterfall: where it points, before any click.
+    const xx = x(WF.hover);
+    g.strokeStyle = "rgba(255,255,255,.6)"; g.lineWidth = 1; g.setLineDash([4, 3]);
+    g.beginPath(); g.moveTo(xx, y0); g.lineTo(xx, H); g.stroke(); g.setLineDash([]);
+    g.font = "600 12px -apple-system, system-ui, sans-serif"; g.textBaseline = "top"; g.fillStyle = "#fff";
+    const label = `${WF.hover} Hz`;
+    const lw = g.measureText(label).width;
+    g.fillText(label, Math.min(W - lw - 4, xx + 6), y0 + 6);
   }
 }
 
@@ -768,7 +802,10 @@ function drawWF() {
   const c = $("wfCanvas");
   const hzAt = (e) => { const r = c.getBoundingClientRect(); return clamp(Math.round((((e.clientX - r.left) / r.width) * WF.maxHz) / 5) * 5, 200, 2900); };
   c.addEventListener("pointerdown", (e) => { if (!S) return; WF.preview = hzAt(e); drawWF(); });
-  c.addEventListener("pointermove", (e) => { if (WF.preview == null) return; WF.preview = hzAt(e); drawWF(); });
+  c.addEventListener("pointermove", (e) => {
+    if (WF.preview != null) { WF.preview = hzAt(e); drawWF(); return; }
+    if (e.pointerType === "mouse" && S) { const f = hzAt(e); if (f !== WF.hover) { WF.hover = f; drawWF(); } }
+  });
   c.addEventListener("pointerup", (e) => {
     if (WF.preview == null) return;
     const f = hzAt(e); WF.preview = null; drawWF();
@@ -777,7 +814,7 @@ function drawWF() {
   });
   c.addEventListener("pointercancel", () => { WF.preview = null; drawWF(); });
   c.addEventListener("contextmenu", (e) => e.preventDefault());   // Ctrl-click on a Mac: both, not a menu
-  c.addEventListener("pointerleave", () => { if (WF.preview != null) { WF.preview = null; drawWF(); } });
+  c.addEventListener("pointerleave", () => { if (WF.preview != null || WF.hover != null) { WF.preview = null; WF.hover = null; drawWF(); } });
 })();
 
 // ---------------------------------------------------------------- maps
@@ -853,6 +890,7 @@ function tiles(map, clean) {
 function newMap(el) {
   const map = L.map(el, { worldCopyJump: false, minZoom: 1, zoomSnap: 0.25, attributionControl: true });
   map.attributionControl.setPrefix(false);
+  L.control.scale({ imperial: true, metric: false, position: "bottomleft" }).addTo(map);   // as on the Mac map
   map.setView([39, -95], 2);
   map._layer = L.layerGroup().addTo(map);
   return map;
@@ -1073,6 +1111,28 @@ $("goBtn").addEventListener("click", () => {
   if (S.running) act("stop"); else if (S.manual) act("callCQ"); else act("start");
 });
 $("haltBtn").addEventListener("click", () => act("halt"));
+$("topHalt").addEventListener("click", () => act("halt"));
+$("topSkip").addEventListener("click", () => S && S.qsoCall && act("skip", S.qsoCall));
+
+// Keyboard, as in the Mac app's Operate menu (⌘ on a Mac, Ctrl elsewhere):
+// ⌘↩ Start / Stop / Call CQ · ⌘. Halt Tx · ⇧⌘M Manual · ⇧⌘K Skip · ⇧⌘F clear frequency · ⇧⌘P Privacy
+const MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+document.addEventListener("keydown", (e) => {
+  if (!S || e.repeat || e.altKey || !(MAC ? e.metaKey : e.ctrlKey)) return;
+  const k = e.key.toLowerCase();
+  let done = true;
+  if (k === "." && !e.shiftKey) act("halt");
+  else if (k === "enter" && !e.shiftKey) {
+    if (S.running) act("stop"); else if (S.canStart) act(S.manual ? "callCQ" : "start"); else toast(S.startWhy || "Can't start yet");
+  } else if (e.shiftKey && k === "m") act("manual", S.manual ? "0" : "1");
+  else if (e.shiftKey && k === "k") { if (S.running && S.qsoCall) act("skip", S.qsoCall); }
+  else if (e.shiftKey && k === "f") act("clearSpot");
+  else if (e.shiftKey && k === "p") act("set", `privacyMode=${S.privacy ? 0 : 1}`);
+  else done = false;
+  if (done) e.preventDefault();
+});
+const KEYS = MAC ? { go: "⌘↩", halt: "⌘." } : { go: "Ctrl+Enter", halt: "Ctrl+." };
+$("haltBtn").title = $("topHalt").title = `Halt Tx (${KEYS.halt})`;
 $("bandSel").addEventListener("change", (e) => e.target.value && act("band", e.target.value));
 $("bBand").addEventListener("change", (e) => e.target.value && act("band", e.target.value));
 
@@ -1142,7 +1202,9 @@ function renderRoster() {
       h("div", { class: "sub", text: join(e.country, e.region) }),
       h("div", { class: "sub", text: join(e.grid, e.dist, e.heading) }),
       h("div", { class: "msg", text: e.message })),
-    h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz" }), e.workedBand ? h("div", { text: "worked" }) : null)))
+    h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: e.heard ? `Last heard ${e.heard}` : "" }),
+      // As on the Mac: worked today on this band, or a call never worked anywhere.
+      e.tag ? null : e.workedBand ? h("div", { text: "Worked today" }) : e.workedAny === false ? h("div", { class: "newcall", text: "New Call" }) : null)))
     : h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." }));
 }
 
@@ -1265,12 +1327,32 @@ async function loadStats() {
 
 // ---------------------------------------------------------------- Activity
 
+let EVENTS = [];
 async function loadEvents() {
   let d;
   try { d = await getJSON("/api/events"); } catch { delete seen.events; return; }
+  EVENTS = d.events;
   fill($("actList"), JSON.stringify(d.events), () => d.events.map((e) =>
     h("div", { class: "a-item" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))));
 }
+
+/** Text to the clipboard: the Clipboard API where the page may use it (this computer), else the
+ *  older copy command (a phone on http://). */
+async function copyText(text) {
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch {}
+  const t = h("textarea", { value: text, readonly: true, style: "position:fixed;opacity:0;top:0;left:0" });
+  document.body.append(t);
+  t.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch {}
+  t.remove();
+  return ok;
+}
+$("actCopy").addEventListener("click", async () => {
+  // Oldest first, as a log reads.
+  const text = EVENTS.slice().reverse().map((e) => `${e.t}  ${e.text}`).join("\n");
+  toast((await copyText(text)) ? `Copied ${EVENTS.length} lines` : "Couldn't copy");
+});
 
 // ---------------------------------------------------------------- PSK Reporter
 
@@ -1408,12 +1490,13 @@ async function loadProp() {
 
 // ---------------------------------------------------------------- Settings
 
-let settingsSeq = 0;
+let settingsSeq = 0, settingsAt = 0;
 async function loadSettings() {
   const seq = ++settingsSeq;
   let d;
   try { d = await getJSON("/api/settings"); } catch { delete seen.settings; return; }
   if (seq !== settingsSeq) return;                         // a newer load is on its way
+  settingsAt = Date.now();
   const body = $("setBody");
   // Don't wipe what's being typed (Directed CQ): try again once it's done.
   const typing = document.activeElement;
@@ -1466,14 +1549,21 @@ async function loadSettings() {
         row("Baud rate", pick("baud", String(d.radio.baud), ["4800", "9600", "19200", "38400"].map((b) => ({ id: b, label: b })))),
       ] : [ro("Serial port", d.radio.port), ro("Baud rate", String(d.radio.baud))]),
       toggle("Connect at launch, and when WSJT-X quits", "connectAtLaunch", d.radio.connectAtLaunch),
-    ], "Connecting only reads the radio; nothing is sent on the air until you press Start."),
+    ], "FT-991/991A, FT-891, FT-710, FTdx10, FTdx101. Connecting only reads the radio; nothing is sent on the air until you press Start. PTT is by CAT, the mode is set to DATA-USB, and the radio is unkeyed if anything goes wrong (a transmission over its time, Halt Tx, quitting, or a crash)."),
     section("Audio", [
       ...(ed ? [
         row("Input (from radio)", pick("audioIn", a.in, a.inputs, "Choose the radio's audio input")),
         seg("Channel", "inRight", a.right ? 1 : 0, [[0, "Left / Mono"], [1, "Right"]]),
         row("Output (to radio)", pick("audioOut", a.out, a.outputs, "Choose the radio's audio output")),
       ] : [ro("Input (from radio)", d.audio.in), ro("Channel", a.right ? "Right" : "Left / Mono"), ro("Output (to radio)", a.out)]),
-      step("Tx level", "attenuation", a.attenuation, 0, 30, 0.5, (v) => (v === 0 ? "Full" : `−${v.toFixed(1)} dB`)),
+      row("Tx level", (() => {
+        // A slider (0 to −30 dB), sent when it's let go.
+        const lab = h("span", { class: "mono slider-val", text: a.attenuation === 0 ? "Full" : `−${a.attenuation.toFixed(1)} dB` });
+        const r = h("input", { type: "range", class: "slider", min: 0, max: 30, step: 0.5, value: a.attenuation, disabled: !can,
+          oninput: (e) => { const v = +e.target.value; lab.textContent = v === 0 ? "Full" : `−${v.toFixed(1)} dB`; },
+          onchange: (e) => set("attenuation", +e.target.value) });
+        return h("div", { class: "slider-row" }, r, lab);
+      })()),
       step("PTT to audio delay", "txDelay", a.txDelay, 0, 0.5, 0.1, (v) => `${v.toFixed(1)} s`),
     ]),
     section("Operating", [
@@ -1484,32 +1574,59 @@ async function loadSettings() {
       step("FT8: give up after", "maxCalls", o.maxCalls, 1, 20, 1, (v) => `${v} calls`),
       step("FT4: give up after", "maxCallsFT4", o.maxCallsFT4, 1, 30, 1, (v) => `${v} calls`),
       toggle("No repeat QSOs", "skipWorked", o.skipWorked, "skip stations already worked on this band today (UTC)"),
-      toggle("Split operation (Fake It)", "splitFakeIt", o.splitFakeIt, "as in WSJT-X: Tx audio always 1500–2000 Hz"),
+      toggle("Split operation (Fake It)", "splitFakeIt", o.splitFakeIt, "as in WSJT-X: Tx audio always 1500–2000 Hz. The dial moves in 500 Hz steps while transmitting, so the audio stays where the passband is flat and its harmonics fall outside it."),
       toggle("Move off busy Tx frequencies automatically (before a CQ or a call)", "autoClearFreq", o.autoClearFreq),
-      ...(o.splitFakeIt ? [] : [step("Highest Tx audio", "txMaxHz", o.txMaxHz, 1000, 3000, 100, (v) => `${v} Hz`)]),
+      ...(o.splitFakeIt ? [] : [row("Highest Tx audio", h("div", { class: "stepper" },
+        h("button", { disabled: !can || o.txMaxHz <= 1000, onclick: () => set("txMaxHz", o.txMaxHz - 100) }, "−"),
+        h("span", { text: `${o.txMaxHz} Hz` }),
+        h("button", { disabled: !can || o.txMaxHz >= 3000, onclick: () => set("txMaxHz", o.txMaxHz + 100) }, "+")),
+        "without split, moving off a busy frequency stays at or below this. Lower it if the radio loses power on high audio.")]),
       step("Tx watchdog", "watchdogMinutes", o.watchdogMinutes, 0, 60, 5, (v) => (v === 0 ? "Off" : `${v} min`)),
       step("Keep stations in the roster", "rosterMinutes", o.rosterMinutes, 1, 15, 1, (v) => `${v} min`),
       seg("Decoding", "depth", o.depth, [[1, "Fast"], [2, "Normal"], [3, "Deep"]]),
       ro("Decoder", o.decoder),
+      h("div", { class: "set-note", text: "WSJT-X's own decoder (jt9) decodes each period when it's installed, so you see what WSJT-X would. QSO Studio's decoder runs alongside: it names hashed calls (<...>) and adds the few weak signals jt9 misses." }),
     ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
     section("Log", [
-      toggle("Also add QSOs to WSJT-X's log", "writeWSJTXLog", d.log.writeWSJTXLog),
+      ...(d.log.path ? [row("QSO Studio's log", h("div", { class: "btn-row" },
+        h("button", { class: "btn small", disabled: !can, onclick: () => act("openLogFolder") }, `Show on ${host}`),
+        h("button", { class: "btn small", disabled: !can, onclick: () => act("reloadLog") }, "Reload")), d.log.path)] : []),
+      toggle("Also add QSOs to WSJT-X's log (wsjtx_log.adi), if WSJT-X is installed", "writeWSJTXLog", d.log.writeWSJTXLog),
       toggle("Play a sound when a QSO is logged", "soundOnLog", d.log.soundOnLog, `plays on ${host}`),
-      row("Sound", (() => {
-        const sel = h("select", { class: "select", disabled: !can || !d.log.soundOnLog, onchange: (e) => set("logSound", e.target.value) },
-          d.log.sounds.map((x) => new Option(x, x, false, x === d.log.logSound)));
-        return sel;
-      })()),
-    ]),
+      row("Sound", h("div", { class: "btn-row" },
+        h("select", { class: "select", disabled: !can || !d.log.soundOnLog,
+          // Picked: heard at once, as on the Mac.
+          onchange: (e) => set("logSound", e.target.value).then(() => act("testSound")) },
+          d.log.sounds.map((x) => new Option(x, x, false, x === d.log.logSound))),
+        h("button", { class: "btn small", title: "Play it", disabled: !can || !d.log.soundOnLog, onclick: () => act("testSound") }, "▶"))),
+    ], "Every QSO goes into QSO Studio's own log. Worked-before (new country, band, grid) also counts anything in WSJT-X's log."),
     section("LoTW", [
-      toggle("Upload each QSO to LoTW as it's logged", "lotwUpload", d.lotw.upload),
+      d.lotw.tqsl === false
+        ? row("Upload each QSO to LoTW as it's logged", h("span", { class: "val warn", text: "TQSL isn't installed. Get it from arrl.org/tqsl." }))
+        : toggle("Upload each QSO to LoTW as it's logged", "lotwUpload", d.lotw.upload),
       ed && d.lotw.locations && d.lotw.locations.length
-        ? row("TQSL station location", pick("lotwLocation", d.lotw.location, d.lotw.locations.map((x) => ({ id: x, label: x })), "Choose"))
+        ? row("TQSL station location", pick("lotwLocation", d.lotw.location,
+            d.lotw.locations.map((x) => (typeof x === "string" ? { id: x, label: x } : x)), "Choose"))
         : ro("TQSL station location", d.lotw.location),
-      ro("Status", d.lotw.status),
-    ]),
-    ...(d.web && d.web.urls && d.web.urls.length ? [section("On your phone or tablet", d.web.urls.map((u) => ro("Open", u)),
-      "On the same network, open this address in the phone's browser (Add to Home Screen makes it an app). Anyone on the network can use it, controls included.")] : []),
+      row(d.lotw.status, h("div", { class: "btn-row" },
+        d.lotw.queued > 0 ? h("button", { class: "btn small", disabled: !can || d.lotw.busy, onclick: () => act("lotwRetry") }, "Retry Now") : null,
+        h("button", { class: "btn small", disabled: !can || d.lotw.busy || d.lotw.tqsl === false,
+          onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO in QSO Studio's log goes through TQSL. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload Whole Log"))),
+    ], "Signed and uploaded with ARRL's TQSL, like GridTracker does. If TQSL or the internet isn't available, QSOs wait (even across restarts) and are retried every 5 minutes. TQSL skips anything already uploaded, so nothing is sent twice."),
+    ...(d.web ? [section("Web page", [
+      row("Web page on the local network", h("label", { class: "switch" },
+        h("input", { type: "checkbox", checked: d.web.enabled !== false, disabled: !can, onchange: async (e) => {
+          const on = e.target.checked;
+          // Turned off from a phone, that phone loses the page: say so first.
+          const remote = !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+          if (!on && remote && !(await ask({ title: "Turn off the web page?", text: `This device loses its connection. Turn it back on in Settings on ${host}.`, ok: "Turn Off", cls: "danger" }))) {
+            e.target.checked = true;
+            return;
+          }
+          set("webEnabled", on ? 1 : 0);
+        } }), h("span"))),
+      ...(d.web.urls || []).map((u) => row(h("span", { class: "mono", text: u }), h("a", { class: "btn small", href: u, target: "_blank", rel: "noopener noreferrer" }, "Open"))),
+    ], "The same pages and controls on a phone or tablet on your network. Open the address there, then Share › Add to Home Screen. Anyone on your network can use it, controls included.")] : []),
     section("Alerts and privacy", [
       toggle("Sound when a new country calls CQ", "alertNewCountry", d.alerts.alertNewCountry, `plays on ${host}`),
       toggle("Privacy mode", "privacyMode", d.alerts.privacyMode, "hides your call and grid on screen"),

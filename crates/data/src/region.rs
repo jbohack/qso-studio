@@ -67,16 +67,10 @@ impl RegionLookup {
 
     /// In QSO Studio's cache folder, asking Nominatim. The first time, the Swift app's cache (in
     /// the data folder) is read, if there is one.
+    /// regions.json in the app's data folder (where the Mac app kept it), so a cleared cache
+    /// doesn't mean asking for every grid again.
     pub fn open_default() -> RegionLookup {
-        let dir = paths::cache_dir();
-        if !dir.join("regions.json").exists() {
-            let old = paths::data_dir().join("regions.json");
-            if old.exists() {
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::copy(old, dir.join("regions.json"));
-            }
-        }
-        Self::new(&dir, nominatim())
+        Self::new(&paths::data_dir(), nominatim())
     }
 
     pub fn with_timing(dir: &Path, geocoder: Geocoder, spacing: Duration, retry: Duration) -> RegionLookup {

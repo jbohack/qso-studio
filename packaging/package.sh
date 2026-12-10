@@ -19,7 +19,7 @@ case "$(uname -s)" in
 Darwin)
     APP="dist/QSO Studio.app"
     mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-    cp "$BIN/qso-studio" "$APP/Contents/MacOS/qso-studio"
+    cp "$BIN/qso-studio" "$APP/Contents/MacOS/QSOStudio"
     sed "s/VERSION/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
     cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
     cp Sources/FTX/LICENSE-ft8_lib.txt "$APP/Contents/Resources/"

@@ -871,6 +871,13 @@ impl Cat {
             Msg::Shutdown => {
                 self.polling = false;
                 self.unkey_now();
+                // The unkey put a split dial back and queued "nothing to restore": record it
+                // now, or the next connect would move the dial back to a stale frequency.
+                while let Ok(m) = self.rx.try_recv() {
+                    if let Msg::Persist(hz) = m {
+                        self.persist(hz);
+                    }
+                }
                 self.close_port();
                 return false;
             }

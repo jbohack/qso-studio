@@ -34,8 +34,73 @@ fn set_dock_icon() {
 /// Shows `url` in a window until it's closed, then runs `on_close` (on the main thread, which this
 /// must be called on). Returns an error if the window or web view can't be made (no WebView2 on
 /// an old Windows, no WebKitGTK on Linux): the caller opens the browser instead.
+/// From the menu bar to the event loop.
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Quit,
+}
+
+/// macOS: a menu bar, which a Mac app is expected to have. Edit makes ⌘C, ⌘V, ⌘X, ⌘A and ⌘Z
+/// work in the page's text fields (WebKit routes them through it); Quit (⌘Q) runs the same clean
+/// shutdown as closing the window. The page's own shortcuts (⌘., ⌘↩…) aren't in it, so they
+/// reach the page.
+#[cfg(target_os = "macos")]
+fn mac_menu(proxy: tao::event_loop::EventLoopProxy<UserEvent>) -> Option<muda::Menu> {
+    use muda::accelerator::{Accelerator, Code, Modifiers};
+    use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+    let quit = MenuItem::new("Quit QSO Studio", true, Some(Accelerator::new(Modifiers::META, Code::KeyQ)));
+    let app = Submenu::with_items(
+        "QSO Studio",
+        true,
+        &[
+            &PredefinedMenuItem::about(Some("About QSO Studio"), None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::hide(None),
+            &PredefinedMenuItem::hide_others(None),
+            &PredefinedMenuItem::show_all(None),
+            &PredefinedMenuItem::separator(),
+            &quit,
+        ],
+    )
+    .ok()?;
+    let edit = Submenu::with_items(
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(None),
+            &PredefinedMenuItem::redo(None),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::cut(None),
+            &PredefinedMenuItem::copy(None),
+            &PredefinedMenuItem::paste(None),
+            &PredefinedMenuItem::select_all(None),
+        ],
+    )
+    .ok()?;
+    let window = Submenu::with_items(
+        "Window",
+        true,
+        &[&PredefinedMenuItem::minimize(None), &PredefinedMenuItem::fullscreen(None), &PredefinedMenuItem::separator(), &PredefinedMenuItem::close_window(None)],
+    )
+    .ok()?;
+    let menu = Menu::with_items(&[&app, &edit, &window]).ok()?;
+    menu.init_for_nsapp();
+    window.set_as_windows_menu_for_nsapp();
+    let quit_id = quit.id().clone();
+    let proxy = std::sync::Mutex::new(proxy);
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
+        if e.id == quit_id {
+            let _ = proxy.lock().map(|p| p.send_event(UserEvent::Quit));
+        }
+    })));
+    Some(menu)
+}
+
 pub fn run(url: String, on_close: impl FnOnce() + 'static) -> Result<(), String> {
-    let event_loop = EventLoopBuilder::new().build();
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    let _menu = mac_menu(event_loop.create_proxy());
     let window = WindowBuilder::new()
         .with_title("QSO Studio")
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
@@ -81,11 +146,21 @@ pub fn run(url: String, on_close: impl FnOnce() + 'static) -> Result<(), String>
         if let Event::NewEvents(tao::event::StartCause::Init) = event {
             set_dock_icon();
         }
-        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
-            if let Some(f) = on_close.take() {
-                f();
+        match event {
+            // The window closed, or Quit: stop, let go of the radio, and exit.
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(UserEvent::Quit) => {
+                if let Some(f) = on_close.take() {
+                    f();
+                }
+                *flow = ControlFlow::Exit;
             }
-            *flow = ControlFlow::Exit;
+            // Ended some other way (the system quitting the app): the same shutdown, once.
+            Event::LoopDestroyed => {
+                if let Some(f) = on_close.take() {
+                    f();
+                }
+            }
+            _ => {}
         }
     });
 }

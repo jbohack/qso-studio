@@ -220,6 +220,10 @@ impl WebServer {
         }
     }
 
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Wakes the accept loop so it sees a change.
     fn wake(&self) {
         let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], self.port)), Duration::from_millis(200));

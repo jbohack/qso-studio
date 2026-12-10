@@ -3,9 +3,9 @@
 use chrono::{Local, TimeZone, Utc};
 
 /// "1,086 mi" (miles, with a thousands separator, as the Swift app shows in en_US).
+/// One formatter for every page (the log's, so a QSO reads the same everywhere).
 pub fn distance(km: f64) -> String {
-    let mi = (km * 0.621_371).round() as i64;
-    format!("{} mi", group(mi))
+    qso_data::util::distance_text(km)
 }
 
 pub fn group(n: i64) -> String {
