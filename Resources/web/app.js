@@ -887,7 +887,9 @@ function near(at, homeLon) {
   while (lon - homeLon < -180) lon += 360;
   return [at[0], lon];
 }
-/** Geo.arc: the great circle from a to b, bowed toward the pole. */
+/** The great circle from a to b. A short one, nearly straight on the map, is bowed a little
+ *  toward the pole so it reads as a path; a long one curves by itself, and is drawn true (a bow
+ *  there would move it off the real path, over land it doesn't cross). */
 function arc(a, b, bow = 0.16, steps = 48) {
   const r = Math.PI / 180;
   const vec = (c) => [Math.cos(c[0] * r) * Math.cos(c[1] * r), Math.cos(c[0] * r) * Math.sin(c[1] * r), Math.sin(c[0] * r)];
@@ -901,6 +903,8 @@ function arc(a, b, bow = 0.16, steps = 48) {
   let perp = len > 0 ? [-dLat / len, dLon / len] : [0, 0];
   const pole = a[0] + b[0] >= 0 ? 1 : -1;
   if (perp[1] * pole < 0) perp = [-perp[0], -perp[1]];
+  // Full bow up to 20° of arc (about 1,400 mi), none from 60° (about 4,100 mi).
+  const fade = clamp(1 - (omega / r - 20) / 40, 0, 1);
   const out = [];
   let prev = a[1];
   for (let i = 0; i <= steps; i++) {
@@ -915,7 +919,7 @@ function arc(a, b, bow = 0.16, steps = 48) {
     while (lon - prev > 180) lon -= 360;
     while (lon - prev < -180) lon += 360;
     prev = lon;
-    const k = Math.sin(Math.PI * t) * Math.min(len * bow, 6);
+    const k = Math.sin(Math.PI * t) * Math.min(len * bow, 6) * fade;
     out.push([clamp(lat + perp[1] * k, -85, 85), lon + perp[0] * k]);
   }
   return out;
@@ -1034,20 +1038,19 @@ function drawDashMap() {
   autoFrame(d, target, N);
 }
 
-/** Auto Zoom, as on the Mac: working someone, just you and them; otherwise everyone heard. */
+/** Auto Zoom: working someone, just you, them and the line between; otherwise everyone heard. */
 function autoFrame(d, target, N) {
   if (!pref("autoZoom", true) || !d.home) return;
   const home = d.home.at;
   let lat, lon, dLat, dLon;
   if (target) {
-    const t = target.at;
-    const la0 = Math.min(home[0], t[0]), la1 = Math.max(home[0], t[0]);
-    const dl = t[1] - home[1];
-    const lo0 = Math.min(0, dl), lo1 = Math.max(0, dl);
-    const bow = Math.min(25, Math.hypot(la1 - la0, lo1 - lo0) * 0.12);
-    dLat = Math.min(140, Math.max(9, (la1 - la0) * 1.5 + 5 + bow * 2));
-    dLon = Math.min(340, Math.max(14, (lo1 - lo0) * 1.4 + 8));
-    lat = clamp((la0 + la1) / 2, -60, 70); lon = home[1] + (lo0 + lo1) / 2;
+    // The line as drawn: a long path bulges well past its two ends.
+    const path = arc(home, target.at);
+    const lats = path.map((p) => p[0]), lons = path.map((p) => p[1]);
+    const la0 = Math.min(...lats), la1 = Math.max(...lats), lo0 = Math.min(...lons), lo1 = Math.max(...lons);
+    dLat = Math.min(140, Math.max(9, (la1 - la0) * 1.2 + 5));
+    dLon = Math.min(340, Math.max(14, (lo1 - lo0) * 1.15 + 8));
+    lat = clamp((la0 + la1) / 2, -60, 70); lon = (lo0 + lo1) / 2;
   } else {
     const pts = [home, ...d.heard.map((s) => N(s.at))];
     const lats = pts.map((p) => p[0]), lons = pts.map((p) => p[1]);
