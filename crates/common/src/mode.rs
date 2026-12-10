@@ -1,4 +1,4 @@
-//! FT8 / FT4 timing (FTXMode in FTX.swift).
+//! FT8 / FT4 timing.
 
 use std::fmt;
 use std::str::FromStr;

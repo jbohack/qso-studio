@@ -1,5 +1,5 @@
 //! QSO Studio's FT8/FT4 layer: the C engine in Sources/FTX (decoding, encoding, synthesis), WSJT-X's
-//! jt9 decoder, and the QSO sequencer. Ports Sources/App/FTX.swift and Sources/App/QSOEngine.swift.
+//! jt9 decoder, and the QSO sequencer.
 
 pub mod engine;
 mod ffi;

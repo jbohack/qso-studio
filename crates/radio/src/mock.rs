@@ -1,5 +1,4 @@
-//! An in-memory Yaesu that answers CAT like an FT-991A, for tests (no Swift counterpart: the
-//! Swift app was tested on the air). Never touches a real port.
+//! An in-memory Yaesu that answers CAT like an FT-991A, for tests. Never touches a real port.
 
 use crate::cat;
 use crate::link::Link;

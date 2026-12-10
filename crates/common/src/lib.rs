@@ -1,5 +1,5 @@
-//! Shared helpers (ported from Sources/App/Helpers.swift, Geo.swift and parts of Stats.swift and
-//! FTX.swift): bands, call signs, locators, reports, CQ parsing, ADIF, WSJT-X settings, geography.
+//! Shared helpers: bands, call signs, locators, reports, CQ parsing, ADIF, WSJT-X settings,
+//! geography.
 
 pub mod adif;
 pub mod bands;
@@ -15,7 +15,7 @@ pub use geo::{Coord, Geo, Maidenhead};
 pub use mode::FtxMode;
 pub use wsjtx::WsjtxSettings;
 
-/// Seconds since 1970, as a float (the Swift code's `Date().timeIntervalSince1970`).
+/// Seconds since 1970, as a float.
 pub fn now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -1,4 +1,4 @@
-//! WSJT-X's own decoder, the `jt9` program (ports JT9Decoder in Sources/App/FTX.swift).
+//! WSJT-X's own decoder, the `jt9` program.
 
 use std::fs;
 use std::io::Read;
@@ -359,8 +359,7 @@ fn wait_timeout(child: &mut Child, limit: Duration) -> Option<std::process::Exit
     }
 }
 
-/// Asks the child to stop (SIGTERM on Unix, as Swift's Process.terminate; Windows has no such
-/// request: TerminateProcess).
+/// Asks the child to stop (SIGTERM on Unix; Windows has no such request: TerminateProcess).
 fn terminate(child: &mut Child) {
     #[cfg(unix)]
     {

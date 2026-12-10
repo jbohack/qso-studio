@@ -1,6 +1,5 @@
 //! CAT control of Yaesu radios (FT-991A and friends): PTT, dial, split, meters, antenna tuner,
-//! serial port discovery. Ported from Sources/App/Radio.swift (and the port list the Settings
-//! page shows, RosterMap.swift's `SettingsDevices`).
+//! serial port discovery (the port list the Settings page shows).
 //!
 //! ```no_run
 //! use std::sync::Arc;

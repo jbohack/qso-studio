@@ -1,6 +1,5 @@
-//! Yaesu CAT protocol: commands, answers and model IDs (the parsing half of
-//! Sources/App/Radio.swift: `faCommand`, `number`, `model`, and the meter and tuner readings
-//! decoded in its poll).
+//! Yaesu CAT protocol: commands, answers and model IDs (`fa_command`, `number`, `model`, and the
+//! meter and tuner readings the poll decodes).
 
 /// "FA<hz>;" with the 9-digit dial frequency the FT-991 family wants (more digits above 1 GHz).
 pub fn fa_command(hz: u64) -> String {

@@ -1,6 +1,5 @@
-//! The byte link to the radio: a serial port in real life, an in-memory radio in tests. Ports the
-//! serial-port half of Sources/App/Radio.swift (`open`, `closePort`, `sendLocked`, the reads in
-//! `command`), with the `serialport` crate in place of Darwin's termios calls.
+//! The byte link to the radio: a serial port in real life (through the `serialport` crate), an
+//! in-memory radio in tests.
 
 use std::io;
 use std::time::Duration;
@@ -12,7 +11,7 @@ pub trait Link: Send {
     /// Writes the whole command.
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
     /// Reads what has arrived, waiting up to about 0.1 s for something (Ok(0) if nothing came:
-    /// the Swift code's VMIN 0, VTIME 1).
+    /// termios VMIN 0, VTIME 1).
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     /// Discards anything received but not read (tcflush TCIFLUSH).
     fn clear_input(&mut self) -> io::Result<()>;

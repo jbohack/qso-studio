@@ -1,5 +1,5 @@
 //! Sequencing scenarios from the December 2026 review: false AP calls, pileups, give-ups and
-//! resumes, repeats after a finished QSO, late manual calls (ports Tests/sim/SequencingTests.swift).
+//! resumes, repeats after a finished QSO, late manual calls.
 
 use std::sync::Arc;
 
@@ -134,7 +134,7 @@ fn t3_rr73_again_after_other_qso() {
     assert_eq!(msg(&e), "W1AW KD0TST RR73", "A gets RR73 again");
 }
 
-/// Swift runs these two scenarios without checks (traces only); ported so they still run.
+/// These two scenarios run without checks (traces only).
 #[test]
 fn t3_unchecked_scenarios() {
     let mut e = engine(OpMode::Hunt);

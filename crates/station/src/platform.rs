@@ -1,8 +1,8 @@
 //! What each system needs for PTT timing to hold while QSO Studio is in the background, and to
 //! stop transmitting before the computer sleeps.
 
-/// macOS: App Nap would slow the timers of an app whose window is hidden or covered (the Swift
-/// app's beginActivity(.userInitiated, .latencyCritical)). keepawake only stops idle sleep.
+/// macOS: App Nap would slow the timers of an app whose window is hidden or covered, so it's
+/// turned off for this app (NSAppSleepDisabled). keepawake only stops idle sleep.
 /// Also wakes the display fully at launch: started during a dark wake (an installer, the lid
 /// closed), the app would fall asleep again with its USB audio dead.
 #[cfg(target_os = "macos")]
@@ -20,10 +20,10 @@ pub fn latency_critical() {
 #[cfg(not(target_os = "macos"))]
 pub fn latency_critical() {}
 
-/// Runs `f` just before the computer sleeps (it waits for `f`): stop transmitting, as the Mac
-/// app did on NSWorkspace's willSleep. macOS: IOKit's system power notifications (with or
-/// without a window). Windows: WM_POWERBROADCAST, through the radio's hidden window. Linux: not
-/// before; the station notices the sleep when it wakes and stops then.
+/// Runs `f` just before the computer sleeps (it waits for `f`): stop transmitting. macOS: IOKit's
+/// system power notifications (with or without a window). Windows: WM_POWERBROADCAST, through the
+/// radio's hidden window. Linux: not before; the station notices the sleep when it wakes and stops
+/// then.
 pub fn on_will_sleep(f: impl Fn() + Send + Sync + 'static) {
     #[cfg(target_os = "macos")]
     mac::on_will_sleep(Box::new(f));

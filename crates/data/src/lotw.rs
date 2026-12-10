@@ -1,4 +1,4 @@
-//! LoTW uploads through ARRL's TQSL (ported from Sources/App/LoTW.swift), with the queue of
+//! LoTW uploads through ARRL's TQSL, with the queue of
 //! QSOs waiting kept on disk.
 
 use crate::util::{self, plural};
@@ -15,13 +15,13 @@ use std::time::{Duration, Instant, SystemTime};
 pub struct Pending {
     pub call: String,
     pub record: String,
-    /// Seconds since 1970. Stored as the Swift app's Codable `Date` (seconds since 2001), so a
-    /// queue left by the macOS app is read as it was written.
-    #[serde(with = "swift_date")]
+    /// Seconds since 1970. Stored in lotw_queue.json as seconds since 2001 (the file's format
+    /// from the start), so queues already on disk read as they were written.
+    #[serde(with = "since_2001")]
     pub since: f64,
 }
 
-mod swift_date {
+mod since_2001 {
     use serde::{Deserialize, Deserializer, Serializer};
     /// 2001-01-01 00:00 UTC, Foundation's reference date.
     const REFERENCE: f64 = 978_307_200.0;
@@ -555,7 +555,7 @@ mod tests {
         assert_eq!(q.len(), 2);
         assert_eq!(q[0].call, "K1ABC");
         assert!((q[0].since - qso_common::now()).abs() < 60.0);
-        // Stored as the Swift app's Date: seconds since 2001.
+        // Stored as seconds since 2001.
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("lotw_queue.json")).unwrap()).unwrap();
         let since = raw[0]["since"].as_f64().unwrap();
         assert!((since - (qso_common::now() - 978_307_200.0)).abs() < 60.0);
@@ -563,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_swift_apps_queue() {
+    fn reads_queues_already_on_disk() {
         let q: Vec<Pending> =
             serde_json::from_str(r#"[{"call":"K1ABC","record":"<call:5>K1ABC <eor>\n","since":786000000.5}]"#).unwrap();
         assert_eq!(q[0].since, 786_000_000.5 + 978_307_200.0);

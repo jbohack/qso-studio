@@ -1,4 +1,4 @@
-//! The web page's data and controls (WebAPI.swift). The page (Resources/web) asks for these as
+//! The web page's data and controls. The page (Resources/web) asks for these as
 //! JSON: /api/state every second (what the Dashboard shows), the rest when it opens a page or when
 //! `versions` says something changed. Private mode is honoured.
 
@@ -427,7 +427,7 @@ impl Inner {
             self.decoder_in_use.clone()
         };
         json!({
-            "editable": true, "hostName": host_name(),
+            "hostName": host_name(),
             "wsjtxFound": qso_common::paths::wsjtx_ini().exists(),
             "station": {"call": if self.s.privacy_mode { self.shown_call() } else { self.s.my_call.clone() },
                         "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
@@ -717,7 +717,6 @@ impl Inner {
                 self.s.web_enabled = on;
                 self.apply_web_enabled();
             }
-            // The desktop app sets these here too (the Mac app in its own window).
             "myCall" => {
                 // Privacy mode shows a mask in the field: an edit of it isn't the call.
                 if self.s.privacy_mode || !v.is_ascii() {

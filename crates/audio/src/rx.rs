@@ -1,4 +1,4 @@
-//! Receive audio (`RxAudio` in Sources/App/Audio.swift).
+//! Receive audio.
 //!
 //! Reads the rig's audio (read-only: macOS and Windows let several apps share an input, so
 //! WSJT-X keeps working; on Linux that depends on the PCM, see devices.rs), converts it to 12 kHz
@@ -8,7 +8,7 @@
 //! Threads: cpal streams stay on an owner thread ("qso-rx-audio"), which opens and closes them
 //! on command (only the newest command counts: a dead device's slow close mustn't queue up
 //! restarts). The stream's callback only picks the channel, stamps the chunk with UTC and hands
-//! it to a DSP thread ("qso-rx-dsp", the Swift's capture queue), which resamples, fills the ring
+//! it to a DSP thread ("qso-rx-dsp"), which resamples, fills the ring
 //! and makes the waterfall. Everything public takes `&self` and may be called from any thread.
 
 use std::collections::VecDeque;
@@ -24,9 +24,9 @@ use crate::resample::Resampler;
 use crate::waterfall::{self, WaterfallDsp, WebWaterfall, FFT_LEN, ROWS, ROW_SAMPLES};
 use crate::{ChangeCallback, LogCallback};
 
-/// The receiver's state (the Swift's `RxAudio.State`). `Asking` and `Denied` were macOS's
-/// microphone permission: here `Denied` is reported when the system refuses the stream with a
-/// permission error; nothing reports `Asking` (macOS asks by itself when the stream opens).
+/// The receiver's state. `Asking` and `Denied` are for macOS's microphone permission: `Denied` is
+/// reported when the system refuses the stream with a permission error; nothing reports `Asking`
+/// (macOS asks by itself when the stream opens).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "state", content = "detail", rename_all = "camelCase")]
 pub enum RxState {
@@ -130,7 +130,7 @@ impl Ring {
         out
     }
 
-    /// The newest `n` samples (raw ring contents, as the Swift's waterfall read them).
+    /// The newest `n` samples (raw ring contents, as the waterfall reads them).
     pub(crate) fn last(&self, n: usize) -> Vec<f32> {
         let size = RING_SIZE as i64;
         let end = self.write_pos.max(0);
@@ -166,7 +166,7 @@ struct RxData {
     all_zero: bool,
 }
 
-/// The DSP thread's state (the Swift's "audio queue state").
+/// The DSP thread's state.
 struct Dsp {
     gen: u64,
     resampler: Option<Resampler>,
@@ -229,7 +229,7 @@ impl Shared {
         }
     }
 
-    /// One captured chunk (the Swift's `captureOutput`, after the format checks).
+    /// One captured chunk, after the format checks.
     fn process(&self, c: Chunk) {
         if c.gen != self.gen.load(Ordering::SeqCst) || c.data.is_empty() || c.rate == 0 {
             return;
@@ -328,7 +328,7 @@ impl Shared {
         lock(&self.data).last_error = Some(msg.clone());
         self.changed();
         // A device that went away just stops delivering audio: `silent_for` grows and the station
-        // opens it again (as with the Swift's capture session, which never said why).
+        // opens it again.
         if dead {
             self.log(&format!("Audio input {device}: {msg}"));
         }

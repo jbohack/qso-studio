@@ -1,4 +1,4 @@
-// Portability for QSO Studio's engine: the same C builds with clang on macOS (the Swift app),
+// Portability for QSO Studio's engine: the same C builds with clang on macOS,
 // gcc on Linux, and gcc (MinGW) or MSVC on Windows. On macOS everything here is what the engine
 // used before (pthreads, sysctl, Grand Central Dispatch).
 #ifndef QS_PORT_H

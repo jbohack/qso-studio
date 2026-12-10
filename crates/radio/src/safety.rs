@@ -1,6 +1,5 @@
-//! Crash-time unkey (the `catFD`, `unkeyBytes`, `restoreBytes`, `writeUnkey`, `unkeyAndExit` and
-//! `installSafetyHandlers` globals of Sources/App/Radio.swift): if the app is killed or crashes
-//! mid-transmission, the radio is still unkeyed and, if the dial was moved for split, put back.
+//! Crash-time unkey: if the app is killed or crashes mid-transmission, the radio is still unkeyed
+//! and, if the dial was moved for split, put back.
 //!
 //! Unix: signal handlers (SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGABRT, SIGSEGV, SIGBUS, SIGILL,
 //! SIGTRAP, SIGFPE, SIGSYS) and atexit. A handler the app installed before (Ctrl-C's clean

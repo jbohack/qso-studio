@@ -1,6 +1,5 @@
-//! The waterfall and spectrum (`RxAudio.makeRow`, `passbandTopHz` and `webWaterfall` in
-//! Sources/App/Audio.swift), without the Mac UI's CGImage: rows as palette indexes, as the web
-//! page draws them (Resources/web/app.js `loadWaterfall` base64-decodes `px` and `spectrum`).
+//! The waterfall and spectrum: rows as palette indexes, as the web page draws them
+//! (Resources/web/app.js `loadWaterfall` base64-decodes `px` and `spectrum`).
 
 use std::sync::Arc;
 
@@ -196,7 +195,7 @@ pub fn web_json(seq: i64, rows: &[WebRow], spectrum: &[u8]) -> serde_json::Value
 }
 
 /// WSJT-X-like palette: dark navy noise, blue, then yellow and red for strong signals.
-/// RGBA bytes packed little-endian (R in the low byte), as the Swift's image and app.js use.
+/// RGBA bytes packed little-endian (R in the low byte), as app.js uses.
 pub fn palette() -> [u32; 256] {
     let stops: [(f64, [f64; 3]); 6] = [
         (0.00, [0.00, 0.00, 0.10]),

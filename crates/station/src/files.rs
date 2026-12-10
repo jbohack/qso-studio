@@ -1,6 +1,6 @@
-//! Station's files (from Station.swift): ALL.TXT (every decode and transmission, as WSJT-X writes
-//! it), grids heard before (from both ALL.TXTs), following WSJT-X's band and mode, the LoTW user
-//! list, and the one-time copy of WSJT-X's log.
+//! Station's files: ALL.TXT (every decode and transmission, as WSJT-X writes it), grids heard
+//! before (from both ALL.TXTs), following WSJT-X's band and mode, the LoTW user list, and the
+//! one-time copy of WSJT-X's log.
 
 use chrono::{TimeZone, Utc};
 use qso_common::{paths, Calls, Locator};

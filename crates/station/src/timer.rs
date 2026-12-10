@@ -1,6 +1,6 @@
-//! PTT timing (Station.runAt and DispatchWorkItem in the Swift app): work items run at a UTC time
-//! on their own thread, within about a millisecond, so a busy station (a web request, a decode)
-//! can never make PTT late. Items can be cancelled until they run.
+//! PTT timing: work items run at a UTC time on their own thread, within about a millisecond, so a
+//! busy station (a web request, a decode) can never make PTT late. Items can be cancelled until
+//! they run.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// A piece of work to run once at a set time, unless cancelled first (DispatchWorkItem).
+/// A piece of work to run once at a set time, unless cancelled first.
 pub struct WorkItem {
     cancelled: AtomicBool,
     job: Mutex<Option<Job>>,
@@ -92,7 +92,7 @@ pub fn run_at(t: f64, item: Arc<WorkItem>) {
 }
 
 /// Runs `f` on the timing thread as soon as it's free (after anything already due): PTT-off after
-/// a PTT-on already in flight (Swift's `pttQueue.async`).
+/// a PTT-on already in flight.
 pub fn run_soon(f: impl FnOnce() + Send + 'static) {
     run_at(0.0, WorkItem::new(f));
 }

@@ -1,7 +1,7 @@
-//! The QSO sequencer (ports Sources/App/QSOEngine.swift).
+//! The QSO sequencer.
 //!
-//! Times are seconds since 1970 (`f64`); the Swift code's default `now: Date = Date()` arguments
-//! are explicit here (pass `qso_common::now()`).
+//! Times are seconds since 1970 (`f64`); functions that need the clock take it as `now` (pass
+//! `qso_common::now()`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ftx::{trim_ws, Decode, FtxEncoder};
 
-/// Swift's `Date.distantPast` (0001-01-01), seconds since 1970.
+/// Long ago: 0001-01-01, in seconds since 1970.
 const DISTANT_PAST: f64 = -62_135_596_800.0;
 
 /// How QSO Studio operates (the same choices as QSO Pilot).
@@ -294,7 +294,7 @@ pub struct Target {
 }
 
 impl Target {
-    /// Swift's memberwise init with its defaults (sent, rcvd "", tries, busy, holdUntil 0, flags off).
+    /// A new target, nothing exchanged yet (sent, rcvd "", tries, busy, hold_until 0, flags off).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         call: &str,
@@ -429,7 +429,7 @@ impl QSOEngine {
     /// Periods to keep calling a new country that's working someone else (a pileup).
     pub const MAX_BUSY_NEW_COUNTRY: i64 = 8;
 
-    /// A stopped engine. `now`: the clock (Swift initializes `lastReplyAt` to `Date()`).
+    /// A stopped engine. `now`: the clock (the last reply time starts there).
     pub fn new(now: f64) -> QSOEngine {
         QSOEngine {
             settings: EngineSettings::default(),
@@ -539,7 +539,7 @@ impl QSOEngine {
 
     // MARK: Control
 
-    /// Swift's `start(now:oneShot:)` (defaults: now, false).
+    /// Starts automation. `one_shot`: a single QSO started by hand (usually false).
     pub fn start(&mut self, now: f64, one_shot: bool) {
         self.running = true;
         self.one_shot = one_shot;
@@ -556,7 +556,7 @@ impl QSOEngine {
     }
 
     /// Stops automation. The current transmission (if any) is the station's to halt.
-    /// (Swift's default `why`: "Stopped".)
+    /// `why` becomes the phase shown (usually "Stopped").
     pub fn stop(&mut self, why: &str) {
         self.running = false;
         self.one_shot = false;
@@ -576,7 +576,7 @@ impl QSOEngine {
     }
 
     /// Lets the QSO in progress finish, then stops (nothing in progress: stops now).
-    /// (Swift's default `why`: "Stopped".)
+    /// `why` as for `stop` (usually "Stopped").
     pub fn finish_then_stop(&mut self, why: &str) {
         if !self.running {
             return;
@@ -1019,7 +1019,7 @@ impl QSOEngine {
                         }
                         Some((d, cq))
                     })
-                    // Swift's max(by:): the last of equal maxima, as Rust's max_by_key.
+                    // The strongest; the last of equal maxima (as max_by_key returns).
                     .max_by_key(|(d, _)| d.snr);
                 if let Some((_, cq)) = dx {
                     self.skip_until.insert(t.call.clone(), now + 2.0 * 60.0);
@@ -1302,7 +1302,7 @@ impl QSOEngine {
             let score = (ctx.tier)(&t.call, grid.as_deref()) * 100 + c.decode.snr;
             ranked.push((t, score));
         }
-        ranked.sort_by_key(|x| std::cmp::Reverse(x.1)); // stable, as Swift's sort
+        ranked.sort_by_key(|x| std::cmp::Reverse(x.1)); // stable: equal scores keep their order
         if let Some((t, _)) = ranked.into_iter().next() {
             self.callers.retain(|c| !Calls::same(&c.msg.from, &t.call));
             self.target = Some(t.clone());

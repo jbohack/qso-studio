@@ -20,8 +20,5 @@ qso-data = { path = "../data" }
 cpal = "0.18.2"
 ureq = "2"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-plist = "1"
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Media"] }

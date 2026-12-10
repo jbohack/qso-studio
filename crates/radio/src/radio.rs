@@ -1,17 +1,17 @@
-//! The radio over CAT: Sources/App/Radio.swift's `Radio` class.
+//! The radio over CAT: `Radio`.
 //!
 //! Yaesu FT-991 / FT-991A (and most newer Yaesu rigs: FT-710, FTdx10, FTdx101) over CAT.
 //! Never connects by itself: the port is opened only when you press Connect, and not while
 //! WSJT-X is running (it owns the radio then).
 //!
-//! Threading (the Swift serial DispatchQueue + `io` NSLock + main-thread @Published):
+//! Threading:
 //! - one CAT thread owns the port's read handle and does everything that waits for an answer
 //!   (connect, polling, dial changes, the tuner, split checks), in order, from a command channel;
 //! - writes go through a second handle to the same port, under the `io` lock, from any thread:
 //!   `key_line` sends PTT straight to the radio instead of queueing behind a poll (a poll can
 //!   wait up to 0.4 s for an answer), so the transmitter is keyed when the audio starts;
-//! - what the Swift class publishes is a `RadioStatus` behind its own lock, with a version number
-//!   bumped on every change;
+//! - what the radio reports is a `RadioStatus` behind its own lock, with a version number bumped
+//!   on every change;
 //! - callbacks (`on_split_problem`, `on_change`) run on a small events thread of their own, never
 //!   under a lock and never holding up the CAT thread.
 
@@ -51,7 +51,7 @@ pub struct TxPeaks {
     pub readings: u32,
 }
 
-/// Everything the Swift class publishes, as one snapshot.
+/// Everything the radio reports, as one snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RadioStatus {
     pub state: State,
@@ -95,8 +95,8 @@ impl Default for RadioStatus {
     }
 }
 
-/// How the transmitter is keyed. The Swift app keys by CAT only ("TX1;" / "TX0;"); RTS / DTR
-/// are for radios or setups that key by a serial line (the FT-991A's Standard port, say).
+/// How the transmitter is keyed. CAT ("TX1;" / "TX0;") is the default; RTS / DTR are for radios
+/// or setups that key by a serial line (the FT-991A's Standard port, say).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PttMethod {
@@ -109,7 +109,7 @@ pub enum PttMethod {
 #[derive(Debug, Clone)]
 pub struct RadioOptions {
     /// Where the receive dial is kept while it's moved for split, so a restart after a kill
-    /// mid-transmission can put it back (the Swift "splitRestoreDialHz" default). None: not kept.
+    /// mid-transmission can put it back. None: not kept.
     pub restore_file: Option<PathBuf>,
     /// Install the crash-time unkey handlers on connect (signals, panic hook, atexit).
     pub safety_handlers: bool,
@@ -127,7 +127,7 @@ impl Default for RadioOptions {
 pub type TextCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// The Swift default for `maxSeconds`.
+/// The default for `max_seconds`, the longest the transmitter stays keyed.
 pub const DEFAULT_MAX_SECONDS: f64 = 16.0;
 
 const COMMAND_WAIT: Duration = Duration::from_millis(400);
@@ -468,7 +468,7 @@ impl Radio {
     }
 
     /// Told (on the radio's events thread) after `status()` changes; several changes in a row
-    /// may come as one call (the Swift objectWillChange sink).
+    /// may come as one call.
     pub fn set_on_change(&self, f: Option<ChangeCallback>) {
         *self.inner.on_change.lock().unwrap_or_else(|e| e.into_inner()) = f;
     }
@@ -479,7 +479,7 @@ impl Radio {
         *self.inner.ptt_config.lock().unwrap_or_else(|e| e.into_inner()) = (method, ptt_port.filter(|p| !p.trim().is_empty()));
     }
 
-    /// The serial ports to offer (the Swift `Radio.ports()`).
+    /// The serial ports to offer.
     pub fn ports() -> Vec<String> {
         ports::ports()
     }
@@ -726,9 +726,8 @@ fn open_serial(port: &str, baud: u32, ptt: PttMethod, ptt_port: Option<&str>) ->
         (PttMethod::Cat, _) | (_, None) => None,
         (_, Some(p)) => Some(Box::new(SerialLink::open_lines(p, baud).map_err(|e| open_error(p, &e))?)),
     };
-    // Opening a port on macOS and Linux raises DTR and RTS (the Swift app ran like that); Windows
-    // leaves them low, and an FT-991A with CAT RTS enabled then doesn't answer. Raise them, except
-    // a line that keys the radio.
+    // Opening a port on macOS and Linux raises DTR and RTS; Windows leaves them low, and an FT-991A
+    // with CAT RTS enabled then doesn't answer. Raise them, except a line that keys the radio.
     let same_port_line = ptt_line.is_none() && ptt != PttMethod::Cat;
     if cfg!(windows) {
         if !(same_port_line && ptt == PttMethod::Dtr) {

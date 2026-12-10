@@ -1,4 +1,4 @@
-//! QSO Studio on the local network (WebServer.swift): http://<this computer>:8075 is the app, for
+//! QSO Studio on the local network: http://<this computer>:8075 is the app, for
 //! the desktop window and for a phone or tablet: the same pages and controls. The page itself is
 //! Resources/web, built into the program; its data comes from /api/... (JSON).
 //!

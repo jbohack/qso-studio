@@ -1,7 +1,6 @@
-//! Who hears you, from PSK Reporter (ported from Sources/App/PSKReporter.swift: the `PSKReporter`
-//! class, `PSKSummary`, and Station's `pskWindows`, `pskSummary(window:allBands:)`,
-//! `compareText` and `ago`, here free functions taking the station's data), and the web page's
-//! PSK JSON (WebAPI.swift's `pskJSON`).
+//! Who hears you, from PSK Reporter (`PskReporter`, `PskSummary`, and `PSK_WINDOWS`,
+//! `psk_summary`, `compare_text` and `ago`, free functions taking the station's data), and the web
+//! page's PSK JSON.
 
 use crate::country::CountryFile;
 use crate::propagation::Status;
@@ -403,7 +402,7 @@ pub fn transmitted_lately(last_tx_at: Option<f64>, now: f64) -> bool {
     last_tx_at.is_some_and(|t| now - t < 3600.0)
 }
 
-/// The last of equal maxima (Swift's `max(by:)`).
+/// The farthest spot with a distance; the last of equal maxima.
 fn farthest<'a>(it: impl Iterator<Item = &'a Spot>) -> Option<&'a Spot> {
     let mut best: Option<&Spot> = None;
     for s in it.filter(|s| s.km.is_some()) {
@@ -560,8 +559,8 @@ pub fn ago(t: f64, now: f64) -> String {
 
 /// `/api/psk?window=&all=`: the PSK Reporter page. `window` is the page's (seconds; pass 3600 if
 /// it sent none or garbage), `home` the station's grid's center, `shown_call` its call as shown
-/// (private mode hides it). Marks the reports as viewed (as the Swift app did), so they're kept
-/// fresh while the page is open.
+/// (private mode hides it). Marks the reports as viewed, so they're kept fresh while the page is
+/// open.
 pub fn psk_json(psk: &Arc<PskReporter>, st: &PskStation, window: f64, all_bands: bool, home: Option<Coord>, shown_call: &str) -> Value {
     psk.viewed();
     psk_json_from(&psk.snapshot(), st, window, all_bands, home, shown_call, qso_common::now())

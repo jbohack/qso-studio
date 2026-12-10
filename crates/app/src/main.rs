@@ -55,7 +55,7 @@ fn main() {
     }
     let url = format!("http://127.0.0.1:{port}/");
 
-    // Already running (this or the Mac app): only one may own the radio. Show that one.
+    // Already running: only one may own the radio. Show that one.
     if already_running(port) {
         show_existing(ui, &url);
         return;

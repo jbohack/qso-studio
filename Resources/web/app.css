@@ -1,6 +1,5 @@
-/* QSO Studio on a phone or tablet: the Mac app's pages, laid out for touch. Light and dark follow
-   the device. Phone: one column and a tab bar. Wide (tablet, computer): a sidebar and the Mac's
-   two-column Dashboard. */
+/* QSO Studio's pages. Light and dark follow the device. Phone: one column and a tab bar, laid out
+   for touch. Wide (tablet, computer): a sidebar and a two-column Dashboard. */
 
 :root {
   color-scheme: light dark;
@@ -483,7 +482,7 @@ table.pairs td.bad { color: #f18a59; font-weight: 600; }
 
 /* =====================================================================================
    The computer: the app's window, or a browser with a mouse and room (html.desk, set in
-   app.js). The Mac app's look: system-size text and controls, a quiet sidebar, window-grey
+   app.js). A desktop look: system-size text and controls, a quiet sidebar, window-grey
    backgrounds, and a Dashboard that fills the window (map and waterfall take the room).
    ===================================================================================== */
 
@@ -641,7 +640,7 @@ html.desk {
 .desk .set-row input[type=text] { font-size: 13px; padding: 3px 8px; width: 110px; border-radius: 6px; }
 .desk .switch { transform: scale(.8); transform-origin: right center; }
 
-/* Roster and Log on a computer: a toolbar row, then a table (as the Mac app's) */
+/* Roster and Log on a computer: a toolbar row, then a table */
 .desk #p-roster.on, .desk #p-log.on { display: flex; flex-wrap: wrap; align-items: center; align-content: flex-start; gap: 8px 12px; }
 .desk #p-roster .seg-full, .desk #p-log .seg-full { width: auto; margin: 0; }
 .desk #p-roster .search { width: 220px; margin: 0; } .desk #p-log .search { width: 270px; margin: 0; }

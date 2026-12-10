@@ -1,5 +1,5 @@
-//! Small shared helpers: HTTP GETs, the date and distance formats the Swift app used (Pages.swift's
-//! `LogPage.distance`, WebAPI.swift's formatters), and JSON numbers as JSONSerialization wrote them.
+//! Small shared helpers: HTTP GETs, the date and distance formats the pages show, and JSON numbers
+//! (whole values without ".0", NaN and infinity as null).
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde_json::Value;
@@ -84,8 +84,7 @@ pub fn local_hhmmss(t: f64) -> String {
     local(t).format("%H:%M:%S").to_string()
 }
 
-/// The Swift app's short local time (DateFormatter's `.short` time style, here as en_US writes
-/// it: "3:45 PM").
+/// A short local time, as en_US writes it: "3:45 PM".
 pub fn short_time(t: f64) -> String {
     local(t).format("%-I:%M %p").to_string()
 }
@@ -110,8 +109,7 @@ pub fn distance_text(km: f64) -> String {
     format!("{}{} mi", if mi < 0.0 { "-" } else { "" }, grouped)
 }
 
-/// A number as Foundation's JSONSerialization wrote it: whole values without ".0", and NaN or
-/// infinity as null (the Swift app replaced them before serializing).
+/// A number for the page's JSON: whole values without ".0", and NaN or infinity as null.
 pub fn num(v: f64) -> Value {
     if !v.is_finite() {
         Value::Null
@@ -122,7 +120,7 @@ pub fn num(v: f64) -> Value {
     }
 }
 
-/// Swift's `String.capitalized`: each word's first letter upper case, the rest lower case.
+/// Each word's first letter upper case, the rest lower case.
 pub fn capitalized(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_word = false;

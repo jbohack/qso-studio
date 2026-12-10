@@ -1,5 +1,5 @@
-//! Callsign -> DXCC entity and continent (ported from Sources/App/Country.swift): `Entity`,
-//! `CountryFile` (cty.dat), and the CQInfo extension (`cq_is_for` and its word lists).
+//! Callsign -> DXCC entity and continent: `Entity`, `CountryFile` (cty.dat), and `cq_is_for`
+//! (whether a directed CQ is meant for us) with its word lists.
 
 use qso_common::{paths, Calls, Coord, CqInfo};
 use std::collections::{HashMap, HashSet};

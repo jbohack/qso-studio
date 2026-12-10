@@ -1,5 +1,4 @@
 # Build output
-/build/
 *.o
 *.app/
 
@@ -11,3 +10,4 @@
 
 # Rust
 /target/
+/dist/

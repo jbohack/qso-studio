@@ -1,12 +1,11 @@
-//! QSO Studio's data services, ported from the Swift app's non-UI code:
+//! QSO Studio's data services:
 //!
-//! - [`country`]: callsign → DXCC entity from cty.dat (Country.swift),
-//! - [`region`]: the state / province a grid square is in (Region.swift),
-//! - [`lotw`]: uploads to LoTW through TQSL (LoTW.swift),
-//! - [`stats`]: the log, its statistics, and the web page's log and statistics JSON (Stats.swift,
-//!   WebAPI.swift),
-//! - [`psk`]: who hears you, from PSK Reporter (PSKReporter.swift, WebAPI.swift),
-//! - [`propagation`]: space weather from N0NBH and NOAA SWPC (Propagation.swift, WebAPI.swift).
+//! - [`country`]: callsign → DXCC entity from cty.dat,
+//! - [`region`]: the state / province a grid square is in,
+//! - [`lotw`]: uploads to LoTW through TQSL,
+//! - [`stats`]: the log, its statistics, and the web page's log and statistics JSON,
+//! - [`psk`]: who hears you, from PSK Reporter,
+//! - [`propagation`]: space weather from N0NBH and NOAA SWPC.
 //!
 //! Times are `f64` seconds since 1970 (UTC). Services that fetch in the background are
 //! `Send + Sync`, shared through `Arc`, run their own threads, and expose a snapshot and a

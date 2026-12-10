@@ -1,6 +1,5 @@
-//! Settings (the Swift app's UserDefaults): one JSON file in the data folder, written whenever a
-//! setting changes. Key names are the Swift app's, so on a Mac the first run picks up the Swift
-//! app's settings (`defaults export`), and otherwise WSJT-X's, as the Swift app did.
+//! Settings: one JSON file in the data folder (settings.json), written whenever a setting changes.
+//! The first run, with no file yet, starts from WSJT-X's settings if it has any.
 
 use qso_common::{paths, Bands, WsjtxSettings};
 use serde::{Deserialize, Serialize};
@@ -117,7 +116,6 @@ pub fn damaged() -> Option<&'static str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     Saved,
-    SwiftApp,
     Wsjtx,
     Defaults,
 }
@@ -127,7 +125,7 @@ impl Settings {
         paths::data_dir().join("settings.json")
     }
 
-    /// The saved settings, else the Swift app's (macOS), else WSJT-X's, else the defaults.
+    /// The saved settings, else WSJT-X's, else the defaults.
     pub fn load() -> (Settings, Origin) {
         let path = Self::path();
         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -141,9 +139,6 @@ impl Settings {
                     let _ = DAMAGED.set(e.to_string());
                 }
             }
-        }
-        if let Some(s) = Self::from_swift_app() {
-            return (s.clamped(), Origin::SwiftApp);
         }
         if let Some(w) = WsjtxSettings::load() {
             let mut s = Settings::default();
@@ -201,52 +196,6 @@ impl Settings {
         std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
         std::fs::rename(&tmp, &path)
     }
-
-    /// macOS: the Swift QSO Studio's settings (UserDefaults), so moving to this version keeps them.
-    #[cfg(target_os = "macos")]
-    fn from_swift_app() -> Option<Settings> {
-        let out = std::process::Command::new("/usr/bin/defaults")
-            .args(["export", "local.nyanbook.qso-studio", "-"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let v: plist::Value = plist::from_bytes(&out.stdout).ok()?;
-        let dict = v.as_dictionary()?;
-        dict.get("myCall")?;
-        // Through JSON: the plist's keys are the same as ours; ones we don't know are ignored.
-        let mut map = serde_json::Map::new();
-        for (k, v) in dict {
-            let j = match v {
-                plist::Value::String(s) => serde_json::Value::from(s.clone()),
-                plist::Value::Boolean(b) => serde_json::Value::from(*b),
-                plist::Value::Integer(i) => i.as_signed().map(serde_json::Value::from).unwrap_or(serde_json::Value::Null),
-                plist::Value::Real(r) => serde_json::Value::from(*r),
-                _ => continue,
-            };
-            map.insert(k.clone(), j);
-        }
-        // The Swift app's settings that hold whole numbers sometimes come back as reals.
-        let mut s: Settings = serde_json::from_value(serde_json::Value::Object(map.clone())).ok().or_else(|| {
-            for (_, v) in map.iter_mut() {
-                if let Some(f) = v.as_f64() {
-                    if f.fract() == 0.0 && v.is_f64() {
-                        *v = serde_json::Value::from(f as i64);
-                    }
-                }
-            }
-            serde_json::from_value(serde_json::Value::Object(map)).ok()
-        })?;
-        // The Swift app already copied WSJT-X's log into the shared log file.
-        s.imported_wsjtx_log = true;
-        Some(s)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn from_swift_app() -> Option<Settings> {
-        None
-    }
 }
 
 /// Saved, but changed while operating rather than on the Settings page: they don't make an open
@@ -257,7 +206,7 @@ pub const OPERATING_KEYS: [&str; 9] = ["txFreq", "rxFreq", "mode", "opMode", "ma
 mod tests {
     use super::*;
     #[test]
-    fn json_keys_match_swift() {
+    fn json_keys() {
         let j = serde_json::to_value(Settings::default()).unwrap();
         for k in ["myCall", "maxCallsFT4", "writeWSJTXLog", "txMaxHz", "splitFakeIt", "importedWSJTXLog", "mapShowQSOs"] {
             assert!(j.get(k).is_some(), "{k}");

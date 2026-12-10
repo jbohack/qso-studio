@@ -1,6 +1,6 @@
-//! Radio audio, ported from Sources/App/Audio.swift: device listing and matching
-//! ([`AudioDevices`]), receive ([`RxAudio`]: 12 kHz ring by UTC, level, waterfall and the web
-//! page's waterfall JSON) and transmit ([`TxAudio`]: plays at an exact UTC time).
+//! Radio audio: device listing and matching ([`AudioDevices`]), receive ([`RxAudio`]: 12 kHz
+//! ring by UTC, level, waterfall and the web page's waterfall JSON) and transmit ([`TxAudio`]:
+//! plays at an exact UTC time).
 //!
 //! Audio goes through cpal (Core Audio on macOS, WASAPI on Windows, ALSA on Linux; JACK with the
 //! `jack` feature). `RxAudio` and `TxAudio` are `Send + Sync`, meant to be shared in an `Arc`;

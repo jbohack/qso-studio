@@ -1,7 +1,6 @@
-//! The state, province or region a grid square is in (ported from Sources/App/Region.swift).
+//! The state, province or region a grid square is in.
 //!
-//! The Swift app asked macOS's reverse geocoder (CLGeocoder). Here the geocoder is a function
-//! given to the constructor; the default asks OpenStreetMap's Nominatim, at most one request every
+//! The geocoder is a function given to the constructor; the default asks OpenStreetMap's Nominatim, at most one request every
 //! 1.3 seconds (its usage policy allows one a second), sending only the point's coordinates.
 
 use crate::util::{http_get, HttpError};
@@ -65,10 +64,8 @@ impl RegionLookup {
         Self::with_timing(dir, geocoder, Duration::from_millis(1300), Duration::from_secs(60))
     }
 
-    /// In QSO Studio's cache folder, asking Nominatim. The first time, the Swift app's cache (in
-    /// the data folder) is read, if there is one.
-    /// regions.json in the app's data folder (where the Mac app kept it), so a cleared cache
-    /// doesn't mean asking for every grid again.
+    /// Asking Nominatim, with the answers kept in regions.json in the app's data folder (not the
+    /// cache folder), so a cleared cache doesn't mean asking for every grid again.
     pub fn open_default() -> RegionLookup {
         Self::new(&paths::data_dir(), nominatim())
     }

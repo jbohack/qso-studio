@@ -1,5 +1,5 @@
-//! Decodes and the engine (ports Sources/App/FTX.swift: Decode, FTXDecoder, FTXEncoder; FTXMode
-//! is `qso_common::FtxMode`).
+//! Decodes and the engine: `Decode`, `FtxDecoder`, `FtxEncoder` (the mode is
+//! `qso_common::FtxMode`).
 
 use std::ffi::{CStr, CString};
 use std::hash::{Hash, Hasher};
@@ -14,8 +14,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One decoded message.
 ///
-/// Like the Swift struct, two decodes are equal (and hash alike) only when they are the same
-/// decode (`id`); a clone keeps the id.
+/// Two decodes are equal (and hash alike) only when they are the same decode (`id`); a clone keeps
+/// the id.
 #[derive(Debug, Clone)]
 pub struct Decode {
     pub id: u64,
@@ -96,7 +96,7 @@ pub struct Raw {
     pub ap: i32,
 }
 
-/// Swift's `trimmingCharacters(in: .whitespaces)`: spaces and tabs (not line breaks).
+/// Trims whitespace at both ends: spaces and tabs (not line breaks).
 pub(crate) fn trim_ws(s: &str) -> &str {
     s.trim_matches(|c: char| {
         c.is_whitespace()
@@ -164,7 +164,7 @@ impl FtxDecoder {
         }
     }
 
-    /// `samples`: 12000 Hz audio from the start of the period. Depth 1-3 (Swift's default: 2).
+    /// `samples`: 12000 Hz audio from the start of the period. Depth 1-3 (usually 2).
     pub fn decode(&mut self, samples: &[f32], depth: i32) -> Vec<Raw> {
         let mut out = vec![ffi::qs_decode_t::default(); 200];
         let n = samples.len().min(i32::MAX as usize) as i32;
@@ -199,7 +199,7 @@ impl Drop for FtxDecoder {
     }
 }
 
-/// A fixed C char buffer as text (Swift's `String(cString:)`: up to the NUL, invalid UTF-8 repaired).
+/// A fixed C char buffer as text: up to the NUL, invalid UTF-8 repaired.
 fn text_of(buf: &[c_char]) -> String {
     // c_char is i8 on x86 and macOS but u8 on ARM Linux, where the cast is a no-op.
     #[allow(clippy::unnecessary_cast)]

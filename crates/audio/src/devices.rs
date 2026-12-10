@@ -1,9 +1,8 @@
-//! Audio devices: listing inputs and outputs, and finding the one a saved setting names
-//! (`AudioDevices` in Sources/App/Audio.swift).
+//! Audio devices: listing inputs and outputs, and finding the one a saved setting names.
 //!
-//! The Swift matched names exactly (Core Audio's names, which WSJT-X also stores, e.g. the TI
-//! PCM2903's "USB Audio CODEC " with its trailing space). Settings now travel between systems
-//! and come from WSJT-X on each, so matching here is forgiving, best match first:
+//! Device names are the system's own (Core Audio's on macOS, which WSJT-X also stores, e.g. the
+//! TI PCM2903's "USB Audio CODEC " with its trailing space). Settings travel between systems and
+//! come from WSJT-X on each, so matching is forgiving, best match first:
 //! - macOS: "USB Audio CODEC " (trailing space and all).
 //! - Windows (WASAPI): "Microphone (USB Audio CODEC )", "Speakers (2- USB Audio CODEC )".
 //! - Linux (ALSA): device names are PCM ids ("plughw:CARD=CODEC,DEV=0", "hw:CARD=CODEC,DEV=0",
@@ -178,8 +177,8 @@ fn same_physical(a: &str, b: &str) -> bool {
 
 impl AudioDevices {
     /// Indexes of `devices` that match `wanted`, best first. An empty `wanted` means the default
-    /// device (the Swift took the first input then). Only devices tied with the best match and on
-    /// the same physical device are included: never a different device as a fallback (Tx audio
+    /// device (or the first, if none is marked default). Only devices tied with the best match and
+    /// on the same physical device are included: never a different device as a fallback (Tx audio
     /// into another radio's codec would be wrong, quietly).
     pub fn rank(wanted: &str, devices: &[DeviceInfo]) -> Vec<usize> {
         if wanted.is_empty() {
@@ -210,7 +209,7 @@ impl AudioDevices {
     }
 
     /// Whether two saved names likely mean the same device (for "is the system's sound output
-    /// the radio?" checks, which the Swift did with ==).
+    /// the radio?" checks), allowing for the naming differences between systems.
     pub fn same_device(a: &str, b: &str) -> bool {
         if a.is_empty() || b.is_empty() {
             return false;
@@ -220,7 +219,7 @@ impl AudioDevices {
         match_score(a, &db) >= 700 || match_score(b, &da) >= 700
     }
 
-    /// Input device names (what the Swift's `inputs()` listed).
+    /// Input device names.
     pub fn inputs() -> Vec<String> {
         Self::input_devices().into_iter().map(|d| d.name).collect()
     }

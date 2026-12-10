@@ -1,5 +1,4 @@
-//! Compiles QSO Studio's FT8/FT4 engine (Sources/FTX, shared with the Swift app) in place. The
-//! source list is build.sh's.
+//! Compiles QSO Studio's FT8/FT4 engine (Sources/FTX) in place. The source list is build.sh's.
 
 use std::env;
 use std::path::PathBuf;

@@ -1,6 +1,5 @@
-//! Space weather (ported from Sources/App/Propagation.swift: `SpaceWeather`, its feeds' parsing,
-//! `Status`, `PropagationPage.assess` / `group(for:)`, `SunMath`) and the web page's propagation
-//! JSON (WebAPI.swift's `propagationJSON`).
+//! Space weather (`SpaceWeather`, its feeds' parsing, `Status`, `assess` / `group_for`,
+//! `SunMath`) and the web page's propagation JSON.
 
 use crate::util::{self, http_get, num, parse_xml, XmlEvent};
 use qso_common::Coord;
@@ -464,8 +463,8 @@ impl SunMath {
 
 // MARK: - The web page's JSON
 
-/// `/api/propagation`. Starts the fetching if it hasn't started (as the Swift app did). `home`
-/// is the station's grid's center, `band` the band it's on.
+/// `/api/propagation`. Starts the fetching if it hasn't started. `home` is the station's grid's
+/// center, `band` the band it's on.
 pub fn propagation_json(space: &Arc<SpaceWeather>, home: Option<Coord>, band: &str) -> Value {
     space.start();
     propagation_json_from(&space.snapshot(), home, band, qso_common::now())

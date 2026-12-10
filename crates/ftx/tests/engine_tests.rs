@@ -1,4 +1,4 @@
-//! Simulation tests for QSOEngine (ports Tests/sim/EngineTests.swift; same numbering).
+//! Simulation tests for QSOEngine.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};

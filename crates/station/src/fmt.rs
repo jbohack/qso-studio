@@ -1,8 +1,8 @@
-//! Formatting shared by the web pages (LogPage.distance and the DateFormatters in the Swift app).
+//! Formatting shared by the web pages: distances, dates and times.
 
 use chrono::{Local, TimeZone, Utc};
 
-/// "1,086 mi" (miles, with a thousands separator, as the Swift app shows in en_US).
+/// "1,086 mi" (miles, with a thousands separator, as en_US writes it).
 /// One formatter for every page (the log's, so a QSO reads the same everywhere).
 pub fn distance(km: f64) -> String {
     qso_data::util::distance_text(km)

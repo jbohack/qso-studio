@@ -20,7 +20,7 @@ pub fn data_dir() -> PathBuf {
     if cfg!(target_os = "linux") {
         dirs::data_dir().unwrap_or_else(|| home().join(".local/share")).join("qso-studio")
     } else {
-        // macOS: ~/Library/Application Support (the Swift app's folder); Windows: %APPDATA% (roaming).
+        // macOS: ~/Library/Application Support; Windows: %APPDATA% (roaming).
         dirs::data_dir().unwrap_or_else(home).join("QSO Studio")
     }
 }

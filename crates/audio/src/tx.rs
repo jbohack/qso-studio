@@ -1,10 +1,10 @@
-//! Transmit audio (`TxAudio` in Sources/App/Audio.swift).
+//! Transmit audio.
 //!
 //! Plays transmit audio to the rig's input (the USB codec) at an exact UTC time. Opened only for
 //! transmitting with the radio connected; nothing plays otherwise.
 //!
-//! Callers synthesize at `sample_rate()` (the device's own rate, as the Swift's
-//! `FTXEncoder.audio(..., sampleRate: tx.sampleRate)` did) and call `play(samples, at, gain)`.
+//! Callers synthesize at `sample_rate()` (the device's own rate, so nothing is resampled) and call
+//! `play(samples, at, gain)`.
 //! Timing: the stream runs continuously (silence when idle). Each output callback knows, from
 //! cpal's timestamps, when its first frame reaches the device (`playback - callback`, the
 //! output latency); the callback that contains the requested UTC time starts the audio at the
@@ -483,8 +483,8 @@ fn owner_loop(shared: Arc<Shared>, cmds: mpsc::Receiver<Cmd>) {
     drop(stream);
 }
 
-/// Device-gone and stream-died checks between transmissions (the Swift's configuration-change
-/// handler, which only counted a real change).
+/// Device-gone and stream-died checks between transmissions: the stream is marked stale only when
+/// the device is no longer listed or the stream has stopped calling back.
 fn watch(shared: &Shared) {
     let (open, stale, device, name, opened_at) = {
         let d = lock(&shared.data);
@@ -585,7 +585,7 @@ where
                 }
             }
             s.playing.store(player.is_playing(), Ordering::Relaxed);
-            // Mono to every channel (the Swift's mixer did the same).
+            // Mono to every channel.
             for (frame, v) in data.chunks_mut(chans).zip(&mono) {
                 let x = T::from_sample(*v);
                 for o in frame {

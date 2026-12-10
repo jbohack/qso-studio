@@ -58,7 +58,7 @@ impl Calls {
         if !c.contains('/') {
             return c.to_string();
         }
-        // Swift's max(by:) returns the last of equal maxima.
+        // The longest part; the last of equal lengths wins.
         let mut best = "";
         for p in c.split('/') {
             if p.chars().count() >= best.chars().count() {

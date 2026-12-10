@@ -1,12 +1,12 @@
-// QSO Studio on a phone or tablet. The same pages and controls as the Mac app, from the app's own
-// web server (WebServer.swift / WebAPI.swift). Plain JavaScript, no build step.
+// QSO Studio's pages: in the app's own window, and on a phone, tablet or browser from the app's
+// web server. Plain JavaScript, no build step.
 //
 // Data: /api/state every second (what the Dashboard shows); everything else when its page is open
 // and `versions` says it changed. Controls: POST /api/action (JSON).
 "use strict";
 (() => {
 
-// The computer (the app's window, or a browser with a mouse and room): the Mac app's compact
+// The computer (the app's window, or a browser with a mouse and room): a compact desktop
 // layout. Phones and tablets keep the touch layout.
 {
   const wide = matchMedia("(min-width: 900px)"), mouse = matchMedia("(pointer: fine)");
@@ -1169,7 +1169,7 @@ $("haltBtn").addEventListener("click", () => act("halt"));
 $("topHalt").addEventListener("click", () => act("halt"));
 $("topSkip").addEventListener("click", () => S && S.qsoCall && act("skip", S.qsoCall));
 
-// Keyboard, as in the Mac app's Operate menu (⌘ on a Mac, Ctrl elsewhere):
+// Keyboard shortcuts (⌘ on a Mac, Ctrl elsewhere):
 // ⌘↩ Start / Stop / Call CQ · ⌘. Halt Tx · ⇧⌘M Manual · ⇧⌘K Skip · ⇧⌘F clear frequency · ⇧⌘P Privacy
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 document.addEventListener("keydown", (e) => {
@@ -1319,7 +1319,7 @@ async function loadLog() {
 }
 $("logSearch").addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(loadLog, 300); });
 
-/** A table, as the Mac app's: `cols` are titles (or [title, class, sort key]); each row's cells are
+/** A table: `cols` are titles (or [title, class, sort key]); each row's cells are
  *  text, an element, or [either, class]. With `sorting` ({key, desc, onSort}), a column with a
  *  sort key sorts when its title is clicked, and shows which way. */
 function table(cols, rows, sorting) {
@@ -1640,34 +1640,28 @@ async function loadSettings() {
       v ? null : new Option(none, "", true, true), list.map((x) => new Option(x.label, x.id, false, x.id === v)));
     return sel;
   };
-  const ed = !!d.editable, host = d.hostName || "the Mac";
+  const host = d.hostName || "this computer";
   const o = d.operating, a = d.audio;
   $("setBody").replaceChildren(
-    // The desktop app (Windows, macOS, Linux) sets everything here; the Mac app sets the station,
-    // the serial port and the audio devices in its own window.
-    ed ? section("Station", [
+    section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
       d.alerts.privacyMode ? ro("Callsign", d.station.call) : row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),
       d.alerts.privacyMode ? ro("Grid", d.station.grid) : row("Grid", text("myGrid", d.station.grid, "FN42", 6)),
       ...(d.wsjtxFound ? [row("Copy station, radio and audio settings from WSJT-X",
         h("button", { class: "btn small", disabled: !can, onclick: () => act("importWSJTX", null, { title: "Copy WSJT-X's settings?", ok: "Copy" }).then(() => setTimeout(loadSettings, 300)) }, "Import"))] : []),
-    ]) : section("Station", [ro("Callsign", d.station.call), ro("Grid", d.station.grid)], `Your call and grid, the serial port and the audio devices are set on ${host}.`),
+    ]),
     section("Radio (Yaesu CAT)", [
       row(d.radio.text, d.radio.connected
         ? h("button", { class: "btn small", disabled: !can, onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
         : h("button", { class: "btn small primary", disabled: !can || !d.radio.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
-      ...(ed ? [
-        row("Serial port", pick("serialPort", d.radio.port, d.radio.ports, "Choose the radio's port"), d.radio.portHint),
-        row("Baud rate", pick("baud", String(d.radio.baud), ["4800", "9600", "19200", "38400"].map((b) => ({ id: b, label: b })))),
-      ] : [ro("Serial port", d.radio.port), ro("Baud rate", String(d.radio.baud))]),
+      row("Serial port", pick("serialPort", d.radio.port, d.radio.ports, "Choose the radio's port"), d.radio.portHint),
+      row("Baud rate", pick("baud", String(d.radio.baud), ["4800", "9600", "19200", "38400"].map((b) => ({ id: b, label: b })))),
       toggle("Connect at launch, and when WSJT-X quits", "connectAtLaunch", d.radio.connectAtLaunch),
     ], "FT-991/991A, FT-891, FT-710, FTdx10, FTdx101. Connecting only reads the radio; nothing is sent on the air until you press Start. PTT is by CAT, the mode is set to DATA-USB, and the radio is unkeyed if anything goes wrong (a transmission over its time, Halt Tx, quitting, or a crash)."),
     section("Audio", [
-      ...(ed ? [
-        row("Input (from radio)", pick("audioIn", a.in, a.inputs, "Choose the radio's audio input")),
-        seg("Channel", "inRight", a.right ? 1 : 0, [[0, "Left / Mono"], [1, "Right"]]),
-        row("Output (to radio)", pick("audioOut", a.out, a.outputs, "Choose the radio's audio output")),
-      ] : [ro("Input (from radio)", d.audio.in), ro("Channel", a.right ? "Right" : "Left / Mono"), ro("Output (to radio)", a.out)]),
+      row("Input (from radio)", pick("audioIn", a.in, a.inputs, "Choose the radio's audio input")),
+      seg("Channel", "inRight", a.right ? 1 : 0, [[0, "Left / Mono"], [1, "Right"]]),
+      row("Output (to radio)", pick("audioOut", a.out, a.outputs, "Choose the radio's audio output")),
       row("Tx level", (() => {
         // A slider (0 to −30 dB), sent when it's let go.
         const lab = h("span", { class: "mono slider-val", text: a.attenuation === 0 ? "Full" : `−${a.attenuation.toFixed(1)} dB` });
@@ -1707,7 +1701,7 @@ async function loadSettings() {
       toggle("Play a sound when a QSO is logged", "soundOnLog", d.log.soundOnLog, `plays on ${host}`),
       row("Sound", h("div", { class: "btn-row" },
         h("select", { class: "select", disabled: !can || !d.log.soundOnLog,
-          // Picked: heard at once, as on the Mac.
+          // Picked: heard at once.
           onchange: (e) => set("logSound", e.target.value).then(() => act("testSound")) },
           d.log.sounds.map((x) => new Option(x, x, false, x === d.log.logSound))),
         h("button", { class: "btn small", title: "Play it", disabled: !can || !d.log.soundOnLog, onclick: () => act("testSound") }, "▶"))),
@@ -1716,7 +1710,7 @@ async function loadSettings() {
       d.lotw.tqsl === false
         ? row("Upload each QSO to LoTW as it's logged", h("span", { class: "val warn", text: "TQSL isn't installed. Get it from arrl.org/tqsl." }))
         : toggle("Upload each QSO to LoTW as it's logged", "lotwUpload", d.lotw.upload),
-      ed && d.lotw.locations && d.lotw.locations.length
+      d.lotw.locations && d.lotw.locations.length
         ? row("TQSL station location", pick("lotwLocation", d.lotw.location,
             d.lotw.locations.map((x) => (typeof x === "string" ? { id: x, label: x } : x)), "Choose"))
         : ro("TQSL station location", d.lotw.location),

@@ -1,7 +1,6 @@
-//! The log and its statistics (ported from Sources/App/Stats.swift: `LogEntry`, `Count`,
-//! `DayCount`, `LogStats`), the log scopes and search (Station.swift's `LogScope` and
-//! `logEntries`), and the web page's log and statistics JSON (WebAPI.swift's `webLog` and
-//! `webStats`).
+//! The log and its statistics (`LogEntry`, `Count`, `DayCount`, `LogStats`), the log scopes and
+//! search (`LogScope`, `log_entries`), and the web page's log and statistics JSON (`log_json`,
+//! `stats_json`).
 
 use crate::country::{CountryFile, Entity};
 use crate::util::{self, distance_text, start_of_utc_day};
@@ -201,7 +200,7 @@ impl LogStats {
             .filter(|g| g.chars().count() == 4)
             .collect::<HashSet<_>>()
             .len();
-        // The last of equal maxima, as Swift's max(by:).
+        // The farthest QSO; the last of equal maxima.
         for e in entries.iter().filter(|e| e.km.is_some()) {
             let better = match &s.best {
                 Some(b) => e.km >= b.km,
@@ -260,7 +259,7 @@ impl LogStats {
     }
 }
 
-// MARK: Scopes and search (Station.swift)
+// MARK: Scopes and search
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogScope {
@@ -348,7 +347,7 @@ pub fn log_entries<'a>(stats: &'a LogStats, scope: LogScope, search: &str, sessi
         .collect()
 }
 
-// MARK: The web page's JSON (WebAPI.swift)
+// MARK: The web page's JSON
 
 /// The log's order for `/api/log`: a column (time, call, country, grid, band, mode, sent, rcvd,
 /// dist), `-` first for descending. Ties keep the newest first; a missing value (no grid, no

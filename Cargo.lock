@@ -2978,7 +2978,6 @@ dependencies = [
  "if-addrs",
  "keepawake",
  "percent-encoding",
- "plist",
  "qso-audio",
  "qso-common",
  "qso-data",

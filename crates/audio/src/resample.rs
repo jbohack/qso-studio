@@ -1,12 +1,11 @@
-//! Streaming sample-rate conversion: the part of `RxAudio.captureOutput` in
-//! Sources/App/Audio.swift that `AVAudioConverter` did (the device's rate, 44.1/48/96 kHz or
-//! whatever it runs at, to 12 kHz mono).
+//! Streaming sample-rate conversion for receive audio: the device's rate (44.1/48/96 kHz or
+//! whatever it runs at) to 12 kHz mono.
 //!
 //! A rational polyphase windowed-sinc (Kaiser) filter: exact for any pair of integer rates (the
 //! ratio is reduced with their gcd), about 90 dB of alias rejection, flat to 0.4 x the lower
-//! rate (4.8 kHz at 12 kHz: FT8/FT4 and the waterfall use 0 to 3 kHz). Unlike the Swift's
-//! `primeMethod = .none` converter it compensates its own delay: output sample `k` is the signal
-//! at input time `k * in_rate / out_rate` exactly, so the receive ring's UTC stamps stay true.
+//! rate (4.8 kHz at 12 kHz: FT8/FT4 and the waterfall use 0 to 3 kHz). It compensates its own
+//! delay: output sample `k` is the signal at input time `k * in_rate / out_rate` exactly, so the
+//! receive ring's UTC stamps stay true.
 
 /// Converts a mono stream from `in_rate` to `out_rate`, a chunk at a time.
 pub struct Resampler {

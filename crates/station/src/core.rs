@@ -1,5 +1,5 @@
-//! The station (Station.swift): listens, decodes, works stations and logs them, with the radio on
-//! CAT. Everything here runs under one lock (the Swift app's main thread): a 50 ms tick, web
+//! The station: listens, decodes, works stations and logs them, with the radio on CAT.
+//! Everything here runs under one lock: a 50 ms tick, web
 //! requests, and jobs posted back from the decoder, the PTT timer and background loads. PTT itself
 //! never waits for that lock: it runs on the timing thread (timer.rs).
 
@@ -238,7 +238,7 @@ struct DecodeJob {
     use_jt9: bool,
 }
 
-/// Seconds since an arbitrary start, never jumping (the Swift app's systemUptime).
+/// Seconds since an arbitrary start, never jumping (unlike the wall clock).
 fn uptime() -> f64 {
     static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     T0.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -456,10 +456,8 @@ impl Inner {
             me.log(text.clone());
             me.notice = Some(text);
         }
-        match origin {
-            Origin::Wsjtx => me.log("Imported station, radio and audio settings from WSJT-X"),
-            Origin::SwiftApp => me.log("Settings carried over from QSO Studio for Mac"),
-            _ => {}
+        if origin == Origin::Wsjtx {
+            me.log("Imported station, radio and audio settings from WSJT-X");
         }
         me.log("QSO Studio started");
         if simulate() {
@@ -476,7 +474,7 @@ impl Inner {
             me.psk.set_context(Arc::new(move || ctx.lock().unwrap().clone()));
         }
         me.psk.start();
-        // Space weather starts when Propagation is first opened (as in the Mac app).
+        // Space weather starts when Propagation is first opened.
         me.rx.start(&me.s.audio_in, me.s.in_right);
         // Standalone: take the radio straight away (never while WSJT-X has it). Operating still
         // waits for Start.
@@ -2088,7 +2086,12 @@ impl Inner {
             .collect()
     }
 
-    /// Where an automatic move may put the Tx frequency (see the Swift app for the reasoning).
+    /// Where an automatic move may put the Tx frequency. The top: Settings › Highest Tx audio
+    /// (the radio's Tx audio falls off above it), or the band's top with split, as the dial then
+    /// moves to keep the tones where the radio passes them; never above the receive passband's
+    /// measured top less one signal, where other stations can't be heard and so can't be avoided.
+    /// The bottom: 1000 Hz without split (lower tones' harmonics would land inside the band) and
+    /// for Fox / Hound (Hounds call above 1000 Hz), else the lowest usable.
     pub fn tx_range(&self, fox: bool) -> (i32, i32) {
         let split = self.s.split_fake_it && self.radio.split_ready();
         let mut hi = if split { 2900 } else { self.s.tx_max_hz.min(2900) };
@@ -2540,7 +2543,7 @@ impl Station {
             });
         }
         {
-            // About to sleep: stop transmitting first (it waits for this), as the Mac app did.
+            // About to sleep: stop transmitting first (it waits for this).
             let weak = Arc::downgrade(&st);
             crate::platform::on_will_sleep(move || {
                 if let Some(s) = weak.upgrade() {

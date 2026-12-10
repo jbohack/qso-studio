@@ -1,9 +1,8 @@
-//! Over-the-air loopback of calling and decoding (dry: nothing reaches a radio). Ports
-//! Tests/sim/OTALoopback.swift. Synthesized band audio (other stations, the DX, noise, at WSJT-X
-//! SNRs) goes through the app's decode path (jt9 plus the own decoder, `JT9Decoder::merge`) into
-//! the QSO engine. Each transmission the engine plans is encoded as the app encodes it, mixed into
-//! the DX's noisy audio and decoded there by jt9, as the DX's WSJT-X would; the DX answers what it
-//! decoded.
+//! Over-the-air loopback of calling and decoding (dry: nothing reaches a radio). Synthesized band
+//! audio (other stations, the DX, noise, at WSJT-X SNRs) goes through the app's decode path (jt9
+//! plus the own decoder, `JT9Decoder::merge`) into the QSO engine. Each transmission the engine
+//! plans is encoded as the app encodes it, mixed into the DX's noisy audio and decoded there by
+//! jt9, as the DX's WSJT-X would; the DX answers what it decoded.
 //!
 //! Takes a few minutes and needs WSJT-X's jt9, so it's ignored by default:
 //!   cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture

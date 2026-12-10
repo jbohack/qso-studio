@@ -1,6 +1,5 @@
-//! Serial port discovery and naming (ports `Radio.ports()` in Sources/App/Radio.swift, which the
-//! Settings page's `SettingsDevices` in RosterMap.swift lists, and the WSJT-X `CATSerialPort`
-//! name that Station.swift's `importWSJTX` copies), made cross-platform with `serialport`.
+//! Serial port discovery and naming, cross-platform with `serialport`: the ports the Settings page
+//! lists, and matching a saved name or the WSJT-X `CATSerialPort` setting to one of them.
 //!
 //! | | names listed | also matched |
 //! |---|---|---|
@@ -12,8 +11,8 @@
 //!
 //! Yaesu's dual-port radios (FT-991A, FT-710, FTdx10, FTdx101) have a Silicon Labs CP2105: the
 //! Enhanced port (interface 0) carries CAT, the Standard port (interface 1) carries RTS / DTR
-//! for PTT and keying. The Swift app lets you pick; `PortInfo::role` says which is which so the
-//! picker can label them and `suggest_cat_port` can pick the Enhanced one.
+//! for PTT and keying. Either can be picked; `PortInfo::role` says which is which so the picker
+//! can label them and `suggest_cat_port` can pick the Enhanced one.
 
 use serde::Serialize;
 
@@ -54,7 +53,7 @@ pub struct PortInfo {
     pub aliases: Vec<String>,
 }
 
-/// The serial ports to offer, sorted (the Swift `Radio.ports()`).
+/// The serial ports to offer, sorted.
 pub fn ports() -> Vec<String> {
     port_infos().into_iter().map(|p| p.name).collect()
 }
@@ -245,8 +244,8 @@ fn sort_key(name: &str) -> (String, u32) {
     (name.to_string(), 0)
 }
 
-/// The last part of a port's name ("cu.usbserial-01D137C10", "ttyUSB0", "COM5"): the Swift
-/// `URL(fileURLWithPath: port).lastPathComponent`.
+/// The last part of a port's name ("cu.usbserial-01D137C10", "ttyUSB0", "COM5"): its last path
+/// component.
 pub fn display_name(port: &str) -> &str {
     let p = port.strip_prefix(r"\\.\").unwrap_or(port);
     let p = p.trim_end_matches(['/', '\\']);
@@ -317,8 +316,8 @@ pub fn match_port_with(wanted: &str, ports: &[PortInfo], canon: &dyn Fn(&str) ->
         .map(|p| p.name.clone())
 }
 
-/// The port is there (the Swift app's `FileManager.fileExists(atPath: serialPort)`). On Windows
-/// COM ports aren't files: it's looked up in the list instead.
+/// The port is there (its device file exists). On Windows COM ports aren't files: it's looked up
+/// in the list instead.
 pub fn port_exists(port: &str) -> bool {
     if port.trim().is_empty() {
         return false;

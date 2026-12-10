@@ -1,7 +1,7 @@
-//! The logged-QSO sound and the new-country alert (NSSound in the Swift app). macOS plays its own
-//! alert sounds (/System/Library/Sounds, as the Swift app did); Windows and Linux play short
-//! synthesized chimes. Always on the computer's default output, and never when that output is the
-//! radio (the sound would go out on the air).
+//! The logged-QSO sound and the new-country alert. macOS plays its own alert sounds
+//! (/System/Library/Sounds); Windows and Linux play short synthesized chimes. Always on the
+//! computer's default output, and never when that output is the radio (the sound would go out on
+//! the air).
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 

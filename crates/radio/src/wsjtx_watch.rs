@@ -1,10 +1,8 @@
-//! Is WSJT-X running? (`Radio.wsjtxRunning` / `WSJTXWatch` in Sources/App/Radio.swift.) While it
-//! is, it owns the radio and QSO Studio doesn't connect.
+//! Is WSJT-X running? While it is, it owns the radio and QSO Studio doesn't connect.
 //!
-//! The Swift app watched NSWorkspace launch / quit notifications because scanning every app's
-//! name every 3 s cost ~10% of the main thread. Here the process list is read directly (macOS
-//! `proc_listallpids` / `proc_name`, Linux /proc, Windows Toolhelp: no child process) and the
-//! answer is kept for a second.
+//! The process list is read directly (macOS `proc_listallpids` / `proc_name`, Linux /proc,
+//! Windows Toolhelp: no child process) and the answer is kept for a second, so checking often
+//! stays cheap.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
