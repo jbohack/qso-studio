@@ -38,9 +38,6 @@ jobs:
         run: cargo clippy --workspace --release -- -D warnings
       - name: Headless build (no window)
         run: cargo build --release -p qso-studio --no-default-features
-      - name: Swift app's engine tests (the C engine is shared)
-        if: runner.os == 'macOS'
-        run: Tests/run.sh
       - name: Package
         shell: bash
         run: packaging/package.sh

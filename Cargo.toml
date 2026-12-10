@@ -1,6 +1,5 @@
-# QSO Studio, cross-platform (Windows, macOS, Linux). The Swift app in Sources/App is the macOS
-# original; these crates are its port. The FT8/FT4 engine (Sources/FTX, C) and the web page
-# (Resources/web) are shared by both.
+# QSO Studio (Windows, macOS, Linux). The FT8/FT4 engine is C (Sources/FTX, built by crates/ftx);
+# the window and the phone show the same web page (Resources/web).
 [workspace]
 resolver = "2"
 members = ["crates/*"]

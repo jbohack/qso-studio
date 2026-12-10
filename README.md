@@ -1,8 +1,8 @@
 # QSO Studio
 
-A native macOS app for FT8 and FT4. It decodes, works stations automatically or by hand, keys the
-radio over CAT, logs, and uploads to LoTW. It does the work of WSJT-X, an auto-sequencer and
-GridTracker in one window.
+An FT8 and FT4 app for Windows, macOS and Linux. It decodes, works stations automatically or by
+hand, keys the radio over CAT, logs, and uploads to LoTW. It does the work of WSJT-X, an
+auto-sequencer and GridTracker in one window, and the same pages work on a phone or tablet.
 
 ![Dashboard](docs/dashboard.png)
 
@@ -16,8 +16,8 @@ GridTracker in one window.
   - stations placed by grid, remembered from everything in your ALL.TXT history, or by country
     for small countries when the grid has never been heard.
 - **Automatic or Manual**: let it run (Auto, Hunt or Run), or pick each station yourself.
-- **WSJT-X's own decoder**: `jt9` is bundled, plus a second decoder of its own that fills in
-  hashed calls and catches the odd weak signal `jt9` misses.
+- **WSJT-X's own decoder**: `jt9` (bundled on macOS, or WSJT-X's), plus a second decoder of its
+  own that fills in hashed calls and catches the odd weak signal `jt9` misses.
 - **State and region** next to each station's country (Maryland, Ontario, Bavaria…), from its
   grid. Grids that cross a border show both ("Maryland / Pennsylvania").
 - **Smart sequencing**:
@@ -35,21 +35,41 @@ GridTracker in one window.
 
 ## Requirements
 
-- macOS 14 or later (Apple silicon or Intel)
-- Xcode Command Line Tools (`xcode-select --install`); Xcode isn't needed
-- WSJT-X installed once at build time, to bundle its `jt9` decoder. Without it, QSO Studio uses
-  its own decoder.
+- **Windows** 10 or 11 (x86-64), with the WebView2 runtime (already part of Windows 11)
+- **macOS** 11 or later (Apple silicon or Intel)
+- **Linux** x86-64 or ARM64, with `libwebkit2gtk-4.1`, `libgtk-3` and `libasound2`
 - A Yaesu radio with CAT over USB: FT-991/991A, FT-891, FT-710, FTdx10 or FTdx101
+- WSJT-X installed, for its `jt9` decoder (optional: without it, QSO Studio uses its own decoder)
 - ARRL TQSL, for LoTW uploads (optional)
 
+To build: Rust ([rustup.rs](https://rustup.rs)) and a C compiler (Xcode Command Line Tools on
+macOS, `build-essential` on Linux, MSVC Build Tools on Windows).
+
 ## Install
+
+**macOS:**
 
 ```sh
 ./build.sh
 ```
 
-This builds and signs `~/Applications/QSO Studio.app`, then opens it. If QSO Studio is operating,
-the build waits until you press Stop before replacing it (`FORCE_INSTALL=1` skips the wait).
+This builds and signs `~/Applications/QSO Studio.app` (bundling WSJT-X's `jt9` if it's
+installed), then opens it if it was running. If QSO Studio is operating, the build waits until you
+press Stop before replacing it (`FORCE_INSTALL=1` skips the wait).
+
+**Windows and Linux:**
+
+```sh
+cargo build --release -p qso-studio
+packaging/package.sh                    # a .zip (Windows) or .tar.gz (Linux) in dist/
+```
+
+- **Windows:** unzip anywhere and run `qso-studio.exe`. The radio's CAT port is the CP210x
+  **Enhanced** COM port. Keep the clock synced (`w32tm /resync`). See
+  `packaging/windows/README.txt`.
+- **Linux:** run `./install.sh` from the unpacked folder for a menu entry and icon (`--remove`
+  takes it out). Add yourself to the `dialout` group for the serial port. See
+  `packaging/linux/INSTALL.txt`.
 
 On first launch it imports your call, grid, serial port, audio devices and Tx settings from WSJT-X.
 Check them in **Settings**.
@@ -112,6 +132,8 @@ Switching to Manual while the automation is running lets the current contact fin
 
 ### Keyboard shortcuts
 
+⌘ on macOS, Ctrl on Windows and Linux:
+
 | Keys | Action |
 |---|---|
 | ⌘↩ | Start / Stop (Manual: Call CQ) |
@@ -140,11 +162,12 @@ CQs Now, Band Activity and the Call Roster share a call sign filter: type any pa
 
 ### Phone and tablet
 
-QSO Studio serves the same pages on your network, at port 8075 (Settings › Web page shows the
-address). Open it on the phone, then use Share › Add to Home Screen to run it as an app.
+The window shows a web page, and QSO Studio serves the same page on your network, at port 8075
+(Settings › Web page shows the address). Open it on the phone, then use Share › Add to Home Screen
+to run it as an app.
 
 - **Phone:** the pages stack, with tabs along the bottom (Dashboard, Band, Roster, Log, More).
-- **Tablet:** a sidebar. From about 1000 px wide, the Dashboard is laid out as on the Mac.
+- **Tablet:** a sidebar. From about 1000 px wide, the Dashboard is laid out as in the window.
 - **Same controls:**
   - Start, Stop and Halt Tx;
   - Automatic or Manual, and the Run, Hunt or Auto strategy;
@@ -152,11 +175,12 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
   - Answer and Call (tap any station on a list or the map);
   - Tune and the antenna tuner;
   - most settings.
-  Your call, grid, serial port and audio devices are set on the Mac.
+  Your call, grid, serial port and audio devices are set on the computer running QSO Studio.
 - **No password:** anyone on your network can use it, controls included. Turn it off in
-  Settings › Web page on a network you don't trust. Other web sites open in a browser can't use
-  it: it answers only to this Mac's own addresses, and takes controls only from its own page.
-- The maps load tiles from Esri. Everything else comes from the Mac.
+  Settings › Web page on a network you don't trust (the window keeps working). Other web sites
+  open in a browser can't use it: it answers only to the computer's own addresses, and takes
+  controls only from its own page.
+- The maps load tiles from Esri. Everything else comes from the computer running QSO Studio.
 
 ## Radio and safety
 
@@ -164,22 +188,23 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
   Operating never starts by itself.
 - **The radio is unkeyed** on:
   - Halt Tx;
-  - quit;
-  - a crash or kill (signal handlers send `TX0;`);
+  - quit, log off or shut down;
+  - the computer going to sleep (macOS and Windows; Linux stops when it wakes);
+  - a crash or kill (signal handlers send `TX0;`; on Windows, a crash handler);
   - a transmission that runs past its time (a watchdog in the CAT poll).
 - **Antenna tuner:** when the radio's tuner tunes (started from QSO Studio, from the radio's
   TUNE button, or on its own), the Dashboard and the web page show it, with the SWR as it tunes
   and the result after. The web page also shows live SWR during Tune, for tuning by hand away
-  from the Mac. Nothing is keyed over it: a transmission due meanwhile is skipped.
+  from the radio. Nothing is keyed over it: a transmission due meanwhile is skipped.
   Starting the tuner from the phone shows "Tuner starting" at once. The radio is checked every
   0.25 s while it tunes, so even a quick retune from the tuner's memory is caught. If the radio
   hasn't started tuning after 5 s, the page says so. The result (SWR green to 1.5, orange to 2,
   red above) stays up for 2 minutes.
-- **The Mac stays awake** while QSO Studio is open (the display can still turn off), and starting
-  QSO Studio wakes it fully. Sleep suspends USB, which stops the radio's audio. Closing a laptop's
-  lid still sleeps it, unless it's on power with an external display.
-- **Audio watchdog:** if the radio's audio stops (the radio power-cycled, USB reset, the Mac woke
-  from sleep), QSO Studio reopens it every 10 s until it's back, and says so in Activity.
+- **The computer stays awake** while QSO Studio is open (the display can still turn off), and on
+  macOS starting QSO Studio wakes it fully. Sleep suspends USB, which stops the radio's audio.
+  Closing a laptop's lid still sleeps it (on a Mac, unless it's on power with an external display).
+- **Audio watchdog:** if the radio's audio stops (the radio power-cycled, USB reset, the computer
+  woke from sleep), QSO Studio reopens it every 10 s until it's back, and says so in Activity.
 - **Radio reconnect:** if the radio stops answering on CAT (turned off, USB reset), operating stops
   and QSO Studio connects again every 10 s until it's back. Press Start to carry on. Moving the
   radio to another band by hand while operating also stops, so a QSO isn't logged on the wrong band.
@@ -221,8 +246,8 @@ address). Open it on the phone, then use Share › Add to Home Screen to run it 
   transmission's power meter with the best this session and says in Activity when higher Tx audio
   comes out much weaker. The fix is the radio's DATA filter: WIDTH 3000 Hz, DATA HCUT FREQ OFF.
 - **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the
-  period. A strict timer off the main thread keeps PTT within about 1 ms, and the display can't
-  delay it.
+  period. A strict timer thread keeps PTT within about 1 ms, and the display can't delay it (on
+  macOS, App Nap is turned off for QSO Studio; on Windows, the timer resolution is 1 ms).
 - **Sharing with WSJT-X:** while WSJT-X has the radio, QSO Studio leaves CAT alone, listens on the
   shared audio input, and follows WSJT-X's band and mode.
 
@@ -238,7 +263,7 @@ At the end of each period (13.9 s into FT8, 6.6 s into FT4), the audio is decode
 
   A busy FT8 period takes 0.3–0.6 s. If `jt9` fails or runs late, that period's decodes come from
   QSO Studio's own decoder.
-- **QSO Studio's own decoder** (`Sources/FTX`) is [ft8_lib](https://github.com/kgoba/ft8_lib)
+- **QSO Studio's own decoder** (`Sources/FTX`, C) is [ft8_lib](https://github.com/kgoba/ft8_lib)
   extended to work the way WSJT-X does:
   - coherent demodulation over 1, 2 and 3 symbols (1, 2 and 4 for FT4);
   - a-priori decoding;
@@ -250,48 +275,41 @@ At the end of each period (13.9 s into FT8, 6.6 s into FT4), the audio is decode
 
 Every decode and transmission is also written to `ALL.TXT` in WSJT-X's format, for comparison.
 
+`jt9` is found next to QSO Studio (macOS bundles it), in WSJT-X's install, or where
+`QSO_STUDIO_JT9` points.
+
 ## LoTW
 
 Each contact is signed and uploaded with TQSL as soon as it's logged. If TQSL or the internet is
 unavailable, uploads are queued, survive restarts, and are retried every 5 minutes. Pick the TQSL
-station location in **Settings › LoTW**.
+station location in **Settings › LoTW**, where Upload Whole Log sends everything (TQSL skips what's
+already there).
 
-## Windows, Linux and macOS (cross-platform version)
+## State and region names
 
-A second version of QSO Studio, written in Rust, runs on Windows 10/11, Linux (x86-64 and ARM64)
-and macOS. It shares the decoder (`Sources/FTX`), the sequencer's rules and the web page with the
-Mac app. The window shows the same pages as the phone page.
+Names come from [OpenStreetMap](https://www.openstreetmap.org)'s Nominatim, looked up once per
+grid square and kept in `regions.json`. Only the grid square's coordinates are sent.
 
-```sh
-cargo build --release -p qso-studio     # needs Rust (rustup.rs) and a C compiler
-packaging/package.sh                    # a .zip (Windows), .tar.gz (Linux) or .app (macOS) in dist/
-```
+## Running without a window
 
-- **Windows** needs the WebView2 runtime (already part of Windows 11). The radio's CAT port is the
-  CP210x **Enhanced** COM port. Keep the clock synced (`w32tm /resync`). See
-  `packaging/windows/README.txt`.
-- **Linux** needs `libwebkit2gtk-4.1`, `libgtk-3` and `libasound2`, plus membership of the
-  `dialout` group for the serial port. See `packaging/linux/INSTALL.txt`.
-- **`jt9`** is used when WSJT-X is installed (or `jt9` is next to the app, or `QSO_STUDIO_JT9`
-  points to it). Without it, the built-in decoder does the work.
-- **Without a window:** `qso-studio --headless` runs only the web page, for a radio computer with
-  no screen. `--browser` opens it in the default browser instead of a window, and `--port` sets
-  the port (default 8075).
-- **Files** live in `%APPDATA%\QSO Studio` (Windows), `~/.local/share/qso-studio` (Linux), or the
-  same folder as the Mac app on macOS, so both versions share one log. On first launch it takes
-  its settings from the Mac app or from WSJT-X.
-- **Differences from the Mac app:** state and region names come from OpenStreetMap (only grid
-  coordinates are sent), the contact sounds on Windows and Linux are built in, and the radio is
-  unkeyed even if the app crashes or is killed.
+- `qso-studio --headless` runs only the web page, for a radio computer with no screen.
+- `--browser` opens the page in the default browser instead of a window.
+- `--port` sets the port (default 8075).
 
-`.github/workflows/build.yml` builds and tests all four platforms and uploads the packages.
+Starting QSO Studio a second time brings the first one forward.
 
 ## Files
 
-The Mac app keeps everything in `~/Library/Application Support/QSO Studio/`:
+QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
+
+- **Windows:** `%APPDATA%\QSO Studio`
+- **macOS:** `~/Library/Application Support/QSO Studio`
+- **Linux:** `~/.local/share/qso-studio`
+
 
 | File | |
 |---|---|
+| `settings.json` | Settings |
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
 | `ALL.TXT` | Every decode and transmission |
 | `lotw_queue.json` | Contacts waiting to upload |
@@ -300,62 +318,66 @@ The Mac app keeps everything in `~/Library/Application Support/QSO Studio/`:
 ## Development
 
 ```sh
-Tests/run.sh        # QSO engine tests (seconds)
-Tests/run.sh all    # plus the over-the-air loopback (a few minutes; needs jt9)
+cargo test --workspace --release           # all tests (under a minute)
+cargo clippy --workspace --release -- -D warnings
+cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
+                                           # over-the-air loopback (needs jt9)
 ```
 
-- **Engine tests** (`Tests/sim/EngineTests.swift`) run the sequencer through each scenario:
+- **Engine and sequencing tests** (`crates/ftx/tests`) run the sequencer through each scenario:
   - full contacts in each mode;
   - give-ups and busy stations;
   - new-country priority;
   - Manual and one-shot behaviour.
-- **Over-the-air loopback** (`Tests/sim/OTALoopback.swift`) tests calling and decoding end to end
-  with no radio:
+- **Over-the-air loopback** (`crates/ftx/tests/ota_loopback.rs`) tests calling and decoding end
+  to end with no radio:
   1. it synthesizes a busy band, with noise and a DX station at a set SNR and clock offset;
   2. that audio goes through the app's decode path into the engine;
   3. each transmission is decoded by `jt9` at the DX end, and the DX answers as a WSJT-X
      operator would.
 - **Dry run:** a simulated radio and silent audio, with a separate log. It never touches the
-  serial port:
+  serial port or the audio output:
 
   ```sh
-  QSOSTUDIO_SIMULATE=1 QSOSTUDIO_SIM_LOG=/tmp/dry.adi \
-    ~/Applications/QSO\ Studio.app/Contents/MacOS/QSOStudio
+  QSOSTUDIO_SIMULATE=1 QSO_STUDIO_DATA=/tmp/qso-dry QSOSTUDIO_SIM_LOG=/tmp/qso-dry/dry.adi \
+    target/release/qso-studio --port 8076
   ```
 
-  It shares settings with the installed app. Run it only while the installed app is closed, or
-  set `QSOSTUDIO_WEB_PORT` (for example 8076) so the two web servers don't clash.
-- **Web page:** `Resources/web` (plain HTML, CSS and JavaScript; no build step). With
-  `QSOSTUDIO_WEB_DIR=$PWD/Resources/web`, the app serves the files from there, so a page reload
-  picks up edits. The data comes from `/api/<name>` (`WebAPI.swift`).
+  With its own `QSO_STUDIO_DATA` and port it runs alongside the installed app.
+- **Web page:** `Resources/web` (plain HTML, CSS and JavaScript; no build step; built into the
+  app). With `QSOSTUDIO_WEB_DIR=$PWD/Resources/web`, the app serves the files from there, so a
+  page reload picks up edits. The data comes from `/api/<name>` (`crates/station/src/api.rs`).
+- **CI:** `.github/workflows/build.yml` builds, tests and packages Windows, macOS and Linux (x86-64
+  and ARM64).
 
 ### Layout
 
 ```
-Sources/App/       SwiftUI app
-  QSOEngine.swift    the sequencer (pure logic, tested)
-  Station.swift      app state: audio, decoding, Tx scheduling, logging
-  Radio.swift        Yaesu CAT
-  Dashboard.swift    the main screen
-  WebServer.swift    the web page's server
-  WebAPI.swift       what the web page reads, and its controls
-Sources/FTX/       FT8/FT4 encoder and decoder (C)
-Resources/         icon, country file (cty.dat), jt9 notice
-  web/               the phone and tablet page (Leaflet in web/vendor)
-Tests/             engine tests, loopback, sample recordings
+crates/
+  common/    shared types: modes, bands, calls, grids, paths
+  ftx/       FT8/FT4 decoding and encoding (wraps Sources/FTX), jt9, the QSO sequencer
+  radio/     Yaesu CAT, PTT, serial ports, unkey-on-crash
+  audio/     radio audio in and out, resampling, the waterfall
+  data/      the log and statistics, LoTW, PSK Reporter, propagation, regions
+  station/   the station: decoding, Tx timing, logging; the web page's server and API
+  app/       the program: window, menus, command line
+Sources/FTX/ FT8/FT4 encoder and decoder (C, from ft8_lib)
+Resources/   icons, country file (cty.dat), jt9 notice
+  web/         the page (Leaflet in web/vendor)
+packaging/   Info.plist, Linux desktop entry and installer, package.sh
+Tests/       sample recordings, C decoder tests
 ```
 
 ## Support
 
 QSO Studio is free. If it's useful to you, you can support its development on
-[Ko-fi](https://ko-fi.com/jbohack). The same link is in Help and at the end of Settings, on the
-Mac and the phone page.
+[Ko-fi](https://ko-fi.com/jbohack). The same link is at the end of Settings.
 
 ## Credits and licenses
 
 - [ft8_lib](https://github.com/kgoba/ft8_lib) by Kārlis Goba: MIT (`Sources/FTX/LICENSE-ft8_lib.txt`)
 - `jt9` from [WSJT-X](https://wsjt.sourceforge.io) by Joe Taylor K1JT and the WSJT Development
-  Group, and FFTW: GPLv3, bundled at build time and run as a separate program
+  Group, and FFTW: GPLv3, bundled on macOS at build time and run as a separate program
   (`Resources/JT9-NOTICE.txt`)
 - Country file `cty.dat` by AD1C ([country-files.com](https://www.country-files.com))
 - [Leaflet](https://leafletjs.com) 1.9.4 for the web page's maps: BSD-2-Clause
