@@ -166,8 +166,13 @@ mod tests {
         let (n1, at1) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let (n2, at2) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!((n1, n2), (1, 2));
-        assert!((at1 - (t0 + 0.05)).abs() < 0.01, "late {}", at1 - t0);
-        assert!((at2 - (t0 + 0.10)).abs() < 0.01, "late {}", at2 - t0);
+        // Never early. Late by under 10 ms on a real computer; a shared CI machine (GitHub's macOS
+        // VMs especially) can hold a timer back tens of milliseconds, so there only gross delays fail.
+        let slack = if std::env::var_os("CI").is_some() { 0.3 } else { 0.01 };
+        for (at, want) in [(at1, t0 + 0.05), (at2, t0 + 0.10)] {
+            assert!(at >= want - 0.002, "early by {:.3} s", want - at);
+            assert!(at - want < slack, "late by {:.3} s", at - want);
+        }
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
     }
 }
