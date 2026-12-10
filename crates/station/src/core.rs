@@ -13,6 +13,15 @@ use qso_data::{CountryFile, LoTW, LogEntry, LogStats, PskContext, PskReporter, R
 use qso_ftx::{EngineContext, Event, OpMode, QSOEngine as QsoEngine, QSORecord as QsoRecord, Step, TxKind, TxPlan};
 use qso_ftx::{Decode, FtxDecoder, FtxEncoder, JT9Context as Jt9Context, JT9Decoder as Jt9Decoder, Raw};
 use qso_radio::{ports, Radio, State as RadioState};
+
+/// DX: a call from another country (DXCC entity) than `my_call`'s. A call whose country isn't
+/// known (a hashed `<...>`, a typo) isn't DX; with our own country unknown, every known one is.
+pub fn dx(cty: &CountryFile, my_call: &str, call: &str) -> bool {
+    match cty.entity(call) {
+        None => false,
+        Some(e) => cty.entity(my_call).is_none_or(|me| me.name != e.name),
+    }
+}
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -551,6 +560,7 @@ impl Inner {
         s.max_calls = self.s.max_calls.max(1) as i64;
         s.max_calls_ft4 = self.s.max_calls_ft4.max(1) as i64;
         s.skip_worked = self.s.skip_worked;
+        s.dx_only = self.s.dx_only;
         s.watchdog_minutes = self.s.watchdog_minutes as i64;
         self.psk_context();
     }
@@ -1481,7 +1491,14 @@ impl Inner {
             0
         });
         c.directed_for_me = Arc::new(move |word: &str, caller: &str| qso_data::cq_is_for(&cty2, &me, word, caller));
+        let (cty3, me2) = (self.cty.clone(), self.s.my_call.clone());
+        c.is_dx = Arc::new(move |call: &str| dx(&cty3, &me2, call));
         c
+    }
+
+    /// Another country than ours: DX (see [`dx`]).
+    pub fn is_dx(&self, call: &str) -> bool {
+        dx(&self.cty, &self.s.my_call, call)
     }
 
     fn run_engine(&mut self, slot: i64, decodes: Vec<Decode>, heard: bool) {

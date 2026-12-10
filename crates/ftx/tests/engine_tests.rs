@@ -921,3 +921,26 @@ fn t22_callers_first() {
         "then the station that kept calling us"
     );
 }
+
+// DX only: Hunt skips CQs from our own country, even strong ones, and answers DX; a station from
+// our own country calling us is still answered.
+#[test]
+fn dx_only_hunts_only_dx() {
+    let mut c = ctx();
+    c.is_dx = Arc::new(|call: &str| !call.starts_with('K') && !call.starts_with('W'));
+    let mut e = engine(OpMode::Hunt);
+    e.settings.dx_only = true;
+    e.process(100, &[ds(100, "CQ W9XYZ EN52", 5), ds(100, "CQ EA8TL IL18", -15)], true, &c, at(100));
+    assert_eq!(msg(&e).as_deref(), Some("EA8TL KD0TST DM79"), "the DX, not the stronger home station");
+
+    let mut e = engine(OpMode::Hunt);
+    e.settings.dx_only = true;
+    e.process(100, &[ds(100, "CQ W9XYZ EN52", 5)], true, &c, at(100));
+    assert!(e.plan().is_none(), "no DX heard: nothing answered");
+    e.process(102, &[ds(102, "KD0TST K1ABC FN42", -8)], true, &c, at(102));
+    assert_eq!(msg(&e).as_deref(), Some("K1ABC KD0TST -08"), "a home station calling us is answered");
+
+    let mut e = engine(OpMode::Hunt);
+    e.process(100, &[ds(100, "CQ W9XYZ EN52", 5), ds(100, "CQ EA8TL IL18", -15)], true, &c, at(100));
+    assert_eq!(msg(&e).as_deref(), Some("W9XYZ KD0TST DM79"), "off: as before");
+}

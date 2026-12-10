@@ -118,6 +118,7 @@ pub struct QSORecord {
 pub type WorkedOnBandFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type TierFn = Arc<dyn Fn(&str, Option<&str>) -> i32 + Send + Sync>;
 pub type DirectedForMeFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+pub type IsDxFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// What the station knows that the sequencer needs (the log, country lookups and settings).
 #[derive(Clone)]
@@ -133,6 +134,8 @@ pub struct EngineContext {
     pub tier: TierFn,
     /// Whether a directed CQ ("CQ DX", "CQ EU", "CQ POTA"...) is for us. Arguments: word, caller.
     pub directed_for_me: DirectedForMeFn,
+    /// A call in another country than ours (DX only). Argument: call.
+    pub is_dx: IsDxFn,
 }
 
 impl Default for EngineContext {
@@ -145,6 +148,7 @@ impl Default for EngineContext {
             worked_on_band: Arc::new(|_| false),
             tier: Arc::new(|_, _| 0),
             directed_for_me: Arc::new(|_, _| false),
+            is_dx: Arc::new(|_| true),
         }
     }
 }
@@ -194,6 +198,8 @@ pub struct EngineSettings {
     pub min_snr: i32,
     /// Stop after this long transmitting with no replies (0: off)
     pub watchdog_minutes: i64,
+    /// Hunt and Auto answer only CQs from other countries (stations calling us are still answered)
+    pub dx_only: bool,
 }
 
 impl Default for EngineSettings {
@@ -211,6 +217,7 @@ impl Default for EngineSettings {
             auto_cq_cycles: 3,
             min_snr: -24,
             watchdog_minutes: 20,
+            dx_only: false,
         }
     }
 }
@@ -1316,6 +1323,9 @@ impl QSOEngine {
                     if CqInfo::is_contest_word(w) || !(ctx.directed_for_me)(w, &call) {
                         return None;
                     }
+                }
+                if self.settings.dx_only && !(ctx.is_dx)(&call) {
+                    return None;
                 }
                 let tier = (ctx.tier)(&call, cq.grid.as_deref());
                 if self.settings.skip_worked && (ctx.worked_on_band)(&call) {

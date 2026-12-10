@@ -32,6 +32,8 @@ pub struct Settings {
     #[serde(rename = "maxCallsFT4")]
     pub max_calls_ft4: i32,
     pub skip_worked: bool,
+    /// Only DX (another country): the lists show only DX, and Hunt and Auto answer only DX.
+    pub dx_only: bool,
     pub watchdog_minutes: i32,
     pub depth: i32,
     #[serde(rename = "writeWSJTXLog")]
@@ -78,6 +80,7 @@ impl Default for Settings {
             max_calls: 2,
             max_calls_ft4: 2,
             skip_worked: true,
+            dx_only: false,
             watchdog_minutes: 20,
             depth: 3,
             write_wsjtx_log: true,
@@ -231,7 +234,7 @@ impl Settings {
 
 /// Saved, but changed while operating rather than on the Settings page: they don't make an open
 /// Settings page reload.
-pub const OPERATING_KEYS: [&str; 8] = ["txFreq", "rxFreq", "mode", "opMode", "manualControl", "manualBand", "mapClean", "mapShowQSOs"];
+pub const OPERATING_KEYS: [&str; 9] = ["txFreq", "rxFreq", "mode", "opMode", "manualControl", "manualBand", "mapClean", "mapShowQSOs", "dxOnly"];
 
 #[cfg(test)]
 mod tests {

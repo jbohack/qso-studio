@@ -293,6 +293,17 @@ function onPageShown() {
 
 function renderShell() {
   const s = S;
+  // DX only: the buttons, and the lists again when it changed (here or on another device).
+  const dx = dxOn();
+  for (const b of document.querySelectorAll(".dx-toggle")) {
+    b.classList.toggle("on", dx);
+    b.title = `Show and hunt only stations outside ${s.myCountry || "your country"}. Stations calling you are still shown and answered.`;
+  }
+  if (renderShell._dx !== dx) {
+    const changed = renderShell._dx !== undefined;
+    renderShell._dx = dx;
+    if (changed) setTimeout(rerenderDx, 0);
+  }
   $("topStation").textContent = join(s.station.call, s.station.grid, s.radio.state === "connected" ? s.radio.text : "Radio not connected");
   const b = $("txBadge");
   let cls = "off", text = "Listening";
@@ -527,6 +538,28 @@ for (const el of document.querySelectorAll(".callq")) {
   });
 }
 
+// DX only (one setting, in the app: it also tells Hunt and Auto to answer only DX). The lists and
+// maps then show only stations from other countries, but never hide a station calling you, the one
+// you're working, or your own lines.
+const dxOn = () => !!(S && S.dxOnly);
+const dxKeep = (r) => !dxOn() || r.dx || r.kind === "toMe" || r.kind === "mine" || r.working || r.isTarget;
+function rerenderDx() {
+  if (S) { renderShell(); renderCQs(); }
+  renderDecodes();
+  renderRoster();
+  if (dashMap) drawDashMap();
+  if (fullMap) drawFullMap();
+}
+for (const b of document.querySelectorAll(".dx-toggle")) {
+  b.addEventListener("click", () => {
+    if (!S) return;
+    const on = !S.dxOnly;
+    S.dxOnly = on;                                    // at once; the app confirms on the next refresh
+    rerenderDx();
+    act("set", `dxOnly=${on ? 1 : 0}`);
+  });
+}
+
 /** When a CQ or caller was heard (UTC), and its time offset (DT). */
 function heardCell(r) {
   const dt = r.dt == null ? "" : `DT ${r.dt >= 0 ? "+" : "−"}${Math.abs(r.dt).toFixed(1)}`;
@@ -536,15 +569,16 @@ function heardCell(r) {
 
 function renderCQs() {
   const s = S, can = s.canStart;
-  const cqs = callQ ? s.cqs.filter((r) => callMatch(r.call, r.message)) : s.cqs;
+  const filtered = !!callQ || dxOn();
+  const cqs = filtered ? s.cqs.filter((r) => dxKeep(r) && callMatch(r.call, r.message)) : s.cqs;
   const fresh = cqs.filter((r) => r.badge === "NEW" || r.badge === "BAND").length;
   $("qTitle").textContent = s.callers.length ? "Calling You · CQs Now" : "CQs Now";
   const qc = $("qCount");
-  qc.textContent = callQ ? `${cqs.length} of ${s.cqs.length}` : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length);
+  qc.textContent = filtered ? `${cqs.length} of ${s.cqs.length}` + (dxOn() && !callQ ? " · DX" : "") : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length);
   qc.style.color = fresh ? "var(--new)" : "";
   fill($("qList"), JSON.stringify([s.callers, cqs, can, callQ]), () => {
     if (!s.callers.length && !cqs.length) return h("div", { class: "empty", text: callQ
-      ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : "Stations calling CQ appear here after each period." });
+      ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : dxOn() ? `No DX calling CQ in the latest period (DX only: outside ${s.myCountry || "your country"}).` : "Stations calling CQ appear here after each period." });
     const rows = [];
     for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.id, message: r.message, info: join(dB(r.snr), r.country, r.region) }) },
       h("span", { class: "arrow-in", text: "↙" }),
@@ -956,9 +990,15 @@ function renderDashLegend() {
     h("span", { class: "key" }, h("i", { class: "sq" }), "Worked today"));
 }
 
+/** The map's stations with DX only applied (the station you're working and callers stay). */
+function mapView() {
+  if (!dxOn()) return MAPDATA;
+  return Object.assign({}, MAPDATA, { heard: MAPDATA.heard.filter(dxKeep), others: MAPDATA.others.filter((q) => q.dx) });
+}
+
 function drawDashMap() {
   if (!dashMap || !MAPDATA) return;
-  const d = MAPDATA, layer = dashMap._layer;
+  const d = mapView(), layer = dashMap._layer;
   layer.clearLayers();
   const homeLon = d.home ? d.home.at[1] : 0;
   const N = (at) => near(at, homeLon);
@@ -1048,7 +1088,7 @@ function renderFullLegend() {
 }
 function drawFullMap() {
   if (!fullMap || !MAPDATA) return;
-  const d = MAPDATA, layer = fullMap._layer, grids = fullMap._grids;
+  const d = mapView(), layer = fullMap._layer, grids = fullMap._grids;
   layer.clearLayers(); grids.clearLayers();
   const homeLon = d.home ? d.home.at[1] : 0;
   const N = (at) => near(at, homeLon);
@@ -1155,7 +1195,7 @@ function renderDecodes() {
   if (!DECODES || !S) return;
   const rx = S.rxFreq, q = S.qsoCall;
   const isRx = (r) => Math.abs(r.freq - rx) <= 10 || r.kind === "toMe" || r.kind === "mine" || (q && r.call === q);
-  const all = DECODES.rows.filter((r) => r.kind !== "mine" && callMatch(r.call, r.message));
+  const all = DECODES.rows.filter((r) => r.kind !== "mine" && dxKeep(r) && callMatch(r.call, r.message));
   const rxs = DECODES.rows.filter(isRx);
   $("allCount").textContent = `${all.length} lines`;
   $("rxCount").textContent = `${rx} Hz ±10`;
@@ -1204,7 +1244,7 @@ function renderRoster() {
   const f = pref("rFilter", "all");
   segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ Only"], ["new", "Needed"]], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
   const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : true)
-    && callMatch(e.call, e.message));
+    && dxKeep(e) && callMatch(e.call, e.message));
   $("rCaption").textContent = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
   const sheet = (e) => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist) });
   if (desk()) {

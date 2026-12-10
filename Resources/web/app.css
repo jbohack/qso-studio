@@ -672,3 +672,12 @@ html.desk {
 .tbl th.sortable:hover { color: var(--text); }
 .tbl th.sorted { color: var(--text); font-weight: 600; }
 .tbl th .sort-arrow { font-size: 8.5px; color: var(--muted); }
+
+/* Call sign filter with DX only beside it */
+.filter-row { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; }
+.filter-row .search { flex: 1; margin-bottom: 0; }
+.filter-row .dx-toggle { flex: none; }
+.desk #p-roster .filter-row { margin: 0; }
+.desk #p-roster .filter-row .search { flex: none; }
+.desk #p-band .filter-row { margin-bottom: 8px; }
+.desk #p-band .filter-row .search { flex: none; width: 240px; }

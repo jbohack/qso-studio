@@ -71,6 +71,7 @@
               <button data-d="-10">−</button><span class="mono">Tx 1500 Hz</span><button data-d="10">+</button>
             </div>
             <button class="btn small" id="clearSpot">Clear Spot</button>
+            <button class="btn small toggle dx-toggle">DX only</button>
             <button class="btn small" id="dashTune">Tune</button>
             <button class="btn small" id="dashAtu">Antenna Tuner</button>
             <div class="meta">
@@ -152,7 +153,10 @@
             </div>
           </div>
         </div>
-        <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
+        <div class="filter-row">
+          <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
+          <button class="btn small toggle dx-toggle">DX only</button>
+        </div>
         <div class="seg seg-full only-narrow" id="paneSeg"><button data-v="all">Band Activity</button><button data-v="rx">Rx Frequency</button></div>
         <div class="panes">
           <div class="panel pane" id="paneAll">
@@ -169,7 +173,10 @@
       <!-- Call Roster -->
       <section class="page" id="p-roster">
         <div class="seg seg-full" id="rFilter"><button data-v="all">Everyone</button><button data-v="cq">CQ Only</button><button data-v="new">Needed</button></div>
-        <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
+        <div class="filter-row">
+          <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
+          <button class="btn small toggle dx-toggle">DX only</button>
+        </div>
         <div class="caption" id="rCaption"></div>
         <div class="list cards" id="rList"></div>
       </section>

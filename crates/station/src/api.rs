@@ -228,6 +228,8 @@ impl Inner {
             "contact": contact,
             "exchange": exchange,
             "events": self.events.iter().take(20).map(|e| json!({"t": fmt::local(e.time, "%H:%M"), "text": self.redact(&e.text)})).collect::<Vec<_>>(),
+            "dxOnly": self.s.dx_only,
+            "myCountry": self.cty.entity(&self.s.my_call).map(|e| e.name.clone()).unwrap_or_default(),
             "callers": self.calling_me().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
             "cqs": self.new_cqs().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
         })
@@ -236,7 +238,7 @@ impl Inner {
     /// A line in Calling You / CQs Now.
     fn web_row(&self, r: &DecodeRow) -> Value {
         json!({
-            "id": r.id.to_string(), "call": r.call, "snr": opt(r.snr), "country": r.country,
+            "id": r.id.to_string(), "call": r.call, "snr": opt(r.snr), "country": r.country, "dx": self.is_dx(&r.call),
             "region": self.region(&r.call, false).unwrap_or_default(), "workedBand": r.worked_band,
             "badge": if r.new_country { "NEW" } else if r.new_country_band { "BAND" } else if r.new_grid { "GRID" } else { "" },
             "directed": CqInfo::parse(&r.message).and_then(|c| c.directed).unwrap_or_default(),
@@ -261,6 +263,7 @@ impl Inner {
                     "snr": opt(r.snr), "dt": opt(r.dt), "freq": r.freq,
                     "message": self.redact(&r.message), "kind": r.kind.name(), "call": if r.kind == Kind::Mine { "" } else { r.call.as_str() },
                     "country": r.country, "newCountry": r.new_country, "newCountryBand": r.new_country_band, "workedBand": r.worked_band,
+                    "dx": self.is_dx(&r.call),
                     "rx": (r.freq - rx).abs() <= 10 || r.kind == Kind::ToMe || r.kind == Kind::Mine || Calls::same(&r.call, &q),
                     "canCall": r.decode.is_some(),
                 })
@@ -276,7 +279,7 @@ impl Inner {
             "minutes": self.s.roster_minutes, "band": self.band(), "mode": self.mode().name(),
             "entries": self.roster.iter().map(|e| json!({
                 "call": e.call, "kind": e.kind.name(), "tag": e.tag().unwrap_or(""), "newCountry": e.new_country,
-                "newCountryBand": e.new_country_band, "newGrid": e.new_grid, "country": e.country,
+                "newCountryBand": e.new_country_band, "newGrid": e.new_grid, "country": e.country, "dx": self.is_dx(&e.call),
                 "region": self.region(&e.call, false).unwrap_or_default(),
                 "grid": e.grid, "dist": e.km.map(fmt::distance).unwrap_or_default(),
                 "heading": e.bearing.map(|b| format!("{}° {}", b.round() as i64, Geo::compass(b))).unwrap_or_default(),
@@ -320,7 +323,7 @@ impl Inner {
                 }
                 Some(json!({
                     "call": s.call, "at": ll(p), "kind": s.kind.name(), "workedBand": s.worked_band,
-                    "ringed": s.tag().is_some(), "isTarget": is_target,
+                    "ringed": s.tag().is_some(), "isTarget": is_target, "dx": self.is_dx(&s.call),
                     "labelled": is_target || s.kind == Kind::ToMe || s.new_country || s.new_country_band,
                     "info": info, "message": self.redact(&s.message),
                 }))
@@ -332,6 +335,7 @@ impl Inner {
             .iter()
             .map(|q| {
                 json!({"a": q.a, "b": q.b, "aAt": ll(q.a_at), "bAt": ll(q.b_at), "bExact": q.b_exact,
+                       "dx": self.is_dx(&q.a) || self.is_dx(&q.b),
                        "bHeard": heard_calls.contains(q.b.as_str()), "message": self.redact(&q.message)})
             })
             .collect();
@@ -433,7 +437,7 @@ impl Inner {
             "audio": {"in": self.s.audio_in, "right": self.s.in_right, "out": self.s.audio_out, "attenuation": self.s.attenuation,
                       "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs},
             "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4,
-                          "skipWorked": self.s.skip_worked, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
+                          "skipWorked": self.s.skip_worked, "dxOnly": self.s.dx_only, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
                           "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
                           "depth": self.s.depth, "decoder": decoder},
             "log": {"path": files::log_path().display().to_string(), "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
@@ -689,6 +693,10 @@ impl Inner {
             }
             "skipWorked" => {
                 self.s.skip_worked = on;
+                sync = true;
+            }
+            "dxOnly" => {
+                self.s.dx_only = on;
                 sync = true;
             }
             "autoClearFreq" => self.s.auto_clear_freq = on,
