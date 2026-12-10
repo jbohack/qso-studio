@@ -109,6 +109,10 @@ pub struct QSORecord {
     pub mode: FtxMode,
     pub dial_hz: u64,
     pub tx_freq: i32,
+    /// Picked by hand (a click, or a one-shot call), not by the automation.
+    pub manual: bool,
+    /// We answered their CQ (hunting) rather than they answering ours (running).
+    pub answered_cq: bool,
 }
 
 pub type WorkedOnBandFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -1534,6 +1538,8 @@ impl QSOEngine {
             mode: ctx.mode,
             dial_hz: ctx.dial_hz,
             tx_freq: ctx.tx_freq,
+            manual: t.manual || self.one_shot,
+            answered_cq: t.answered_cq,
         };
         self.last_finished = Some((t.call.clone(), now, rec.clone()));
         self.recent.retain(|_, (at, _)| now - *at < 180.0);

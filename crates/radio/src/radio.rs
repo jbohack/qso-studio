@@ -1271,14 +1271,14 @@ impl Cat {
         let pc = if n % 5 == 1 { self.command("PC;").and_then(|r| cat::number(&r, "PC")).map(|v| v as i32) } else { None };
         let mut swr = None;
         if on_air {
-            if let Some(rm) = self.command("RM6;").and_then(|r| cat::number(&r, "RM6")) {
+            if let Some(rm) = self.command("RM6;").and_then(|r| cat::meter(&r, "RM6")) {
                 swr = Some(cat::swr_from_meter(rm));
             }
         }
         let (mut po, mut alc) = (None, None);
         if on_air {
-            po = self.command("RM5;").and_then(|r| cat::number(&r, "RM5")).map(cat::meter_percent);
-            alc = self.command("RM4;").and_then(|r| cat::number(&r, "RM4")).map(cat::meter_percent);
+            po = self.command("RM5;").and_then(|r| cat::meter(&r, "RM5")).map(cat::meter_percent);
+            alc = self.command("RM4;").and_then(|r| cat::meter(&r, "RM4")).map(cat::meter_percent);
         }
         if fa.is_none() && n > 3 {
             // Several polls with no answer: the radio was turned off or unplugged.

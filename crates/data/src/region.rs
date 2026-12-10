@@ -266,7 +266,11 @@ pub fn nominatim() -> Geocoder {
         );
         match http_get(&url, Duration::from_secs(20)) {
             Ok(body) => Ok(parse_nominatim(&body)),
-            Err(HttpError::Status(_)) | Err(HttpError::Transport(_)) => Err(GeocodeError::Network),
+            // Busy (429) or down (5xx), or no connection: ask again later. Any other refusal
+            // (400, 404…) won't change: skip the point, so it can't hold up every other lookup.
+            Err(HttpError::Status(code)) if code == 429 || code >= 500 => Err(GeocodeError::Network),
+            Err(HttpError::Status(_)) => Err(GeocodeError::Other),
+            Err(HttpError::Transport(_)) => Err(GeocodeError::Network),
         }
     })
 }

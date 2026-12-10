@@ -308,7 +308,8 @@ pub struct Inner {
     last_follow: f64,
     disconnected_by_hand: bool,
     last_alert: HashMap<String, f64>,
-    last_tick: f64,
+    /// Set by the main loop when the computer has just woken: what was scheduled is stale.
+    woke_from_sleep: bool,
 
     audio_retry_at: f64,
     audio_lost_at: Option<f64>,
@@ -393,7 +394,7 @@ impl Inner {
             last_follow: 0.0,
             disconnected_by_hand: false,
             last_alert: HashMap::new(),
-            last_tick: qso_common::now(),
+            woke_from_sleep: false,
             audio_retry_at: 0.0,
             audio_lost_at: None,
             band_seen: String::new(),
@@ -940,11 +941,10 @@ impl Inner {
     pub fn tick(&mut self) {
         let now = qso_common::now();
         // The computer slept (the clock jumped): what was scheduled is stale; never key late.
-        if now - self.last_tick > 5.0 && (self.running || self.tuning || self.radio.transmitting() || self.tx_queued()) {
+        if std::mem::take(&mut self.woke_from_sleep) && (self.running || self.tuning || self.radio.transmitting() || self.tx_queued()) {
             self.halt_tx();
             self.log("The computer was asleep: stopped transmitting");
         }
-        self.last_tick = now;
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;
@@ -1100,6 +1100,11 @@ impl Inner {
 
     fn decoded(&mut self, slot: i64, m: FtxMode, decodes: Vec<Decode>, ms: i64, by: &str) {
         if self.mode() != m {
+            return;
+        }
+        // Recorded on another band (it changed while this period was decoding): those stations
+        // aren't on this band, so they mustn't be filed, ranked or answered as if they were.
+        if decodes.first().is_some_and(|d| d.band() != self.band()) {
             return;
         }
         self.last_decode_ms = ms;
@@ -1336,6 +1341,13 @@ impl Inner {
             });
         }
         out
+    }
+
+    /// A transmission that was scheduled for `slot` didn't go out: the period is an ordinary
+    /// receive period again (decoded, and no "sent" row for a message nobody heard).
+    fn not_sent(&mut self, slot: i64) {
+        self.tx_slots.remove(&slot);
+        self.sent_in_slot.remove(&slot);
     }
 
     /// The radio's meters over the last transmission, and the warnings that go with them.
@@ -1929,7 +1941,10 @@ impl Inner {
                 if qso_common::now() >= play_at + 0.5 {
                     off.cancel(); // nothing was sent
                     tx.stop();
-                    let _ = jobs.send(Box::new(move |me: &mut Inner| me.log(format!("Tx skipped: too late to start “{text}” this period"))));
+                    let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                        me.not_sent(slot);
+                        me.log(format!("Tx skipped: too late to start “{text}” this period"))
+                    }));
                     return;
                 }
                 // The radio is transmitting by itself (its tuner tuning): don't key over it, and
@@ -1938,6 +1953,7 @@ impl Inner {
                     off.cancel();
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                        me.not_sent(slot);
                         me.log(format!("Tx held: the radio is transmitting by itself (antenna tuner). “{text}” wasn't sent this period"))
                     }));
                     return;
@@ -2225,10 +2241,11 @@ impl Inner {
         if self.s.sound_on_log {
             self.play_log_sound();
         }
-        let manual = self.engine.target().is_some_and(|t| t.manual) || self.engine.is_one_shot();
-        if manual {
+        // How this QSO came about, as recorded when it finished (by the time this runs, the
+        // engine may have moved on to the next station).
+        if q.manual {
             self.manual_qsos += 1;
-        } else if self.engine.target().map(|t| !t.answered_cq).unwrap_or(self.engine.settings.mode == OpMode::Run) {
+        } else if !q.answered_cq {
             self.run_qsos += 1;
         } else {
             self.hunt_qsos += 1;
@@ -2281,7 +2298,7 @@ impl Inner {
             self.worked_entities.insert(c);
         }
         if q.grid.len() >= 4 {
-            self.worked_grid_band.insert(format!("{}|{}", &q.grid[..4], q.band));
+            self.worked_grid_band.insert(format!("{}|{}", grid4(&q.grid), q.band));
         }
         if let Some(e) = self.roster.iter_mut().find(|e| e.call == q.call) {
             e.worked_band = true;
@@ -2332,8 +2349,8 @@ impl Inner {
                     ents.insert(n);
                 }
                 if e.grid.len() >= 4 {
-                    gb.insert(format!("{}|{}", &e.grid[..4], e.band));
-                    grids.entry(e.call.clone()).or_insert_with(|| e.grid[..4].to_string());
+                    gb.insert(format!("{}|{}", grid4(&e.grid), e.band));
+                    grids.entry(e.call.clone()).or_insert_with(|| grid4(&e.grid));
                 }
             }
             let _ = jobs.send(Box::new(move |me: &mut Inner| {
@@ -2517,9 +2534,21 @@ fn spawn_main_loop(inner: Arc<Mutex<Inner>>, jobs: Receiver<Job>) {
             let mut next_tick = Instant::now();
             loop {
                 let wait = next_tick.saturating_duration_since(Instant::now());
-                match jobs.recv_timeout(wait) {
+                // This wait is at most 50 ms. Far longer by the clock means the computer slept
+                // (or the app was suspended). Measured here, outside the lock, so a slow call
+                // that holds the station (opening an audio device) isn't taken for sleep.
+                let idle_from = qso_common::now();
+                let got = jobs.recv_timeout(wait);
+                let slept = qso_common::now() - idle_from > 5.0;
+                if slept {
+                    inner.lock().unwrap_or_else(|e| e.into_inner()).woke_from_sleep = true;
+                }
+                match got {
                     Ok(job) => {
                         let mut me = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if me.woke_from_sleep {
+                            me.tick(); // stop a stale transmission before anything else runs
+                        }
                         job(&mut me);
                         // Anything else already waiting, under the same lock.
                         while let Ok(j) = jobs.try_recv() {
@@ -2536,6 +2565,11 @@ fn spawn_main_loop(inner: Arc<Mutex<Inner>>, jobs: Receiver<Job>) {
             }
         })
         .expect("station thread");
+}
+
+/// A grid's first four characters (by character: a log may hold anything in its grid field).
+fn grid4(g: &str) -> String {
+    g.chars().take(4).collect::<String>().to_uppercase()
 }
 
 /// Decodes each period: WSJT-X's jt9 (if installed) and QSO Studio's own decoder side by side on

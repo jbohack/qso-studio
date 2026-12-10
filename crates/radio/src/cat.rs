@@ -61,6 +61,16 @@ pub fn tuner(reply: &str) -> Option<Tuner> {
     })
 }
 
+/// A meter reading ("RM5128;" -> 128). Only the first three digits are the reading: the FT-710,
+/// FTdx10 and FTdx101 add three more ("RM5128000;"), which would read 1000 times too high.
+pub fn meter(reply: &str, prefix: &str) -> Option<u64> {
+    let digits = reply.strip_prefix(prefix)?.strip_suffix(';')?;
+    if digits.len() < 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits[..3].parse().ok()
+}
+
 /// RM6 meter 0-255: 0 = 1.0, ~ 128 = 3.0 (FT-991 scale, approximate).
 pub fn swr_from_meter(rm: u64) -> f64 {
     1.0 + rm as f64 / 64.0
@@ -79,6 +89,15 @@ pub fn transmitting_by_itself(reply: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meters() {
+        assert_eq!(meter("RM5128;", "RM5"), Some(128)); // FT-991/991A, FT-891
+        assert_eq!(meter("RM5128000;", "RM5"), Some(128)); // FT-710, FTdx10, FTdx101
+        assert_eq!(meter("RM6000;", "RM6"), Some(0));
+        assert_eq!(meter("RM5;", "RM5"), None);
+        assert_eq!(meter("?;", "RM5"), None);
+    }
 
     #[test]
     fn fa() {
