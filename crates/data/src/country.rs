@@ -355,9 +355,9 @@ pub fn cq_is_for(cty: &CountryFile, me: &str, word: &str, caller: &str) -> bool 
         return mine.continent == w;
     }
     if w == "DX" {
-        // DX: another continent. (Same-continent "DX" is ambiguous, so it's skipped.)
+        // DX: another country (DXCC entity), as DX only counts it.
         let Some(theirs) = cty.entity(caller) else { return false };
-        return theirs.continent != mine.continent;
+        return theirs.name != mine.name;
     }
     if w == "USA" || w == "US" {
         return mine.name == "United States";
@@ -449,6 +449,9 @@ mod tests {
         assert!(!cq_is_for(&f, "K1ABC", "EU", "W9XYZ"));
         assert!(cq_is_for(&f, "K1ABC", "DX", "DL1ABC"));
         assert!(!cq_is_for(&f, "K1ABC", "DX", "W9XYZ"));
+        // Another country on the same continent counts as DX.
+        assert!(cq_is_for(&f, "K1ABC", "DX", "VE3XYZ"));
+        assert!(cq_is_for(&f, "VE3XYZ", "DX", "K1ABC"));
         assert!(cq_is_for(&f, "K1ABC", "USA", "DL1ABC"));
         assert!(cq_is_for(&f, "JA1XYZ", "JA", "JA2XYZ"));
         assert!(!cq_is_for(&f, "K1ABC", "JA", "JA2XYZ"));

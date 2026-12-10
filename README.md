@@ -110,7 +110,8 @@ Switching to Manual while the automation is running lets the current contact fin
   4. new grids;
   5. then the strongest signal.
 - **Skipped**: stations already worked on this band today (UTC), contest CQs, and CQs directed
-  somewhere you're not (`CQ DX`, `CQ JA` and so on).
+  somewhere you're not (`CQ DX` from your own country, `CQ JA` and so on). DX means another
+  country, here and for DX only.
 - **DX only** (the button on the Dashboard, Band Activity and Call Roster): Hunt and Auto answer
   only CQs from other countries than yours, CQs go out as `CQ DX` (unless Settings › Directed CQ
   has a word of its own), and the lists and maps show only DX. A station calling you is still
