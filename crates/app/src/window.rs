@@ -113,6 +113,8 @@ pub fn run(url: String, on_close: impl FnOnce() + 'static) -> Result<(), String>
     let own = origin.clone();
     let builder = WebViewBuilder::new()
         .with_url(&url)
+        // The page's computer layout, whatever the pointer reports.
+        .with_initialization_script("window.QSO_APP = true;")
         // Only this page in the window; anything else (a QRZ or PSK Reporter link) in the browser.
         .with_navigation_handler(move |u| {
             if u.starts_with(&own) || u.starts_with("about:") || u.starts_with("data:") {

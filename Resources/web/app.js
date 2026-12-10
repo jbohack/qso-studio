@@ -6,6 +6,17 @@
 "use strict";
 (() => {
 
+// The computer (the app's window, or a browser with a mouse and room): the Mac app's compact
+// layout. Phones and tablets keep the touch layout.
+{
+  const wide = matchMedia("(min-width: 900px)"), mouse = matchMedia("(pointer: fine)");
+  const set = () => document.documentElement.classList.toggle("desk", (!!window.QSO_APP || mouse.matches) && wide.matches);
+  set();
+  wide.addEventListener("change", set);
+  mouse.addEventListener("change", set);
+}
+const desk = () => document.documentElement.classList.contains("desk");
+
 // ---------------------------------------------------------------- helpers
 
 const $ = (id) => document.getElementById(id);
@@ -292,9 +303,12 @@ function renderShell() {
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
   b.className = "txbadge " + cls;
   b.replaceChildren(h("span", { class: "dot" }), text);
-  // Halt and Skip on every page, as in the Mac toolbar (the Dashboard has its own, bigger ones).
-  const onDash = page === "dash";
+  // Halt and Skip on every page, as in the Mac toolbar (the touch Dashboard has its own, bigger
+  // ones); on a computer, Auto Zoom there too.
+  const onDash = page === "dash" && !desk();
   $("topHalt").hidden = onDash;
+  $("topZoom").hidden = !(desk() && page === "dash");
+  $("topZoom").classList.toggle("on", pref("autoZoom", true));
   $("topHalt").disabled = !s.connected;
   const sk = $("topSkip"), skip = s.running && s.contact.working && s.qsoCall;
   sk.hidden = onDash || !skip;
@@ -890,7 +904,7 @@ function tiles(map, clean) {
 function newMap(el) {
   const map = L.map(el, { worldCopyJump: false, minZoom: 1, zoomSnap: 0.25, attributionControl: true });
   map.attributionControl.setPrefix(false);
-  L.control.scale({ imperial: true, metric: false, position: "bottomleft" }).addTo(map);   // as on the Mac map
+  L.control.scale({ imperial: true, metric: false, position: "bottomright" }).addTo(map);   // as on the Mac map
   map.setView([39, -95], 2);
   map._layer = L.layerGroup().addTo(map);
   return map;
@@ -915,12 +929,13 @@ function ensureDashMap() {
   if (dashMap) return;
   dashMap = newMap($("dMap"));
   tiles(dashMap, pref("mapClean", true));
-  const off = () => { if (!programmatic && pref("autoZoom", true)) { setPref("autoZoom", false); $("autoZoom").classList.remove("on"); } };
+  const off = () => { if (!programmatic && pref("autoZoom", true)) { setPref("autoZoom", false); $("autoZoom").classList.remove("on"); $("topZoom").classList.remove("on"); } };
   dashMap.on("dragstart", off);
   dashMap.on("zoomstart", off);
   dashMap.on("moveend", () => (programmatic = false));
   renderDashLegend();
 }
+$("topZoom").addEventListener("click", () => { $("autoZoom").click(); $("topZoom").classList.toggle("on", pref("autoZoom", true)); });
 $("autoZoom").addEventListener("click", () => {
   const on = !pref("autoZoom", true);
   setPref("autoZoom", on);
@@ -1191,6 +1206,23 @@ function renderRoster() {
   const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : true)
     && callMatch(e.call, e.message));
   $("rCaption").textContent = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
+  const sheet = (e) => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist) });
+  if (desk()) {
+    // On a computer, a table with the Mac roster's columns.
+    fill($("rList"), JSON.stringify([list, f, "t"]), () => list.length ? table(
+      ["Call", "Needed", "Country", "Grid", "Distance", "Heading", ["dB", "num"], ["Hz", "num"], "LoTW", "Last message"],
+      list.map((e) => ({ onclick: () => sheet(e), cells: [
+        h("span", { class: "tcall" + (e.workedBand ? " worked" : "") }, h("i", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }), e.call),
+        e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag })
+          : h("span", { class: "muted", text: e.workedBand ? "Worked today" : e.workedAny === false ? "New Call" : "" }),
+        join(e.country, e.region) || "—", e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
+        [h("span", { text: String(e.freq), title: e.heard ? `Last heard ${e.heard}` : "" }), "num muted"],
+        e.lotw ? h("span", { class: "seal", text: "✓", title: "Uploads to LoTW" }) : "",
+        [e.message, "mono"],
+      ] })))
+      : h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." }));
+    return;
+  }
   fill($("rList"), JSON.stringify([list, f]), () => list.length ? list.map((e) => h("div", {
     class: "r-item tappable", onclick: () => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist) }),
   },
@@ -1219,6 +1251,15 @@ async function loadLog() {
   if (mine !== logSeq) return;                    // a newer search (or scope) is on its way
   segment($("logScope"), [["today", "Today"], ["session", "This Session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false);
   $("logCaption").textContent = `${d.count} QSO${d.count === 1 ? "" : "s"}` + (d.count > d.entries.length ? ` · showing the latest ${d.entries.length}` : "");
+  if (desk()) {
+    // On a computer, a table with the Mac log's columns.
+    fill($("logList"), JSON.stringify([d.entries, "t"]), () => d.entries.length ? table(
+      ["Time (UTC)", "Call", "Country", "Grid", "Band", "Mode", ["Sent", "num"], ["Rcvd", "num"], ["Distance", "num"]],
+      d.entries.map((e) => ({ cells: [[e.time, "muted mono-digits"], h("b", { text: e.call }), e.country || "—", e.grid, e.band, e.mode,
+        [e.sent, "num"], [e.rcvd, "num"], [e.dist || "—", "num"]] })))
+      : h("div", { class: "empty", text: "No QSOs" }));
+    return;
+  }
   fill($("logList"), JSON.stringify(d.entries), () => d.entries.length ? d.entries.map((e) => h("div", { class: "r-item" },
     h("div", { class: "mid" },
       h("div", { class: "top" }, h("span", { class: "call", text: e.call }), h("span", { class: "sub", text: join(e.band, e.mode) })),
@@ -1227,6 +1268,18 @@ async function loadLog() {
     : h("div", { class: "empty", text: "No QSOs" }));
 }
 $("logSearch").addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(loadLog, 300); });
+
+/** A table, as the Mac app's: `cols` are titles (or [title, class]); each row's cells are text, an
+ *  element, or [either, class]. */
+function table(cols, rows) {
+  const cell = (tag, c) => {
+    const [v, cls] = Array.isArray(c) ? c : [c, ""];
+    return h(tag, { class: cls }, v instanceof Node ? v : String(v ?? ""));
+  };
+  return h("table", { class: "tbl" },
+    h("thead", null, h("tr", null, ...cols.map((c) => cell("th", c)))),
+    h("tbody", null, ...rows.map((r) => h("tr", { class: r.onclick ? "tappable" : "", onclick: r.onclick }, ...r.cells.map((c) => cell("td", c))))));
+}
 
 // ---------------------------------------------------------------- charts
 

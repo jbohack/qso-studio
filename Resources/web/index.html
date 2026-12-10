@@ -34,6 +34,7 @@
       </div>
       <div class="top-right">
         <button class="btn small" id="topSkip" hidden></button>
+        <button class="btn small toggle" id="topZoom" hidden title="The map follows the action. Moving the map turns this off.">Auto Zoom</button>
         <button class="btn small danger-outline" id="topHalt" hidden>Halt Tx</button>
         <span class="txbadge" id="txBadge"></span>
       </div>
@@ -72,10 +73,10 @@
             <button class="btn small" id="clearSpot">Clear Spot</button>
             <button class="btn small" id="dashTune">Tune</button>
             <button class="btn small" id="dashAtu">Antenna Tuner</button>
-          </div>
-          <div class="meta">
-            <span id="metaMeters"></span>
-            <span id="metaCounts" class="mono-digits"></span>
+            <div class="meta">
+              <span id="metaMeters"></span>
+              <span id="metaCounts" class="mono-digits"></span>
+            </div>
           </div>
           <div class="periodbar">
             <span class="pcap" id="pCap">RX</span>
