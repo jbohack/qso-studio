@@ -331,6 +331,33 @@ pub(crate) mod tests {
         assert_eq!(bcd_be(&[0x02, 0x55]), 255);
     }
 
+    /// A radio speaking a smaller CI-V (Xiegu G7250 at A0): no ID (19 00), no data-mode command
+    /// (26), no echo. It's still found, from its dial, and put in plain USB.
+    #[test]
+    fn finds_a_radio_that_wont_say_its_id() {
+        let mut p = Scripted::new(|cmd: &[u8]| {
+            if cmd.len() < 6 || (cmd[2] != 0xA0 && cmd[2] != BROADCAST) {
+                return Vec::new();
+            }
+            let answer: Vec<u8> = match &cmd[4..cmd.len() - 1] {
+                [0x19, 0x00] => return Vec::new(),
+                [0x03] => vec![0x03, 0x00, 0x40, 0x07, 0x14, 0x00],
+                [0x06, 0x01, 0x01] => vec![ACK],
+                _ => vec![NAK],
+            };
+            let mut out = vec![0xFE, 0xFE, ME, 0xA0];
+            out.extend(answer);
+            out.push(0xFD);
+            out
+        });
+        let (i, name) = identify(&mut p, None).unwrap();
+        assert_eq!((name.as_str(), i.addr), ("Icom (CI-V A0)", 0xA0));
+        p.sent.clear();
+        i.set_data_mode(&mut p);
+        let bodies: Vec<&[u8]> = p.sent.iter().map(|c| &c[4..c.len() - 1]).collect();
+        assert_eq!(bodies[..2], [&[0x26, 0x00, 0x01, 0x01, 0x01][..], &[0x06, 0x01, 0x01][..]]);
+    }
+
     #[test]
     fn talks_to_an_ic7300() {
         let mut p = Scripted::new(ic7300);

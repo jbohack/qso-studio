@@ -83,7 +83,7 @@ settings from WSJT-X. Check them in **Settings**.
 | **Find out** (the default) | asks the radio: Yaesu and Kenwood by their ID, then Icom |
 | **Yaesu** | FT-991/991A, FT-891, FT-710, FTdx10, FTdx101, FT-450, FT-950, FTdx1200/3000/5000 |
 | **Kenwood, Elecraft, FlexRadio** | TS-480, TS-590S/SG, TS-890, TS-990, TS-2000; K3, K4, KX2, KX3; Flex (SmartSDR CAT); SDRs posing as a TS-2000 |
-| **Icom (CI-V)** | IC-7300, IC-705, IC-7610, IC-9700, IC-905, IC-7100, IC-7851, IC-7600, IC-7410, IC-9100, IC-7200, IC-7000, IC-718, IC-746/756… The CI-V address is found by asking, or set it. |
+| **Icom (CI-V)** | IC-7300, IC-705, IC-7610, IC-9700, IC-905, IC-7100, IC-7851, IC-7600, IC-7410, IC-9100, IC-7200, IC-7000, IC-718, IC-746/756…, and the Xiegu G7250. The CI-V address is found by asking, or set it (the G7250's is in its system menu). |
 | **Yaesu FT-817, FT-818, FT-857, FT-897** | set the radio's DIG MODE to USER-U |
 | **Another radio (Hamlib)** | every radio in WSJT-X's list, more than 300: Xiegu, Ten-Tec, Alinco, AOR, older Yaesu, Kenwood and Icom models, FLRig, SDR consoles… Needs Hamlib: WSJT-X includes it (`rigctld-wsjtx`), or install Hamlib. |
 | **Hamlib rigctld already running** | a radio behind a rigctld you run yourself, here or on another computer |
