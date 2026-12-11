@@ -32,6 +32,16 @@ pub fn log_path() -> PathBuf {
     support_dir().join("qsostudio_log.adi")
 }
 
+/// The logs read for what's been worked: ours and WSJT-X's. A dry run given its own log
+/// (QSOSTUDIO_SIM_LOG) reads only that, so it shows none of the real station's QSOs.
+pub fn logs_read() -> Vec<PathBuf> {
+    if simulate() && std::env::var_os("QSOSTUDIO_SIM_LOG").is_some() {
+        vec![log_path()]
+    } else {
+        vec![log_path(), paths::wsjtx_log()]
+    }
+}
+
 /// "yyMMdd_HHmmss" UTC, as in ALL.TXT.
 pub fn all_stamp(t: f64) -> String {
     Utc.timestamp_opt(t.floor() as i64, 0).single().map(|d| d.format("%y%m%d_%H%M%S").to_string()).unwrap_or_default()

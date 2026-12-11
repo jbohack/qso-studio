@@ -2485,7 +2485,7 @@ impl Inner {
         let jobs = self.jobs.clone();
         let cty = self.cty.clone();
         std::thread::spawn(move || {
-            let st = LogStats::load(&[files::log_path(), paths::wsjtx_log()], &cty);
+            let st = LogStats::load(&files::logs_read(), &cty);
             let mut cb = HashSet::new();
             let mut calls = HashSet::new();
             let mut ents = HashSet::new();
