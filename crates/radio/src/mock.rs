@@ -1,4 +1,5 @@
-//! An in-memory Yaesu that answers CAT like an FT-991A, for tests. Never touches a real port.
+//! In-memory radios for tests: `MockRadio` answers CAT like an FT-991A; `ByteRadio` answers
+//! each command with whatever its function says (any protocol). Never touch a real port.
 
 use crate::cat;
 use crate::link::Link;
@@ -275,6 +276,82 @@ impl Link for MockLink {
 
     fn try_clone(&self) -> io::Result<Box<dyn Link>> {
         Ok(Box::new(MockLink { shared: self.shared.clone() }))
+    }
+}
+
+/// How a `ByteRadio` answers a command.
+type Answerer = Box<dyn FnMut(&[u8]) -> Vec<u8> + Send>;
+
+/// A radio of any protocol: every write (always one whole command) is answered by `answer`.
+#[derive(Clone)]
+pub struct ByteRadio {
+    answer: Arc<Mutex<Answerer>>,
+    rx: Arc<Mutex<VecDeque<u8>>>,
+    /// Every command written, in order.
+    pub log: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl ByteRadio {
+    pub fn new(answer: impl FnMut(&[u8]) -> Vec<u8> + Send + 'static) -> ByteRadio {
+        ByteRadio { answer: Arc::new(Mutex::new(Box::new(answer))), rx: Arc::default(), log: Arc::default() }
+    }
+
+    pub fn link(&self) -> Box<dyn Link> {
+        Box::new(self.clone())
+    }
+
+    pub fn written(&self) -> Vec<Vec<u8>> {
+        self.log.lock().unwrap().clone()
+    }
+
+    pub fn clear_log(&self) {
+        self.log.lock().unwrap().clear();
+    }
+}
+
+impl Link for ByteRadio {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.log.lock().unwrap().push(bytes.to_vec());
+        let out = (self.answer.lock().unwrap())(bytes);
+        self.rx.lock().unwrap().extend(out);
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            {
+                let mut rx = self.rx.lock().unwrap();
+                if !rx.is_empty() {
+                    let n = rx.len().min(buf.len());
+                    for b in buf.iter_mut().take(n) {
+                        *b = rx.pop_front().unwrap_or(0);
+                    }
+                    return Ok(n);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(0);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn clear_input(&mut self) -> io::Result<()> {
+        self.rx.lock().unwrap().clear();
+        Ok(())
+    }
+
+    fn set_rts(&mut self, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn set_dtr(&mut self, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn try_clone(&self) -> io::Result<Box<dyn Link>> {
+        Ok(Box::new(self.clone()))
     }
 }
 

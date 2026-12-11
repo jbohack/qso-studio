@@ -12,7 +12,7 @@ use qso_common::{adif, paths, Bands, Calls, Coord, CqInfo, FtxMode, Geo, Report}
 use qso_data::{CountryFile, LoTW, LogEntry, LogStats, PskContext, PskReporter, RegionLookup, SpaceWeather};
 use qso_ftx::{EngineContext, Event, OpMode, QSOEngine as QsoEngine, QSORecord as QsoRecord, Step, TxKind, TxPlan};
 use qso_ftx::{Decode, FtxDecoder, FtxEncoder, JT9Context as Jt9Context, JT9Decoder as Jt9Decoder, Raw};
-use qso_radio::{ports, Radio, State as RadioState};
+use qso_radio::{ports, Radio, RigKind, State as RadioState};
 
 /// DX: a call from another country (DXCC entity) than `my_call`'s. A call whose country isn't
 /// known (a hashed `<...>`, a typo) isn't DX; with our own country unknown, every known one is.
@@ -515,8 +515,7 @@ impl Inner {
             || self.disconnected_by_hand
             || simulate()
             || self.radio_connected()
-            || self.s.serial_port.is_empty()
-            || !ports::port_exists(&self.s.serial_port)
+            || !self.radio_reachable()
             || Radio::wsjtx_running()
         {
             return;
@@ -524,8 +523,8 @@ impl Inner {
         if matches!(self.radio.state(), RadioState::Failed(_)) {
             return;
         }
-        let name = ports::display_name(&self.s.serial_port).to_string();
-        self.log(format!("Connecting to the radio on {name}"));
+        let place = self.s.rig_config().place();
+        self.log(format!("Connecting to the radio on {place}"));
         self.connect_radio();
     }
 
@@ -670,10 +669,28 @@ impl Inner {
             return;
         }
         self.radio_retry_at = now + 10.0;
-        if self.s.serial_port.is_empty() || !ports::port_exists(&self.s.serial_port) || Radio::wsjtx_running() {
+        if !self.radio_reachable() || Radio::wsjtx_running() {
             return;
         }
-        self.radio.connect(&self.s.serial_port, self.s.baud);
+        self.radio.connect(&self.s.rig_config());
+    }
+
+    /// Everything needed to try connecting is set, and the radio's serial port (if it has one)
+    /// is plugged in.
+    pub fn radio_reachable(&self) -> bool {
+        let serial = |p: &str| !p.is_empty() && ports::port_exists(p);
+        match self.s.rig_type {
+            RigKind::Rigctld => true,
+            RigKind::Hamlib => {
+                self.s.hamlib_model > 0
+                    && match qso_radio::rig::hamlib::port_type(self.s.hamlib_model) {
+                        qso_radio::rig::hamlib::PortType::Serial => serial(&self.s.serial_port),
+                        qso_radio::rig::hamlib::PortType::Network => !self.s.rig_address.trim().is_empty(),
+                        qso_radio::rig::hamlib::PortType::Other => true,
+                    }
+            }
+            _ => serial(&self.s.serial_port),
+        }
     }
 
     pub fn shutdown(&mut self) {
@@ -2208,7 +2225,7 @@ impl Inner {
             self.notice = Some("Couldn't read WSJT-X's settings.".into());
             return false;
         };
-        let (port, baud) = (self.s.serial_port.clone(), self.s.baud);
+        let before = self.s.rig_config();
         self.s.apply_wsjtx(&w);
         self.save("import");
         self.sync_engine();
@@ -2217,10 +2234,10 @@ impl Inner {
         if self.tx.is_open() {
             self.tx.close();
         }
-        // Connected on the old port or speed: move to the new one.
-        if self.radio_connected() && (self.s.serial_port != port || self.s.baud != baud) {
+        // Connected with the old radio settings: connect with the new ones.
+        if self.radio_connected() && self.s.rig_config() != before {
             self.radio.disconnect();
-            if !self.s.serial_port.is_empty() {
+            if self.radio_reachable() {
                 self.connect_radio();
             }
         }
@@ -2232,7 +2249,7 @@ impl Inner {
 
     pub fn connect_radio(&mut self) {
         self.disconnected_by_hand = false;
-        self.radio.connect(&self.s.serial_port, self.s.baud);
+        self.radio.connect(&self.s.rig_config());
     }
 
     pub fn disconnect_radio(&mut self) {

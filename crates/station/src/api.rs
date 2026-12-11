@@ -8,7 +8,7 @@ use crate::{files, fmt, sound};
 use qso_audio::RxState;
 use qso_common::{Bands, Calls, CqInfo, FtxMode, Geo};
 use qso_ftx::OpMode;
-use qso_radio::State as RadioState;
+use qso_radio::{RigKind, State as RadioState};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -193,7 +193,7 @@ impl Inner {
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
                 "settings": self.settings_version, "psk": psk_version,
             },
-            "radio": {"state": radio_state, "text": radio_text, "port": qso_radio::ports::display_name(&self.s.serial_port)},
+            "radio": {"state": radio_state, "text": radio_text, "port": self.s.rig_config().place()},
             "decodeMs": self.last_decode_ms,
             "connected": self.radio_connected(),
             "followingWSJTX": self.wsjtx_dial_hz > 0 && !self.radio_connected(),
@@ -406,6 +406,51 @@ impl Inner {
 
     // MARK: Settings
 
+    /// Settings' radio section: what's chosen, and what there is to choose from.
+    fn web_radio(&self, text: String, ports: Vec<Value>) -> Value {
+        use qso_radio::rig::hamlib::{self, PortType};
+        let kind = self.s.rig_type;
+        let hamlib_found = kind.is_hamlib() && hamlib::find_rigctld().is_some();
+        // Only what this type needs is offered: the serial port, rigctld's address, or both.
+        let (serial, address) = match kind {
+            RigKind::Rigctld => (false, true),
+            RigKind::Hamlib if self.s.hamlib_model == 0 => (true, false),
+            RigKind::Hamlib => match hamlib::port_type(self.s.hamlib_model) {
+                PortType::Serial => (true, false),
+                PortType::Network => (false, true),
+                PortType::Other => (false, false),
+            },
+            _ => (true, false),
+        };
+        let models: Vec<Value> = if kind == RigKind::Hamlib {
+            hamlib::models().into_iter().map(|m| json!({"id": m.id.to_string(), "label": m.display()})).collect()
+        } else {
+            Vec::new()
+        };
+        json!({
+            "connected": self.radio_connected(), "text": text,
+            "kind": kind.name(), "kinds": RIG_TYPES.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(),
+            "serial": serial, "port": self.s.serial_port, "baud": self.s.baud, "bauds": BAUDS, "ports": ports, "portHint": port_hint(),
+            "civ": self.s.civ_address,
+            "hamlibFound": hamlib_found, "hamlibModel": if self.s.hamlib_model == 0 { String::new() } else { self.s.hamlib_model.to_string() }, "hamlibModels": models,
+            "address": address, "rigAddress": self.s.rig_address,
+            "addressHint": if kind == RigKind::Rigctld { "127.0.0.1:4532" } else { "127.0.0.1:12345" },
+            "ptt": self.s.ptt_method.name(), "pttPort": self.s.ptt_port,
+            "canConnect": self.radio_reachable() && !self.wsjtx_running, "connectAtLaunch": self.s.connect_at_launch,
+        })
+    }
+
+    /// Why Connect can't be pressed yet.
+    fn radio_missing(&self) -> &'static str {
+        match self.s.rig_type {
+            RigKind::Hamlib if self.s.hamlib_model == 0 => "Choose your radio's model first",
+            RigKind::Hamlib if self.s.serial_port.is_empty() && self.s.rig_address.is_empty() => "Choose the radio's port (or address) first",
+            RigKind::Rigctld => "Enter rigctld's address first",
+            _ if self.s.serial_port.is_empty() => "Choose the radio's serial port first",
+            _ => "The radio's port isn't there: is it plugged in?",
+        }
+    }
+
     fn web_settings(&self) -> Value {
         let radio_text = match self.radio.state() {
             RadioState::Connected(rig) => format!("{rig} connected · {:.3} MHz", self.radio.dial_hz() as f64 / 1e6),
@@ -431,9 +476,7 @@ impl Inner {
             "wsjtxFound": qso_common::paths::wsjtx_ini().exists(),
             "station": {"call": if self.s.privacy_mode { self.shown_call() } else { self.s.my_call.clone() },
                         "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
-            "radio": {"connected": self.radio_connected(), "text": radio_text, "port": self.s.serial_port, "baud": self.s.baud,
-                      "ports": ports, "portHint": port_hint(),
-                      "canConnect": !self.s.serial_port.is_empty() && !self.wsjtx_running, "connectAtLaunch": self.s.connect_at_launch},
+            "radio": self.web_radio(radio_text, ports),
             "audio": {"in": self.s.audio_in, "right": self.s.in_right, "out": self.s.audio_out, "attenuation": self.s.attenuation,
                       "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs},
             "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4,
@@ -581,8 +624,8 @@ impl Inner {
                 if self.radio_connected() {
                     return ActionResult::ok();
                 }
-                if self.s.serial_port.is_empty() {
-                    return ActionResult::fail("Choose the radio's serial port first");
+                if !self.radio_reachable() {
+                    return ActionResult::fail(self.radio_missing());
                 }
                 self.connect_radio();
             }
@@ -747,15 +790,42 @@ impl Inner {
                 self.s.my_grid = g;
                 sync = true;
             }
-            "serialPort" | "baud" => {
+            "serialPort" | "baud" | "rigType" | "civAddress" | "hamlibModel" | "rigAddress" | "pttMethod" | "pttPort" => {
                 if self.radio_connected() {
                     return ActionResult::fail("Disconnect the radio first");
                 }
-                if k == "baud" {
-                    let Some(b) = v.parse::<u32>().ok().filter(|b| [4800, 9600, 19200, 38400].contains(b)) else { return bad() };
-                    self.s.baud = b;
-                } else {
-                    self.s.serial_port = v.to_string();
+                match k {
+                    "baud" => {
+                        let Some(b) = v.parse::<u32>().ok().filter(|b| BAUDS.contains(b)) else { return bad() };
+                        self.s.baud = b;
+                    }
+                    "rigType" => {
+                        let Some(kind) = RigKind::from_name(v) else { return bad() };
+                        self.s.rig_type = kind;
+                    }
+                    "civAddress" => {
+                        if !v.trim().is_empty() && crate::settings::parse_civ(v).is_none() {
+                            return ActionResult::fail("A CI-V address is two hex digits, like 94 (blank: found by asking)");
+                        }
+                        self.s.civ_address = crate::settings::parse_civ(v).map(|a| format!("{a:02X}")).unwrap_or_default();
+                    }
+                    "hamlibModel" => {
+                        let Some(m) = v.parse::<u32>().ok().filter(|m| qso_radio::rig::hamlib::model(*m).is_some()) else { return bad() };
+                        self.s.hamlib_model = m;
+                    }
+                    "rigAddress" => {
+                        let a = v.trim();
+                        if !a.is_empty() && a.rsplit_once(':').is_none_or(|(h, p)| h.is_empty() || p.parse::<u16>().is_err()) {
+                            return ActionResult::fail("An address is host:port, like 127.0.0.1:4532");
+                        }
+                        self.s.rig_address = a.to_string();
+                    }
+                    "pttMethod" => {
+                        let Some(m) = qso_radio::PttMethod::from_name(v) else { return bad() };
+                        self.s.ptt_method = m;
+                    }
+                    "pttPort" => self.s.ptt_port = v.to_string(),
+                    _ => self.s.serial_port = v.to_string(),
                 }
             }
             "audioIn" | "inRight" => {
@@ -823,10 +893,24 @@ fn permission_hint() -> &'static str {
 /// Which serial port is the radio's, per system.
 fn port_hint() -> &'static str {
     if cfg!(windows) {
-        "Yaesu: the Enhanced COM port (Device Manager › Ports)"
+        "Yaesus with two ports: the Enhanced one (Device Manager › Ports)"
     } else if cfg!(target_os = "linux") {
-        "Yaesu: the first of its two ports. Your user needs the dialout group."
+        "Yaesus with two ports: the first. Your user needs the dialout group."
     } else {
-        "Yaesu: the first of its two ports (the Enhanced one)"
+        "Yaesus with two ports: the first (the Enhanced one)"
     }
 }
+
+/// Serial speeds offered.
+const BAUDS: [u32; 8] = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
+
+/// The radio types the Settings page offers, with what each covers.
+const RIG_TYPES: [(&str, &str); 7] = [
+    ("auto", "Find out (Yaesu, Kenwood, Icom)"),
+    ("yaesu", "Yaesu: FT-991, FT-891, FT-710, FTdx10, FTdx101, FT-450/950…"),
+    ("kenwood", "Kenwood, Elecraft, FlexRadio"),
+    ("icom", "Icom (CI-V): IC-7300, IC-705, IC-7610, IC-9700…"),
+    ("ft817", "Yaesu FT-817, FT-818, FT-857, FT-897"),
+    ("hamlib", "Another radio (Hamlib, as WSJT-X)"),
+    ("rigctld", "Hamlib rigctld already running"),
+];

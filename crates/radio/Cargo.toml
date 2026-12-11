@@ -1,6 +1,6 @@
 [package]
 name = "qso-radio"
-description = "CAT control of Yaesu radios (FT-991A and friends): PTT, dial, split, meters, tuner, serial ports"
+description = "Radio control (CAT): Yaesu, Kenwood / Elecraft / Flex, Icom CI-V, FT-817 family, and every Hamlib radio through rigctld; PTT, dial, split, meters, tuner, serial ports"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,6 +21,7 @@ windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_Devices_Communication",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",

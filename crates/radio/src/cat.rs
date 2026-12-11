@@ -41,14 +41,9 @@ pub fn model(id: &str) -> String {
     .to_string()
 }
 
-/// The antenna tuner from an "AC" answer: "AC00x;", x = 0 off, 1 on, 2 tuning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tuner {
-    Off,
-    On,
-    Tuning,
-}
+pub use crate::rig::Tuner;
 
+/// The antenna tuner from an "AC" answer: "AC00x;", x = 0 off, 1 on, 2 tuning.
 pub fn tuner(reply: &str) -> Option<Tuner> {
     if !reply.starts_with("AC") || reply.len() < 6 {
         return None;

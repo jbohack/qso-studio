@@ -2,6 +2,7 @@
 //! The first run, with no file yet, starts from WSJT-X's settings if it has any.
 
 use qso_common::{paths, Bands, WsjtxSettings};
+use qso_radio::{PttMethod, RigConfig, RigKind};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -15,6 +16,17 @@ pub struct Settings {
     pub in_right: bool,
     pub serial_port: String,
     pub baud: u32,
+    /// Which command set the radio speaks (Auto: Yaesu or Kenwood from its ID, else Icom).
+    pub rig_type: RigKind,
+    /// Icom CI-V address in hex ("94"); empty: found by asking.
+    pub civ_address: String,
+    /// Hamlib's model number, for `rig_type` hamlib.
+    pub hamlib_model: u32,
+    /// "host:port" of a running rigctld, or of a networked Hamlib radio (FLRig…).
+    pub rig_address: String,
+    pub ptt_method: PttMethod,
+    /// A separate port whose RTS / DTR keys the radio (empty: the CAT port).
+    pub ptt_port: String,
     pub tx_freq: i32,
     pub rx_freq: i32,
     /// dB below full scale.
@@ -67,6 +79,12 @@ impl Default for Settings {
             in_right: false,
             serial_port: String::new(),
             baud: 38_400,
+            rig_type: RigKind::Auto,
+            civ_address: String::new(),
+            hamlib_model: 0,
+            rig_address: String::new(),
+            ptt_method: PttMethod::Cat,
+            ptt_port: String::new(),
             tx_freq: 1500,
             rx_freq: 1500,
             attenuation: 0.0,
@@ -101,6 +119,15 @@ impl Default for Settings {
             imported_wsjtx_log: false,
         }
     }
+}
+
+/// A CI-V address as typed: hex, with or without "0x" or "h" ("94", "0x94", "94h").
+pub fn parse_civ(s: &str) -> Option<u8> {
+    let t = s.trim().trim_start_matches("0x").trim_start_matches("0X").trim_end_matches(['h', 'H']);
+    if t.is_empty() {
+        return None;
+    }
+    u8::from_str_radix(t, 16).ok()
 }
 
 /// The copy of a settings file that couldn't be read, beside it.
@@ -168,10 +195,36 @@ impl Settings {
             self.serial_port = w.serial_port.clone();
         }
         self.baud = w.baud;
+        // The radio as WSJT-X has it; one QSO Studio can't reach (DX Lab, HRD, OmniRig) is left as it was.
+        if let Some((kind, model)) = qso_radio::rig::for_wsjtx_rig(&w.rig) {
+            self.rig_type = kind;
+            self.hamlib_model = model;
+            if !w.network_port.is_empty() && kind.is_hamlib() {
+                self.rig_address = w.network_port.clone();
+            }
+        }
+        if let Some(m) = PttMethod::from_name(&w.ptt_method) {
+            self.ptt_method = m;
+            self.ptt_port = w.ptt_port.clone();
+        }
         self.tx_freq = w.tx_freq;
         self.attenuation = w.out_attenuation;
         self.tx_delay = w.tx_delay;
         self.tx_first = w.tx_first;
+    }
+
+    /// How to reach the radio.
+    pub fn rig_config(&self) -> RigConfig {
+        RigConfig {
+            kind: self.rig_type,
+            port: self.serial_port.clone(),
+            baud: self.baud,
+            civ_address: parse_civ(&self.civ_address),
+            hamlib_model: self.hamlib_model,
+            address: self.rig_address.trim().to_string(),
+            ptt: self.ptt_method,
+            ptt_port: Some(self.ptt_port.clone()).filter(|p| !p.trim().is_empty()),
+        }
     }
 
     fn clamped(mut self) -> Settings {
@@ -215,5 +268,34 @@ mod tests {
         assert_eq!(s.my_call, "K1ABC");
         assert_eq!(s.baud, 4800);
         assert_eq!(s.tx_freq, 1500);
+        // Settings saved before radio types existed: a Yaesu found by its ID, keyed by CAT.
+        assert_eq!(s.rig_type, RigKind::Auto);
+        assert_eq!(s.ptt_method, PttMethod::Cat);
+        let s: Settings = serde_json::from_str(r#"{"rigType":"icom","civAddress":"94","pttMethod":"rts","pttPort":"COM4"}"#).unwrap();
+        let c = s.rig_config();
+        assert_eq!((c.kind, c.civ_address, c.ptt, c.ptt_port.as_deref()), (RigKind::Icom, Some(0x94), PttMethod::Rts, Some("COM4")));
+    }
+
+    #[test]
+    fn civ_addresses() {
+        assert_eq!(parse_civ("94"), Some(0x94));
+        assert_eq!(parse_civ("0xA4"), Some(0xA4));
+        assert_eq!(parse_civ("88h"), Some(0x88));
+        assert_eq!(parse_civ(""), None);
+        assert_eq!(parse_civ("zz"), None);
+    }
+
+    #[test]
+    fn radio_from_wsjtx() {
+        let mut s = Settings::default();
+        let mut w = WsjtxSettings { call: "K1ABC".into(), rig: "Icom IC-7300".into(), baud: 19_200, ..WsjtxSettings::default() };
+        w.ptt_method = "dtr".into();
+        w.ptt_port = "/dev/ttyUSB1".into();
+        s.apply_wsjtx(&w);
+        assert_eq!((s.rig_type, s.baud, s.ptt_method, s.ptt_port.as_str()), (RigKind::Icom, 19_200, PttMethod::Dtr, "/dev/ttyUSB1"));
+        // A radio QSO Studio can't reach keeps what was there.
+        w.rig = "DX Lab Suite Commander".into();
+        s.apply_wsjtx(&w);
+        assert_eq!(s.rig_type, RigKind::Icom);
     }
 }

@@ -441,3 +441,232 @@ fn dropping_the_radio_unkeys_and_stops() {
     std::thread::sleep(Duration::from_millis(1300));
     assert_eq!(mock.commands().len(), n);
 }
+
+// MARK: Other protocols, end to end (connect, poll, dial, PTT, split, unkey)
+
+mod protocols {
+    use super::*;
+    use crate::mock::ByteRadio;
+    use crate::RigKind;
+
+    /// A radio's state as the protocol mocks keep it.
+    #[derive(Default)]
+    struct Sim {
+        dial: u64,
+        tx: bool,
+        data: bool,
+    }
+
+    fn radio() -> Arc<Radio> {
+        let restore = restore_path();
+        let _ = std::fs::remove_file(&restore);
+        Arc::new(Radio::with_options(RadioOptions { restore_file: Some(restore), safety_handlers: false }))
+    }
+
+    /// An IC-7300 at 94 (stateful), heard through a CI-V jack (every frame echoed).
+    fn ic7300(sim: Arc<Mutex<Sim>>) -> ByteRadio {
+        ByteRadio::new(move |cmd| {
+            let mut s = sim.lock().unwrap();
+            let mut out = cmd.to_vec();
+            let body = &cmd[4..cmd.len() - 1];
+            let reply: Vec<u8> = match body {
+                [0x19, 0x00] => vec![0x19, 0x00, 0x94],
+                [0x03] => {
+                    let mut v = vec![0x03];
+                    v.extend(crate::rig::icom::freq_bcd(s.dial));
+                    v
+                }
+                [0x05, f @ ..] => {
+                    s.dial = crate::rig::icom::bcd_le(f);
+                    vec![0xFB]
+                }
+                [0x1C, 0x00, on] => {
+                    s.tx = *on == 1;
+                    vec![0xFB]
+                }
+                [0x1C, 0x00] => vec![0x1C, 0x00, 0x00],
+                [0x26, 0x00, 0x01, 0x01, _] => {
+                    s.data = true;
+                    vec![0xFB]
+                }
+                [0x14, 0x0A] => vec![0x14, 0x0A, 0x02, 0x55],
+                [0x1C, 0x01] => vec![0x1C, 0x01, 0x00],
+                [0x15, m] => vec![0x15, *m, 0x00, 0x00],
+                _ => vec![0xFA],
+            };
+            out.extend([0xFE, 0xFE, 0xE0, 0x94]);
+            out.extend(reply);
+            out.push(0xFD);
+            out
+        })
+    }
+
+    fn connected(r: &Arc<Radio>, sim: &Arc<Mutex<Sim>>) {
+        wait_for("connected", 3.0, || r.is_connected());
+        wait_for("dial", 3.0, || r.dial_hz() == sim.lock().unwrap().dial && r.split_ready());
+    }
+
+    #[test]
+    fn icom_end_to_end() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let rig = ic7300(sim.clone());
+        let r = radio();
+        r.connect_link_as(RigKind::Icom, "/dev/cu.usbserial-IC", 19_200, rig.link());
+        connected(&r, &sim);
+        assert_eq!(r.rig_id(), "IC-7300");
+        wait_for("power", 3.0, || r.power_w() == Some(100));
+
+        r.set_dial(7_074_000);
+        wait_for("moved", 3.0, || r.dial_hz() == 7_074_000);
+        assert!(sim.lock().unwrap().data, "USB-D (data mode) set");
+
+        // Split: the dial moves 1000 Hz up before keying, and back after.
+        r.key_line(true, 16.0, 1000);
+        {
+            let s = sim.lock().unwrap();
+            assert!(s.tx);
+            assert_eq!(s.dial, 7_075_000);
+        }
+        r.key_line(false, 0.0, 0);
+        assert!(!sim.lock().unwrap().tx);
+        wait_for("dial back", 3.0, || sim.lock().unwrap().dial == 7_074_000);
+
+        // The PTT frames, exactly.
+        let w = rig.written();
+        assert!(w.contains(&vec![0xFE, 0xFE, 0x94, 0xE0, 0x1C, 0x00, 0x01, 0xFD]));
+        assert!(w.contains(&vec![0xFE, 0xFE, 0x94, 0xE0, 0x1C, 0x00, 0x00, 0xFD]));
+
+        r.key_line(true, 16.0, 0);
+        r.disconnect();
+        wait_for("unkeyed by disconnect", 2.0, || !sim.lock().unwrap().tx);
+    }
+
+    /// A TS-590SG (stateful).
+    fn ts590(sim: Arc<Mutex<Sim>>) -> ByteRadio {
+        ByteRadio::new(move |cmd| {
+            let mut s = sim.lock().unwrap();
+            let c = String::from_utf8_lossy(cmd).into_owned();
+            let reply = match c.as_str() {
+                "ID;" => "ID023;".to_string(),
+                "FA;" => format!("FA{:011};", s.dial),
+                "PC;" => "PC100;".into(),
+                "AC;" => "AC000;".into(),
+                "IF;" => format!("IF{:011}     +000000000{}000000;", s.dial, s.tx as u8), // Tx/Rx at [28]
+                "TX1;" => {
+                    s.tx = true;
+                    String::new()
+                }
+                "RX;" => {
+                    s.tx = false;
+                    String::new()
+                }
+                "DA1;" => {
+                    s.data = true;
+                    String::new()
+                }
+                c if c.starts_with("FA") => {
+                    s.dial = c[2..c.len() - 1].parse().unwrap();
+                    String::new()
+                }
+                "MD2;" => String::new(),
+                _ => "?;".into(),
+            };
+            reply.into_bytes()
+        })
+    }
+
+    #[test]
+    fn kenwood_end_to_end() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let rig = ts590(sim.clone());
+        let r = radio();
+        r.connect_link_as(RigKind::Auto, "COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        assert_eq!(r.rig_id(), "TS-590SG");
+        r.set_dial(21_074_000);
+        wait_for("moved", 3.0, || r.dial_hz() == 21_074_000);
+        assert!(sim.lock().unwrap().data);
+        r.key_line(true, 16.0, 500);
+        assert!(sim.lock().unwrap().tx);
+        assert_eq!(sim.lock().unwrap().dial, 21_074_500);
+        r.key_line(false, 0.0, 0);
+        assert!(!sim.lock().unwrap().tx);
+        wait_for("dial back", 3.0, || sim.lock().unwrap().dial == 21_074_000);
+        let w: Vec<String> = rig.written().iter().map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+        assert!(w.contains(&"FA00021074500;".to_string()));
+        assert!(index_of(&w, "FA00021074500;") < index_of(&w, "TX1;"), "dial moved before keying");
+    }
+
+    /// rigctld (stateful), answering with extended responses.
+    fn rigctld(sim: Arc<Mutex<Sim>>) -> ByteRadio {
+        ByteRadio::new(move |cmd| {
+            let mut s = sim.lock().unwrap();
+            let c = String::from_utf8_lossy(cmd).trim_end().trim_start_matches("+\\").to_string();
+            let mut parts = c.split(' ');
+            let name = parts.next().unwrap_or("").to_string();
+            let arg = parts.next().unwrap_or("").to_string();
+            let (body, code) = match name.as_str() {
+                "get_freq" => (format!("Frequency: {}\n", s.dial), 0),
+                "set_freq" => {
+                    s.dial = arg.parse().unwrap();
+                    (String::new(), 0)
+                }
+                "set_ptt" => {
+                    s.tx = arg == "1";
+                    (String::new(), 0)
+                }
+                "get_ptt" => (format!("PTT: {}\n", s.tx as u8), 0),
+                "set_mode" => {
+                    s.data = arg == "PKTUSB";
+                    (String::new(), 0)
+                }
+                _ => (String::new(), -11),
+            };
+            format!("{name}: {arg}\n{body}RPRT {code}\n").into_bytes()
+        })
+    }
+
+    #[test]
+    fn hamlib_end_to_end() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let rig = rigctld(sim.clone());
+        let r = radio();
+        r.connect_link_as(RigKind::Rigctld, "rigctld", 0, rig.link());
+        connected(&r, &sim);
+        r.set_dial(14_080_000);
+        wait_for("moved", 3.0, || r.dial_hz() == 14_080_000);
+        assert!(sim.lock().unwrap().data);
+        r.key_line(true, 16.0, -500);
+        assert!(sim.lock().unwrap().tx);
+        assert_eq!(sim.lock().unwrap().dial, 14_079_500);
+        r.key_line(false, 0.0, 0);
+        assert!(!sim.lock().unwrap().tx);
+        wait_for("dial back", 3.0, || sim.lock().unwrap().dial == 14_080_000);
+    }
+
+    #[test]
+    fn vox_never_sends_ptt() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let rig = ts590(sim.clone());
+        let r = radio();
+        r.set_ptt_method(PttMethod::Vox, None);
+        r.connect_link_as(RigKind::Kenwood, "COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        r.key_line(true, 16.0, 500);
+        assert!(r.transmitting());
+        assert!(!sim.lock().unwrap().tx);
+        assert_eq!(sim.lock().unwrap().dial, 14_074_500, "split still moves the dial");
+        r.key_line(false, 0.0, 0);
+        wait_for("dial back", 3.0, || sim.lock().unwrap().dial == 14_074_000);
+        let w: Vec<String> = rig.written().iter().map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+        assert!(!w.iter().any(|c| c == "TX1;" || c == "TX;" || c == "RX;"), "{w:?}");
+    }
+
+    #[test]
+    fn nothing_answers() {
+        let rig = ByteRadio::new(|_| Vec::new());
+        let r = radio();
+        r.connect_link_as(RigKind::Icom, "/dev/cu.usbserial-X", 19_200, rig.link());
+        wait_for("failed", 5.0, || matches!(r.state(), State::Failed(_)));
+    }
+}

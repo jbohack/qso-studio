@@ -1,8 +1,8 @@
 //! The radio over CAT: `Radio`.
 //!
-//! Yaesu FT-991 / FT-991A (and most newer Yaesu rigs: FT-710, FTdx10, FTdx101) over CAT.
-//! Never connects by itself: the port is opened only when you press Connect, and not while
-//! WSJT-X is running (it owns the radio then).
+//! Any radio `rig` has a protocol for (Yaesu, Kenwood / Elecraft / Flex, Icom CI-V, the FT-817
+//! family, and every Hamlib radio through rigctld). Never connects by itself: the port is opened
+//! only when you press Connect, and not while WSJT-X is running (it owns the radio then).
 //!
 //! Threading:
 //! - one CAT thread owns the port's read handle and does everything that waits for an answer
@@ -15,8 +15,8 @@
 //! - callbacks (`on_split_problem`, `on_change`) run on a small events thread of their own, never
 //!   under a lock and never holding up the CAT thread.
 
-use crate::cat::{self, Tuner};
-use crate::link::{Link, SerialLink};
+use crate::link::{Link, SerialLink, TcpLink};
+use crate::rig::{self, hamlib, Port, Protocol, RigKind, RigSpec, TuneStart, Tuner};
 use crate::{ports, safety, wsjtx_watch};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -95,8 +95,9 @@ impl Default for RadioStatus {
     }
 }
 
-/// How the transmitter is keyed. CAT ("TX1;" / "TX0;") is the default; RTS / DTR are for radios
-/// or setups that key by a serial line (the FT-991A's Standard port, say).
+/// How the transmitter is keyed. CAT is the default; RTS / DTR are for radios or setups that key
+/// by a serial line (the FT-991A's Standard port, an interface cable); VOX leaves it to the radio,
+/// which keys on the audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PttMethod {
@@ -104,6 +105,78 @@ pub enum PttMethod {
     Cat,
     Rts,
     Dtr,
+    Vox,
+}
+
+impl PttMethod {
+    pub fn from_name(s: &str) -> Option<PttMethod> {
+        [PttMethod::Cat, PttMethod::Rts, PttMethod::Dtr, PttMethod::Vox].into_iter().find(|m| m.name() == s.to_ascii_lowercase())
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PttMethod::Cat => "cat",
+            PttMethod::Rts => "rts",
+            PttMethod::Dtr => "dtr",
+            PttMethod::Vox => "vox",
+        }
+    }
+
+    fn is_line(self) -> bool {
+        matches!(self, PttMethod::Rts | PttMethod::Dtr)
+    }
+}
+
+/// How to reach the radio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RigConfig {
+    pub kind: RigKind,
+    /// The serial port (a networked Hamlib model uses `address` instead).
+    pub port: String,
+    pub baud: u32,
+    /// Icom CI-V address (None: found by asking).
+    pub civ_address: Option<u8>,
+    /// Hamlib's model number (`RigKind::Hamlib`).
+    pub hamlib_model: u32,
+    /// "host:port": a running rigctld (`RigKind::Rigctld`), or a networked Hamlib model (FLRig…).
+    pub address: String,
+    pub ptt: PttMethod,
+    /// A separate port whose RTS / DTR keys the radio (None: the CAT port's own line).
+    pub ptt_port: Option<String>,
+}
+
+impl Default for RigConfig {
+    fn default() -> Self {
+        RigConfig {
+            kind: RigKind::Auto,
+            port: String::new(),
+            baud: 38_400,
+            civ_address: None,
+            hamlib_model: 0,
+            address: String::new(),
+            ptt: PttMethod::Cat,
+            ptt_port: None,
+        }
+    }
+}
+
+impl RigConfig {
+    /// Where the radio is, for messages ("cu.usbserial-01D137C10", "rigctld at 127.0.0.1:4532").
+    pub fn place(&self) -> String {
+        match self.kind {
+            RigKind::Rigctld => format!("rigctld at {}", self.rigctld_address()),
+            RigKind::Hamlib if self.port.is_empty() && !self.address.is_empty() => self.address.clone(),
+            _ => ports::display_name(&self.port).to_string(),
+        }
+    }
+
+    pub fn rigctld_address(&self) -> String {
+        if self.address.trim().is_empty() {
+            "127.0.0.1:4532".into()
+        } else {
+            self.address.trim().to_string()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -129,9 +202,6 @@ pub type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// The default for `max_seconds`, the longest the transmitter stays keyed.
 pub const DEFAULT_MAX_SECONDS: f64 = 16.0;
-
-const COMMAND_WAIT: Duration = Duration::from_millis(400);
-const CHECKED_WAIT: Duration = Duration::from_millis(250);
 
 pub struct Radio {
     inner: Arc<Inner>,
@@ -170,6 +240,8 @@ struct Inner {
 /// Guards serial writes and the PTT line state, which any thread may touch.
 struct Io {
     writer: Option<Box<dyn Link>>,
+    /// The radio's commands, once it has said what it is.
+    proto: Option<Arc<dyn Protocol>>,
     /// A separate port whose RTS / DTR keys the radio (None: the CAT port's own lines, if used).
     ptt_line: Option<Box<dyn Link>>,
     ptt: PttMethod,
@@ -199,7 +271,8 @@ struct Io {
 }
 
 enum Msg {
-    Connect { gen: u64, label: String, baud: u32, open: Opener },
+    /// `silent`: the message when nothing answers.
+    Connect { gen: u64, spec: RigSpec, silent: String, open: Opener },
     Disconnect,
     SetDial(u64),
     AutoTune,
@@ -227,6 +300,8 @@ struct Opened {
     cat: Box<dyn Link>,
     ptt_line: Option<Box<dyn Link>>,
     ptt: PttMethod,
+    /// The rigctld started for this radio (stopped when the port closes).
+    daemon: Option<hamlib::Daemon>,
 }
 
 fn elapsed(t: Option<Instant>) -> Duration {
@@ -239,18 +314,31 @@ fn shifted(hz: u64, shift: i64) -> u64 {
 
 impl Io {
     /// Writes a command; the caller holds `io`.
-    fn send_locked(&mut self, s: &str) -> bool {
+    fn send_locked(&mut self, b: &[u8]) -> bool {
         match self.writer.as_mut() {
-            Some(w) => w.write_all(s.as_bytes()).is_ok(),
+            Some(w) => w.write_all(b).is_ok(),
             None => false,
         }
+    }
+
+    /// The command that sets the dial (empty before the radio is known).
+    fn freq_cmd(&self, hz: u64) -> Vec<u8> {
+        self.proto.as_ref().map(|p| p.set_freq(hz)).unwrap_or_default()
+    }
+
+    fn send_freq_locked(&mut self, hz: u64) -> bool {
+        let cmd = self.freq_cmd(hz);
+        !cmd.is_empty() && self.send_locked(&cmd)
     }
 
     fn ptt_locked(&mut self, on: bool) {
         match self.ptt {
             PttMethod::Cat => {
-                self.send_locked(if on { "TX1;" } else { "TX0;" });
+                if let Some(cmd) = self.proto.as_ref().map(|p| p.ptt(on)) {
+                    self.send_locked(&cmd);
+                }
             }
+            PttMethod::Vox => {}
             PttMethod::Rts | PttMethod::Dtr => {
                 let dtr = self.ptt == PttMethod::Dtr;
                 let link = match self.ptt_line.as_mut() {
@@ -272,7 +360,7 @@ impl Io {
     fn arm_restore(&mut self, hz: Option<u64>) {
         if self.global {
             match hz {
-                Some(h) => safety::arm_restore(Some(cat::fa_command(h).as_bytes())),
+                Some(h) => safety::arm_restore(Some(&self.freq_cmd(h))),
                 None => safety::arm_restore(None),
             }
         }
@@ -293,8 +381,7 @@ impl Io {
         if immediate {
             if self.rx_dial > 0 {
                 thread::sleep(Duration::from_millis(100));
-                let cmd = cat::fa_command(self.rx_dial);
-                self.send_locked(&cmd);
+                self.send_freq_locked(self.rx_dial);
             }
             self.arm_restore(None);
             return;
@@ -333,8 +420,8 @@ impl Inner {
         let _ = self.events.send(Event::Problem(text.into()));
     }
 
-    fn send(&self, s: &str) -> bool {
-        self.io().send_locked(s)
+    fn send(&self, b: &[u8]) -> bool {
+        self.io().send_locked(b)
     }
 
     fn is_connected(&self) -> bool {
@@ -362,6 +449,7 @@ impl Radio {
             change_pending: AtomicBool::new(false),
             io: Mutex::new(Io {
                 writer: None,
+                proto: None,
                 ptt_line: None,
                 ptt: PttMethod::Cat,
                 global: false,
@@ -473,8 +561,9 @@ impl Radio {
         *self.inner.on_change.lock().unwrap_or_else(|e| e.into_inner()) = f;
     }
 
-    /// How to key the transmitter, from the next connect. `ptt_port`: a separate port whose RTS
-    /// or DTR keys the radio (the FT-991A's Standard port); None: the CAT port's own line.
+    /// How to key the transmitter for `connect_link` (tests); `connect` takes it from its
+    /// `RigConfig`. `ptt_port`: a separate port whose RTS or DTR keys the radio; None: the CAT
+    /// port's own line.
     pub fn set_ptt_method(&self, method: PttMethod, ptt_port: Option<String>) {
         *self.inner.ptt_config.lock().unwrap_or_else(|e| e.into_inner()) = (method, ptt_port.filter(|p| !p.trim().is_empty()));
     }
@@ -504,7 +593,7 @@ impl Radio {
         });
     }
 
-    pub fn connect(&self, port: &str, baud: u32) {
+    pub fn connect(&self, cfg: &RigConfig) {
         if Self::wsjtx_running() {
             self.inner.update(|p| {
                 p.set_state(State::Failed("WSJT-X is running and owns the radio. Quit WSJT-X first.".into()));
@@ -515,24 +604,40 @@ impl Radio {
         if self.inner.opts.safety_handlers {
             safety::install();
         }
-        let (ptt, ptt_port) = self.inner.ptt_config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let p = port.to_string();
-        self.start_connect(port, baud, Box::new(move || open_serial(&p, baud, ptt, ptt_port.as_deref())));
+        let label = match cfg.kind {
+            RigKind::Hamlib => hamlib::model(cfg.hamlib_model).map(|m| m.display()).unwrap_or_else(|| format!("Hamlib model {}", cfg.hamlib_model)),
+            _ => String::new(),
+        };
+        let spec = RigSpec { kind: cfg.kind, civ_address: cfg.civ_address, hamlib_label: label };
+        let silent = match cfg.kind {
+            RigKind::Hamlib => "No answer from the radio through Hamlib: check the model, port and baud rate".to_string(),
+            RigKind::Rigctld => format!("No answer from the radio through {}", cfg.place()),
+            _ => format!("No answer from the radio on {} at {} baud", cfg.place(), cfg.baud),
+        };
+        let cfg = cfg.clone();
+        self.start_connect(spec, silent, Box::new(move || open(&cfg)));
     }
 
     /// Connects over any link (tests use an in-memory radio). No WSJT-X check, no handlers.
     pub fn connect_link(&self, name: &str, baud: u32, link: Box<dyn Link>) {
-        let ptt = self.inner.ptt_config.lock().unwrap_or_else(|e| e.into_inner()).0;
-        self.start_connect(name, baud, Box::new(move || Ok(Opened { cat: link, ptt_line: None, ptt })));
+        self.connect_link_as(RigKind::Auto, name, baud, link);
     }
 
-    fn start_connect(&self, label: &str, baud: u32, open: Opener) {
+    /// As `connect_link`, speaking `kind`'s commands.
+    pub fn connect_link_as(&self, kind: RigKind, name: &str, baud: u32, link: Box<dyn Link>) {
+        let ptt = self.inner.ptt_config.lock().unwrap_or_else(|e| e.into_inner()).0;
+        let silent = format!("No answer from the radio on {} at {baud} baud", ports::display_name(name));
+        let spec = RigSpec { kind, ..RigSpec::default() };
+        self.start_connect(spec, silent, Box::new(move || Ok(Opened { cat: link, ptt_line: None, ptt, daemon: None })));
+    }
+
+    fn start_connect(&self, spec: RigSpec, silent: String, open: Opener) {
         let gen = {
             let mut p = self.inner.published();
             p.generation += 1;
             p.generation
         };
-        let _ = self.inner.cmd.send(Msg::Connect { gen, label: label.to_string(), baud, open });
+        let _ = self.inner.cmd.send(Msg::Connect { gen, spec, silent, open });
     }
 
     pub fn disconnect(&self) {
@@ -563,7 +668,7 @@ impl Radio {
 
     // MARK: Commands
 
-    /// Sets the dial (and DATA-USB). Mid-transmission with the dial moved for split, the move is
+    /// Sets the dial (and the data mode: DATA-USB, USB-D…). Mid-transmission with the dial moved for split, the move is
     /// kept and the dial comes back to `hz`.
     pub fn set_dial(&self, hz: u64) {
         if !self.inner.is_connected() {
@@ -628,8 +733,8 @@ impl Radio {
                             let rx = io.rx_dial;
                             io.arm_restore(Some(rx));
                         }
-                        let cmd = cat::fa_command(shifted(io.rx_dial, shift));
-                        io.send_locked(&cmd);
+                        let to = shifted(io.rx_dial, shift);
+                        io.send_freq_locked(to);
                         io.split_shift = shift;
                         io.shift_gen += 1;
                         io.moved_at = Some(Instant::now());
@@ -718,17 +823,71 @@ fn events_loop(inner: Arc<Inner>, rx: Receiver<Event>) {
     }
 }
 
-/// Opens the CAT port (and a separate PTT port, if keying by RTS / DTR on another port).
-fn open_serial(port: &str, baud: u32, ptt: PttMethod, ptt_port: Option<&str>) -> Result<Opened, String> {
-    let mut cat_link = SerialLink::open(port, baud).map_err(|e| open_error(port, &e))?;
-    let separate = ptt_port.filter(|p| ports::normalize(p) != ports::normalize(port));
-    let ptt_line: Option<Box<dyn Link>> = match (ptt, separate) {
-        (PttMethod::Cat, _) | (_, None) => None,
-        (_, Some(p)) => Some(Box::new(SerialLink::open_lines(p, baud).map_err(|e| open_error(p, &e))?)),
+/// Opens what `cfg` says: a serial port, or rigctld (started here, or already running).
+fn open(cfg: &RigConfig) -> Result<Opened, String> {
+    match cfg.kind {
+        RigKind::Hamlib => open_hamlib(cfg),
+        RigKind::Rigctld => open_rigctld(cfg),
+        _ => {
+            if cfg.port.is_empty() {
+                return Err("Choose the radio's serial port".into());
+            }
+            open_serial(&cfg.port, cfg.baud, cfg.kind.two_stop_bits(), cfg.ptt, cfg.ptt_port.as_deref())
+        }
+    }
+}
+
+/// A separate port for RTS / DTR keying (None: keying isn't by a line, or it's `cat_port`'s own).
+fn open_ptt_line(cat_port: &str, baud: u32, ptt: PttMethod, ptt_port: Option<&str>) -> Result<Option<Box<dyn Link>>, String> {
+    let separate = ptt_port.filter(|p| ports::normalize(p) != ports::normalize(cat_port));
+    match (ptt.is_line(), separate) {
+        (true, Some(p)) => Ok(Some(Box::new(SerialLink::open_lines(p, baud).map_err(|e| open_error(p, &e))?))),
+        _ => Ok(None),
+    }
+}
+
+/// Starts rigctld for the chosen Hamlib model. RTS / DTR keying is rigctld's to do (it holds the
+/// port); QSO Studio still keys through it, by CAT.
+fn open_hamlib(cfg: &RigConfig) -> Result<Opened, String> {
+    if cfg.hamlib_model == 0 {
+        return Err("Choose your radio's model".into());
+    }
+    let port = match hamlib::port_type(cfg.hamlib_model) {
+        hamlib::PortType::Serial if cfg.port.is_empty() => return Err("Choose the radio's serial port".into()),
+        hamlib::PortType::Serial => cfg.port.clone(),
+        hamlib::PortType::Network if cfg.address.trim().is_empty() => return Err("Enter the address (host:port) Hamlib reaches the radio at".into()),
+        hamlib::PortType::Network => cfg.address.trim().to_string(),
+        hamlib::PortType::Other => String::new(),
     };
+    let line = cfg.ptt.is_line().then(|| hamlib::PttLine {
+        line: if cfg.ptt == PttMethod::Dtr { "DTR" } else { "RTS" },
+        port: cfg.ptt_port.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| cfg.port.clone()),
+    });
+    let daemon = hamlib::start(cfg.hamlib_model, &port, cfg.baud, line.as_ref())?;
+    let link = TcpLink::connect(&daemon.addr, Duration::from_secs(2)).map_err(|e| format!("Couldn't reach rigctld ({e})"))?;
+    let ptt = if cfg.ptt == PttMethod::Vox { PttMethod::Vox } else { PttMethod::Cat };
+    Ok(Opened { cat: Box::new(link), ptt_line: None, ptt, daemon: Some(daemon) })
+}
+
+/// A rigctld that's already running. Keying by a line needs a port of its own (rigctld holds the radio's).
+fn open_rigctld(cfg: &RigConfig) -> Result<Opened, String> {
+    let addr = cfg.rigctld_address();
+    if cfg.ptt.is_line() && cfg.ptt_port.as_deref().unwrap_or("").is_empty() {
+        return Err("With rigctld, key by CAT or VOX, or choose a separate port for RTS / DTR".into());
+    }
+    let link = TcpLink::connect(&addr, Duration::from_secs(3)).map_err(|e| format!("Couldn't reach rigctld at {addr} ({e})"))?;
+    let ptt_line = open_ptt_line("", cfg.baud, cfg.ptt, cfg.ptt_port.as_deref())?;
+    Ok(Opened { cat: Box::new(link), ptt_line, ptt: cfg.ptt, daemon: None })
+}
+
+/// Opens the CAT port (and a separate PTT port, if keying by RTS / DTR on another port).
+fn open_serial(port: &str, baud: u32, two_stop_bits: bool, ptt: PttMethod, ptt_port: Option<&str>) -> Result<Opened, String> {
+    let mut cat_link = SerialLink::open(port, baud, two_stop_bits).map_err(|e| open_error(port, &e))?;
+    let ptt_line = open_ptt_line(port, baud, ptt, ptt_port)?;
     // Opening a port on macOS and Linux raises DTR and RTS; Windows leaves them low, and an FT-991A
-    // with CAT RTS enabled then doesn't answer. Raise them, except a line that keys the radio.
-    let same_port_line = ptt_line.is_none() && ptt != PttMethod::Cat;
+    // with CAT RTS enabled (or a radio wanting RTS / CTS handshake) then doesn't answer. Raise
+    // them, except a line that keys the radio.
+    let same_port_line = ptt_line.is_none() && ptt.is_line();
     if cfg!(windows) {
         if !(same_port_line && ptt == PttMethod::Dtr) {
             let _ = cat_link.set_dtr(true);
@@ -740,7 +899,7 @@ fn open_serial(port: &str, baud: u32, ptt: PttMethod, ptt_port: Option<&str>) ->
     if same_port_line {
         let _ = if ptt == PttMethod::Dtr { cat_link.set_dtr(false) } else { cat_link.set_rts(false) };
     }
-    Ok(Opened { cat: Box::new(cat_link), ptt_line, ptt })
+    Ok(Opened { cat: Box::new(cat_link), ptt_line, ptt, daemon: None })
 }
 
 fn open_error(port: &str, e: &serialport::Error) -> String {
@@ -755,10 +914,49 @@ fn open_error(port: &str, e: &serialport::Error) -> String {
 
 // MARK: The CAT thread
 
+/// The CAT thread's port: asks through the shared writer (so a PTT command is never interleaved
+/// with a query) and reads on its own handle.
+struct CatPort<'a> {
+    reader: &'a mut Box<dyn Link>,
+    inner: &'a Inner,
+}
+
+impl Port for CatPort<'_> {
+    fn ask(&mut self, cmd: &[u8], wait: Duration, done: &dyn Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+        let _ = self.reader.clear_input();
+        if !self.inner.send(cmd) {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            match self.reader.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    out.extend_from_slice(&buf[..n]);
+                    if done(&out) {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break, // port gone (unplugged, rigctld quit): don't spin
+            }
+        }
+        Some(out)
+    }
+
+    fn send(&mut self, cmd: &[u8]) -> bool {
+        self.inner.send(cmd)
+    }
+}
+
 struct Cat {
     inner: Arc<Inner>,
     rx: Receiver<Msg>,
     reader: Option<Box<dyn Link>>,
+    proto: Option<Arc<dyn Protocol>>,
+    daemon: Option<hamlib::Daemon>,
     polling: bool,
     poll_gen: u64,
     next_poll: Instant,
@@ -767,7 +965,7 @@ struct Cat {
     poll_fast: bool,
     fast_until: Option<Instant>,
     n: u64,
-    // Models that don't answer AC or TX stop being asked.
+    // Models that don't answer about their tuner or transmitting stop being asked.
     ac_misses: u32,
     tx_misses: u32,
     own_streak: u32,
@@ -780,6 +978,8 @@ impl Cat {
             inner,
             rx,
             reader: None,
+            proto: None,
+            daemon: None,
             polling: false,
             poll_gen: 0,
             next_poll: Instant::now(),
@@ -863,7 +1063,7 @@ impl Cat {
     /// False: stop the thread.
     fn handle(&mut self, m: Msg) -> bool {
         match m {
-            Msg::Connect { gen, label, baud, open } => self.connect(gen, &label, baud, open),
+            Msg::Connect { gen, spec, silent, open } => self.connect(gen, &spec, silent, open),
             Msg::Disconnect => {
                 self.polling = false;
                 self.unkey_now();
@@ -898,14 +1098,19 @@ impl Cat {
         }
     }
 
-    fn connect(&mut self, gen: u64, label: &str, baud: u32, open: Opener) {
+    fn connect(&mut self, gen: u64, spec: &RigSpec, silent: String, open: Opener) {
         self.polling = false; // never two pollers (and two watchdogs)
         self.close_port();
         let err = match open() {
             Err(e) => Some(e),
             Ok(o) => self.install(o).err(),
         };
-        let id = if err.is_none() { self.command("ID;") } else { None };
+        let found = if err.is_none() {
+            let reader = self.reader.as_mut().expect("installed");
+            rig::identify(spec, &mut CatPort { reader, inner: &self.inner })
+        } else {
+            None
+        };
         let mut close = false;
         {
             let inner = self.inner.clone();
@@ -913,17 +1118,22 @@ impl Cat {
             if gen != p.generation {
                 return; // superseded: its port is closed (or reused) by the next message
             }
-            match (err, id) {
+            match (err, found) {
                 (Some(e), _) => p.set_state(State::Failed(e)),
                 (None, None) => {
                     close = true;
-                    p.set_state(State::Failed(format!(
-                        "No answer from the radio on {} at {baud} baud",
-                        ports::display_name(label)
-                    )));
+                    p.set_state(State::Failed(silent));
                 }
-                (None, Some(id)) => {
-                    p.status.rig_id = cat::model(&id);
+                (None, Some((proto, name))) => {
+                    {
+                        let mut io = self.inner.io();
+                        if io.global {
+                            safety::set_unkey(&proto.ptt(false));
+                        }
+                        io.proto = Some(proto.clone());
+                    }
+                    self.proto = Some(proto);
+                    p.status.rig_id = name;
                     let rig = p.status.rig_id.clone();
                     p.set_state(State::Connected(rig));
                     self.start_polling(gen);
@@ -940,13 +1150,15 @@ impl Cat {
         let writer = o.cat.try_clone().map_err(|e| format!("Couldn't use the port: {e}"))?;
         let raw = writer.raw_handle();
         let ptt_raw = o.ptt_line.as_ref().and_then(|l| l.raw_handle()).or(raw);
+        let socket = writer.is_socket();
         let mut io = self.inner.io();
         io.global = raw.is_some();
         if io.global {
-            safety::set_cat_handle(raw);
+            safety::set_unkey(&[]); // until the radio has said what it is
+            safety::set_cat_handle(raw, socket);
             match o.ptt {
-                PttMethod::Cat => safety::set_ptt_line(None, false),
-                m => safety::set_ptt_line(ptt_raw, m == PttMethod::Dtr),
+                m if m.is_line() => safety::set_ptt_line(ptt_raw, m == PttMethod::Dtr),
+                _ => safety::set_ptt_line(None, false),
             }
         }
         io.writer = Some(writer);
@@ -954,19 +1166,23 @@ impl Cat {
         io.ptt = o.ptt;
         drop(io);
         self.reader = Some(o.cat);
+        self.daemon = o.daemon;
         Ok(())
     }
 
     fn close_port(&mut self) {
         self.reader = None;
+        self.proto = None;
         let mut io = self.inner.io();
         if io.global {
-            safety::set_cat_handle(None);
+            safety::set_cat_handle(None, false);
+            safety::set_unkey(&[]);
             safety::set_ptt_line(None, false);
             safety::disarm_restore();
         }
         io.global = false;
         io.writer = None;
+        io.proto = None;
         io.ptt_line = None;
         // learnt again on the next connect
         io.rx_dial = 0;
@@ -974,43 +1190,21 @@ impl Cat {
         io.shift_gen += 1;
         io.restore_pending = false;
         io.split_failed = false;
+        drop(io);
+        // Last, once nothing can be sent through it: stops a rigctld started for this radio.
+        self.daemon = None;
     }
 
-    /// Sends a query and reads the answer up to ";" (None after ~0.4 s of silence or "?;").
-    fn command(&mut self, q: &str) -> Option<String> {
-        let out = self.exchange(q, COMMAND_WAIT)?;
-        (out.ends_with(';') && out != "?;").then_some(out)
-    }
-
-    /// Sends a command that normally has no answer; false if the radio answers "?;" (rejected).
-    fn send_checked(&mut self, cmd: &str) -> bool {
-        self.exchange(cmd, CHECKED_WAIT).is_some_and(|out| out != "?;")
-    }
-
-    fn exchange(&mut self, q: &str, wait: Duration) -> Option<String> {
-        let inner = &self.inner;
+    /// Runs `f` with the radio's commands and the port (None when not connected).
+    fn with<R>(&mut self, f: impl FnOnce(&dyn Protocol, &mut dyn Port) -> R) -> Option<R> {
+        let proto = self.proto.clone()?;
         let reader = self.reader.as_mut()?;
-        let _ = reader.clear_input();
-        if !inner.send(q) {
-            return None;
-        }
-        let mut out = Vec::new();
-        let mut buf = [0u8; 64];
-        let deadline = Instant::now() + wait;
-        while Instant::now() < deadline {
-            match reader.read(&mut buf) {
-                Ok(n) if n > 0 => {
-                    out.extend_from_slice(&buf[..n]);
-                    if out.last() == Some(&b';') {
-                        break;
-                    }
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break, // port gone (unplugged): don't spin for 0.4 s
-            }
-        }
-        Some(String::from_utf8_lossy(&out).into_owned())
+        let mut port = CatPort { reader, inner: &self.inner };
+        Some(f(&*proto, &mut port))
+    }
+
+    fn read_freq(&mut self) -> Option<u64> {
+        self.with(|p, port| p.read_freq(port)).flatten()
     }
 
     fn set_dial(&mut self, hz: u64) {
@@ -1021,12 +1215,11 @@ impl Cat {
             io.shift_gen += 1;
             io.moved_at = Some(Instant::now());
             let moved = io.split_shift;
-            let cmd = cat::fa_command(shifted(hz, moved));
-            io.send_locked(&cmd);
+            io.send_freq_locked(shifted(hz, moved));
             moved
         };
-        self.inner.send("MD0C;"); // DATA-USB
-        let dial = self.command("FA;").and_then(|r| cat::number(&r, "FA")).map(|f| shifted(f, -moved));
+        self.with(|p, port| p.set_data_mode(port));
+        let dial = self.read_freq().map(|f| shifted(f, -moved));
         if let Some(d) = dial {
             self.inner.update(|p| {
                 let ch = p.status.dial_hz != d;
@@ -1037,18 +1230,16 @@ impl Cat {
     }
 
     fn auto_tune(&mut self) {
-        // "AC00x;": x = 0 tuner off, 1 on. The FT-991A ignores "start tuning" with its tuner
-        // switched off, so switch it on first (that's what pressing Antenna Tuner asks for).
-        if self.command("AC;").as_deref().and_then(cat::tuner) == Some(Tuner::Off) {
-            self.inner.send("AC001;");
-            thread::sleep(Duration::from_millis(300));
-        }
-        let accepted = self.send_checked("AC002;");
+        let Some(started) = self.with(|p, port| p.start_tune(port)) else { return };
         self.poll_faster(10.0);
-        if !accepted {
-            self.inner.problem(
-                "The radio refused to start its antenna tuner. Check its screen (on 2 m and 70 cm the FT-991A has no tuner).",
-            );
+        match started {
+            TuneStart::Started => {}
+            TuneStart::Refused => self.inner.problem(
+                "The radio refused to start its antenna tuner. Check its screen (some bands have no tuner: 2 m and 70 cm on the FT-991A).",
+            ),
+            TuneStart::NotSupported => {
+                self.inner.problem("This radio's tuner can't be started over CAT here: start it on the radio.")
+            }
         }
     }
 
@@ -1093,12 +1284,12 @@ impl Cat {
                 return;
             }
             let want = io.rx_dial;
-            io.send_locked(&cat::fa_command(want));
+            io.send_freq_locked(want);
             io.shift_gen += 1;
             io.moved_at = Some(Instant::now());
             want
         };
-        let got = self.command("FA;").and_then(|r| cat::number(&r, "FA"));
+        let got = self.read_freq();
         {
             let mut io = self.inner.io();
             let still_idle = !io.line_keyed && io.split_shift == 0;
@@ -1135,7 +1326,7 @@ impl Cat {
             }
             shifted(io.rx_dial, shift)
         };
-        let got = self.command("FA;").and_then(|r| cat::number(&r, "FA"));
+        let got = self.read_freq();
         if got == Some(want) {
             return;
         }
@@ -1145,7 +1336,7 @@ impl Cat {
                 return;
             }
             if attempt < 2 {
-                io.send_locked(&cat::fa_command(want));
+                io.send_freq_locked(want);
                 io.shift_gen += 1;
                 io.moved_at = Some(Instant::now());
                 io.schedule(Duration::from_millis(80), Task::VerifyMove(shift, attempt + 1));
@@ -1207,7 +1398,7 @@ impl Cat {
                 ch
             });
         }
-        let fa = self.command("FA;").and_then(|r| cat::number(&r, "FA"));
+        let fa = self.read_freq();
         // The receive dial: FA less any split move, and only if no move happened during the read.
         let saved = if n == 1 { self.saved_restore() } else { None };
         let dial = {
@@ -1219,7 +1410,7 @@ impl Cat {
                 // Quit or killed mid-transmission with the dial moved for split: put it back
                 // (only if it's within a split move of where it was).
                 if f != saved && (f as i64 - saved as i64).abs() <= 1500 {
-                    io.send_locked(&cat::fa_command(saved));
+                    io.send_freq_locked(saved);
                     io.shift_gen += 1;
                     io.moved_at = Some(Instant::now());
                     dial = None;
@@ -1231,11 +1422,14 @@ impl Cat {
             }
             dial
         };
-        // The antenna tuner: "AC00x;", x = 0 off, 1 on, 2 tuning. A miss counts only when FA
-        // was answered: a radio that's off (or busy) for a few polls mustn't lose these for good.
+        // The antenna tuner. A miss counts only when the dial was read: a radio that's off (or
+        // busy) for a few polls mustn't lose this for good.
+        let proto = self.proto.clone();
+        let reads_tuner = proto.as_ref().is_some_and(|p| p.reads_tuner());
+        let reads_own_tx = proto.as_ref().is_some_and(|p| p.reads_own_tx());
         let mut tuner_now = false;
-        if self.ac_misses < 3 {
-            match self.command("AC;").as_deref().and_then(cat::tuner) {
+        if reads_tuner && self.ac_misses < 3 {
+            match self.with(|p, port| p.read_tuner(port)).flatten() {
                 Some(t) => {
                     self.ac_misses = 0;
                     tuner_now = t == Tuner::Tuning;
@@ -1244,16 +1438,16 @@ impl Cat {
                 None => {}
             }
         }
-        // Transmitting by itself: "TX2;" (radio Tx on, CAT Tx off). Asked only when QSO Studio
+        // Transmitting by itself (its tuner, MOX, the mic's PTT). Asked only when QSO Studio
         // hasn't keyed it lately, and believed on two polls in a row (or with the tuner tuning).
-        if !keyed && settled && self.tx_misses < 3 {
-            match self.command("TX;") {
-                Some(r) if r.starts_with("TX") => {
+        if reads_own_tx && !keyed && settled && self.tx_misses < 3 {
+            match self.with(|p, port| p.read_own_tx(port)).flatten() {
+                Some(own) => {
                     self.tx_misses = 0;
-                    self.own_streak = if cat::transmitting_by_itself(&r) { self.own_streak + 1 } else { 0 };
+                    self.own_streak = if own { self.own_streak + 1 } else { 0 };
                 }
-                _ if fa.is_some() => self.tx_misses += 1,
-                _ => {}
+                None if fa.is_some() => self.tx_misses += 1,
+                None => {}
             }
         } else {
             self.own_streak = 0;
@@ -1281,21 +1475,12 @@ impl Cat {
             self.next_poll = now + Duration::from_secs(1);
             self.interval = Duration::from_secs(1);
         }
-        let pc = if n % 5 == 1 { self.command("PC;").and_then(|r| cat::number(&r, "PC")).map(|v| v as i32) } else { None };
-        let mut swr = None;
-        if on_air {
-            if let Some(rm) = self.command("RM6;").and_then(|r| cat::meter(&r, "RM6")) {
-                swr = Some(cat::swr_from_meter(rm));
-            }
-        }
-        let (mut po, mut alc) = (None, None);
-        if on_air {
-            po = self.command("RM5;").and_then(|r| cat::meter(&r, "RM5")).map(cat::meter_percent);
-            alc = self.command("RM4;").and_then(|r| cat::meter(&r, "RM4")).map(cat::meter_percent);
-        }
+        let pc = if n % 5 == 1 { self.with(|p, port| p.read_power(port)).flatten() } else { None };
+        let meters = if on_air { self.with(|p, port| p.read_meters(port)).unwrap_or_default() } else { rig::Meters::default() };
+        let (swr, po, alc) = (meters.swr, meters.po, meters.alc);
         if fa.is_none() && n > 3 {
             // Several polls with no answer: the radio was turned off or unplugged.
-            if self.command("ID;").is_none() {
+            if !self.with(|p, port| p.alive(port)).unwrap_or(false) {
                 self.lost();
                 return;
             }

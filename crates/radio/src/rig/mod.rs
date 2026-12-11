@@ -1,0 +1,305 @@
+//! The radio's command set (its CAT protocol), one per family:
+//!
+//! | kind | radios | protocol |
+//! |---|---|---|
+//! | `Yaesu` | FT-991/991A, FT-891, FT-710, FTdx10, FTdx101, FT-450, FT-950, FTdx1200/3000/5000 … | ASCII "FA014074000;" |
+//! | `Kenwood` | TS-480, TS-590S/SG, TS-890, TS-990, TS-2000; Elecraft K3, K4, KX2, KX3; FlexRadio (SmartSDR CAT) | ASCII "FA00014074000;" |
+//! | `Icom` | IC-7300, IC-7610, IC-705, IC-9700, IC-7100, IC-7851, IC-718 … | binary CI-V frames |
+//! | `Ft817` | Yaesu FT-817, FT-818, FT-857, FT-897 | binary 5-byte commands |
+//! | `Hamlib` | every radio WSJT-X lists: QSO Studio runs Hamlib's rigctld for it | rigctld's text protocol |
+//! | `Rigctld` | a rigctld already running (on this computer or another) | rigctld's text protocol |
+//!
+//! `Auto` asks "ID;" and goes on as Yaesu or Kenwood from the answer, then tries Icom.
+//!
+//! A `Protocol` turns what the radio is asked into bytes and reads its answers. Writes that must
+//! not wait (PTT, the split dial move) are just bytes (`ptt`, `set_freq`), sent from any thread;
+//! everything that waits for an answer goes through a `Port` on the CAT thread.
+
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub mod ft817;
+pub mod hamlib;
+pub mod icom;
+pub mod kenwood;
+pub mod yaesu;
+
+/// Which command set the radio speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RigKind {
+    /// Yaesu or Kenwood from the "ID;" answer, else Icom.
+    #[default]
+    Auto,
+    Yaesu,
+    Kenwood,
+    Icom,
+    Ft817,
+    Hamlib,
+    Rigctld,
+}
+
+impl RigKind {
+    pub const ALL: [RigKind; 7] =
+        [RigKind::Auto, RigKind::Yaesu, RigKind::Kenwood, RigKind::Icom, RigKind::Ft817, RigKind::Hamlib, RigKind::Rigctld];
+
+    pub fn from_name(s: &str) -> Option<RigKind> {
+        Self::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(s))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RigKind::Auto => "auto",
+            RigKind::Yaesu => "yaesu",
+            RigKind::Kenwood => "kenwood",
+            RigKind::Icom => "icom",
+            RigKind::Ft817 => "ft817",
+            RigKind::Hamlib => "hamlib",
+            RigKind::Rigctld => "rigctld",
+        }
+    }
+
+    /// Talks to rigctld rather than to a serial port of its own.
+    pub fn is_hamlib(self) -> bool {
+        matches!(self, RigKind::Hamlib | RigKind::Rigctld)
+    }
+
+    /// Serial stop bits: Yaesu wants 2 (and a radio that sends 1 is still read fine).
+    pub fn two_stop_bits(self) -> bool {
+        matches!(self, RigKind::Auto | RigKind::Yaesu | RigKind::Ft817)
+    }
+}
+
+/// The antenna tuner's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tuner {
+    Off,
+    On,
+    Tuning,
+}
+
+/// Meter readings while transmitting.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Meters {
+    /// Power out, 0-100 % of the meter scale.
+    pub po: Option<i32>,
+    /// ALC, 0-100 % of the meter scale.
+    pub alc: Option<i32>,
+    pub swr: Option<f64>,
+}
+
+/// What became of a request to start the antenna tuner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuneStart {
+    Started,
+    Refused,
+    /// This radio (or its protocol here) has no tuner command.
+    NotSupported,
+}
+
+/// The CAT thread's side of the link: ask and wait for an answer, or just send.
+pub trait Port {
+    /// Drops anything unread, sends `cmd` and gathers what comes back until `done` says the
+    /// answer is complete or `wait` passes. None if it couldn't be sent (port gone); otherwise
+    /// what arrived, which may be incomplete or empty.
+    fn ask(&mut self, cmd: &[u8], wait: Duration, done: &dyn Fn(&[u8]) -> bool) -> Option<Vec<u8>>;
+    /// Sends without waiting.
+    fn send(&mut self, cmd: &[u8]) -> bool;
+}
+
+/// One radio family's commands.
+pub trait Protocol: Send + Sync {
+    /// The bytes that set the dial (VFO A) to `hz`. Sent from any thread, no answer awaited.
+    fn set_freq(&self, hz: u64) -> Vec<u8>;
+    /// The bytes that key (`true`) or unkey the transmitter.
+    fn ptt(&self, on: bool) -> Vec<u8>;
+    /// The dial, read from the radio.
+    fn read_freq(&self, p: &mut dyn Port) -> Option<u64>;
+    /// Puts the radio in its data mode on upper sideband (DATA-USB, USB-D, PKTUSB…).
+    fn set_data_mode(&self, p: &mut dyn Port);
+    /// Its power setting, in watts.
+    fn read_power(&self, _p: &mut dyn Port) -> Option<i32> {
+        None
+    }
+    /// Power out, ALC and SWR while transmitting.
+    fn read_meters(&self, _p: &mut dyn Port) -> Meters {
+        Meters::default()
+    }
+    /// Reads the tuner's state (None: no answer, or no way to ask).
+    fn read_tuner(&self, _p: &mut dyn Port) -> Option<Tuner> {
+        None
+    }
+    /// Can say whether the tuner is tuning (so it's polled).
+    fn reads_tuner(&self) -> bool {
+        false
+    }
+    fn start_tune(&self, _p: &mut dyn Port) -> TuneStart {
+        TuneStart::NotSupported
+    }
+    /// Whether the radio is transmitting without QSO Studio keying it (asked only when QSO Studio
+    /// hasn't keyed it lately). None: no answer.
+    fn read_own_tx(&self, _p: &mut dyn Port) -> Option<bool> {
+        None
+    }
+    fn reads_own_tx(&self) -> bool {
+        false
+    }
+    /// The radio still answers (after reads of the dial went unanswered).
+    fn alive(&self, p: &mut dyn Port) -> bool {
+        self.read_freq(p).is_some()
+    }
+}
+
+/// How to reach the radio and which commands it speaks.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RigSpec {
+    pub kind: RigKind,
+    /// Icom CI-V address (None: found by asking).
+    pub civ_address: Option<u8>,
+    /// Hamlib's name for the model, as a label ("Icom IC-7300").
+    pub hamlib_label: String,
+}
+
+/// Finds out what's on the other end and returns its commands and its name ("FT-991A").
+pub fn identify(spec: &RigSpec, p: &mut dyn Port) -> Option<(Arc<dyn Protocol>, String)> {
+    match spec.kind {
+        RigKind::Yaesu => yaesu::identify(p).map(|(y, name)| (Arc::new(y) as Arc<dyn Protocol>, name)),
+        RigKind::Kenwood => kenwood::identify(p).map(|(k, name)| (Arc::new(k) as Arc<dyn Protocol>, name)),
+        RigKind::Icom => icom::identify(p, spec.civ_address).map(|(i, name)| (Arc::new(i) as Arc<dyn Protocol>, name)),
+        RigKind::Ft817 => ft817::identify(p).map(|(f, name)| (Arc::new(f) as Arc<dyn Protocol>, name)),
+        RigKind::Hamlib | RigKind::Rigctld => hamlib::identify(p, &spec.hamlib_label).map(|(h, name)| (Arc::new(h) as Arc<dyn Protocol>, name)),
+        RigKind::Auto => {
+            // "ID;" first: Yaesu answers four digits ("ID0670;"), Kenwood-style radios three.
+            if let Some(id) = ascii(p, b"ID;", "ID", Duration::from_millis(400)) {
+                return if yaesu::is_yaesu_id(&id) {
+                    Some((Arc::new(yaesu::Yaesu), yaesu::model(&id)))
+                } else {
+                    let k = kenwood::Kenwood::for_id(&id, p);
+                    let name = k.name.clone();
+                    Some((Arc::new(k), name))
+                };
+            }
+            icom::identify(p, spec.civ_address).map(|(i, name)| (Arc::new(i) as Arc<dyn Protocol>, name))
+        }
+    }
+}
+
+/// Yaesu models (Hamlib's names) that speak the ASCII "new CAT".
+const YAESU_NEWCAT: &[&str] = &[
+    "FT-450", "FT-450D", "FT-950", "FT-2000", "FTDX-9000", "FTDX-5000", "FTDX-1200", "FTDX-3000", "FT-991", "FT-891",
+    "FTDX-101D", "FTDX-101MP", "FTDX-10", "FT-710", "FTX-1",
+];
+
+/// The kind (and Hamlib model, for `Hamlib`) for WSJT-X's radio setting ("Rig=Yaesu FT-991",
+/// Hamlib's maker and model): spoken directly when QSO Studio knows the family, otherwise through
+/// Hamlib. None: no radio, or one QSO Studio can't reach (DX Lab Commander, HRD, OmniRig).
+pub fn for_wsjtx_rig(rig: &str) -> Option<(RigKind, u32)> {
+    let r = rig.trim();
+    let (mfg, model) = r.split_once(' ').unwrap_or((r, ""));
+    let is = |list: &[&str]| list.iter().any(|m| m.eq_ignore_ascii_case(model));
+    match mfg {
+        "" | "None" => None,
+        "Hamlib" if model == "NET rigctl" => Some((RigKind::Rigctld, 0)),
+        "Yaesu" if is(YAESU_NEWCAT) => Some((RigKind::Yaesu, 0)),
+        "Yaesu" if is(&["FT-817", "FT-818", "FT-857", "FT-897", "FT-897D"]) => Some((RigKind::Ft817, 0)),
+        "Kenwood" if is(&["TS-480", "TS-590S", "TS-590SG", "TS-890S", "TS-990S", "TS-2000"]) => Some((RigKind::Kenwood, 0)),
+        "Elecraft" if is(&["K3", "K3S", "KX2", "KX3", "K4"]) => Some((RigKind::Kenwood, 0)),
+        "Icom" if icom::is_known(model) => Some((RigKind::Icom, 0)),
+        _ => hamlib::model_named(r).map(|m| (RigKind::Hamlib, m.id)),
+    }
+}
+
+// MARK: Helpers shared by the ASCII protocols (Yaesu, Kenwood)
+
+/// Asks an ASCII command and returns the first ";"-ended answer that starts with `prefix`
+/// ("FA014074000;"), skipping others (a radio in Auto Information mode reports by itself).
+/// None: no answer, or "?;" (not understood).
+pub fn ascii(p: &mut dyn Port, cmd: &[u8], prefix: &str, wait: Duration) -> Option<String> {
+    let pre = prefix.as_bytes().to_vec();
+    let done = move |buf: &[u8]| find_ascii(buf, &pre).is_some() || buf.windows(2).any(|w| w == b"?;");
+    let out = p.ask(cmd, wait, &done)?;
+    find_ascii(&out, prefix.as_bytes())
+}
+
+fn find_ascii(buf: &[u8], prefix: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(buf);
+    let mut rest: &str = &text;
+    while let Some(end) = rest.find(';') {
+        let msg = rest[..=end].trim_start_matches(|c: char| c.is_whitespace() || c == '\0');
+        if msg.as_bytes().starts_with(prefix) {
+            return Some(msg.to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+    None
+}
+
+/// The number after `prefix` in an ASCII answer ("FA014074000;" -> 14074000).
+pub fn number(reply: &str, prefix: &str) -> Option<u64> {
+    let digits = reply.strip_prefix(prefix)?.strip_suffix(';')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[cfg(test)]
+pub mod testport;
+
+#[cfg(test)]
+mod tests {
+    use super::testport::Scripted;
+    use super::*;
+
+    #[test]
+    fn ascii_skips_reports_it_did_not_ask_for() {
+        let mut p = Scripted::new(|cmd| if cmd == b"PC;" { b"FA014074000;PC100;".to_vec() } else { Vec::new() });
+        assert_eq!(ascii(&mut p, b"PC;", "PC", Duration::from_millis(50)).as_deref(), Some("PC100;"));
+        let mut p = Scripted::new(|_| b"?;".to_vec());
+        assert_eq!(ascii(&mut p, b"PC;", "PC", Duration::from_millis(50)), None);
+    }
+
+    #[test]
+    fn from_wsjtx() {
+        assert_eq!(for_wsjtx_rig("Yaesu FT-991"), Some((RigKind::Yaesu, 0)));
+        assert_eq!(for_wsjtx_rig("Yaesu FTDX-101D"), Some((RigKind::Yaesu, 0)));
+        assert_eq!(for_wsjtx_rig("Yaesu FT-818"), Some((RigKind::Ft817, 0)));
+        assert_eq!(for_wsjtx_rig("Kenwood TS-590SG"), Some((RigKind::Kenwood, 0)));
+        assert_eq!(for_wsjtx_rig("Elecraft KX3"), Some((RigKind::Kenwood, 0)));
+        assert_eq!(for_wsjtx_rig("Icom IC-7300"), Some((RigKind::Icom, 0)));
+        assert_eq!(for_wsjtx_rig("Icom IC-706MkIIG"), Some((RigKind::Icom, 0)));
+        assert_eq!(for_wsjtx_rig("Hamlib NET rigctl"), Some((RigKind::Rigctld, 0)));
+        assert_eq!(for_wsjtx_rig("None"), None);
+        assert_eq!(for_wsjtx_rig(""), None);
+    }
+
+    #[test]
+    fn kinds_by_name() {
+        assert_eq!(RigKind::from_name("icom"), Some(RigKind::Icom));
+        assert_eq!(RigKind::from_name("Hamlib"), Some(RigKind::Hamlib));
+        assert_eq!(RigKind::from_name("nope"), None);
+        for k in RigKind::ALL {
+            assert_eq!(RigKind::from_name(k.name()), Some(k));
+        }
+    }
+
+    #[test]
+    fn auto_tells_yaesu_kenwood_and_icom_apart() {
+        let spec = RigSpec::default();
+        let mut p = Scripted::new(|cmd| if cmd == b"ID;" { b"ID0670;".to_vec() } else { Vec::new() });
+        assert_eq!(identify(&spec, &mut p).unwrap().1, "FT-991A");
+        let mut p = Scripted::new(|cmd| match cmd {
+            b"ID;" => b"ID023;".to_vec(),
+            _ => Vec::new(),
+        });
+        assert_eq!(identify(&spec, &mut p).unwrap().1, "TS-590SG");
+        // An IC-7300 doesn't answer "ID;", and does answer CI-V.
+        let mut p = Scripted::new(icom::tests::ic7300);
+        let (proto, name) = identify(&spec, &mut p).unwrap();
+        assert_eq!(name, "IC-7300");
+        assert_eq!(proto.read_freq(&mut p), Some(14_074_000));
+        let mut p = Scripted::new(|_| Vec::new());
+        assert!(identify(&spec, &mut p).is_none());
+    }
+}

@@ -11,3 +11,6 @@
 # Rust
 /target/
 /dist/
+# iCloud Drive conflict copies ("files 2.rs")
+* [0-9].*
+* [0-9]

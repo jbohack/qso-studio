@@ -9,20 +9,56 @@
 //! unhandled-exception filter and atexit. Both: a panic hook.
 //! Everything the handlers use is in atomics, so they neither lock nor allocate.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
-/// The last open CAT port, so a crash or a kill can still unkey the radio (-1: none).
+/// The last open CAT port (or rigctld socket), so a crash or a kill can still unkey the radio
+/// (-1: none).
 static CAT_FD: AtomicI64 = AtomicI64::new(-1);
+/// CAT_FD is a network socket (Windows writes to those with `send`).
+static CAT_SOCKET: AtomicBool = AtomicBool::new(false);
 /// A port whose RTS / DTR line keys the radio (-1: PTT by CAT), and which line.
 static PTT_FD: AtomicI64 = AtomicI64::new(-1);
 static PTT_DTR: AtomicBool = AtomicBool::new(false);
+/// A rigctld QSO Studio started (0: none): stopped when the app ends, after the unkey.
+static CHILD: AtomicU32 = AtomicU32::new(0);
 
-/// "TX0;" in a fixed buffer: a signal handler mustn't allocate (the crash may be inside malloc).
-const UNKEY_BYTES: [u8; 4] = *b"TX0;";
+/// Command bytes kept in atomics: a signal handler mustn't allocate or lock (the crash may be
+/// inside malloc). Binary protocols use 0 bytes, so the length is kept apart.
+struct Bytes {
+    data: [AtomicU8; 40],
+    len: AtomicUsize,
+}
 
-/// "FA<receive dial>;" while the dial is moved for split, so a crash mid-transmission can still
-/// put the dial back (set before the move, under the radio's lock).
-static RESTORE_BYTES: [AtomicU8; 12] = [const { AtomicU8::new(0) }; 12];
+impl Bytes {
+    const fn new() -> Bytes {
+        Bytes { data: [const { AtomicU8::new(0) }; 40], len: AtomicUsize::new(0) }
+    }
+
+    fn set(&self, b: &[u8]) {
+        let n = b.len().min(self.data.len());
+        self.len.store(0, Ordering::SeqCst); // never half old, half new
+        for (slot, &x) in self.data.iter().zip(&b[..n]) {
+            slot.store(x, Ordering::SeqCst);
+        }
+        self.len.store(n, Ordering::SeqCst);
+    }
+
+    fn get(&self) -> ([u8; 40], usize) {
+        let mut b = [0u8; 40];
+        let n = self.len.load(Ordering::SeqCst);
+        for (i, slot) in self.data.iter().enumerate().take(n) {
+            b[i] = slot.load(Ordering::SeqCst);
+        }
+        (b, n)
+    }
+}
+
+/// The radio's unkey command ("TX0;", "RX;", a CI-V frame, "+\set_ptt 0"), set on connect.
+static UNKEY: Bytes = Bytes::new();
+
+/// The command that puts the dial back on the receive frequency while it's moved for split, so a
+/// crash mid-transmission can still put it back (set before the move, under the radio's lock).
+static RESTORE: Bytes = Bytes::new();
 static RESTORE_ARMED: AtomicBool = AtomicBool::new(false);
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -44,8 +80,15 @@ pub fn on_session_end(f: impl Fn() + Send + Sync + 'static) {
     let _ = SESSION_END.set(Box::new(f));
 }
 
-pub(crate) fn set_cat_handle(h: Option<i64>) {
+pub(crate) fn set_cat_handle(h: Option<i64>, socket: bool) {
+    CAT_FD.store(-1, Ordering::SeqCst);
+    CAT_SOCKET.store(socket, Ordering::SeqCst);
     CAT_FD.store(h.unwrap_or(-1), Ordering::SeqCst);
+}
+
+/// The radio's unkey command (empty: none known yet, nothing is sent).
+pub(crate) fn set_unkey(cmd: &[u8]) {
+    UNKEY.set(cmd);
 }
 
 pub(crate) fn set_ptt_line(h: Option<i64>, dtr: bool) {
@@ -53,13 +96,16 @@ pub(crate) fn set_ptt_line(h: Option<i64>, dtr: bool) {
     PTT_FD.store(h.unwrap_or(-1), Ordering::SeqCst);
 }
 
+pub(crate) fn set_child(pid: Option<u32>) {
+    CHILD.store(pid.unwrap_or(0), Ordering::SeqCst);
+}
+
 /// Arms (or clears) the crash-time restore of the receive dial.
 pub(crate) fn arm_restore(cmd: Option<&[u8]>) {
     match cmd {
         Some(b) => {
-            for (i, slot) in RESTORE_BYTES.iter().enumerate() {
-                slot.store(b.get(i).copied().unwrap_or(0), Ordering::SeqCst);
-            }
+            RESTORE_ARMED.store(false, Ordering::SeqCst);
+            RESTORE.set(b);
             RESTORE_ARMED.store(true, Ordering::SeqCst);
         }
         None => RESTORE_ARMED.store(false, Ordering::SeqCst),
@@ -70,16 +116,13 @@ pub(crate) fn disarm_restore() {
     RESTORE_ARMED.store(false, Ordering::SeqCst);
 }
 
-fn restore_bytes() -> ([u8; 12], usize) {
-    let mut b = [0u8; 12];
-    let mut n = 0;
-    for (i, slot) in RESTORE_BYTES.iter().enumerate() {
-        b[i] = slot.load(Ordering::SeqCst);
-        if b[i] != 0 {
-            n = i + 1;
-        }
+fn send(fd: i64, b: &[u8]) {
+    if CAT_SOCKET.load(Ordering::SeqCst) {
+        os::send(fd, b);
+    } else {
+        os::write(fd, b);
+        os::drain(fd);
     }
-    (b, n)
 }
 
 /// Unkeys (and puts the dial back) through the raw handles. Async-signal-safe.
@@ -92,14 +135,27 @@ pub fn write_unkey() {
     if fd < 0 {
         return;
     }
-    os::write(fd, &UNKEY_BYTES);
-    if RESTORE_ARMED.load(Ordering::SeqCst) {
-        os::drain(fd);
-        os::sleep_100ms(); // the FT-991 wants a moment after TX0
-        let (b, n) = restore_bytes();
-        os::write(fd, &b[..n]);
+    let (b, n) = UNKEY.get();
+    if n > 0 {
+        send(fd, &b[..n]);
     }
-    os::drain(fd);
+    if RESTORE_ARMED.load(Ordering::SeqCst) {
+        os::sleep_100ms(); // the FT-991 wants a moment after TX0
+        let (b, n) = RESTORE.get();
+        send(fd, &b[..n]);
+    }
+}
+
+/// The app is ending: unkey, then stop the rigctld it started (which would otherwise keep the
+/// radio's port), once rigctld has had a moment to pass the unkey on.
+fn unkey_for_exit() {
+    write_unkey();
+    let pid = CHILD.swap(0, Ordering::SeqCst);
+    if pid != 0 {
+        os::sleep_100ms();
+        os::sleep_100ms();
+        os::kill(pid);
+    }
 }
 
 /// Installs the handlers, once.
@@ -117,6 +173,16 @@ pub fn install() {
 
 #[cfg(unix)]
 mod os {
+    pub fn send(fd: i64, b: &[u8]) {
+        write(fd, b);
+    }
+
+    pub fn kill(pid: u32) {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+
     pub fn write(fd: i64, b: &[u8]) {
         unsafe {
             libc::write(fd as libc::c_int, b.as_ptr() as *const libc::c_void, b.len());
@@ -156,7 +222,7 @@ mod os {
     }
 
     extern "C" fn unkey_and_exit(sig: libc::c_int) {
-        super::write_unkey();
+        super::unkey_for_exit();
         let prev = PREVIOUS.get(sig as usize).map(|p| p.load(Ordering::SeqCst)).unwrap_or(0);
         if graceful(sig) && prev != 0 {
             // The app's handler (Ctrl-C: stop, let go of the radio, exit).
@@ -171,7 +237,7 @@ mod os {
     }
 
     extern "C" fn at_exit() {
-        super::write_unkey();
+        super::unkey_for_exit();
     }
 
     pub fn install() {
@@ -223,6 +289,24 @@ mod os {
     use windows_sys::Win32::System::Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
     use windows_sys::Win32::System::Threading::Sleep;
 
+    pub fn send(s: i64, b: &[u8]) {
+        unsafe {
+            windows_sys::Win32::Networking::WinSock::send(s as usize, b.as_ptr(), b.len() as i32, 0);
+        }
+    }
+
+    pub fn kill(pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+            if h != 0 {
+                TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+
     pub fn write(h: i64, b: &[u8]) {
         let mut written = 0u32;
         unsafe {
@@ -247,17 +331,17 @@ mod os {
     }
 
     unsafe extern "system" fn ctrl(_kind: u32) -> BOOL {
-        super::write_unkey();
+        super::unkey_for_exit();
         FALSE // and let Windows end the process as usual
     }
 
     unsafe extern "system" fn crashed(_info: *const EXCEPTION_POINTERS) -> i32 {
-        super::write_unkey();
+        super::unkey_for_exit();
         0 // EXCEPTION_CONTINUE_SEARCH
     }
 
     extern "C" fn at_exit() {
-        super::write_unkey();
+        super::unkey_for_exit();
     }
 
     /// A hidden top-level window: the only way a program without a console hears that Windows
@@ -337,7 +421,7 @@ mod os {
     }
 
     extern "C" fn abort_handler(sig: libc::c_int) {
-        super::write_unkey();
+        super::unkey_for_exit();
         unsafe {
             libc::signal(sig, libc::SIG_DFL);
             libc::raise(sig);
@@ -371,8 +455,13 @@ mod tests {
     #[test]
     fn restore_bytes_round_trip() {
         arm_restore(Some(crate::cat::fa_command(14_074_000).as_bytes()));
-        let (b, n) = restore_bytes();
+        let (b, n) = RESTORE.get();
         assert_eq!(&b[..n], b"FA014074000;");
+        // Binary commands keep their 0 bytes.
+        let civ = [0xFE, 0xFE, 0x94, 0xE0, 0x05, 0x00, 0x40, 0x07, 0x14, 0x00, 0xFD];
+        arm_restore(Some(&civ));
+        let (b, n) = RESTORE.get();
+        assert_eq!(&b[..n], &civ);
         assert!(RESTORE_ARMED.load(Ordering::SeqCst));
         disarm_restore();
         assert!(!RESTORE_ARMED.load(Ordering::SeqCst));

@@ -1653,14 +1653,29 @@ async function loadSettings() {
       ...(d.wsjtxFound ? [row("Copy station, radio and audio settings from WSJT-X",
         h("button", { class: "btn small", disabled: !can, onclick: () => act("importWSJTX", null, { title: "Copy WSJT-X's settings?", ok: "Copy" }).then(() => setTimeout(loadSettings, 300)) }, "Import"))] : []),
     ]),
-    section("Radio (Yaesu CAT)", [
-      row(d.radio.text, d.radio.connected
-        ? h("button", { class: "btn small", disabled: !can, onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
-        : h("button", { class: "btn small primary", disabled: !can || !d.radio.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
-      row("Serial port", pick("serialPort", d.radio.port, d.radio.ports, "Choose the radio's port"), d.radio.portHint),
-      row("Baud rate", pick("baud", String(d.radio.baud), ["4800", "9600", "19200", "38400"].map((b) => ({ id: b, label: b })))),
-      toggle("Connect at launch, and when WSJT-X quits", "connectAtLaunch", d.radio.connectAtLaunch),
-    ], "FT-991/991A, FT-891, FT-710, FTdx10, FTdx101. Connecting only reads the radio; nothing is sent on the air until you press Start. PTT is by CAT, the mode is set to DATA-USB, and the radio is unkeyed if anything goes wrong (a transmission over its time, Halt Tx, quitting, or a crash)."),
+    (() => {
+      const r = d.radio;
+      const ports = r.ports || [];
+      return section("Radio", [
+        row(r.text, r.connected
+          ? h("button", { class: "btn small", disabled: !can, onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
+          : h("button", { class: "btn small primary", disabled: !can || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
+        row("Radio type", pick("rigType", r.kind, r.kinds, "")),
+        ...(r.kind === "hamlib" ? [r.hamlibFound
+          ? row("Model", pick("hamlibModel", r.hamlibModel, r.hamlibModels, "Choose your radio's model"))
+          : h("div", { class: "set-note", text: "Hamlib isn't installed on this computer. Install WSJT-X (it includes Hamlib) or Hamlib itself, then open Settings again." })] : []),
+        ...(r.kind === "rigctld" ? [h("div", { class: "set-note", text: "For a rigctld you run yourself (on this computer or another), or one shared with other programs. QSO Studio doesn't start or stop it." })] : []),
+        ...(r.serial ? [
+          row("Serial port", pick("serialPort", r.port, ports, "Choose the radio's port"), r.kind === "auto" || r.kind === "yaesu" ? r.portHint : null),
+          row("Baud rate", pick("baud", String(r.baud), r.bauds.map((b) => ({ id: String(b), label: String(b) })))),
+        ] : []),
+        ...(r.address ? [row(r.kind === "rigctld" ? "rigctld address" : "Address", text("rigAddress", r.rigAddress, r.addressHint, 64), "host:port")] : []),
+        ...(r.kind === "icom" ? [row("CI-V address", text("civAddress", r.civ, "auto", 4), "hex, as set on the radio (the IC-7300's is 94); blank finds it")] : []),
+        seg("PTT", "pttMethod", r.ptt, [["cat", "CAT"], ["rts", "RTS"], ["dtr", "DTR"], ["vox", "VOX"]]),
+        ...(r.ptt === "rts" || r.ptt === "dtr" ? [row("PTT port", pick("pttPort", r.pttPort, (r.pttPort ? [{ id: "", label: "The CAT port" }] : []).concat(ports), "The CAT port"))] : []),
+        toggle("Connect at launch, and when WSJT-X quits", "connectAtLaunch", r.connectAtLaunch),
+      ], "Connecting only reads the radio; nothing is sent on the air until you press Start. The radio is put in its data mode (DATA-USB, USB-D…), and unkeyed if anything goes wrong (a transmission over its time, Halt Tx, quitting, or a crash). With VOX, the radio keys itself on the audio.");
+    })(),
     section("Audio", [
       row("Input (from radio)", pick("audioIn", a.in, a.inputs, "Choose the radio's audio input")),
       seg("Channel", "inRight", a.right ? 1 : 0, [[0, "Left / Mono"], [1, "Right"]]),

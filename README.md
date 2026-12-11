@@ -25,8 +25,8 @@ auto-sequencer and GridTracker in one window, and the same pages work on a phone
   - no duplicate contacts on the same day;
   - moves on from stations that are busy or not answering;
   - answers stations calling you first.
-- **CAT control** for Yaesu radios, with PTT that is timed precisely and several layers of
-  protection against getting stuck transmitting.
+- **CAT control** for the radios WSJT-X supports, with PTT that is timed precisely and several
+  layers of protection against getting stuck transmitting. See [Radios](#radios).
 - **Logging and LoTW**: ADIF log, an optional sound for each logged contact, and each contact
   is uploaded through TQSL as soon as it's logged.
 - **Phone and tablet**: the same pages and controls in a web page on your network, laid out for a
@@ -38,7 +38,7 @@ auto-sequencer and GridTracker in one window, and the same pages work on a phone
 - **Windows** 10 or 11 (x86-64), with the WebView2 runtime (already part of Windows 11)
 - **macOS** 11 or later (Apple silicon or Intel)
 - **Linux** x86-64 or ARM64, with `libwebkit2gtk-4.1`, `libgtk-3` and `libasound2`
-- A Yaesu radio with CAT over USB: FT-991/991A, FT-891, FT-710, FTdx10 or FTdx101
+- A radio with CAT (see [Radios](#radios))
 - WSJT-X installed, for its `jt9` decoder (optional: without it, QSO Studio uses its own decoder)
 - ARRL TQSL, for LoTW uploads (optional)
 
@@ -64,15 +64,47 @@ cargo build --release -p qso-studio
 packaging/package.sh                    # a .zip (Windows) or .tar.gz (Linux) in dist/
 ```
 
-- **Windows:** unzip anywhere and run `qso-studio.exe`. The radio's CAT port is the CP210x
-  **Enhanced** COM port. Keep the clock synced (`w32tm /resync`). See
+- **Windows:** unzip anywhere and run `qso-studio.exe`. On a Yaesu with two ports, CAT is the
+  CP210x **Enhanced** COM port. Keep the clock synced (`w32tm /resync`). See
   `packaging/windows/README.txt`.
 - **Linux:** run `./install.sh` from the unpacked folder for a menu entry and icon (`--remove`
   takes it out). Add yourself to the `dialout` group for the serial port. See
   `packaging/linux/INSTALL.txt`.
 
-On first launch it imports your call, grid, serial port, audio devices and Tx settings from WSJT-X.
-Check them in **Settings**.
+On first launch it imports your call, grid, radio (model, port, speed, PTT), audio devices and Tx
+settings from WSJT-X. Check them in **Settings**.
+
+## Radios
+
+**Settings › Radio › Radio type** says which commands the radio speaks:
+
+| Radio type | Radios |
+|---|---|
+| **Find out** (the default) | asks the radio: Yaesu and Kenwood by their ID, then Icom |
+| **Yaesu** | FT-991/991A, FT-891, FT-710, FTdx10, FTdx101, FT-450, FT-950, FTdx1200/3000/5000 |
+| **Kenwood, Elecraft, FlexRadio** | TS-480, TS-590S/SG, TS-890, TS-990, TS-2000; K3, K4, KX2, KX3; Flex (SmartSDR CAT); SDRs posing as a TS-2000 |
+| **Icom (CI-V)** | IC-7300, IC-705, IC-7610, IC-9700, IC-905, IC-7100, IC-7851, IC-7600, IC-7410, IC-9100, IC-7200, IC-7000, IC-718, IC-746/756… The CI-V address is found by asking, or set it. |
+| **Yaesu FT-817, FT-818, FT-857, FT-897** | set the radio's DIG MODE to USER-U |
+| **Another radio (Hamlib)** | every radio in WSJT-X's list, more than 300: Xiegu, Ten-Tec, Alinco, AOR, older Yaesu, Kenwood and Icom models, FLRig, SDR consoles… Needs Hamlib: WSJT-X includes it (`rigctld-wsjtx`), or install Hamlib. |
+| **Hamlib rigctld already running** | a radio behind a rigctld you run yourself, here or on another computer |
+
+The first five are spoken directly. **Another radio** runs Hamlib's `rigctld`, the radio library
+WSJT-X itself uses, for the chosen model; QSO Studio starts and stops it, and stops it if QSO Studio
+is killed.
+
+**PTT** is by CAT (the default), RTS or DTR (on the CAT port or a port of its own, as an interface
+cable needs), or VOX (the radio keys itself on the audio). The radio is put in its data mode
+(DATA-USB, USB-D, DATA A, DIGU, PKTUSB…) on every band change.
+
+What each type reads besides the dial:
+
+| | power setting | Po / ALC / SWR while transmitting | antenna tuner | transmitting by itself |
+|---|---|---|---|---|
+| Yaesu | yes | yes | yes | yes |
+| Kenwood | yes | — | TS models | yes |
+| Icom | yes | yes | yes | yes |
+| FT-817 family | — | Po | — | yes |
+| Hamlib | where Hamlib has it | where Hamlib has it | start only | where Hamlib has it |
 
 > **FT-991/991A:** set menu **062 DATA MODE** to **OTHERS**. With PSK, the radio reads 1 kHz
 > high in DATA-USB: transmissions land 1 kHz below where you think, and the top of the band isn't
@@ -364,7 +396,7 @@ cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
 crates/
   common/    shared types: modes, bands, calls, grids, paths
   ftx/       FT8/FT4 decoding and encoding (wraps Sources/FTX), jt9, the QSO sequencer
-  radio/     Yaesu CAT, PTT, serial ports, unkey-on-crash
+  radio/     CAT (Yaesu, Kenwood, Icom, FT-817, Hamlib's rigctld), PTT, serial ports, unkey-on-crash
   audio/     radio audio in and out, resampling, the waterfall
   data/      the log and statistics, LoTW, PSK Reporter, propagation, regions
   station/   the station: decoding, Tx timing, logging; the web page's server and API
