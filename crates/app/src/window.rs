@@ -54,7 +54,15 @@ fn mac_menu(proxy: tao::event_loop::EventLoopProxy<UserEvent>) -> Option<muda::M
         "QSO Studio",
         true,
         &[
-            &PredefinedMenuItem::about(Some("About QSO Studio"), None),
+            &PredefinedMenuItem::about(
+                Some("About QSO Studio"),
+                Some(muda::AboutMetadata {
+                    name: Some("QSO Studio".into()),
+                    version: Some(env!("CARGO_PKG_VERSION").into()),
+                    copyright: Some("Copyright © 2026 jbohack. Free software under the GNU GPL, version 3 or later.".into()),
+                    ..Default::default()
+                }),
+            ),
             &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::hide(None),
             &PredefinedMenuItem::hide_others(None),

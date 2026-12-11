@@ -20,3 +20,7 @@ Settings > Radio lists them by name (/dev/serial/by-id/...), which doesn't chang
 
 Audio: pick the radio's "USB Audio CODEC" in Settings > Audio (ALSA, PulseAudio and PipeWire all
 work). Clock: keep it synced (chrony or systemd-timesyncd); FT8 needs it within about a second.
+
+License: QSO Studio is free software under the GNU General Public License, version 3 or later
+(LICENSE.txt), with no warranty. ft8_lib (LICENSE-ft8_lib.txt) and Leaflet (LICENSE-leaflet.txt)
+keep their own licenses.

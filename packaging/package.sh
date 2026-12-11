@@ -22,7 +22,8 @@ Darwin)
     cp "$BIN/qso-studio" "$APP/Contents/MacOS/QSOStudio"
     sed "s/VERSION/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
     cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-    cp Sources/FTX/LICENSE-ft8_lib.txt "$APP/Contents/Resources/"
+    cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+    cp Sources/FTX/LICENSE-ft8_lib.txt Resources/web/vendor/LICENSE-leaflet.txt "$APP/Contents/Resources/"
     codesign --force --deep --sign - "$APP"
     (cd dist && ditto -c -k --keepParent "QSO Studio.app" "qso-studio-$VERSION-macos-$ARCH.zip")
     ;;
@@ -32,14 +33,16 @@ Linux)
     cp "$BIN/qso-studio" "$D/"
     cp packaging/linux/qso-studio.desktop packaging/linux/install.sh "$D/"
     mkdir -p "$D/icons" && cp Resources/icons/hicolor/*.png "$D/icons/"
-    cp packaging/linux/INSTALL.txt Sources/FTX/LICENSE-ft8_lib.txt "$D/"
+    cp packaging/linux/INSTALL.txt Sources/FTX/LICENSE-ft8_lib.txt Resources/web/vendor/LICENSE-leaflet.txt "$D/"
+    cp LICENSE "$D/LICENSE.txt"
     tar -C dist -czf "$D.tar.gz" "$(basename "$D")"
     ;;
 MINGW*|MSYS*|CYGWIN*)
     D="dist/qso-studio-$VERSION-windows-$ARCH"
     mkdir -p "$D"
     cp "$BIN/qso-studio.exe" "$D/QSO Studio.exe"
-    cp packaging/windows/README.txt Sources/FTX/LICENSE-ft8_lib.txt "$D/"
+    cp packaging/windows/README.txt Sources/FTX/LICENSE-ft8_lib.txt Resources/web/vendor/LICENSE-leaflet.txt "$D/"
+    cp LICENSE "$D/LICENSE.txt"
     (cd dist && 7z a -tzip "$(basename "$D").zip" "$(basename "$D")" >/dev/null)
     ;;
 esac

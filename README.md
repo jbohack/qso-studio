@@ -417,7 +417,15 @@ Tests/       sample recordings, C decoder tests
 QSO Studio is free. If it's useful to you, you can support its development on
 [Ko-fi](https://ko-fi.com/jbohack). The same link is at the end of Settings.
 
+## License
+
+QSO Studio is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License](LICENSE), version 3 or (at your option) any later version. It comes
+with no warranty. Copyright © 2026 jbohack.
+
 ## Credits and licenses
+
+The parts below keep their own licenses.
 
 - [ft8_lib](https://github.com/kgoba/ft8_lib) by Kārlis Goba: MIT (`Sources/FTX/LICENSE-ft8_lib.txt`)
 - `jt9` from [WSJT-X](https://wsjt.sourceforge.io) by Joe Taylor K1JT and the WSJT Development
