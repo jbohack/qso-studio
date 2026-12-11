@@ -251,6 +251,35 @@ impl AudioDevices {
         Some(info_for(&host, &d, true).name)
     }
 
+    /// The computer's own speakers or headphones, when its default output is the radio
+    /// (`radio_out`, as saved): somewhere an alarm can sound without going on the air. Never a
+    /// virtual device (a recorder, a meeting app) or anything that might be the radio.
+    pub fn own_speakers(radio_out: &str) -> Option<(cpal::Device, String)> {
+        let radio = |name: &str| {
+            let (a, b) = (name.trim().to_lowercase(), radio_out.trim().to_lowercase());
+            Self::same_device(name, radio_out) || (!b.is_empty() && (a == b || a.contains(&b) || b.contains(&a)))
+        };
+        // Speakers first (heard across the shack), then headphones (the AirPods may be off).
+        let own = ["macbook", "imac", "built-in", "speaker", "realtek", "analog", "hda intel", "display audio", "headphone"];
+        let rank = |i: &DeviceInfo| {
+            let n = format!("{} {}", i.label, i.aliases.join(" ")).to_lowercase();
+            if n.contains("codec") || n.contains("usb") {
+                return None; // may be a radio
+            }
+            if n.contains("airpods") {
+                return Some(own.len()); // only if there's nothing else
+            }
+            own.iter().position(|w| n.contains(w))
+        };
+        let mut found: Vec<(usize, cpal::Device, DeviceInfo)> = enumerate(false)
+            .into_iter()
+            .filter(|(_, i)| !i.is_default && !radio(&i.name) && !i.aliases.iter().any(|a| radio(a)))
+            .filter_map(|(d, i)| rank(&i).map(|r| (r, d, i)))
+            .collect();
+        found.sort_by_key(|f| f.0);
+        found.into_iter().next().map(|(_, d, i)| (d, i.name))
+    }
+
     /// The cpal device for `wanted`, with its listing, best first (see `rank`).
     pub(crate) fn find(wanted: &str, input: bool) -> Vec<(cpal::Device, DeviceInfo)> {
         let mut all = enumerate(input);

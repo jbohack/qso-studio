@@ -166,6 +166,22 @@ pub fn tuner_text(r: &TunerResult) -> String {
     s
 }
 
+/// Transmitting was stopped for a high SWR: shown on every open page until dismissed.
+#[derive(Debug, Clone)]
+pub struct SwrAlert {
+    pub id: u64,
+    pub at: f64,
+    pub swr: f64,
+    pub limit: f64,
+    pub band: String,
+    pub dial_hz: u64,
+    /// Where the alarm sounded ("MacBook Pro Speakers"), if it did.
+    pub sounded_on: Option<String>,
+}
+
+/// SWR readings in a row over the limit that stop a transmission: one could be a glitch.
+pub const SWR_STRIKES: u32 = 2;
+
 /// Two other stations in a QSO with each other, heard in the last few minutes, for the map.
 pub struct OtherQso {
     pub a: String,
@@ -295,6 +311,11 @@ pub struct Inner {
     pub wsjtx_running: bool,
     pub last_decode_ms: i64,
     pub notice: Option<String>,
+    pub swr_alert: Option<SwrAlert>,
+    /// High-SWR readings in a row in this transmission, and the last reading counted.
+    swr_strikes: u32,
+    swr_seen: u32,
+    sim_reading_at: f64,
     pub web_urls: Vec<String>,
     /// The page's server, so "Web page on the local network" takes effect at once.
     pub web_server: Option<Arc<crate::web::WebServer>>,
@@ -386,6 +407,10 @@ impl Inner {
             wsjtx_running: false,
             last_decode_ms: 0,
             notice: None,
+            swr_alert: None,
+            swr_strikes: 0,
+            swr_seen: 0,
+            sim_reading_at: 0.0,
             web_urls: Vec::new(),
             web_server: None,
             last_tx_report: String::new(),
@@ -549,6 +574,63 @@ impl Inner {
 
     pub fn clear_notice(&mut self) {
         self.notice = None;
+    }
+
+    /// Watches the SWR while QSO Studio transmits (not while tuning: a tuner starts high), and
+    /// stops everything when it's over the limit on `SWR_STRIKES` readings in a row.
+    fn watch_swr(&mut self) {
+        let limit = self.s.swr_limit;
+        let ours = self.radio.transmitting() && !self.tuning && !self.radio.tuner_tuning();
+        if limit <= 0.0 || !ours {
+            self.swr_strikes = 0;
+            self.swr_seen = 0;
+            return;
+        }
+        if simulate() {
+            // Dry runs: QSOSTUDIO_SIM_SWR=4 makes the simulated radio read that, once a second.
+            let now = qso_common::now();
+            if let Some(v) = std::env::var("QSOSTUDIO_SIM_SWR").ok().and_then(|v| v.parse::<f64>().ok()) {
+                if now - self.sim_reading_at >= 1.0 {
+                    self.sim_reading_at = now;
+                    self.radio.simulate_reading(v);
+                }
+            }
+        }
+        let p = self.radio.tx_peaks();
+        if p.readings == self.swr_seen {
+            return; // nothing new since the last look
+        }
+        self.swr_seen = p.readings;
+        let Some(swr) = p.last_swr else { return };
+        if swr < limit {
+            self.swr_strikes = 0;
+            return;
+        }
+        self.swr_strikes += 1;
+        if self.swr_strikes >= SWR_STRIKES {
+            self.swr_strikes = 0;
+            self.trip_swr(swr, limit);
+        }
+    }
+
+    fn trip_swr(&mut self, swr: f64, limit: f64) {
+        self.halt_tx();
+        let band = self.band();
+        // Dry runs say where it would sound, without a sound.
+        let sounded_on = if simulate() { sound::alarm_output(&self.s.audio_out).map(|o| o.1) } else { sound::alarm(&self.s.audio_out) };
+        self.log(format!("High SWR ({swr:.1}, the limit is {limit:.1}) on {band}: stopped transmitting"));
+        if sounded_on.is_none() {
+            self.log("SWR alarm not sounded: no speaker here besides the radio");
+        }
+        self.swr_alert = Some(SwrAlert {
+            id: next_id(),
+            at: qso_common::now(),
+            swr,
+            limit,
+            band,
+            dial_hz: self.radio.dial_hz(),
+            sounded_on,
+        });
     }
 
     pub fn sync_engine(&mut self) {
@@ -981,6 +1063,7 @@ impl Inner {
             self.halt_tx();
             self.log("The computer was asleep: stopped transmitting");
         }
+        self.watch_swr();
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;

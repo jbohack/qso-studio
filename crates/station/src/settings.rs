@@ -53,6 +53,9 @@ pub struct Settings {
     pub split_fake_it: bool,
     pub tx_max_hz: i32,
     pub alert_new_country: bool,
+    /// Transmitting stops (with an alert) when the radio reads an SWR this high; 0 = never.
+    #[serde(rename = "swrLimit")]
+    pub swr_limit: f64,
     pub sound_on_log: bool,
     pub log_sound: String,
     pub manual_band: String,
@@ -105,6 +108,7 @@ impl Default for Settings {
             split_fake_it: true,
             tx_max_hz: 2600,
             alert_new_country: true,
+            swr_limit: 3.0,
             sound_on_log: true,
             log_sound: crate::sound::DEFAULT.into(),
             manual_band: "20m".into(),

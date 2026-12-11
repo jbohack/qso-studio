@@ -27,6 +27,10 @@ auto-sequencer and GridTracker in one window, and the same pages work on a phone
   - answers stations calling you first.
 - **CAT control** for the radios WSJT-X supports, with PTT that is timed precisely and several
   layers of protection against getting stuck transmitting. See [Radios](#radios).
+- **High-SWR stop**: if the radio reads an SWR over the limit (3.0 by default, in Settings › Radio)
+  twice in a row while transmitting, QSO Studio stops transmitting and operating, shows an alert on
+  every open page and sounds an alarm: on the computer's own speakers when its sound output is the
+  radio, and on a phone showing the page.
 - **Logging and LoTW**: ADIF log, an optional sound for each logged contact, and each contact
   is uploaded through TQSL as soon as it's logged.
 - **Phone and tablet**: the same pages and controls in a web page on your network, laid out for a

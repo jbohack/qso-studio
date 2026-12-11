@@ -420,6 +420,16 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
   border-bottom: 0.5px solid var(--line); text-align: left; }
 .sheet .s-list button svg { width: 22px; height: 22px; color: var(--accent); }
 .sheet .s-list button:last-child { border-bottom: 0; }
+.alarm-back { position: fixed; inset: 0; z-index: 960; background: rgba(0, 0, 0, .55); display: flex; align-items: center; justify-content: center; padding: 20px; }
+.alarm-back[hidden] { display: none; }
+.alarm { background: var(--card); border-radius: 16px; border-top: 6px solid var(--danger); box-shadow: 0 12px 40px rgba(0, 0, 0, .4);
+  padding: 20px 22px 18px; max-width: 420px; width: 100%; text-align: center; animation: alarm-in .2s ease-out; }
+@keyframes alarm-in { from { transform: scale(.92); } }
+.alarm-icon svg { width: 40px; height: 40px; color: var(--danger); }
+.alarm-title { font-size: 22px; font-weight: 800; color: var(--danger); margin-top: 4px; }
+.alarm-value { font-size: 44px; font-weight: 800; font-variant-numeric: tabular-nums; margin: 2px 0 8px; }
+.alarm-text { font-size: 14px; color: var(--muted); margin-top: 6px; line-height: 1.4; }
+.alarm .btn { margin-top: 16px; width: 100%; min-height: 44px; font-size: 16px; }
 .toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(86px + var(--sab)); z-index: 950; background: rgba(30, 30, 32, .94);
   color: #fff; padding: 10px 16px; border-radius: 12px; font-size: 14px; max-width: 90vw; text-align: center; }
 

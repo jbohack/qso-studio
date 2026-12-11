@@ -49,6 +49,8 @@ pub struct TxPeaks {
     pub alc: i32,
     pub swr: Option<f64>,
     pub readings: u32,
+    /// The SWR in the latest reading (None if that reading had none).
+    pub last_swr: Option<f64>,
 }
 
 /// Everything the radio reports, as one snapshot.
@@ -522,6 +524,23 @@ impl Radio {
     }
     pub fn tx_peaks(&self) -> TxPeaks {
         self.inner.published().status.tx_peaks
+    }
+    /// Dry runs: a meter reading from the simulated radio while it "transmits".
+    pub fn simulate_reading(&self, swr: f64) {
+        if !self.simulated() {
+            return;
+        }
+        self.inner.update(|p| {
+            if !p.status.transmitting {
+                return false;
+            }
+            p.status.swr = Some(swr);
+            let t = &mut p.status.tx_peaks;
+            t.swr = Some(t.swr.unwrap_or(0.0).max(swr));
+            t.last_swr = Some(swr);
+            t.readings += 1;
+            true
+        });
     }
     pub fn tuner_tuning(&self) -> bool {
         self.inner.published().status.tuner_tuning
@@ -1504,13 +1523,14 @@ impl Cat {
             s.swr = new_swr;
             s.po_meter = if on_air { po } else { None };
             s.alc_meter = if on_air { alc } else { None };
-            if keyed && (po.is_some() || alc.is_some()) {
+            if keyed && (po.is_some() || alc.is_some() || swr.is_some()) {
                 let t = &mut s.tx_peaks;
                 t.po = t.po.max(po.unwrap_or(0));
                 t.alc = t.alc.max(alc.unwrap_or(0));
                 if let Some(swr) = swr {
                     t.swr = Some(t.swr.unwrap_or(0.0).max(swr));
                 }
+                t.last_swr = swr;
                 t.readings += 1;
             }
             // Only what changed: each change redraws whoever watches.

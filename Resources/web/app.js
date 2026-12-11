@@ -255,8 +255,55 @@ function setOffline(off) {
   document.body.classList.toggle("stale", off);
 }
 
+// ---------------------------------------------------------------- high-SWR alert
+
+/** Transmitting was stopped for a high SWR: a popup on every open page until someone presses OK
+ *  (here or on another device). The computer QSO Studio runs on sounds its own alarm; a page on a
+ *  phone or tablet beeps too. The window on that computer doesn't: its sound could be the radio. */
+let swrShown = "", swrBeeped = "";
+function renderSwrAlert() {
+  const a = S.swrAlert, el = $("swrAlert");
+  if (!a) { if (swrShown) { el.hidden = true; el.replaceChildren(); swrShown = ""; } return; }
+  if (swrShown === a.id) return;
+  swrShown = a.id;
+  const mhz = a.dialHz ? ` (${(a.dialHz / 1e6).toFixed(3)} MHz)` : "";
+  const at = new Date(a.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  el.replaceChildren(h("div", { class: "alarm" },
+    h("div", { class: "alarm-icon", html: ICON.warn }),
+    h("div", { id: "swrTitle", class: "alarm-title", text: "High SWR" }),
+    h("div", { class: "alarm-value", text: a.swr.toFixed(1) + " : 1" }),
+    h("div", { class: "alarm-text", text: `Transmitting stopped at ${at} on ${a.band}${mhz}: the SWR was over ${a.limit.toFixed(1)}. Operating is stopped too.` }),
+    h("div", { class: "alarm-text", text: "Check the antenna, its feed line and connectors, and the tuner before transmitting again." }),
+    h("button", { class: "btn primary", onclick: () => act("dismissSwr") }, "OK")));
+  el.hidden = false;
+  el.querySelector("button").focus();
+  const local = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(location.hostname);
+  if (!local && swrBeeped !== a.id && Date.now() / 1000 - a.at < 120) { swrBeeped = a.id; beepAlarm(); }
+}
+
+/** Three falling two-tone beeps, on this device (a phone or tablet), and a buzz where there's one. */
+function beepAlarm() {
+  try { navigator.vibrate && navigator.vibrate([300, 150, 300, 150, 300]); } catch (_) {}
+  try {
+    const C = window.AudioContext || window.webkitAudioContext;
+    if (!C) return;
+    const ctx = new C();
+    if (ctx.state === "suspended") ctx.resume();
+    const t0 = ctx.currentTime + 0.05;
+    [0, 0.5, 1.0].forEach((s) => [[1318.5, 0], [988, 0.18]].forEach(([f, d]) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = f; o.connect(g); g.connect(ctx.destination);
+      const t = t0 + s + d;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.4, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+      o.start(t); o.stop(t + 0.17);
+    }));
+    setTimeout(() => ctx.close(), 2000);
+  } catch (_) {}
+}
+
 function render() {
   renderShell();
+  renderSwrAlert();
   if (page === "dash") renderDash();
   if (page === "band") renderBand();
   fetchForPage();
@@ -1675,6 +1722,9 @@ async function loadSettings() {
         seg("PTT", "pttMethod", r.ptt, [["cat", "CAT"], ["rts", "RTS"], ["dtr", "DTR"], ["vox", "VOX"]]),
         ...(r.ptt === "rts" || r.ptt === "dtr" ? [row("PTT port", pick("pttPort", r.pttPort, (r.pttPort ? [{ id: "", label: "The CAT port" }] : []).concat(ports), "The CAT port"))] : []),
         toggle("Connect at launch, and when WSJT-X quits", "connectAtLaunch", r.connectAtLaunch),
+        row("Stop transmitting at high SWR", h("div", { class: "seg seg-small" }, [[0, "Off"], [2, "2.0"], [2.5, "2.5"], [3, "3.0"]].map(([ov, ol]) =>
+          h("button", { class: ov === r.swrLimit ? "on" : "", disabled: !can, onclick: () => ov !== r.swrLimit && set("swrLimit", ov) }, ol))),
+          "stops, sounds an alarm and shows an alert when the radio reads this SWR twice in a row"),
       ], "Connecting only reads the radio; nothing is sent on the air until you press Start. The radio is put in its data mode (DATA-USB, USB-D…), and unkeyed if anything goes wrong (a transmission over its time, Halt Tx, quitting, or a crash). With VOX, the radio keys itself on the audio.");
     })(),
     section("Audio", [

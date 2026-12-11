@@ -102,6 +102,12 @@ pub fn synth(name: &str, sr: f32) -> Vec<f32> {
         "Blip" => &[(0.0, 1046.5, 0.12, 0.5), (0.13, 1568.0, 0.15, 0.5)],
         "Fanfare" => &[(0.0, 523.3, 0.18, 0.4), (0.15, 659.3, 0.18, 0.4), (0.3, 784.0, 0.18, 0.4), (0.45, 1046.5, 0.5, 0.45)],
         "Pop" => &[(0.0, 600.0, 0.08, 0.6)],
+        // The high-SWR alarm: three falling two-tone beeps.
+        "Alarm" => &[
+            (0.0, 1318.5, 0.16, 0.5), (0.18, 988.0, 0.16, 0.5),
+            (0.5, 1318.5, 0.16, 0.5), (0.68, 988.0, 0.16, 0.5),
+            (1.0, 1318.5, 0.16, 0.5), (1.18, 988.0, 0.3, 0.5),
+        ],
         _ => &[(0.0, 784.0, 0.5, 0.4), (0.12, 1175.0, 0.7, 0.35)], // Chime
     };
     let total = notes.iter().map(|n| n.0 + n.2).fold(0.0, f32::max) + 0.05;
@@ -124,9 +130,30 @@ pub fn synth(name: &str, sr: f32) -> Vec<f32> {
     out
 }
 
+/// Sounds the high-SWR alarm where it can't go on the air: the system's default output, or the
+/// computer's own speakers when that's the radio. Returns where, or None if nowhere was safe.
+pub fn alarm(radio_out: &str) -> Option<String> {
+    let (dev, name) = alarm_output(radio_out)?;
+    std::thread::spawn(move || play_on(dev, "Alarm"));
+    Some(name)
+}
+
+/// Where `alarm` would sound.
+pub fn alarm_output(radio_out: &str) -> Option<(cpal::Device, String)> {
+    if is_default_output(radio_out) {
+        qso_audio::AudioDevices::own_speakers(radio_out)
+    } else {
+        let dev = cpal::default_host().default_output_device()?;
+        Some((dev, default_output_name().unwrap_or_else(|| "the computer's sound output".into())))
+    }
+}
+
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn synth_play(name: &str) -> Option<()> {
-    let dev = cpal::default_host().default_output_device()?;
+    play_on(cpal::default_host().default_output_device()?, name)
+}
+
+fn play_on(dev: cpal::Device, name: &str) -> Option<()> {
     let cfg = dev.default_output_config().ok()?;
     let sr = cfg.sample_rate() as f32;
     let ch = cfg.channels() as usize;
@@ -156,7 +183,7 @@ fn synth_play(name: &str) -> Option<()> {
 mod tests {
     #[test]
     fn synth_lengths() {
-        for n in ["Chime", "Ding", "Bell", "Blip", "Fanfare", "Pop"] {
+        for n in ["Chime", "Ding", "Bell", "Blip", "Fanfare", "Pop", "Alarm"] {
             let s = super::synth(n, 48_000.0);
             assert!(s.len() > 1000 && s.iter().all(|x| x.abs() <= 0.9), "{n}");
         }

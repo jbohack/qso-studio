@@ -223,6 +223,10 @@ impl Inner {
             "counts": {"today": stats.today, "session": self.qsos.len(), "lastHour": self.last_hour_qsos(),
                        "split": split.join(" · "), "total": stats.total, "countries": stats.entities},
             "notice": self.notice.clone().unwrap_or_default(),
+            "swrAlert": self.swr_alert.as_ref().map(|a| json!({
+                "id": a.id.to_string(), "at": a.at, "swr": a.swr, "limit": a.limit, "band": a.band,
+                "dialHz": a.dial_hz, "soundedOn": a.sounded_on,
+            })),
             "audio": audio,
             "qsoCall": self.qso_call(),
             "contact": contact,
@@ -437,6 +441,7 @@ impl Inner {
             "addressHint": if kind == RigKind::Rigctld { "127.0.0.1:4532" } else { "127.0.0.1:12345" },
             "ptt": self.s.ptt_method.name(), "pttPort": self.s.ptt_port,
             "canConnect": self.radio_reachable() && !self.wsjtx_running, "connectAtLaunch": self.s.connect_at_launch,
+            "swrLimit": self.s.swr_limit,
         })
     }
 
@@ -620,6 +625,7 @@ impl Inner {
                 self.auto_tune();
             }
             "dismissNotice" => self.clear_notice(),
+            "dismissSwr" => self.swr_alert = None,
             "connect" => {
                 if self.radio_connected() {
                     return ActionResult::ok();
@@ -725,6 +731,12 @@ impl Inner {
             "depth" => {
                 let Some(n) = int(1, 3) else { return bad() };
                 self.s.depth = n;
+            }
+            "swrLimit" => {
+                let Some(d) = dbl(0.0, 10.0).filter(|d| *d == 0.0 || *d >= 1.5) else {
+                    return ActionResult::fail("The SWR limit is 1.5 or more (0: off)");
+                };
+                self.s.swr_limit = (d * 10.0).round() / 10.0;
             }
             "attenuation" => {
                 let Some(d) = dbl(0.0, 30.0) else { return bad() };
