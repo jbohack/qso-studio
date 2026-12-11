@@ -388,6 +388,7 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 .set-row .lab small { display: block; color: var(--muted); font-size: 12px; }
 .set-row .val { color: var(--muted); font-size: 14px; text-align: right; max-width: 62%; overflow-wrap: anywhere; }
 .set-row .val.warn { color: var(--warn); }
+.set-row > .select { min-width: 0; max-width: 62%; text-overflow: ellipsis; }
 .set-row .btn-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .set-row .slider-row { display: flex; align-items: center; gap: 10px; }
 .set-row .slider { width: 160px; accent-color: var(--accent); }
@@ -478,6 +479,7 @@ table.pairs td.bad { color: #f18a59; font-weight: 600; }
 .side-status .ss-dot.bad { background: var(--danger); }
 .side-status .ss-btn { width: 100%; margin: -2px 0 10px; }
 .side-status .ss-foot { margin-top: 4px; }
+.side-status .ss-version { margin-top: 2px; opacity: 0.7; font-variant-numeric: tabular-nums; }
 .r-item .right .newcall { color: var(--muted); font-size: 11.5px; }
 
 /* =====================================================================================

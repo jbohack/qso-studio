@@ -327,7 +327,7 @@ function renderShell() {
   // As in the Mac sidebar: the radio and the audio, each with a dot, and Connect when it isn't.
   const r = s.radio, au = s.audio;
   const radioLine = r.state === "connected" ? `CAT · ${r.port}` : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
-  fill($("sideStatus"), JSON.stringify([r, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today]), () => [
+  fill($("sideStatus"), JSON.stringify([r, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
       h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
     r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
@@ -335,6 +335,7 @@ function renderShell() {
       h("div", null, h("b", { text: au.name || "Audio" }),
         h("small", { text: au.ok ? join(`${Math.round(au.level)} dBFS`, s.decodeMs > 0 ? `decode ${s.decodeMs} ms` : "") : "Check Settings › Audio" }))),
     h("div", { class: "ss-foot", text: join(s.mode.name, s.band, s.counts.today + " today", s.privacy ? "privacy on" : "") }),
+    s.appVersion ? h("div", { class: "ss-version", text: "QSO Studio " + s.appVersion }) : null,
   ]);
 }
 

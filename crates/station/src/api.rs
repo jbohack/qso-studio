@@ -185,7 +185,7 @@ impl Inner {
         let clock = self.clock_dt().map(|(dt, count)| json!({"dt": dt, "count": count})).unwrap_or(Value::Null);
         let psk_version = self.psk.last_fetch().unwrap_or(0.0);
         json!({
-            "now": now, "privacy": self.s.privacy_mode,
+            "now": now, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "versions": {
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
