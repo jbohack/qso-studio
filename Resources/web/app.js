@@ -529,6 +529,22 @@ function stepper(el, label, value, action, disabled) {
   for (const b of el.querySelectorAll("button")) b.disabled = disabled;
 }
 
+/** The call QRZ.com knows a station by: "F4MXT/P" → F4MXT, "VE3/W1AW" → W1AW. Empty if
+ *  it isn't a call ("<...>", a hashed call not yet heard in full). */
+function qrzBase(call) {
+  const c = String(call || "").toUpperCase().replace(/[<>]/g, "").trim();
+  if (!/^[A-Z0-9/]+$/.test(c)) return "";
+  const calls = c.split("/").filter((p) => p.length >= 3 && /[A-Z]/.test(p) && /\d/.test(p));
+  return calls.sort((a, b) => b.length - a.length)[0] || "";
+}
+/** A call as a link to its QRZ.com page (in the browser; the window keeps QSO Studio). */
+function qrzLink(call) {
+  const base = qrzBase(call);
+  if (!base) return document.createTextNode(call || "");
+  return h("a", { class: "qrz", href: `https://www.qrz.com/db/${encodeURIComponent(base)}`, target: "_blank", rel: "noopener noreferrer",
+    title: `Open ${base} on QRZ.com`, onclick: (e) => e.stopPropagation(), text: call });
+}
+
 function renderContact() {
   const s = S, c = s.contact;
   $("cTitle").textContent = c.title;
@@ -540,7 +556,7 @@ function renderContact() {
   fill($("cBody"), JSON.stringify([c, s.manual]), () => {
     if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station."
       : s.running ? "No contact yet: the station that answers shows here." : "Press Start: the contact in progress shows here." });
-    const kids = [h("div", { class: "c-call" }, h("b", { text: c.call }), h("span", { class: "where", text: join(c.country, c.region) }))];
+    const kids = [h("div", { class: "c-call" }, h("b", null, qrzLink(c.call)), h("span", { class: "where", text: join(c.country, c.region) }))];
     if (c.working) {
       kids.push(h("div", { class: "c-step", text: c.step }));
       if (c.path) kids.push(h("div", { class: "c-path", text: c.path }));
@@ -1365,14 +1381,14 @@ async function loadLog() {
     fill($("logList"), JSON.stringify([d.entries, "t", sort]), () => d.entries.length ? table(
       [["Time (UTC)", "", "time"], ["Call", "", "call"], ["Country", "", "country"], ["Grid", "", "grid"], ["Band", "", "band"],
         ["Mode", "", "mode"], ["Sent", "num", "sent"], ["Rcvd", "num", "rcvd"], ["Distance", "num", "dist"]],
-      d.entries.map((e) => ({ cells: [[e.time, "muted mono-digits"], h("b", { text: e.call }), e.country || "—", e.grid, e.band, e.mode,
+      d.entries.map((e) => ({ cells: [[e.time, "muted mono-digits"], h("b", null, qrzLink(e.call)), e.country || "—", e.grid, e.band, e.mode,
         [e.sent, "num"], [e.rcvd, "num"], [e.dist || "—", "num"]] })), sorting)
       : h("div", { class: "empty", text: "No QSOs" }));
     return;
   }
   fill($("logList"), JSON.stringify(d.entries), () => d.entries.length ? d.entries.map((e) => h("div", { class: "r-item" },
     h("div", { class: "mid" },
-      h("div", { class: "top" }, h("span", { class: "call", text: e.call }), h("span", { class: "sub", text: join(e.band, e.mode) })),
+      h("div", { class: "top" }, h("span", { class: "call" }, qrzLink(e.call)), h("span", { class: "sub", text: join(e.band, e.mode) })),
       h("div", { class: "sub", text: join(e.country, e.grid, e.dist) })),
     h("div", { class: "right" }, h("div", { text: e.time.slice(5) + " UTC" }), h("div", { text: `↗ ${e.sent}  ↙ ${e.rcvd}`, title: "Sent / received" }))))
     : h("div", { class: "empty", text: "No QSOs" }));
