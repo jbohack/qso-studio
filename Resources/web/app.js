@@ -915,7 +915,16 @@ function drawWF() {
 
 // ---------------------------------------------------------------- maps
 
-const HUE = { toMe: "#e07c0a", cq: "#2fa866", other: "#3a86ff", mine: "#0a84ff" };
+// You (home, your QSO's line, the station you're working) in a colour nothing else uses: other
+// stations' QSOs are blue, so yours mustn't be.
+const HUE = { toMe: "#e07c0a", cq: "#2fa866", other: "#3a86ff", mine: "#ff3ad8" };
+
+/** Your QSO's line, home to them: a glow, the line, and white dashes flowing toward them. */
+function myLine(layer, path) {
+  L.polyline(path, { color: HUE.mine, opacity: 0.3, weight: 11, interactive: false }).addTo(layer);
+  L.polyline(path, { color: HUE.mine, weight: 3.2, interactive: false }).addTo(layer);
+  L.polyline(path, { color: "#fff", weight: 1.6, opacity: 0.9, dashArray: "4 12", lineCap: "round", className: "my-flow", interactive: false }).addTo(layer);
+}
 let MAPDATA = null, mapSig = "";
 async function loadMap() {
   let d;
@@ -1034,6 +1043,7 @@ function renderDashLegend() {
     h("span", { class: "seg seg-small" },
       h("button", { class: clean ? "on" : "", onclick: () => { setPref("mapClean", true); tiles(dashMap, true); renderDashLegend(); } }, "Clean"),
       h("button", { class: clean ? "" : "on", onclick: () => { setPref("mapClean", false); tiles(dashMap, false); renderDashLegend(); } }, "Detailed")),
+    h("span", { class: "key" }, h("i", { class: "line", style: "display:inline-block;width:14px;height:3px;border-radius:2px;background:" + HUE.mine }), "Your QSO"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.toMe }), "Calling you"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.cq }), "CQ"),
     h("label", { class: "check" }, h("input", { type: "checkbox", checked: qsos, onchange: (e) => { setPref("mapQSOs", e.target.checked); drawDashMap(); } }),
@@ -1070,9 +1080,7 @@ function drawDashMap() {
     for (const s of d.heard) if (s.kind === "toMe" && !s.isTarget)
       L.polyline(arc(N(s.at), d.home.at), { color: HUE.toMe, opacity: 0.85, weight: 1.6, dashArray: "5 4", interactive: false }).addTo(layer);
     if (target) {
-      const path = arc(d.home.at, target.at);
-      L.polyline(path, { color: HUE.mine, opacity: 0.22, weight: 9, interactive: false }).addTo(layer);
-      L.polyline(path, { color: HUE.mine, weight: 2.5, interactive: false }).addTo(layer);
+      myLine(layer, arc(d.home.at, target.at));
     }
   }
   for (const p of d.pins) {
@@ -1132,6 +1140,7 @@ function renderFullLegend() {
     h("span", { class: "seg seg-small" },
       h("button", { class: all ? "" : "on", onclick: () => { setPref("mapAll", false); renderFullLegend(); loadMap(); } }, `Grids on ${band}`),
       h("button", { class: all ? "on" : "", onclick: () => { setPref("mapAll", true); renderFullLegend(); loadMap(); } }, "All bands")),
+    h("span", { class: "key" }, h("i", { class: "line", style: "display:inline-block;width:14px;height:3px;border-radius:2px;background:" + HUE.mine }), "Your QSO"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.toMe }), "Calling you"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.cq }), "CQ"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.other }), "In a QSO"),
@@ -1152,7 +1161,7 @@ function drawFullMap() {
     L.rectangle([[lat0, lon], [lat0 + 1, lon + 2]], { color: acc, weight: 0.5, opacity: 0.5, fillColor: acc, fillOpacity: 0.22, interactive: false }).addTo(grids);
   }
   const target = d.heard.find((s) => s.isTarget);
-  if (d.home && target) L.polyline(arc(d.home.at, N(target.at)), { color: HUE.toMe, weight: 2.5, interactive: false }).addTo(layer);
+  if (d.home && target) myLine(layer, arc(d.home.at, N(target.at)));
   for (const s of d.heard) heardMarker(layer, Object.assign({}, s, { labelled: false, isTarget: false }), N(s.at), true);
   if (d.home) L.marker(d.home.at, { icon: homeIcon(), interactive: false }).addTo(layer);
   if (!fullMap._framed && d.home && !d.heard.length) {
