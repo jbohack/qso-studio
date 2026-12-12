@@ -70,6 +70,7 @@ impl Handler for Api {
             });
         }
         if name == "awards" {
+            if q.contains_key("exclusions") && (!local || private) { return None; }
             let view = crate::awards::View::capture(&me, local);
             drop(me);
             return report(serde_json::to_vec(&view.json(q)).ok()?);
@@ -231,6 +232,7 @@ impl Handler for Api {
             _ => {}
         }
         if action.starts_with("award") {
+            if !local { return ActionResult::fail("Use the station computer to manage confirmations."); }
             return crate::awards::perform(&self.inner, me, action, value);
         }
         if action.starts_with("pota") {
@@ -503,6 +505,7 @@ impl Inner {
             "fieldBatterySaver": self.s.field_battery_saver,
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "goal": self.web_goal(),
+            "lotwNotice": crate::awards::sync::notice(self, local),
             "receiveDialHz": self.radio.dial_hz(),
             "superHound": {
                 "enabled": self.super_hound.is_some(), "available": local && self.super_hound_available(),
@@ -1230,7 +1233,7 @@ impl Inner {
                 }
                 self.s.privacy_mode = on;
                 self.goals.privacy_changed();
-                self.awards.invalidate();
+                self.awards.privacy_changed();
                 if let Some(rx) = self.external_rx.as_mut().filter(|_| on) {
                     rx.clear_rows();
                 }

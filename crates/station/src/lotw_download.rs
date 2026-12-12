@@ -1,4 +1,4 @@
-//! A one-shot, station-local LoTW receipt query. The web worker calls this without
+//! A station-local LoTW receipt query. The manual and scheduled workers call this without
 //! holding the station mutex. Do not log requests, transport errors or response bodies:
 //! the LoTW protocol puts credentials in the query string.
 use chrono::{NaiveDate, Utc};
@@ -30,7 +30,9 @@ fn read_report(status: u16, reader: impl Read) -> Result<Report, &'static str> {
     match status {
         200 => {}
         401 | 403 => return Err("LoTW rejected this login. Check your account details."),
+        300..=399 => return Err("LoTW redirected the request. Sign in on the LoTW website and try again later."),
         429 => return Err("LoTW requested a pause. Try again later."),
+        500..=599 => return Err("The LoTW service is unavailable. Try again later or import a saved report."),
         _ => return Err("LoTW did not supply a report. Try again later."),
     }
     let mut body = Vec::new();
@@ -39,7 +41,10 @@ fn read_report(status: u16, reader: impl Read) -> Result<Report, &'static str> {
         return Err("LoTW download exceeds 32 MiB. Choose a more recent starting date.");
     }
     // HTML login errors sometimes arrive with a 200 status.
-    if body.is_empty() || body.windows(5).any(|s| s.eq_ignore_ascii_case(b"<html")) {
+    if body.is_empty() {
+        return Err("LoTW returned an empty response. Retry or import a saved report.");
+    }
+    if body.windows(5).any(|s| s.eq_ignore_ascii_case(b"<html")) {
         return Err("LoTW returned no ADIF report. Check your login and try again later.");
     }
     Report::parse(&body, true)
@@ -50,7 +55,7 @@ pub(crate) fn fetch(login: &str, password: &str, since: &str) -> Result<Report, 
         return Err("LoTW download is disabled in a dry run.");
     }
     validate(login, password, since, Utc::now().date_naive())?;
-    // Serialize manual requests, including from several local windows. No automatic retries.
+    // All windows and the scheduler share one cooldown. Never retry within a request.
     let mut next = NEXT.try_lock().map_err(|_| "A LoTW download is already in progress.")?;
     if next.is_some_and(|at| at > Instant::now()) {
         return Err("Wait a minute between LoTW downloads.");
@@ -77,7 +82,17 @@ pub(crate) fn fetch(login: &str, password: &str, since: &str) -> Result<Report, 
         .call();
     let response = match result {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        Err(_) => return Err("Could not reach LoTW securely. Check your connection or import a local report."),
+        Err(ureq::Error::Transport(error)) => {
+            // Never format the transport error. It may include the credential-bearing URL.
+            use ureq::ErrorKind;
+            return Err(match error.kind() {
+                ErrorKind::Dns => "Cannot find the LoTW server. Check your Internet connection or DNS settings.",
+                ErrorKind::ProxyConnect | ErrorKind::InvalidProxyUrl | ErrorKind::ProxyUnauthorized =>
+                    "The network proxy could not connect to LoTW. Check your proxy settings.",
+                ErrorKind::ConnectionFailed => "Could not connect to LoTW. Check your connection and try again later.",
+                _ => "Could not complete the secure LoTW connection. Retry or import a local report.",
+            });
+        }
     };
     read_report(response.status(), response.into_reader())
 }
@@ -101,8 +116,8 @@ mod tests {
     fn response_errors_never_echo_credentials_or_replace_evidence() {
         let valid = b"<PROGRAMID:4>LoTW <APP_LoTW_NUMREC:1>0 <EOH>";
         assert!(read_report(200, &valid[..]).unwrap().facts.is_empty());
-        for status in [301, 302, 401, 403, 429, 500] {
-            assert!(read_report(status, &valid[..]).is_err());
+        for (status, hint) in [(301, "redirected"), (401, "login"), (403, "login"), (429, "pause"), (503, "unavailable")] {
+            assert!(read_report(status, &valid[..]).unwrap_err().contains(hint));
         }
         for bad in ["<html>password=secret", "<programid:4>LoTW <eoh> <call:6>secret", "secret", ""] {
             let error = read_report(200, bad.as_bytes()).unwrap_err();
