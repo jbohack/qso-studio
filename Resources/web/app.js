@@ -1542,6 +1542,23 @@ $("actCopy").addEventListener("click", async () => {
   toast((await copyText(text)) ? `Copied ${EVENTS.length} lines` : "Couldn't copy");
 });
 
+const supportReport = $("supportReport");
+supportReport.hidden = !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+supportReport.addEventListener("click", async () => {
+  supportReport.disabled = true;
+  try {
+    const response = await fetch("/api/support-report", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    if (!response.ok || !(await copyText(await response.text()))) throw new Error();
+    toast("Support report copied");
+  } catch {
+    toast("Couldn't copy support report");
+  } finally {
+    supportReport.disabled = false;
+  }
+});
+
 // ---------------------------------------------------------------- PSK Reporter
 
 const SNR_HUE = (snr) => (snr == null ? "#8e8e93" : snr >= -10 ? STATUS_COLOR.good : snr >= -17 ? STATUS_COLOR.warning : STATUS_COLOR.serious);

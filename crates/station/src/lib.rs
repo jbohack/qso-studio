@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod core;
+mod diagnostics;
 pub mod files;
 pub mod fmt;
 mod local_log;

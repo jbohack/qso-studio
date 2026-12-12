@@ -324,6 +324,23 @@ fn disconnect_unkeys_and_restores_split_now() {
 }
 
 #[test]
+fn disconnect_restores_split_after_ptt_off() {
+    let r = ready();
+    r.radio.key_line(true, 16.0, 1000);
+    assert_eq!(r.mock.state().dial, 14_075_000);
+
+    // Station shutdown first halts Tx, then disconnects before the delayed restore.
+    r.radio.key_line(false, 0.0, 0);
+    let closed = r.radio.disconnect_with_completion();
+    assert!(!r.radio.transmitting());
+    closed.recv_timeout(Duration::from_secs(2)).expect("CAT disconnect completion");
+    assert!(!r.radio.split_ready());
+    assert!(!r.mock.state().cat_tx);
+    assert_eq!(r.mock.state().dial, 14_074_000);
+    wait_for("restore cleared", 2.0, || !r.restore.exists());
+}
+
+#[test]
 fn connect_then_disconnect_at_once_stays_disconnected() {
     let r = rig();
     r.radio.disconnect();

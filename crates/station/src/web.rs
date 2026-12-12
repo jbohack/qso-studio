@@ -33,6 +33,10 @@ impl ActionResult {
 
 /// What the server asks the station for.
 pub trait Handler: Send + Sync + 'static {
+    fn support_report(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// JSON for GET /api/<name>; None: not found.
     fn api(&self, name: &str, query: &HashMap<String, String>, local: bool) -> Option<Vec<u8>>;
     /// Runs a control action.
@@ -413,6 +417,14 @@ impl WebServer {
             let html = f.kind.starts_with("text/html");
             let cache = if html { "no-store" } else { "max-age=86400" };
             self.send(s, "200 OK", f.kind, &f.data, m == "HEAD", cache, if html { Some(PAGE_POLICY) } else { None });
+        } else if r.path == "/api/support-report" {
+            if !support_report_allowed(r, s.peer_addr().ok()) {
+                self.send(s, "403 Forbidden", "text/plain", b"Support report is available from this computer's page\n", false, "no-store", None);
+            } else if let Some(report) = self.handler.support_report() {
+                self.send(s, "200 OK", "application/json", &report, false, "no-store", None);
+            } else {
+                self.send(s, "503 Service Unavailable", "text/plain", b"Support report unavailable\n", false, "no-store", None);
+            }
         } else if m == "GET" && r.path.starts_with("/api/") && r.path != "/api/action" {
             let name = &r.path[5..];
             match self.handler.api(name, &r.query, local) {
@@ -544,6 +556,10 @@ fn from_own_page(r: &Request) -> bool {
     origin.to_ascii_lowercase() == format!("http://{host}")
 }
 
+fn support_report_allowed(r: &Request, peer: Option<SocketAddr>) -> bool {
+    peer.is_some_and(|addr| addr.ip().is_loopback()) && r.method == "POST" && from_own_page(r)
+}
+
 /// The Host header names this computer (localhost, one of its addresses, or its .local name), so
 /// a web page on some other site can't reach the server through a DNS name it controls.
 fn host_allowed(r: &Request) -> bool {
@@ -668,6 +684,53 @@ mod tests {
         assert!(!from_own_page(&mk(&[("content-type", "text/plain")])));
         assert!(!from_own_page(&mk(&[("content-type", "application/json"), ("sec-fetch-site", "cross-site")])));
         assert!(!from_own_page(&mk(&[("content-type", "application/json"), ("host", "localhost:8075"), ("origin", "http://evil.com")])));
+    }
+
+    #[test]
+    fn support_report_requires_local_same_origin_post() {
+        let local = Some(SocketAddr::from(([127, 0, 0, 1], 12345)));
+        let remote = Some(SocketAddr::from(([192, 0, 2, 1], 12345)));
+        let request = |method, origin, content_type| {
+            parse(format!("{method} /api/support-report HTTP/1.1\r\nHost: localhost:8075\r\nOrigin: {origin}\r\nContent-Type: {content_type}\r\n\r\n").as_bytes()).unwrap()
+        };
+        let post = request("POST", "http://localhost:8075", "application/json");
+        assert!(support_report_allowed(&post, local));
+        assert!(!support_report_allowed(&post, remote));
+        assert!(!support_report_allowed(&post, None));
+        assert!(!support_report_allowed(&request("GET", "http://localhost:8075", "application/json"), local));
+        assert!(!support_report_allowed(&request("POST", "http://example.com", "application/json"), local));
+        assert!(!support_report_allowed(&request("POST", "http://localhost:8075", "text/plain"), local));
+    }
+
+    #[test]
+    fn support_report_http_response() {
+        struct TestReport;
+        impl Handler for TestReport {
+            fn support_report(&self) -> Option<Vec<u8>> {
+                Some(br#"{"events":["station_started"]}"#.to_vec())
+            }
+            fn api(&self, _: &str, _: &HashMap<String, String>, _: bool) -> Option<Vec<u8>> {
+                None
+            }
+            fn perform(&self, _: &str, _: Option<&str>, _: bool) -> ActionResult {
+                ActionResult::fail("unused")
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = WebServer::new(address.port(), true, Arc::new(TestReport));
+        for (origin, status) in [(format!("http://{address}"), 200), ("http://example.com".into(), 403)] {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            write!(client, "POST /api/support-report HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+            server.connection(listener.accept().unwrap().0);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+            assert!(response.contains("Cache-Control: no-store"));
+            assert_eq!(response.contains("station_started"), status == 200);
+        }
     }
 
     #[test]

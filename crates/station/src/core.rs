@@ -3,6 +3,7 @@
 //! requests, and jobs posted back from the decoder, the PTT timer and background loads. PTT itself
 //! never waits for that lock: it runs on the timing thread (timer.rs).
 
+use crate::diagnostics::{DiagnosticEvent, Diagnostics};
 use crate::files::{self, simulate};
 use crate::local_log::{LocalLog, Update as LogUpdate};
 use crate::settings::{Origin, Settings, OPERATING_KEYS};
@@ -216,6 +217,18 @@ struct PendingTx {
     off: Arc<WorkItem>,
 }
 
+impl PendingTx {
+    /// Cancels both jobs and returns whether the slot was far enough ahead to mark unsent.
+    fn cancel(&self, now: f64, current: bool) -> bool {
+        let pending = self.ptt_at > now + 0.02;
+        if pending || current {
+            self.on.cancel();
+            self.off.cancel();
+        }
+        pending
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogScope {
     Session,
@@ -262,6 +275,7 @@ fn uptime() -> f64 {
 }
 
 pub struct Inner {
+    diagnostics: Diagnostics,
     pub s: Settings,
     pub radio: Arc<Radio>,
     pub rx: Arc<RxAudio>,
@@ -366,6 +380,8 @@ impl Inner {
         let cty = Arc::new(CountryFile::open_default(Some(&resources)));
         let psk_ctx = Arc::new(Mutex::new(PskContext::default()));
         let data = files::support_dir();
+        let diagnostics = Diagnostics::start(data.clone());
+        diagnostics.record(DiagnosticEvent::StationStarted);
         let radio = if simulate() {
             let mode = s.mode.parse().unwrap_or(FtxMode::Ft8);
             Radio::new_simulated(Bands::dial(&s.manual_band, mode).unwrap_or(7_074_000))
@@ -373,6 +389,7 @@ impl Inner {
             Radio::new()
         };
         let mut me = Inner {
+            diagnostics,
             radio: Arc::new(radio),
             rx: Arc::new(RxAudio::new()),
             tx: Arc::new(TxAudio::new()),
@@ -661,6 +678,7 @@ impl Inner {
         if sounded_on.is_none() && !simulate() {
             self.log("SWR alarm not sounded: no speaker here besides the radio");
         }
+        self.diagnostics.record(DiagnosticEvent::HighSwrStop);
         self.swr_alert = Some(SwrAlert {
             id: next_id(),
             at: qso_common::now(),
@@ -705,6 +723,7 @@ impl Inner {
         if let (Some(lost), RxState::Running(name)) = (self.audio_lost_at, self.rx.state()) {
             if self.rx.silent_for() < 2.0 {
                 self.audio_lost_at = None;
+                self.diagnostics.record(DiagnosticEvent::AudioRecovered);
                 self.log(format!("Audio from {name} is back (after {} s)", (now - lost) as i64));
                 if self.notice.as_deref().is_some_and(|n| n.starts_with("No audio from")) {
                     self.notice = None;
@@ -720,6 +739,7 @@ impl Inner {
                 match self.audio_lost_at {
                     None => {
                         self.audio_lost_at = Some(now - self.rx.silent_for());
+                        self.diagnostics.record(DiagnosticEvent::AudioInterrupted);
                         self.log(format!("No audio from {name}: opening it again (every 10 s until it's back)"));
                     }
                     Some(lost) if now - lost > 30.0 && self.notice.is_none() => {
@@ -764,6 +784,9 @@ impl Inner {
         self.radio_was_connected = connected;
         let now = uptime();
         if connected {
+            if !was {
+                self.diagnostics.record(DiagnosticEvent::RadioConnected);
+            }
             if let Some(lost) = self.radio_lost_at.take() {
                 self.log(format!("The radio is back (after {} s)", (now - lost) as i64));
             }
@@ -772,6 +795,7 @@ impl Inner {
         if was && !self.disconnected_by_hand && !simulate() {
             if let RadioState::Failed(why) = self.radio.state() {
                 self.radio_lost_at = Some(now);
+                self.diagnostics.record(DiagnosticEvent::RadioInterrupted);
                 self.radio_retry_at = now + 10.0;
                 let was_operating = self.running || self.tuning;
                 if was_operating || self.tx_queued() {
@@ -819,11 +843,12 @@ impl Inner {
         }
     }
 
-    pub fn shutdown(&mut self) {
+    fn shutdown(&mut self) -> Receiver<()> {
         self.halt_tx();
-        self.radio.disconnect();
+        let closed = self.radio.disconnect_with_completion();
         self.rx.stop();
         self.tx.close();
+        closed
     }
 
     // MARK: Derived
@@ -1280,6 +1305,9 @@ impl Inner {
             _ => "QSO Studio",
         };
         if name != self.decoder_in_use {
+            if by == "own-late" {
+                self.diagnostics.record(DiagnosticEvent::DecoderFallback);
+            }
             self.decoder_in_use = name.into();
         }
         self.ingest(&decodes);
@@ -1763,15 +1791,12 @@ impl Inner {
     fn cancel_pending_tx(&mut self, current: bool) {
         let now = qso_common::now();
         let mut cancelled = false;
-        for p in self.pending.iter().filter(|p| p.ptt_at > now + 0.02) {
-            p.on.cancel();
-            p.off.cancel();
-            self.tx_slots.remove(&p.slot);
-            self.sent_in_slot.remove(&p.slot);
-            cancelled = true;
-        }
-        if current {
-            self.pending.iter().for_each(|p| p.on.cancel()); // one about to key, too
+        for p in &self.pending {
+            if p.cancel(now, current) {
+                self.tx_slots.remove(&p.slot);
+                self.sent_in_slot.remove(&p.slot);
+                cancelled = true;
+            }
         }
         self.pending.retain(|p| !p.on.is_cancelled());
         if current {
@@ -2715,7 +2740,8 @@ impl Station {
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
         let (dec_tx, dec_rx) = mpsc::channel::<DecodeJob>();
         let inner = Arc::new(Mutex::new(Inner::new(settings, origin, jobs_tx.clone(), dec_tx)));
-        let handler = Arc::new(crate::api::Api { inner: inner.clone() });
+        let diagnostics = inner.lock().unwrap().diagnostics.clone();
+        let handler = Arc::new(crate::api::Api { inner: inner.clone(), diagnostics });
         let web = crate::web::WebServer::new(port, local_only, handler);
         {
             let mut state = inner.lock().unwrap();
@@ -2772,17 +2798,12 @@ impl Station {
 
     /// Stops transmitting and lets go of the radio (closing the window, Ctrl-C, shutdown).
     pub fn shutdown(&self) {
-        let (radio, local_log) = {
+        let (closed, local_log) = {
             let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            me.shutdown();
-            (me.radio.clone(), me.local_log.clone())
+            (me.shutdown(), me.local_log.clone())
         };
-        // Give the radio's thread a moment to send TX0 and close the port.
-        let t0 = Instant::now();
-        while radio.transmitting() && t0.elapsed() < Duration::from_secs(1) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        std::thread::sleep(Duration::from_millis(150));
+        // Wait outside the station lock. The status flag clears before the CAT worker closes.
+        let _ = closed.recv_timeout(Duration::from_secs(1));
         if let Some(log) = local_log {
             log.flush();
         }
@@ -2957,7 +2978,8 @@ mod tests {
         }
         // Exercise the actual client permissions without opening a LAN listener.
         use crate::web::Handler;
-        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)) };
+        let diagnostics = station.diagnostics.clone();
+        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)), diagnostics };
         assert!(!api.perform("set", Some("webEnabled=1"), false).ok);
         assert!(!api.perform("set", Some("depth=2"), false).ok);
         assert!(api.perform("set", Some("webEnabled=1"), true).ok);
@@ -2974,6 +2996,28 @@ mod tests {
         assert!(api.api("settings", &HashMap::new(), false).is_none());
         drop(api); // Join the radio worker before checking the listener.
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn halt_cancels_both_timer_jobs_even_near_the_ptt_deadline() {
+        let now = 100.0;
+        for ptt_at in [now - 1.0, now + 0.01, now + 1.0] {
+            let p = PendingTx {
+                slot: 0,
+                ptt_at,
+                off_at: now + 2.0,
+                shift: 0,
+                on: WorkItem::new(|| panic!("cancelled key job ran")),
+                off: WorkItem::new(|| panic!("cancelled unkey job ran")),
+            };
+            let future = ptt_at > now + 0.02;
+            assert_eq!(p.cancel(now, false), future);
+            assert_eq!(p.on.is_cancelled(), future);
+            assert_eq!(p.off.is_cancelled(), future);
+            assert_eq!(p.cancel(now, true), future);
+            p.on.perform();
+            p.off.perform();
+        }
     }
 
     #[test]

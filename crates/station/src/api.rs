@@ -15,9 +15,14 @@ use std::sync::{Arc, Mutex};
 
 pub struct Api {
     pub inner: Arc<Mutex<Inner>>,
+    pub(crate) diagnostics: crate::diagnostics::Diagnostics,
 }
 
 impl Handler for Api {
+    fn support_report(&self) -> Option<Vec<u8>> {
+        self.diagnostics.export()
+    }
+
     fn api(&self, name: &str, q: &HashMap<String, String>, local: bool) -> Option<Vec<u8>> {
         let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !local && !me.s.web_enabled {

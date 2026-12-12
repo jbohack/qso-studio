@@ -275,7 +275,7 @@ struct Io {
 enum Msg {
     /// `silent`: the message when nothing answers.
     Connect { gen: u64, spec: RigSpec, silent: String, open: Opener },
-    Disconnect,
+    Disconnect(Option<Sender<()>>),
     SetDial(u64),
     AutoTune,
     PollFaster(f64),
@@ -374,18 +374,20 @@ impl Io {
     /// after TX0) and read back. The caller holds `io`.
     fn unkey_locked(&mut self, immediate: bool) {
         self.ptt_locked(false);
-        if self.split_shift == 0 {
+        if self.split_shift == 0 && !(immediate && self.restore_pending) {
             return;
         }
         self.split_shift = 0;
         self.shift_gen += 1;
         self.moved_at = Some(Instant::now());
         if immediate {
+            self.restore_pending = false;
             if self.rx_dial > 0 {
                 thread::sleep(Duration::from_millis(100));
-                self.send_freq_locked(self.rx_dial);
+                if self.send_freq_locked(self.rx_dial) {
+                    self.arm_restore(None);
+                }
             }
-            self.arm_restore(None);
             return;
         }
         self.restore_pending = true;
@@ -674,6 +676,17 @@ impl Radio {
     }
 
     pub fn disconnect(&self) {
+        self.request_disconnect(None);
+    }
+
+    /// Requests disconnect and signals when the CAT worker has released its handles.
+    pub fn disconnect_with_completion(&self) -> Receiver<()> {
+        let (done, completion) = mpsc::channel();
+        self.request_disconnect(Some(done));
+        completion
+    }
+
+    fn request_disconnect(&self, done: Option<Sender<()>>) {
         if self.simulated() {
             self.inner.update(|p| {
                 p.set_state(State::Disconnected);
@@ -681,6 +694,9 @@ impl Radio {
                 true
             });
             self.key_line(false, 0.0, 0);
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
             return;
         }
         self.inner.update(|p| {
@@ -697,7 +713,7 @@ impl Radio {
             io.own_tx = false;
             io.tuner_since = None;
         }
-        let _ = self.inner.cmd.send(Msg::Disconnect);
+        let _ = self.inner.cmd.send(Msg::Disconnect(done));
     }
 
     // MARK: Commands
@@ -1104,10 +1120,13 @@ impl Cat {
     fn handle(&mut self, m: Msg) -> bool {
         match m {
             Msg::Connect { gen, spec, silent, open } => self.connect(gen, &spec, silent, open),
-            Msg::Disconnect => {
+            Msg::Disconnect(done) => {
                 self.polling = false;
                 self.unkey_now();
                 self.close_port();
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
             }
             Msg::SetDial(hz) => self.set_dial(hz),
             Msg::AutoTune => self.auto_tune(),
