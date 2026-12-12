@@ -242,23 +242,65 @@ receiver, restore the original frequency and use **Verify return dial**. A pendi
 `scout-recovery-v1.json` blocks operating across restarts. Frequency readback cannot establish
 VFO, split, mode or antenna configuration. Check those yourself. Select **Start** separately.
 
-### Parks on the Air
+### POTA and SOTA
 
-On the station computer, open **Parks on the Air**. Enter your park reference and optional
-location code, then **Start activation logging**. This only labels contacts. Use Call,
-Answer or Manual Call CQ for each contact. Automatic contacts stay in the ordinary log.
-End the activation before leaving. Start it again after restart, a station change or a
-new UTC day. To log a hunter or park-to-park contact, confirm the other station's park
-for its next matching call, band and mode. That confirmation expires after 15 minutes.
+Open **POTA / SOTA** on the station computer with Privacy mode off. You can prepare
+a trip, log contacts and export files offline. No separate logger, mapping service
+or format converter is required for these steps.
 
-Progress and [POTA ADIF exports](https://docs.pota.app/docs/activator_reference/ADIF_for_POTA_reference.html)
-are grouped by station call, park, location and UTC day using the saved station log.
-Review the file and [operating rules](https://docs.pota.app/docs/rules.html) before uploading
-it yourself. The POTA screen is local only. Privacy mode clears active labels and spots.
+1. **Prepare the site.** In **Offline reference atlas**, enter references manually
+   or import a regional CSV. Save sites for later. Enter a Maidenhead grid or
+   coordinates, or request device location once if the browser supports it.
+   The plot shows distance and direction to reference points without map tiles.
+   Verify park boundaries and the summit activation zone yourself. Copy your
+   position and references into the form and check them before starting.
+2. **Confirm the activation while idle.** Enter one or more parks with optional
+   location codes, a summit, or both. A field grid applies to on-air messages,
+   reception history, distance calculations, reporting and the local log. The
+   saved home grid remains in Settings. A different field grid suspends automatic
+   LoTW uploads for those contacts. Use the correct station location when signing.
+3. **Operate from the Dashboard.** Use Call, Answer or Manual Call CQ for each
+   contact. Automatic contacts stay in the ordinary log without portable tags.
+   Confirm the other station's exact call, parks, summit and any separate station
+   identity for the next matching QSO on this band and mode within 15 minutes.
+   Confirming a site or partner never starts transmission.
+4. **Check progress.** Expand the Dashboard strip for separate park and summit
+   counts, the last saved contact and review notes. The local estimates track
+   10 qualifying QSOs per park and UTC day and 4 distinct summit stations.
+   A repeat on another band can advance a park while the summit count stays put.
+   The programs determine official credit. With web access enabled, **Share
+   counts on LAN** lets a phone follow progress for this activation. References,
+   partner details, draft, history, exports and activation controls stay local.
+5. **Finish or resume.** Stop operating and end logging before moving. Restart,
+   Privacy mode or a new UTC day requires a fresh confirmation. An interrupted
+   trip reopens as a draft. If a different field grid expires at UTC midnight,
+   the app stops operating and restores the home grid. Confirm the location
+   again before operating from the field.
+6. **Review the files.** Check the preview and warnings, then download one
+   [POTA ADIF](https://docs.pota.app/docs/activator_reference/ADIF_for_POTA_reference.html)
+   per park, location and UTC date or SOTA V2 CSV for a summit activation or
+   chaser day. Park-to-park and summit-to-summit records retain both ends.
+   POTA hunt ADIF is for your records. Upload activator logs and SOTA files
+   yourself. Check the UTC date, call, reports and references before submitting.
 
-Refreshing spots fetches the public POTA feed over HTTPS. Check the source and age. A spot
-can show an approximate park location, filter the roster or prefill a park for review.
-Only locally heard stations can be called from the roster.
+**Reference lists.** Put a park list in `catalog-imports/pota.csv` or a
+[summit list](https://www.sotadata.org.uk/summitslist.csv) in
+`catalog-imports/sota.csv` in the [data folder](#files). The atlas accepts
+regional subsets with `reference,name,latitude,longitude` or
+`SummitCode,SummitName,Latitude,Longitude` headers. Importing replaces the list
+for that program. Manual sites and pinned sites missing from the replacement
+remain available. The file date indicates cache age. Check any validity dates
+against the current program list.
+
+**Hunting and chasing.** Refresh the POTA and SOTA feeds separately. Summit
+reports come through [Spothole](https://spothole.app/help/usage/clients).
+Reports become cached after five minutes or a refresh failure and expire within
+30 minutes. **Heard here** requires a recent local decode of that call on the
+same band, with a matching mode when reported. **New references** uses this
+callsign's local log. The roster marks possible cross-activation contacts.
+Review and confirm references yourself. Spots cannot tune, call or tag a QSO
+on their own. **Prepare a self-spot** copies details for you to check and post
+on the program website. Privacy mode clears the active labels and spot cache.
 
 ### FT2 operating
 
@@ -632,7 +674,9 @@ below on your machine before using it. Unset the variable and restart to restore
 
 ## LoTW
 
-With uploads enabled, QSO Studio uses TQSL to sign and upload each logged contact. If TQSL or the internet is
+With uploads enabled, QSO Studio uses TQSL to sign and upload logged contacts, except
+when using a different portable field grid. Review mixed-location logs before using
+**Upload Whole Log**, which does include those contacts. If TQSL or the internet is
 unavailable, uploads are queued, survive restarts, and are retried every 5 minutes. Pick the TQSL
 station location in **Settings › LoTW**, where Upload Whole Log sends everything (TQSL skips what's
 already there).
@@ -707,6 +751,9 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `scout-recovery-v1.json` | Original receiver settings for an interrupted survey. Resolve the recovery prompt before removing this file. |
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
 | `ALL.TXT` | Every decode and transmission |
+| `portable-draft.json` | Last confirmed portable site for manual recovery |
+| `portable-catalog.json` | Local park and summit lists, saved references and source dates |
+| `catalog-imports/` | Optional operator-supplied POTA and SOTA CSV files |
 | `lotw_queue.json` | Contacts waiting to upload |
 | `regions.json` | States and regions already looked up, by grid |
 | `qsostudio_log.pending.json` | Pending local ADIF writes. Keep this file during recovery. |
@@ -771,6 +818,9 @@ for pull requests and pushes to `main`. Use stable Rust with Clippy and a C comp
 cargo test --locked --workspace --release
 cargo clippy --locked --workspace --release --all-targets -- -D warnings
 cargo build --locked --release -p qso-studio --no-default-features
+
+# Compare verified log updates to complete rebuilds on disposable logs
+cargo test --locked --release -p qso-station --lib log_view_latency -- --ignored --nocapture
 
 # Optional synthetic loopback and timed FT8 replay (require jt9)
 cargo test --locked --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
