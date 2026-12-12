@@ -13,7 +13,7 @@ use qso_audio::{RxAudio, RxState, TxAudio};
 use qso_common::{adif, paths, Bands, Calls, Coord, CqInfo, FtxMode, Geo, Report};
 use qso_data::{CountryFile, LoTW, LogEntry, LogStats, PskContext, PskReporter, RegionLookup, SpaceWeather};
 use qso_ftx::{EngineContext, Event, OpMode, QSOEngine as QsoEngine, QSORecord as QsoRecord, Step, TxKind, TxPlan};
-use qso_ftx::{Decode, FtxDecoder, FtxEncoder, JT9Context as Jt9Context, JT9Decoder as Jt9Decoder, Raw};
+use qso_ftx::{Decode, FtxDecoder, FtxEncoder, JT9Context as Jt9Context, JT9Decoder as Jt9Decoder};
 use qso_radio::{ports, Radio, RigKind, State as RadioState};
 
 /// DX: a call from another country (DXCC entity) than `my_call`'s. A call whose country isn't
@@ -1258,7 +1258,7 @@ impl Inner {
         let samples = self.rx.samples(m.start_of_slot(slot), (m.decode_at() * RxAudio::RATE) as usize);
         // Deep decoding of a busy band can take most of a second; while transmitting, keep the
         // answer in time for the next period.
-        let depth = if self.running && self.s.depth >= 3 && self.last_decode_ms > 600 { 2 } else { self.s.depth };
+        let depth = Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms);
         let target = self.engine.target().cloned();
         let ctx = Jt9Context {
             my_call: self.s.my_call.clone(),
@@ -2863,30 +2863,17 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
         .name("decode".into())
         .spawn(move || {
             let mut decoders: HashMap<FtxMode, FtxDecoder> = HashMap::new();
-            let jt9 = Jt9Decoder::new().map(Arc::new);
+            let jt9 = Jt9Decoder::new();
             for job in rx {
                 let t0 = Instant::now();
                 let m = job.mode;
-                let jt9_timeout = if m == FtxMode::Ft8 { 1.1 } else { 0.75 }; // must leave time to answer
-                let jt9_run = if job.use_jt9 {
-                    jt9.clone().map(|j| {
-                        let samples = job.samples.clone();
-                        let ctx = job.ctx.clone();
-                        let depth = job.depth;
-                        std::thread::spawn(move || j.decode(&samples, m, depth, &ctx, jt9_timeout))
-                    })
-                } else {
-                    None
-                };
                 let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
                 dec.set_ap(&job.me, &job.dx, job.dx_freq);
-                let own_depth = if jt9_run.is_some() { job.depth.min(2) } else { job.depth };
-                let own = dec.decode(&job.samples, own_depth);
-                let jt9_raw: Option<Vec<Raw>> = jt9_run.and_then(|h| h.join().ok()).flatten();
-                let (raw, by) = match jt9_raw {
-                    Some(j) => (Jt9Decoder::merge(&j, &own), "jt9"),
-                    None if job.use_jt9 && jt9.is_some() => (own, "own-late"),
-                    None => (own, "own"),
+                let (raw, by) = if let Some(j) = jt9.as_ref().filter(|_| job.use_jt9) {
+                    let (raw, completed) = j.decode_period(dec, &job.samples, job.depth, &job.ctx);
+                    (raw, if completed { "jt9" } else { "own-late" })
+                } else {
+                    (dec.decode(&job.samples, job.depth), "own")
                 };
                 let ms = t0.elapsed().as_millis() as i64;
                 let decodes: Vec<Decode> = raw

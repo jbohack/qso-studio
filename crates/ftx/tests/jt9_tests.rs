@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use qso_ftx::{FtxMode, JT9Context, JT9Decoder, Raw};
+use qso_ftx::{FtxEncoder, FtxMode, JT9Context, JT9Decoder, Raw};
 
 fn wav_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Tests/wav")
@@ -58,6 +58,27 @@ fn fixtures() -> Vec<(PathBuf, Vec<Raw>)> {
         .collect()
 }
 
+fn check_compound_history(jt9: &JT9Decoder) {
+    let mode = FtxMode::Ft4;
+    let audio = |message| {
+        let (tones, _) = FtxEncoder::tones(message, mode).unwrap();
+        let mut samples = vec![0.0; (FtxMode::TX_START * 12_000.0) as usize];
+        samples.extend(FtxEncoder::audio(&tones, mode, 1500.0, 12_000.0));
+        samples
+    };
+    let prior = audio("CQ W1AW/4");
+    let ctx = JT9Context { my_call: "W1AW/4".into(), dx_call: "KD0TST".into(), ..Default::default() };
+    let replay = |message| jt9.decode_with_history(&audio(message), mode, 3, &ctx, 10.0, Some(&prior)).unwrap();
+    let reply = replay("W1AW/4 KD0TST DM79");
+    assert!(reply.iter().any(|r| r.text == "<W1AW/4> KD0TST DM79"), "{reply:?}");
+    assert!(!reply.iter().any(|r| r.text.starts_with("CQ ")), "{reply:?}");
+
+    // The same sender and grid with a different hash must never become a reply to us.
+    let other = replay("W1AW/3 KD0TST DM79");
+    assert!(other.iter().any(|r| r.text.ends_with(" KD0TST DM79")), "{other:?}");
+    assert!(other.iter().all(|r| !r.text.contains("W1AW/4")), "{other:?}");
+}
+
 /// With WSJT-X's jt9 installed: the recordings decode as WSJT-X decoded them.
 #[test]
 fn jt9_decodes_recordings() {
@@ -97,5 +118,6 @@ fn jt9_decodes_recordings() {
     assert!(jt9
         .decode(&load_wav(&fixtures()[5].0), FtxMode::Ft8, 3, &ctx, 0.0)
         .is_none());
+    check_compound_history(&jt9);
     let _ = std::fs::remove_dir_all(&data);
 }

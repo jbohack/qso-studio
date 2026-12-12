@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use qso_common::{paths, Calls, FtxMode};
 
-use crate::ftx::{trim_ws, FtxEncoder, Raw};
+use crate::ftx::{trim_ws, FtxDecoder, FtxEncoder, Raw};
 
 /// What WSJT-X tells jt9 about the QSO in progress, for its AP decoding (JT9Decoder.Context).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +90,42 @@ impl JT9Decoder {
         &self.dir
     }
 
+    /// Leave time to reply when deep decoding took most of the last period's budget.
+    pub fn period_depth(requested: i32, running: bool, last_ms: i64) -> i32 {
+        if running && requested >= 3 && last_ms > 600 {
+            2
+        } else {
+            requested
+        }
+    }
+
+    pub fn period_timeout(mode: FtxMode) -> f64 {
+        match mode {
+            FtxMode::Ft8 => 1.1,
+            FtxMode::Ft4 => 0.75,
+        }
+    }
+
+    /// Run both decoders on the same period after the caller sets up AP. The flag
+    /// indicates whether jt9 completed. Keep the built-in results on failure or timeout.
+    pub fn decode_period(
+        &self,
+        own: &mut FtxDecoder,
+        samples: &[f32],
+        depth: i32,
+        ctx: &JT9Context,
+    ) -> (Vec<Raw>, bool) {
+        let mode = own.mode();
+        thread::scope(|scope| {
+            let jt9 = scope.spawn(|| self.decode(samples, mode, depth, ctx, Self::period_timeout(mode)));
+            let local = own.decode(samples, depth.min(2));
+            match jt9.join().ok().flatten() {
+                Some(rows) => (Self::merge(&rows, &local), true),
+                None => (local, false),
+            }
+        })
+    }
+
     /// Decodes one period (12 kHz from its start). None if jt9 failed or ran out of time
     /// (`timeout`, seconds).
     pub fn decode(
@@ -100,11 +136,33 @@ impl JT9Decoder {
         c: &JT9Context,
         timeout: f64,
     ) -> Option<Vec<Raw>> {
+        self.decode_with_history(samples, mode, depth, c, timeout, None)
+    }
+
+    /// For offline replay, optionally let the same jt9 process hear an earlier
+    /// period first. Its callsign hash table lives only for that process. Return
+    /// only the current period, even when the earlier audio was the only decode.
+    pub fn decode_with_history(
+        &self,
+        samples: &[f32],
+        mode: FtxMode,
+        depth: i32,
+        c: &JT9Context,
+        timeout: f64,
+        earlier: Option<&[f32]>,
+    ) -> Option<Vec<Raw>> {
         let exe = Self::executable()?;
         let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
-        let wav = self.dir.join("000000.wav");
         let full = (mode.period() * 12_000.0) as usize;
-        if !Self::write_wav(samples, full, &wav) {
+        let current = if let Some(prior) = earlier {
+            if !Self::write_wav(prior, full, &self.dir.join("000000.wav")) {
+                return None;
+            }
+            "000015"
+        } else {
+            "000000"
+        };
+        if !Self::write_wav(samples, full, &self.dir.join(format!("{current}.wav"))) {
             return None;
         }
         let dir = self.dir.to_string_lossy().into_owned();
@@ -124,6 +182,13 @@ impl JT9Decoder {
             "-t".into(),
             dir,
         ];
+        // A new Windows process cache starts without FFTW wisdom. Measured
+        // planning can exhaust the entire live deadline before jt9 saves it,
+        // leaving every subsequent slot cold too. Estimate plans for live runs.
+        #[cfg(windows)]
+        if timeout <= Self::period_timeout(mode) {
+            args.extend(["-w".into(), "0".into()]);
+        }
         if Calls::is_callsign(&c.my_call) {
             args.extend(["-c".into(), c.my_call.to_uppercase()]);
         }
@@ -136,7 +201,11 @@ impl JT9Decoder {
         if c.dx_grid.chars().count() >= 4 {
             args.extend(["-g".into(), prefix4(&c.dx_grid).to_uppercase()]);
         }
-        args.extend(["-Q".into(), c.progress.to_string(), "000000.wav".into()]);
+        args.extend(["-Q".into(), c.progress.to_string()]);
+        if earlier.is_some() {
+            args.push("000000.wav".into());
+        }
+        args.push(format!("{current}.wav"));
 
         let mut cmd = Command::new(&exe);
         cmd.args(&args)
@@ -176,7 +245,12 @@ impl JT9Decoder {
             return None;
         }
         let text = String::from_utf8(data).ok()?;
-        Some(text.lines().filter_map(Self::parse).collect())
+        Some(
+            text.lines()
+                .filter(|line| earlier.is_none() || line.split_whitespace().next() == Some(current))
+                .filter_map(Self::parse)
+                .collect(),
+        )
     }
 
     /// "000000 -12  0.1 1234 ~  CQ K1ABC FN42                          a1"

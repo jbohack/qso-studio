@@ -300,8 +300,11 @@ At the end of each period (13.9 s into FT8, 6.6 s into FT4), the audio is decode
   - your Rx frequency;
   - how far the contact has progressed.
 
-  A busy FT8 period takes 0.3–0.6 s. If `jt9` fails or runs late, that period's decodes come from
-  QSO Studio's own decoder.
+  Decode time varies with band activity, hardware and depth. QSO Studio waits up to 1.1 s
+  for the `jt9` process on FT8 and 0.75 s on FT4. If it fails or runs late, QSO Studio uses
+  its own decoder for that period. While operating, the deepest setting backs off to depth 2
+  when the previous decode took more than 600 ms. On Windows, live decoding uses fast
+  FFT planning to reduce the time needed to start with an empty cache.
 - **QSO Studio's own decoder** (`Sources/FTX`, C) is [ft8_lib](https://github.com/kgoba/ft8_lib)
   extended to work the way WSJT-X does:
   - coherent demodulation over 1, 2 and 3 symbols (1, 2 and 4 for FT4);
@@ -384,9 +387,10 @@ cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
 - **Over-the-air loopback** (`crates/ftx/tests/ota_loopback.rs`) tests calling and decoding end
   to end with no radio:
   1. it synthesizes a busy band, with noise and a DX station at a set SNR and clock offset;
-  2. that audio goes through the app's decode path into the engine;
-  3. each transmission is decoded by `jt9` at the DX end, and the DX answers as a WSJT-X
-     operator would.
+  2. the app's two decoders run in parallel with the same depth adjustment used on the air.
+     The summary reports elapsed time and how often the built-in decoder took over.
+  3. At the DX end, `jt9` decodes each transmission. For compound calls, it first hears the
+     earlier CQ recording so it can resolve a hashed callsign. Only the current reply counts.
 - **Dry run** uses a simulated radio and silent audio. It skips physical devices, WSJT-X
   imports and LoTW uploads. By default it keeps its data under `simulation/` in the data folder.
   Explicit `QSO_STUDIO_DATA`, `QSOSTUDIO_SIM_LOG` and `QSOSTUDIO_SIM_ALL` paths are honored,
