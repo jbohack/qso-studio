@@ -214,6 +214,7 @@ struct PendingTx {
     ptt_at: f64,
     off_at: f64,
     shift: i32,
+    ticket: Option<u64>,
     on: Arc<WorkItem>,
     off: Arc<WorkItem>,
 }
@@ -221,7 +222,7 @@ struct PendingTx {
 impl PendingTx {
     /// Cancels both jobs and returns whether the slot was far enough ahead to mark unsent.
     fn cancel(&self, now: f64, current: bool) -> bool {
-        let pending = self.ptt_at > now + 0.02;
+        let pending = self.ptt_at > now + if self.ticket.is_some() { 0.0 } else { 0.02 };
         if pending || current {
             self.on.cancel();
             self.off.cancel();
@@ -744,20 +745,18 @@ impl Inner {
     fn trip_swr(&mut self, swr: f64, limit: f64) {
         self.halt_tx();
         let band = self.band();
-        let sounded_on = if simulate() { None } else { sound::alarm(&self.s.audio_out) };
+        let id = next_id();
+        self.play_sound("Alarm", Some(id));
         self.log(format!("High SWR ({swr:.1}, the limit is {limit:.1}) on {band}: stopped transmitting"));
-        if sounded_on.is_none() && !simulate() {
-            self.log("SWR alarm not sounded: no speaker here besides the radio");
-        }
         self.diagnostics.record(DiagnosticEvent::HighSwrStop);
         self.swr_alert = Some(SwrAlert {
-            id: next_id(),
+            id,
             at: qso_common::now(),
             swr,
             limit,
             band,
             dial_hz: self.radio.dial_hz(),
-            sounded_on,
+            sounded_on: None,
         });
     }
 
@@ -999,7 +998,7 @@ impl Inner {
         let Some(read) = self.radio.receive_reading() else { return Err("An idle receive dial could not be confirmed.") };
         let mode = self.mode();
         let goal = self.scout_goal();
-        let options = crate::scout::Start { simulated: simulate(), now: Instant::now(), goal };
+        let options = crate::scout::Start { simulated: simulate(), fx4cr: self.fx4cr_profile(), now: Instant::now(), goal };
         self.scout.begin(input, mode, read, options, || self.radio.begin_receive_only())?;
         self.reset_listening();
         self.log("Band Scout started in receive-only mode");
@@ -1828,9 +1827,7 @@ impl Inner {
             if r.kind == Kind::Cq && r.new_country && self.s.alert_new_country && now - self.last_alert.get(&r.country).copied().unwrap_or(0.0) > 600.0 {
                 self.last_alert.insert(r.country.clone(), now);
                 self.log(format!("New country on {}: {} ({}) calling CQ at {} dB", r.band, r.call, r.country, d.snr));
-                if !simulate() {
-                    sound::play(sound::ALERT, &self.s.audio_out);
-                }
+                self.play_sound(sound::country_alert(&self.s.sound_output), None);
             }
         }
         let keep = self.s.roster_minutes.max(1) as f64 * 60.0;
@@ -2185,6 +2182,7 @@ impl Inner {
         let mut cancelled = false;
         for p in &self.pending {
             if p.cancel(now, current) {
+                self.radio.cancel_check(p.ticket);
                 self.tx_slots.remove(&p.slot);
                 self.sent_in_slot.remove(&p.slot);
                 cancelled = true;
@@ -2551,7 +2549,11 @@ impl Inner {
             }
         }
         let duration = samples.len() as f64 / sr;
-        let ptt_at = m.start_of_slot(slot).max(play_at - lead);
+        let mut ptt_at = m.start_of_slot(slot).max(play_at - lead);
+        if self.radio.is_fx4cr() {
+            // Even on a late start leave time for fresh CAT readback before keying.
+            ptt_at = ptt_at.max(qso_common::now() + 0.15);
+        }
         // On the air with an earlier period's message, or a different split move: end it now.
         if self.pending.iter().any(|p| (p.slot != slot || p.shift != shift) && p.ptt_at <= now && p.off_at > now) {
             self.cancel_pending_tx(true);
@@ -2580,6 +2582,7 @@ impl Inner {
         let radio = self.radio.clone();
         let tx_generation = radio.tx_generation();
         let dial = self.dial_hz();
+        let ticket = radio.plan_key(dial, shift as i64, Duration::from_secs_f64((ptt_at - qso_common::now()).max(0.0)));
         let audio_hz = freq - shift;
         let jobs = self.jobs.clone();
         let off = {
@@ -2600,9 +2603,10 @@ impl Inner {
             let off = off.clone();
             let text = text.clone();
             let tx = self.tx.clone();
-            let key = radio.scheduled_key(duration + 1.5, shift as i64);
+            let key = radio.scheduled_key_with_check(duration + 1.5, shift as i64, ticket);
             WorkItem::new(move || {
                 if !dry_run && !tx.is_open() {
+                    radio.cancel_check(ticket);
                     off.cancel();
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
@@ -2614,6 +2618,7 @@ impl Inner {
                 }
                 // Late by more than a moment (the computer slept, say): the audio isn't there; don't key.
                 if qso_common::now() >= play_at + 0.5 {
+                    radio.cancel_check(ticket);
                     off.cancel(); // nothing was sent
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
@@ -2625,6 +2630,7 @@ impl Inner {
                 // The radio is transmitting by itself (its tuner tuning): don't key over it, and
                 // don't unkey it either. This period's message isn't sent.
                 if radio.busy_on_its_own() {
+                    radio.cancel_check(ticket);
                     off.cancel();
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
@@ -2638,7 +2644,12 @@ impl Inner {
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
                         me.not_sent(slot);
-                        me.log("Tx skipped because the radio connection or split setting changed");
+                        if ticket.is_some() {
+                            me.stop();
+                            me.tx_check_failed();
+                        } else {
+                            me.log("Tx skipped because the radio connection or split setting changed");
+                        }
                     }));
                     return;
                 }
@@ -2663,7 +2674,7 @@ impl Inner {
             })
         };
         let off_at = play_at + duration + 0.12;
-        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, on: on.clone(), off: off.clone() });
+        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, ticket, on: on.clone(), off: off.clone() });
         if self.pending.len() > 20 {
             let n = self.pending.len() - 20;
             self.pending.drain(..n);
@@ -2788,14 +2799,47 @@ impl Inner {
         self.tuning = true;
         self.tune_started = Some(qso_common::now());
         self.radio.poll_faster(TUNE_LIMIT + 2.0); // live SWR and power while tuning
-        self.radio.ptt(true, TUNE_LIMIT + 2.0, shift as i64);
-        if !simulate() && !self.tx.play(&tone, qso_common::now() + self.s.tx_delay.max(0.05), self.gain()) {
-            self.stop_tune();
-            self.notice = Some("Couldn't play the tuning tone. Check the audio output.".into());
-            return;
+        let key_at = qso_common::now() + 0.15;
+        if let Some(ticket) = self.radio.plan_key(self.dial_hz(), shift as i64, Duration::from_millis(150)) {
+            let radio = self.radio.clone();
+            let jobs = self.jobs.clone();
+            let started = self.tune_started;
+            if !self.tx.play(&tone, key_at + self.s.tx_delay.max(0.25), self.gain()) {
+                self.stop_tune();
+                self.notice = Some("Couldn't play the Tune audio".into());
+                return;
+            }
+            let key = radio.scheduled_key_with_check(TUNE_LIMIT + 2.0, shift as i64, Some(ticket));
+            timer::run_at(key_at, WorkItem::new(move || {
+                if !key() {
+                    let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                        if me.tune_started == started {
+                            me.stop_tune();
+                            me.tx_check_failed();
+                        }
+                    }));
+                }
+            }));
+        } else {
+            self.radio.ptt(true, TUNE_LIMIT + 2.0, shift as i64);
+            if !simulate() && !self.tx.play(&tone, qso_common::now() + self.s.tx_delay.max(0.05), self.gain()) {
+                self.stop_tune();
+                self.notice = Some("Couldn't play the tuning tone. Check the audio output.".into());
+                return;
+            }
         }
         let f = self.s.tx_freq;
         self.log(format!("Tune: steady tone at {f} Hz"));
+    }
+
+    fn tx_check_failed(&mut self) {
+        let why = if self.radio.is_fx4cr() {
+            "Tx skipped. Check the FX-4CR dial, DATA-U, VFO A, split off and RIT/XIT off."
+        } else {
+            "Tx skipped. Check the radio connection and dial."
+        };
+        self.log(why);
+        self.notice = Some(why.into());
     }
 
     /// The radio's automatic antenna tuner.
@@ -2931,18 +2975,31 @@ impl Inner {
 
     // MARK: Log
 
-    /// The logged-QSO sound (also Settings' preview). Never into the radio.
-    pub fn play_log_sound(&mut self) {
-        if self.ft2.is_some() || self.scout.active() {
+    /// Device enumeration and playback must not hold the station lock.
+    fn play_sound(&self, name: &str, alarm: Option<u64>) {
+        if alarm.is_none() && (self.ft2.is_some() || self.scout.active()) {
             return;
         }
         if simulate() {
             return;
         }
-        if !sound::play(&self.s.log_sound, &self.s.audio_out) {
-            let out = self.s.audio_out.clone();
-            self.log(format!("Logged-QSO sound not played: the computer's sound output is the radio ({out})"));
-        }
+        let jobs = self.jobs.clone();
+        let name = name.to_string();
+        let output = self.s.sound_output.clone();
+        let radio = self.s.audio_out.clone();
+        std::thread::spawn(move || {
+            let played = sound::play(&name, &output, &radio);
+            if alarm.is_some() || played.is_err() {
+                let _ = jobs.send(Box::new(move |me| match played {
+                    Ok(target) => {
+                        if let Some(a) = me.swr_alert.as_mut().filter(|a| Some(a.id) == alarm) {
+                            a.sounded_on = Some(target);
+                        }
+                    }
+                    Err(reason) => me.log(format!("{name} not played: {reason}")),
+                }));
+            }
+        });
     }
 
     pub(crate) fn pota_action(&mut self, action: &str, value: Option<&str>) -> crate::web::ActionResult {
@@ -2993,7 +3050,7 @@ impl Inner {
         q.grid = known;
         self.qsos.insert(0, q.clone());
         if self.s.sound_on_log {
-            self.play_log_sound();
+            self.play_sound(&self.s.log_sound, None);
         }
         // How this QSO came about, as recorded when it finished (by the time this runs, the
         // engine may have moved on to the next station).
@@ -3465,6 +3522,16 @@ mod tests {
         assert!(station.web_perform("disconnect", None).ok);
         assert!(!station.radio_connected());
 
+        assert!(station.web_perform("set", Some("rigType=fx4cr")).ok);
+        assert_eq!(station.s.rig_type, RigKind::Fx4cr);
+        assert_eq!(station.s.baud, 115_200);
+        assert!(!station.web_perform("band", Some("2m")).ok);
+        assert!(!station.web_perform("band", Some("160m")).ok);
+        assert!(station.web_perform("band", Some("20m")).ok);
+        assert!(!station.web_perform("set", Some("pttMethod=dtr")).ok);
+        assert!(!station.web_perform("set", Some("pttMethod=vox")).ok);
+        assert!(station.web_perform("set", Some("pttMethod=rts")).ok);
+        assert!(station.web_perform("set", Some("pttMethod=cat")).ok);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = format!("rigAddress={}", listener.local_addr().unwrap());
@@ -3511,11 +3578,34 @@ mod tests {
         assert!(api.perform("set", Some("webEnabled=1"), true).ok);
         assert!(api.perform("set", Some("depth=2"), false).ok);
         assert!(!api.perform("set", Some("rigType=auto"), false).ok);
+        assert!(!api.perform("set", Some("soundOutput=Simulated headphones"), false).ok);
+        assert!(api.perform("set", Some("audioOut=Simulated speakers"), true).ok);
+        let local = || -> serde_json::Value {
+            serde_json::from_slice(&api.api("settings", &HashMap::new(), true).unwrap()).unwrap()
+        };
+        let audio = &local()["audio"];
+        assert_eq!(audio["sounds"]["default"], "Simulated speakers");
+        assert!(audio["sounds"]["problem"].as_str().unwrap().contains("radio"));
+        assert_eq!(audio["sounds"]["options"].as_array().unwrap().len(), 1);
+        assert!(!api.perform("set", Some("soundOutput=Simulated speakers"), true).ok);
+        assert!(!api.perform("set", Some("soundOutput=missing"), true).ok);
+        assert!(api.perform("set", Some("soundOutput=Simulated headphones"), true).ok);
+        let saved = Settings::load().0;
+        assert_eq!(saved.audio_out, "Simulated speakers");
+        assert_eq!(saved.sound_output, "Simulated headphones");
+        assert!(local()["audio"]["sounds"]["problem"].is_null());
+        assert!(api.perform("testSound", None, true).message.contains("silent"));
+        assert!(api.perform("set", Some("audioOut=Simulated headphones"), true).ok);
+        assert!(local()["audio"]["sounds"]["problem"].is_string());
+        assert!(api.perform("set", Some("soundOutput="), true).ok);
+        assert_eq!(local()["audio"]["sounds"]["output"], "");
+        assert!(local()["audio"]["sounds"]["problem"].is_null());
         assert!(api.perform("halt", None, false).ok);
         let phone: serde_json::Value = serde_json::from_slice(&api.api("settings", &HashMap::new(), false).unwrap()).unwrap();
         assert_eq!(phone["local"], false);
         assert!(phone["lotw"].is_null());
         assert!(phone["audio"]["in"].is_null() && phone["audio"]["out"].is_null());
+        assert!(phone["audio"]["sounds"].is_null());
         assert_eq!(phone["log"]["path"], "");
         exercise_external_rx(&api);
         exercise_scout(&api);
@@ -3546,6 +3636,8 @@ mod tests {
             let result = api.perform(action, None, true);
             assert!(!result.ok && result.message.contains("shutting down"), "{action}");
         }
+        assert!(!api.perform("testSound", None, true).ok);
+        assert!(!api.perform("set", Some("soundOutput=Simulated speakers"), true).ok);
         assert!(on.is_cancelled() && off.is_cancelled());
         on.perform();
         off.perform();
@@ -3561,18 +3653,28 @@ mod tests {
     fn exercise_scout(api: &crate::api::Api) {
         use crate::web::Handler;
         use serde_json::{json, Value};
+        assert!(api.perform("disconnect", None, true).ok);
+        assert!(api.perform("set", Some("rigType=fx4cr"), true).ok);
         assert!(api.perform("connect", None, true).ok);
         let initial: Value = serde_json::from_slice(&api.api("scout", &HashMap::new(), false).unwrap()).unwrap();
+        let bands = initial["bands"].as_array().unwrap();
+        assert!(bands.iter().any(|b| b["band"] == "40m"));
+        assert!(!bands.iter().any(|b| b["band"] == "160m" || b["band"] == "2m"));
         assert!(initial["readiness"].is_null(), "{initial}");
         let request = json!({
             "mode": initial["mode"], "dialHz": initial["dialHz"], "bands": ["40m"], "preset": "quick",
         }).to_string();
         let bad_request = json!({"mode":"FT8", "dialHz":13900000, "bands":["20m","20m"], "preset":"quick"}).to_string();
         assert!(!api.perform("scoutStart", Some(&bad_request), true).ok);
+        let unsupported = request.replace("40m", "160m");
+        let result = api.perform("scoutStart", Some(&unsupported), true);
+        assert!(!result.ok && result.message.contains("FX-4CR"));
         let stale_key = api.inner.lock().unwrap().radio.scheduled_key(1.0, 0);
         assert!(!api.perform("scoutStart", Some(&request), false).ok);
         assert!(api.perform("scoutStart", Some(&request), true).ok);
         assert!(!api.perform("scoutStart", Some(&request), true).ok);
+        assert!(!api.perform("testSound", None, true).ok);
+        assert!(!api.perform("set", Some("soundOutput="), true).ok);
         for (action, value) in [("start", None), ("call", Some("1")), ("callStation", Some("K1ABC")),
             ("callCQ", None), ("tune", Some("1")), ("autotune", None), ("band", Some("40m")),
             ("mode", Some("FT4")), ("set", Some("depth=2")), ("txFreq", Some("1500"))]
@@ -3627,7 +3729,8 @@ mod tests {
         assert!(!api.perform("ft2Start", Some(&dial), false).ok);
         assert!(!api.perform("ft2Start", Some("0"), true).ok);
         assert!(api.perform("ft2Start", Some(&dial), true).ok);
-        for cmd in ["start", "call", "callCQ", "band", "tune", "autotune", "scoutStart"] {
+        assert!(!api.perform("set", Some("soundOutput="), true).ok);
+        for cmd in ["start", "call", "callCQ", "band", "tune", "autotune", "scoutStart", "testSound"] {
             assert!(!api.perform(cmd, None, true).ok, "{cmd}");
         }
         {
@@ -4029,6 +4132,7 @@ mod tests {
                 ptt_at,
                 off_at: now + 2.0,
                 shift: 0,
+                ticket: None,
                 on: WorkItem::new(|| panic!("cancelled key job ran")),
                 off: WorkItem::new(|| panic!("cancelled unkey job ran")),
             };

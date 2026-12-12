@@ -1,67 +1,79 @@
-//! The logged-QSO sound and the new-country alert. macOS plays its own alert sounds
-//! (/System/Library/Sounds); Windows and Linux play short synthesized chimes. Always on the
-//! computer's default output, and never when that output is the radio (the sound would go out on
-//! the air).
+//! Station sounds. Always check the actual playback endpoint against the radio, including
+//! after a hotplug or a change in the system default. Never substitute a different chime output.
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
+use qso_audio::{AudioDevices, DeviceInfo};
+use std::time::Duration;
 
 #[cfg(target_os = "macos")]
-pub const NAMES: &[&str] = &[
+const MAC_NAMES: &[&str] = &[
     "Basso", "Blow", "Bottle", "Frog", "Funk", "Glass", "Hero", "Morse", "Ping", "Pop", "Purr", "Sosumi", "Submarine", "Tink",
 ];
-#[cfg(target_os = "macos")]
-pub const DEFAULT: &str = "Hero";
-#[cfg(target_os = "macos")]
-pub const ALERT: &str = "Glass";
+const CHIMES: &[&str] = &["Chime", "Ding", "Bell", "Blip", "Fanfare", "Pop"];
 
-#[cfg(not(target_os = "macos"))]
-pub const NAMES: &[&str] = &["Chime", "Ding", "Bell", "Blip", "Fanfare", "Pop"];
-#[cfg(not(target_os = "macos"))]
-pub const DEFAULT: &str = "Chime";
-#[cfg(not(target_os = "macos"))]
-pub const ALERT: &str = "Bell";
-
-/// The computer's default sound output, by name.
-pub fn default_output_name() -> Option<String> {
-    qso_audio::AudioDevices::default_output_name()
+// afplay only supports the system output. A pinned device uses the cross-platform synthesizer.
+pub fn names(_output: &str) -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    if _output.is_empty() {
+        return MAC_NAMES;
+    }
+    CHIMES
 }
 
-/// Is `name` (the radio's output, as saved in Settings) where system sounds would play? When
-/// that can't be told, yes: a chime on the air is worse than a missing one.
-pub fn is_default_output(name: &str) -> bool {
-    let Some(def) = default_output_name() else { return true };
-    if name.trim().is_empty() {
-        return false;
-    }
-    if qso_audio::AudioDevices::same_device(&def, name) {
-        return true;
-    }
-    // Compared loosely too: a saved "USB Audio CODEC" matches Windows' "Speakers (USB Audio CODEC)".
-    let (a, b) = (def.trim().to_lowercase(), name.trim().to_lowercase());
-    if a == b || a.contains(&b) || b.contains(&a) {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    if matches!(a.as_str(), "default" | "pulse" | "pipewire" | "sysdefault") {
-        // ALSA's "default" goes through PulseAudio / PipeWire to a sink this name doesn't reveal.
-        return linux_default_sink_is(name);
-    }
-    false
+pub fn default_name(output: &str) -> &'static str {
+    if cfg!(target_os = "macos") && output.is_empty() { "Hero" } else { "Chime" }
 }
 
-/// Linux: whether the sound server's default sink is the radio's card. Unknown (no pactl): yes.
+pub fn country_alert(output: &str) -> &'static str {
+    if cfg!(target_os = "macos") && output.is_empty() { "Glass" } else { "Bell" }
+}
+
+/// Empty means follow the system default. Never use fuzzy matching to *select* an endpoint.
+pub fn resolve(outputs: &[DeviceInfo], wanted: &str, radio: &str) -> Result<usize, &'static str> {
+    let mut matches = outputs.iter().enumerate().filter(|(_, d)| {
+        if wanted.is_empty() { d.is_default } else { d.name == wanted }
+    });
+    let Some((index, dev)) = matches.next() else {
+        return Err("Sound output unavailable. Choose another device.");
+    };
+    if matches.next().is_some() {
+        return Err("Several outputs share this name. Rename one or choose another device.");
+    }
+    // An empty radio selection also follows the default (or the first output if none is marked).
+    let implicit_radio = radio.is_empty() && AudioDevices::best_match(radio, outputs) == Some(index);
+    if implicit_radio || AudioDevices::could_be_radio(dev, radio) {
+        return Err("Sounds muted because this output is the radio. Choose speakers or headphones.");
+    }
+    Ok(index)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run(mut command: std::process::Command, timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = command.stdout(std::process::Stdio::piped()).spawn().ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Some(child.wait_with_output().ok()?.stdout),
+            Ok(Some(_)) => return None,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_default_sink_is(radio_out: &str) -> bool {
-    let Some(sink) = std::process::Command::new("pactl")
-        .arg("get-default-sink")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-    else {
+    let mut command = std::process::Command::new("pactl");
+    command.arg("get-default-sink");
+    let Some(sink) = run(command, Duration::from_millis(500)) else { return true };
+    let sink = String::from_utf8_lossy(&sink).trim().to_lowercase();
+    if sink.is_empty() || radio_out.is_empty() {
         return true;
-    };
+    }
     let squash = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
     let sink_sq = squash(&sink);
     // The card id from a PCM name ("plughw:CARD=CODEC,DEV=0" -> "codec"), and the device's name.
@@ -71,26 +83,54 @@ fn linux_default_sink_is(radio_out: &str) -> bool {
     (card.len() >= 3 && sink_sq.contains(&card)) || (whole.len() >= 6 && sink_sq.contains(&whole))
 }
 
-/// Plays `name` on the default output, unless that's `radio_out`. Returns false if not played
-/// because the default output is the radio.
-pub fn play(name: &str, radio_out: &str) -> bool {
-    if is_default_output(radio_out) {
-        return false;
+/// Ordinary notifications stay silent on failure. The alarm can retry on the system
+/// default and then on the computer's own speakers, subject to the same radio checks.
+fn route_sound(
+    alarm: bool, output: &str, try_output: impl Fn(&str) -> Result<String, String>,
+    speakers: impl FnOnce() -> Option<Result<String, String>>,
+) -> Result<String, String> {
+    let result = try_output(output);
+    if !alarm || result.is_ok() {
+        return result;
     }
-    let name = if NAMES.contains(&name) { name.to_string() } else { DEFAULT.to_string() };
-    std::thread::spawn(move || play_now(&name));
-    true
+    if !output.is_empty() {
+        if let Ok(target) = try_output("") {
+            return Ok(target);
+        }
+    }
+    speakers().unwrap_or(result)
 }
 
-#[cfg(target_os = "macos")]
-fn play_now(name: &str) {
-    let path = format!("/System/Library/Sounds/{name}.aiff");
-    let _ = std::process::Command::new("/usr/bin/afplay").arg(path).status();
-}
-
-#[cfg(not(target_os = "macos"))]
-fn play_now(name: &str) {
-    let _ = synth_play(name);
+/// Run off the station lock.
+pub fn play(name: &str, output: &str, radio: &str) -> Result<String, String> {
+    let (devices, infos): (Vec<_>, Vec<_>) = AudioDevices::output_endpoints().into_iter().unzip();
+    let try_output = |wanted: &str| -> Result<String, String> {
+        let i = resolve(&infos, wanted, radio)?;
+        let target = &infos[i].name;
+        #[cfg(target_os = "linux")]
+        if matches!(target.as_str(), "default" | "pulse" | "pipewire" | "sysdefault") && linux_default_sink_is(radio) {
+            return Err("Can't verify that the system output is separate from the radio.".into());
+        }
+        #[cfg(target_os = "macos")]
+        if wanted.is_empty() && MAC_NAMES.contains(&name) {
+            if AudioDevices::default_output_name().as_ref() != Some(target) {
+                return Err("The default audio device changed.".into());
+            }
+            let mut command = std::process::Command::new("/usr/bin/afplay");
+            command.arg(format!("/System/Library/Sounds/{name}.aiff"));
+            run(command, Duration::from_secs(5)).ok_or("Couldn't play the system sound")?;
+            return Ok(target.clone());
+        }
+        play_on(&devices[i], name).map_err(|err| format!("Couldn't play sound on {target} ({err})"))?;
+        Ok(target.clone())
+    };
+    route_sound(name == "Alarm", output, try_output, || {
+        if radio.is_empty() && !infos.iter().any(|d| d.is_default) {
+            return None;
+        }
+        let (dev, target) = AudioDevices::own_speakers(radio)?;
+        Some(play_on(&dev, name).map(|()| target))
+    })
 }
 
 /// A short chime: a few decaying partials (sample rate `sr`).
@@ -130,57 +170,107 @@ pub fn synth(name: &str, sr: f32) -> Vec<f32> {
     out
 }
 
-/// Sounds the high-SWR alarm where it can't go on the air: the system's default output, or the
-/// computer's own speakers when that's the radio. Returns where, or None if nowhere was safe.
-pub fn alarm(radio_out: &str) -> Option<String> {
-    let (dev, name) = alarm_output(radio_out)?;
-    std::thread::spawn(move || play_on(dev, "Alarm"));
-    Some(name)
-}
-
-/// Where `alarm` would sound.
-pub fn alarm_output(radio_out: &str) -> Option<(cpal::Device, String)> {
-    if is_default_output(radio_out) {
-        qso_audio::AudioDevices::own_speakers(radio_out)
-    } else {
-        let dev = cpal::default_host().default_output_device()?;
-        Some((dev, default_output_name().unwrap_or_else(|| "the computer's sound output".into())))
-    }
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn synth_play(name: &str) -> Option<()> {
-    play_on(cpal::default_host().default_output_device()?, name)
-}
-
-fn play_on(dev: cpal::Device, name: &str) -> Option<()> {
-    let cfg = dev.default_output_config().ok()?;
+fn play_on(dev: &cpal::Device, name: &str) -> Result<(), String> {
+    let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
     let sr = cfg.sample_rate() as f32;
     let ch = cfg.channels() as usize;
+    if sr == 0.0 || ch == 0 {
+        return Err("invalid device format".into());
+    }
     let samples = synth(name, sr);
     let seconds = samples.len() as f32 / sr;
     let mut i = 0usize;
-    let stream = dev
-        .build_output_stream(
-            cfg.config(),
-            move |out: &mut [f32], _| {
-                for frame in out.chunks_mut(ch) {
-                    let v = samples.get(i).copied().unwrap_or(0.0);
-                    i += 1;
-                    frame.iter_mut().for_each(|s| *s = v);
-                }
-            },
-            |_| {},
-            None,
-        )
-        .ok()?;
-    stream.play().ok()?;
-    std::thread::sleep(std::time::Duration::from_secs_f32(seconds + 0.2));
-    Some(())
+    let (errors, error) = std::sync::mpsc::sync_channel(1);
+    macro_rules! stream {
+        ($t:ty) => {
+            dev.build_output_stream(
+                cfg.config(),
+                move |out: &mut [$t], _| {
+                    for frame in out.chunks_mut(ch) {
+                        let v = samples.get(i).copied().unwrap_or(0.0);
+                        i += 1;
+                        frame.fill(<$t as cpal::FromSample<f32>>::from_sample_(v));
+                    }
+                },
+                move |e| { let _ = errors.try_send(e); },
+                None,
+            )
+        };
+    }
+    let stream = match cfg.sample_format() {
+        cpal::SampleFormat::F32 => stream!(f32),
+        cpal::SampleFormat::F64 => stream!(f64),
+        cpal::SampleFormat::I16 => stream!(i16),
+        cpal::SampleFormat::I24 => stream!(cpal::I24),
+        cpal::SampleFormat::I32 => stream!(i32),
+        cpal::SampleFormat::U16 => stream!(u16),
+        _ => return Err("unsupported device format".into()),
+    }.map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    if let Ok(e) = error.recv_timeout(Duration::from_secs_f32(seconds + 0.2)) {
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_alarm_retries_on_other_safe_outputs() {
+        let play = |target: &str| match target {
+            "Headset" => Ok("Headset".to_string()),
+            "" => Ok("System".to_string()),
+            _ => Err("Disconnected".to_string()),
+        };
+        let speakers = || Some(Ok("Built-in".to_string()));
+        assert_eq!(route_sound(false, "Headset", play, speakers).unwrap(), "Headset");
+        assert_eq!(route_sound(false, "Gone", play, speakers).unwrap_err(), "Disconnected");
+        assert_eq!(route_sound(true, "Headset", play, speakers).unwrap(), "Headset");
+        assert_eq!(route_sound(true, "Gone", play, speakers).unwrap(), "System");
+        assert_eq!(route_sound(true, "", |_| Err("Radio".into()), speakers).unwrap(), "Built-in");
+        assert!(route_sound(true, "Gone", |_| Err("Radio".into()), || None).is_err());
+    }
+
+    #[test]
+    fn radio_as_default_blocks_chimes_but_allows_a_pinned_headset() {
+        let radio = "Speakers (FX-4CR)";
+        let mut outputs = [DeviceInfo::new(radio), DeviceInfo::new("Headset")];
+        outputs[0].is_default = true;
+        assert!(resolve(&outputs, "", radio).is_err());
+        assert!(resolve(&outputs, radio, radio).is_err());
+        assert!(resolve(&outputs, "", "").is_err());
+        assert_eq!(resolve(&outputs, "Headset", radio), Ok(1));
+        assert!(resolve(&outputs, "Headset", "Headset").is_err());
+        outputs[0].is_default = false;
+        outputs[1].is_default = true;
+        assert_eq!(resolve(&outputs, "", radio), Ok(1));
+        assert!(resolve(&outputs, radio, radio).is_err());
+    }
+
+    #[test]
+    fn never_guess_a_disconnected_or_ambiguous_device() {
+        let mut speaker = DeviceInfo::new("Speakers (PC)");
+        speaker.is_default = true;
+        let outputs = [speaker.clone(), speaker];
+        assert!(resolve(&outputs, "Speakers (PC)", "Radio").is_err());
+        assert!(resolve(&outputs, "PC", "Radio").is_err());
+        assert!(resolve(&outputs, "Headset", "Radio").is_err());
+        assert!(resolve(&[], "", "Radio").is_err());
+    }
+
+    #[test]
+    fn block_other_names_for_the_radio() {
+        for (name, radio) in [
+            ("Speakers (2- USB Audio CODEC )", "USB Audio CODEC"),
+            ("Speakers (FX-4CR)", "fx-4cr"),
+            ("hw:CARD=CODEC,DEV=0", "plughw:CARD=CODEC,DEV=0"),
+        ] {
+            assert!(resolve(&[DeviceInfo::new(name)], name, radio).is_err());
+        }
+    }
+
     #[test]
     fn synth_lengths() {
         for n in ["Chime", "Ding", "Bell", "Blip", "Fanfare", "Pop", "Alarm"] {

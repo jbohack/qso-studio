@@ -236,7 +236,7 @@ impl Scout {
         options: Start,
         acquire: impl FnOnce() -> bool,
     ) -> Result<(), &'static str> {
-        let Start { simulated, now, goal } = options;
+        let Start { simulated, fx4cr, now, goal } = options;
         if self.locked() {
             return Err("Finish the current survey or verify the return dial first.");
         }
@@ -250,6 +250,9 @@ impl Scout {
             .into_iter()
             .map(|band| {
                 let hz = Bands::dial(&band, mode).ok_or("A selected band has no dial for this mode.")?;
+                if fx4cr && !qso_radio::rig::fx4cr::supports_tx(hz) {
+                    return Err("Choose an FX-4CR band from 80 m through 6 m.");
+                }
                 if !seen.insert(hz) {
                     return Err("Each band can be selected only once.");
                 }
@@ -574,6 +577,7 @@ impl Scout {
 
 pub(crate) struct Start {
     pub(crate) simulated: bool,
+    pub(crate) fx4cr: bool,
     pub(crate) now: Instant,
     pub(crate) goal: Option<(String, u128)>,
 }
@@ -718,7 +722,7 @@ mod tests {
 
         fn begin(&mut self) {
             let read = self.read(0, START_HZ, 1);
-            let start = Start { simulated: true, now: self.start, goal: Some(("g1".into(), 1)) };
+            let start = Start { simulated: true, fx4cr: false, now: self.start, goal: Some(("g1".into(), 1)) };
             self.scout.begin(REQUEST, self.mode, read, start, || true).unwrap();
         }
 

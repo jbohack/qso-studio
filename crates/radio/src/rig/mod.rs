@@ -4,12 +4,13 @@
 //! |---|---|---|
 //! | `Yaesu` | FT-991/991A, FT-891, FT-710, FTdx10, FTdx101, FT-450, FT-950, FTdx1200/3000/5000 … | ASCII "FA014074000;" |
 //! | `Kenwood` | TS-480, TS-590S/SG, TS-890, TS-990, TS-2000; Elecraft K3, K4, KX2, KX3; FlexRadio (SmartSDR CAT) | ASCII "FA00014074000;" |
+//! | `Fx4cr` | FX-4CR with F5BUD firmware | TS-590S emulation, firmware and VFO checks |
 //! | `Icom` | IC-7300, IC-7610, IC-705, IC-9700, IC-7100, IC-7851, IC-718 … | binary CI-V frames |
 //! | `Ft817` | Yaesu FT-817, FT-818, FT-857, FT-897 | binary 5-byte commands |
 //! | `Hamlib` | every radio WSJT-X lists: QSO Studio runs Hamlib's rigctld for it | rigctld's text protocol |
 //! | `Rigctld` | a rigctld already running (on this computer or another) | rigctld's text protocol |
 //!
-//! `Auto` asks "ID;" and goes on as Yaesu or Kenwood from the answer, then tries Icom.
+//! `Auto` asks "ID;" and goes on as Yaesu, Kenwood or FX-4CR from the answer, then tries Icom.
 //!
 //! A `Protocol` turns what the radio is asked into bytes and reads its answers. Writes that must
 //! not wait (PTT, the split dial move) are just bytes (`ptt`, `set_freq`), sent from any thread;
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod ft817;
+pub mod fx4cr;
 pub mod hamlib;
 pub mod icom;
 pub mod kenwood;
@@ -34,6 +36,7 @@ pub enum RigKind {
     Auto,
     Yaesu,
     Kenwood,
+    Fx4cr,
     Icom,
     Ft817,
     Hamlib,
@@ -41,8 +44,8 @@ pub enum RigKind {
 }
 
 impl RigKind {
-    pub const ALL: [RigKind; 7] =
-        [RigKind::Auto, RigKind::Yaesu, RigKind::Kenwood, RigKind::Icom, RigKind::Ft817, RigKind::Hamlib, RigKind::Rigctld];
+    pub const ALL: [RigKind; 8] =
+        [RigKind::Auto, RigKind::Yaesu, RigKind::Kenwood, RigKind::Fx4cr, RigKind::Icom, RigKind::Ft817, RigKind::Hamlib, RigKind::Rigctld];
 
     pub fn from_name(s: &str) -> Option<RigKind> {
         Self::ALL.into_iter().find(|k| k.name().eq_ignore_ascii_case(s))
@@ -53,6 +56,7 @@ impl RigKind {
             RigKind::Auto => "auto",
             RigKind::Yaesu => "yaesu",
             RigKind::Kenwood => "kenwood",
+            RigKind::Fx4cr => "fx4cr",
             RigKind::Icom => "icom",
             RigKind::Ft817 => "ft817",
             RigKind::Hamlib => "hamlib",
@@ -118,6 +122,14 @@ pub trait Protocol: Send + Sync {
     fn read_freq(&self, p: &mut dyn Port) -> Option<u64>;
     /// Puts the radio in its data mode on upper sideband (DATA-USB, USB-D, PKTUSB…).
     fn set_data_mode(&self, p: &mut dyn Port);
+    /// Includes F5BUD detected through Auto or a TS-590S profile.
+    fn is_fx4cr(&self) -> bool {
+        false
+    }
+    /// Verify mode, active VFO and dial before authorizing a timed FX-4CR transmission.
+    fn check_tx(&self, _p: &mut dyn Port, _hz: u64) -> bool {
+        false
+    }
     /// Its power setting, in watts.
     fn read_power(&self, _p: &mut dyn Port) -> Option<i32> {
         None
@@ -165,7 +177,10 @@ pub struct RigSpec {
 pub fn identify(spec: &RigSpec, p: &mut dyn Port) -> Option<(Arc<dyn Protocol>, String)> {
     match spec.kind {
         RigKind::Yaesu => yaesu::identify(p).map(|(y, name)| (Arc::new(y) as Arc<dyn Protocol>, name)),
-        RigKind::Kenwood => kenwood::identify(p).map(|(k, name)| (Arc::new(k) as Arc<dyn Protocol>, name)),
+        RigKind::Fx4cr | RigKind::Kenwood => {
+            let id = ascii(p, b"ID;", "ID", Duration::from_millis(400))?;
+            identify_kenwood(&id, p, spec.kind)
+        }
         RigKind::Icom => icom::identify(p, spec.civ_address).map(|(i, name)| (Arc::new(i) as Arc<dyn Protocol>, name)),
         RigKind::Ft817 => ft817::identify(p).map(|(f, name)| (Arc::new(f) as Arc<dyn Protocol>, name)),
         RigKind::Hamlib | RigKind::Rigctld => hamlib::identify(p, &spec.hamlib_label).map(|(h, name)| (Arc::new(h) as Arc<dyn Protocol>, name)),
@@ -175,14 +190,27 @@ pub fn identify(spec: &RigSpec, p: &mut dyn Port) -> Option<(Arc<dyn Protocol>, 
                 return if yaesu::is_yaesu_id(&id) {
                     Some((Arc::new(yaesu::Yaesu), yaesu::model(&id)))
                 } else {
-                    let k = kenwood::Kenwood::for_id(&id, p);
-                    let name = k.name.clone();
-                    Some((Arc::new(k), name))
+                    identify_kenwood(&id, p, spec.kind)
                 };
             }
             icom::identify(p, spec.civ_address).map(|(i, name)| (Arc::new(i) as Arc<dyn Protocol>, name))
         }
     }
+}
+
+// Also covers WSJT-X installations configured for the emulated TS-590S.
+fn identify_kenwood(id: &str, p: &mut dyn Port, kind: RigKind) -> Option<(Arc<dyn Protocol>, String)> {
+    if id == "ID021;" {
+        if let Some(name) = fx4cr::identify(p) {
+            return Some((Arc::new(fx4cr::Fx4cr), name));
+        }
+    }
+    if kind == RigKind::Fx4cr {
+        return None;
+    }
+    let k = kenwood::Kenwood::for_id(id, p);
+    let name = k.name.clone();
+    Some((Arc::new(k), name))
 }
 
 /// Yaesu models (Hamlib's names) that speak the ASCII "new CAT".
@@ -203,6 +231,7 @@ pub fn for_wsjtx_rig(rig: &str) -> Option<(RigKind, u32)> {
         "Hamlib" if model == "NET rigctl" => Some((RigKind::Rigctld, 0)),
         "Yaesu" if is(YAESU_NEWCAT) => Some((RigKind::Yaesu, 0)),
         "Yaesu" if is(&["FT-817", "FT-818", "FT-857", "FT-897", "FT-897D"]) => Some((RigKind::Ft817, 0)),
+        "BG2FX" if is(&["FX-4CR", "FX4CR"]) => Some((RigKind::Fx4cr, 0)),
         "Kenwood" if is(&["TS-480", "TS-590S", "TS-590SG", "TS-890S", "TS-990S", "TS-2000"]) => Some((RigKind::Kenwood, 0)),
         "Elecraft" if is(&["K3", "K3S", "KX2", "KX3", "K4"]) => Some((RigKind::Kenwood, 0)),
         "Icom" if icom::is_known(model) => Some((RigKind::Icom, 0)),

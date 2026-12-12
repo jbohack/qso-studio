@@ -693,6 +693,131 @@ mod protocols {
         assert!(index_of(&w, "FA00021074500;") < index_of(&w, "TX1;"), "dial moved before keying");
     }
 
+    fn fx4cr(sim: Arc<Mutex<Sim>>, refuse_move: bool) -> ByteRadio {
+        ByteRadio::new(move |cmd| {
+            let mut s = sim.lock().unwrap();
+            match cmd {
+                b"ID;" => b"ID021;".to_vec(),
+                b"FV;" => b"FV2.19;".to_vec(),
+                b"FA;" => format!("FA{:011};", s.dial).into_bytes(),
+                b"IF;" => format!("IF{:011}     +000000000{}20000000;", s.dial, u8::from(s.tx)).into_bytes(),
+                b"FR;" => b"FR0;".to_vec(),
+                b"FT;" => b"FT0;".to_vec(),
+                b"DA;" => format!("DA{};", u8::from(s.data)).into_bytes(),
+                b"MD2;" => vec![],
+                b"DA1;" => { s.data = true; vec![] }
+                b"TX1;" => { s.tx = true; cmd.to_vec() }
+                b"RX;" => { s.tx = false; cmd.to_vec() }
+                c if c.starts_with(b"FA") => {
+                    if !refuse_move {
+                        s.dial = std::str::from_utf8(&c[2..13]).unwrap().parse().unwrap();
+                    }
+                    vec![]
+                }
+                _ => panic!("unexpected command {cmd:?}"),
+            }
+        })
+    }
+
+    #[test]
+    fn fx4cr_checks_before_key_and_restores_on_halt_or_disconnect() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_098_000, ..Sim::default() }));
+        let rig = fx4cr(sim.clone(), false);
+        let r = radio();
+        r.connect_link_as(RigKind::Fx4cr, "COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        assert!(!sim.lock().unwrap().tx);
+        assert!(!r.scheduled_key_with_check(1.0, 0, None)());
+        r.set_dial(14_074_000);
+        wait_for("DATA-U", 1.0, || r.dial_hz() == 14_074_000 && sim.lock().unwrap().data);
+        for cancel in [true, false] {
+            let ticket = r.plan_key(14_074_000, 500, Duration::from_millis(150));
+            assert!(ticket.is_some());
+            wait_for("verified move", 1.0, || sim.lock().unwrap().dial == 14_074_500);
+            assert!(!sim.lock().unwrap().tx);
+            if cancel {
+                r.cancel_check(ticket);
+                assert!(!r.scheduled_key_with_check(1.0, 500, ticket)());
+                wait_for("cancel restored", 1.0, || sim.lock().unwrap().dial == 14_074_000);
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(r.scheduled_key_with_check(1.0, 500, ticket)());
+                assert!(sim.lock().unwrap().tx);
+                r.disconnect_with_completion().recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(!sim.lock().unwrap().tx);
+                assert_eq!(sim.lock().unwrap().dial, 14_074_000);
+            }
+        }
+        let w = rig.written();
+        assert_eq!(w.iter().filter(|c| *c == b"TX1;").count(), 1);
+        assert!(!w.iter().any(|c| c.starts_with(b"AC")));
+    }
+
+    #[test]
+    fn fx4cr_receive_only_cancels_pending_dial_checks() {
+        let dial = 14_074_000;
+        let sim = Arc::new(Mutex::new(Sim { dial, data: true, tx: false }));
+        let rig = fx4cr(sim.clone(), false);
+        let r = radio();
+        r.connect_link_as(RigKind::Fx4cr, "COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        let pending = r.plan_key(dial, 500, Duration::from_millis(400));
+        assert!(pending.is_some());
+        let key = r.scheduled_key_with_check(1.0, 500, pending);
+        assert!(r.begin_receive_only());
+        assert!(r.plan_key(dial, 500, Duration::ZERO).is_none());
+        // The pending check would normally move the dial 150 ms before key-up.
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(sim.lock().unwrap().dial, dial);
+        r.end_receive_only();
+        assert!(!key());
+        assert!(!r.scheduled_key_with_check(1.0, 500, pending)());
+        assert!(!rig.written().iter().any(|c| c == b"TX1;" || c == b"FA00014074500;"));
+        assert!(!r.transmitting());
+    }
+
+    #[test]
+    fn fx4cr_refused_split_and_stale_tickets_cannot_key() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, data: true, tx: false }));
+        let rig = fx4cr(sim.clone(), true);
+        let r = radio();
+        r.connect_link("COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        let stale = r.plan_key(14_074_000, 0, Duration::from_secs(1));
+        r.key_line(false, 0.0, 0);
+        let ticket = r.plan_key(14_074_000, 500, Duration::from_millis(150));
+        wait_for("split disabled", 1.0, || !r.split_ready());
+        assert!(!r.scheduled_key_with_check(1.0, 500, ticket)());
+        assert!(!r.scheduled_key_with_check(1.0, 0, stale)());
+        assert!(!rig.written().iter().any(|c| c == b"TX1;"));
+        assert!(!r.transmitting());
+    }
+
+    #[test]
+    fn fx4cr_rejects_a_failed_band_change_and_pending_work_on_shutdown() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, data: true, tx: false }));
+        let rig = fx4cr(sim.clone(), true);
+        let r = radio();
+        r.connect_link_as(RigKind::Kenwood, "COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        assert!(r.is_fx4cr());
+        let (send, recv) = std::sync::mpsc::channel();
+        r.set_on_split_problem(Some(Arc::new(move |_| { let _ = send.send(()); })));
+        r.set_dial(7_074_000);
+        recv.recv_timeout(Duration::from_secs(1)).unwrap();
+        // A later poll of the old dial must not turn a failed move into permission to key.
+        let ticket = r.plan_key(14_074_000, 0, Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!r.scheduled_key_with_check(1.0, 0, ticket)());
+        r.set_dial(14_074_000);
+        let pending = r.plan_key(14_074_000, 0, Duration::from_secs(1));
+        let key = r.scheduled_key_with_check(1.0, 0, pending);
+        r.disconnect_with_completion().recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!key());
+        drop(r);
+        assert!(!rig.written().iter().any(|c| c == b"TX1;"));
+    }
+
     /// rigctld (stateful), answering with extended responses.
     fn rigctld(sim: Arc<Mutex<Sim>>) -> ByteRadio {
         ByteRadio::new(move |cmd| {

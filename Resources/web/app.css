@@ -474,6 +474,14 @@ h2.prop-heading { margin-bottom: 10px; }
 .set-row .val { color: var(--muted); font-size: 14px; text-align: right; max-width: 62%; overflow-wrap: anywhere; }
 .set-row .val.warn { color: var(--warn); }
 .set-row > .select { min-width: 0; max-width: 62%; text-overflow: ellipsis; }
+.set-row .sound-output { display: flex; align-items: center; gap: 8px; max-width: 62%; min-width: 0; }
+.sound-output .select { min-width: 0; text-overflow: ellipsis; }
+.set-group .sound-warning { color: var(--warn); }
+@media (max-width: 600px) {
+  .set-row:has(> .sound-output) { flex-direction: column; align-items: stretch; gap: 8px; }
+  .set-row .sound-output { max-width: 100%; }
+  .sound-output .select { flex: 1; }
+}
 .set-row .btn-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .set-row .slider-row { display: flex; align-items: center; gap: 10px; }
 .set-row .slider { width: 160px; accent-color: var(--accent); }
