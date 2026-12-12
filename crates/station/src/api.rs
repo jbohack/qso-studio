@@ -143,6 +143,24 @@ impl Handler for Api {
                 me.wspr_stop();
                 return ActionResult::ok();
             }
+            "verifyFox" => return match me.verify_fox(value.and_then(|v| v.parse().ok())) {
+                Ok(()) => ActionResult::ok(),
+                Err(reason) => ActionResult::fail(reason),
+            },
+            "superHoundEnable" => return match me.super_hound_enable(value.and_then(|v| v.parse().ok())) {
+                Ok(()) => ActionResult::ok(),
+                Err(reason) => ActionResult::fail(reason),
+            },
+            "superHoundCall" => return match me.super_hound_call(value.and_then(|v| v.parse().ok()), qso_common::now()) {
+                Ok(()) => ActionResult::ok(),
+                Err(reason) => ActionResult::fail(reason),
+            },
+            "superHoundDisable" if value.is_none() => {
+                if me.super_hound.is_some() {
+                    me.stop();
+                }
+                return ActionResult::ok();
+            }
             "ft2Start" => return me.ft2_start(value),
             "ft2Stop" if value.is_none() => {
                 me.ft2_stop();
@@ -229,7 +247,8 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
     for action in ["potaStart", "potaEnd", "potaConfirmPartner", "potaClearPartner", "potaRefreshSpots"] {
         assert!(!remote_control(action, None), "{action}");
     }
-    for action in ["connect", "importWSJTX", "openLogFolder", "reloadLog", "lotwUploadLog", "future"] {
+    for action in ["verifyFox", "superHoundEnable", "superHoundCall", "superHoundDisable",
+        "connect", "importWSJTX", "openLogFolder", "reloadLog", "lotwUploadLog", "future"] {
         assert!(!remote_control(action, None), "{action}");
     }
 }
@@ -276,7 +295,11 @@ impl Inner {
         let m = self.mode();
         let slot = m.slot(now);
         let t = self.engine.target().cloned();
-        let contact_call = t.as_ref().map(|t| t.call.clone()).or_else(|| self.qsos.first().map(|q| q.call.clone())).unwrap_or_default();
+        let super_contact = self.super_hound.as_ref().and_then(|s| s.contact.as_ref());
+        let working = t.is_some() || super_contact.is_some();
+        let contact_call = super_contact.map(|c| c.target.call.clone())
+            .or_else(|| t.as_ref().map(|t| t.call.clone()))
+            .or_else(|| self.qsos.first().map(|q| q.call.clone())).unwrap_or_default();
         let band = self.band();
         let dial = self.dial_hz();
         let fx4cr = self.fx4cr_profile();
@@ -342,7 +365,7 @@ impl Inner {
 
         let headline = if self.tuner_started.is_some() {
             if self.radio.tuner_tuning() { "Antenna tuner tuning…".to_string() } else { "Radio transmitting by itself".into() }
-        } else if self.running {
+        } else if self.running || self.super_hound.is_some() {
             self.redact(&self.phase)
         } else if !self.radio_connected() {
             self.source_line()
@@ -376,8 +399,8 @@ impl Inner {
         }
 
         let mut contact = json!({
-            "title": if t.is_some() { "Working" } else if contact_call.is_empty() { "Contact" } else { "Last contact" },
-            "call": contact_call, "working": t.is_some(),
+            "title": if working { "Working" } else if contact_call.is_empty() { "Contact" } else { "Last contact" },
+            "call": contact_call, "working": working,
         });
         if !contact_call.is_empty() {
             contact["country"] = self.cty.entity(&contact_call).map(|e| e.name.clone()).unwrap_or_default().into();
@@ -391,6 +414,11 @@ impl Inner {
             contact["manual"] = t.manual.into();
             contact["tries"] = t.tries.into();
             contact["freq"] = t.freq.into();
+        }
+        if let Some(c) = super_contact {
+            contact["step"] = self.phase.clone().into();
+            contact["manual"] = true.into();
+            contact["freq"] = c.freq.into();
         }
         let exchange: Vec<Value> = if contact_call.is_empty() {
             vec![]
@@ -411,6 +439,11 @@ impl Inner {
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "goal": self.web_goal(),
             "ft2": self.ft2_state(), "receiveDialHz": self.radio.dial_hz(),
+            "superHound": {
+                "enabled": self.super_hound.is_some(), "available": local && self.super_hound_available(),
+                "candidates": if local { self.super_hound_candidates(now) } else { vec![] },
+                "working": super_contact.is_some(),
+            },
             "scout": self.scout.summary(files::simulate()),
             "wspr": self.wspr_state(now, local),
             "pota": self.pota.state(&self.s, now, local),
@@ -435,7 +468,7 @@ impl Inner {
             "running": self.running, "manual": self.s.manual_control, "opMode": self.op_mode().id(),
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
-            "startWhy": if self.can_start() { "" } else if self.wspr_locked() { "Stop WSPR before operating" } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial" } else if self.ft2.is_some() { "Stop FT2 receive-only listening first" }
+            "startWhy": if self.can_start() { "" } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity" } else if self.wspr_locked() { "Stop WSPR before operating" } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial" } else if self.ft2.is_some() { "Stop FT2 receive-only listening first" }
                 else if !self.radio_connected() { "Connect the radio to transmit" }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial" }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2" }
@@ -798,6 +831,19 @@ impl Inner {
         if self.wspr_blocks(action, value) {
             return ActionResult::fail("Stop WSPR before changing station controls.");
         }
+        if self.super_hound.is_some() && matches!(action, "start" | "callCQ" | "call" | "callStation"
+            | "tune" | "autotune" | "connect" | "mode" | "band" | "txFreq" | "clearSpot" | "strategy"
+            | "manual" | "importWSJTX" | "set") && !(action == "set" && value == Some("privacyMode=1"))
+        {
+            return ActionResult::fail("Stop Super Hound before changing station controls.");
+        }
+        if self.super_hound.is_some() && action == "skip" {
+            let call = self.qso_call();
+            if !call.is_empty() && value.is_none_or(|target| Calls::clean(target) == call) {
+                self.halt_tx();
+            }
+            return ActionResult::ok();
+        }
         if self.ft2.is_some() && !matches!(action, "halt" | "stop" | "disconnect" | "dismissNotice" | "dismissSwr")
             && !(action == "set" && value == Some("privacyMode=1"))
         {
@@ -1107,6 +1153,9 @@ impl Inner {
             "alertNewCountry" => self.s.alert_new_country = on,
             "privacyMode" => {
                 if on {
+                    if self.super_hound.is_some() {
+                        self.halt_tx();
+                    }
                     self.ft2_stop();
                     self.wspr_clear();
                     if let Some(rx) = &mut self.sfrx { rx.clear(); }

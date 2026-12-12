@@ -480,6 +480,7 @@ function renderShell() {
   else if (s.beacon) { cls = "on"; text = "Beacon enabled"; }
   else if (s.wspr) text = "WSPR RX";
   else if (s.ft2) text = "FT2 RX";
+  else if (s.superHound?.enabled) text = "Super Hound RX";
   else if (s.scout?.locked) text = s.scout.phase === "checkDial" ? "Check dial" : "Receive only";
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
   b.className = "txbadge " + cls;
@@ -569,6 +570,8 @@ function segment(el, items, current, onPick, disabled) {
 
 function renderDash() {
   const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !s.ft2 && !wspr;
+  const superHound = !!s.superHound?.enabled;
+  const canConfigure = can && !superHound;
   renderNotices($("dNotices"));
   $("wsprDash").classList.toggle("wspr-active", wspr);
   setText($("wsprDash"), s.beacon ? "WSPR · Beacon session" : s.wspr ? "WSPR · Monitor session" : "WSPR");
@@ -607,9 +610,9 @@ function renderDash() {
   }
 
   // Automatic / Manual, strategy, Start / Stop / Call CQ, Halt
-  segment($("ctlMode"), [[false, "Automatic"], [true, "Manual"]], s.manual, (v) => act("manual", v ? "1" : "0"), !can);
+  segment($("ctlMode"), [[false, "Automatic"], [true, "Manual"]], s.manual, (v) => act("manual", v ? "1" : "0"), !canConfigure);
   $("autoRow").hidden = s.manual;
-  segment($("strategy"), s.opModes.map((m) => [m.id, m.label]), s.opMode, (v) => act("strategy", v), !can);
+  segment($("strategy"), s.opModes.map((m) => [m.id, m.label]), s.opMode, (v) => act("strategy", v), !canConfigure);
   $("strategyHint").textContent = (s.opModes.find((m) => m.id === s.opMode) || {}).detail || "";
   $("strategyHint").hidden = s.running;
   const go = $("goBtn");
@@ -624,11 +627,11 @@ function renderDash() {
   $("haltBtn").disabled = !s.connected;
 
   // Mode, band, Tx
-  const lockBand = !can || s.followingWSJTX;
+  const lockBand = !canConfigure || s.followingWSJTX;
   modeControls($("modeSeg"), lockBand);
   bandSelect($("bandSel"), lockBand);
-  stepper($("txStep"), "Tx", s.txFreq, "txFreq", !can);
-  $("clearSpot").disabled = !can;
+  stepper($("txStep"), "Tx", s.txFreq, "txFreq", !canConfigure);
+  $("clearSpot").disabled = !canConfigure;
   const goal = !s.privacy && s.goal;
   const goalButton = $("dashGoal");
   const goalName = goal ? `Goal · ${goal.label}` : "Goals";
@@ -637,7 +640,7 @@ function renderDash() {
   goalButton.classList.toggle("goal-active", !!goal);
   goalButton.title = goal ? join(goalName, goal.status, goal.prefer ? "Prefer in Hunt" : "Watch") : "Open Goals";
   goalButton.setAttribute("aria-label", goalButton.title);
-  tuneButtons($("dashTune"), $("dashAtu"), can);
+  tuneButtons($("dashTune"), $("dashAtu"), canConfigure);
   $("metaMeters").textContent = s.meters;
   const cd = s.clockDT, dtBad = cd && Math.abs(cd.dt) > 1 ? " bad" : cd && Math.abs(cd.dt) > 0.5 ? " warn" : "";
   fill($("metaCounts"), JSON.stringify([s.counts.today, s.counts.session, s.counts.lastHour, cd && cd.dt.toFixed(1), cd && cd.count, dtBad]), () => [
@@ -1411,6 +1414,17 @@ $("ft2Listen").addEventListener("click", async () => {
   });
 });
 
+$("superHound").addEventListener("click", () => {
+  if (!S.local) return;
+  if (S.superHound?.enabled) return act("superHoundDisable");
+  if (!S.superHound?.available) return;
+  return act("superHoundEnable", S.receiveDialHz, {
+    title: "Enable Super Hound?",
+    text: `Listen on ${dialLabel(S.receiveDialHz)}. A deliberate Call from a local SuperFox decode starts one FT8 contact on the selected Tx offset. SuperFox callsigns are unverified.`,
+    ok: "Enable Super Hound",
+  });
+});
+
 let externalDecodes = null, externalDecodeRequest = 0;
 $("externalDecodes").addEventListener("toggle", () => {
   if ($("externalDecodes").open) fetchForPage();
@@ -1444,8 +1458,17 @@ function renderExternalDecodes() {
   if (S.privacy && externalDecodes) externalDecodes.rows = [];
   const data = externalDecodes;
   const rx = S.ft2;
+  const sh = S.superHound;
+  const candidates = new Map(sh?.candidates || []);
+  const verification = new Map((sh?.candidates || []).map(([id, , status]) => [id, status]));
+  $("superHound").textContent = sh?.enabled ? "Stop Super Hound" : "Enable Super Hound";
+  $("superHound").disabled = !S.local || (!sh?.enabled && !sh?.available);
+  $("superHoundStatus").textContent = sh?.working ? S.contact.step
+    : sh?.enabled ? "Pick a local decode to call. Verify checks a single transmission with DXVerify."
+    : !S.local ? "Enable Super Hound from the station computer."
+    : "Tune to the DXpedition dial in FT8 and select your Tx offset before enabling.";
   $("ft2Listen").textContent = rx ? "Stop FT2" : "Listen for FT2";
-  $("ft2Listen").disabled = !S.local || (!rx && (S.privacy || !S.connected || !S.receiveDialHz || S.running || S.tuning || S.transmitting || S.scout?.locked || wsprLocked() || S.followingWSJTX));
+  $("ft2Listen").disabled = !S.local || (!rx && (sh?.enabled || S.privacy || !S.connected || !S.receiveDialHz || S.running || S.tuning || S.transmitting || S.scout?.locked || wsprLocked() || S.followingWSJTX));
   $("ft2Status").textContent = rx
     ? join(dialLabel(rx.dialHz), rx.simulated ? "Simulated · silent audio" : "Native FT2", plural(rx.periods, "period"),
         rx.skipped ? rx.skipped + " skipped" : "", rx.lastMs == null ? "" : rx.lastMs + " ms")
@@ -1457,47 +1480,58 @@ function renderExternalDecodes() {
       : data.port ? `In WS or WSJT-X Improved, set the UDP server to 127.0.0.1:${data.port} and select FT2.`
         : "Optional external receivers use QSOSTUDIO_WSJTX_UDP_PORT for FT2 and QSOSTUDIO_SUPERFOX_ALL for WSJT-X SuperFox.";
   const sfAudio = !S.privacy && data?.sfrxEnabled
-    ? data.sfrxFailed ? "Local SuperFox decoder unavailable or timed out. Check sfrx."
-      : "Local SuperFox · Listening during even idle FT8 periods near 750 Hz." : "";
+    ? data.sfrxFailed ? "The optional WSJT-X sfrx helper failed or the decoder is busy."
+      : sh?.enabled ? "Local SuperFox listens in even FT8 periods near 750 Hz." : "" : "";
   $("externalDecodeHint").textContent = join(sfAudio, !S.privacy && data?.superFoxRxEnabled ? "SuperFox from WSJT-X ALL.TXT." : "",
-    !S.privacy && !data?.port && (data?.superFoxRxEnabled || data?.sfrxEnabled) ? "" : hint);
+    !S.privacy && !data?.port && (data?.superFoxRxEnabled || sh?.enabled) ? "" : hint);
   const rows = data?.rows || [];
   const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-  const sig = JSON.stringify([S.versions.externalDecodes, rows.length, rows.at(-1), S.privacy, data?.port, data?.superFoxRxEnabled, !!rx]);
+  const sig = JSON.stringify([S.versions.externalDecodes, rows.length, rows.at(-1), S.privacy, data?.port, data?.superFoxRxEnabled, !!rx, sh?.enabled, sh?.candidates]);
   if (fill(el, sig, () => {
-    if (!rows.length) return !S.privacy && (rx || data?.port || data?.superFoxRxEnabled || data?.sfrxEnabled)
+    if (!rows.length) return !S.privacy && (rx || sh?.enabled || data?.port || data?.superFoxRxEnabled || data?.sfrxEnabled)
       ? h("div", { class: "empty", text: rx?.simulated ? "Simulated radio · No live audio" : "Waiting for decodes." }) : [];
     const out = [];
     let last = "";
     for (const r of rows) {
       const utc = new Date(r.utcMs).toISOString().slice(11, 23);
       const dial = r.dialHz == null ? "" : `${(r.dialHz / 1e6).toFixed(3)} MHz`;
-      const group = join(utc + " UTC", r.mode, dial, r.source, r.offAir ? "WAV playback" : "");
+      const status = verification.get(r.superHoundCandidate);
+      const proof = ({verified:"Verified frame", invalid:"Invalid code", checking:"Checking…", unavailable:"Verification unavailable"})[status];
+      const group = join(utc + " UTC", r.mode, dial, r.source, r.offAir ? "WAV playback" : "",
+        r.mode === "SuperFox" ? proof || "Unverified" : "");
       if (last !== group) {
         last = group;
         out.push(h("div", { class: "dsep", text: group }));
       }
+      const call = candidates.get(r.superHoundCandidate);
       out.push(h("div", { class: "dline" },
         h("span", { class: "n snr", text: signed(r.snr), title: "Signal-to-noise ratio (dB)" }),
         h("span", { class: "n dt", text: r.dt.toFixed(1), title: "Time offset (s)" }),
         h("span", { class: "n df", text: r.freq, title: "Audio offset (Hz)" }),
         h("span", { class: "bar" }),
         h("span", { class: "m", text: r.message }),
-        r.lowConfidence ? h("span", { class: "ctry", text: "Low confidence" }) : null));
+        call && status === "available" ? h("button", { type: "button", class: "btn small",
+          onclick: () => act("verifyFox", r.superHoundCandidate, {
+            title: "Check this SuperFox transmission?", ok: "Verify",
+            text: "DXVerify (9dx.cc) will receive the Fox callsign, UTC time and the verification code from this frame."
+          }) }, "Verify") : null,
+        call ? h("button", { type: "button", class: "btn small", disabled: status === "checking" || status === "invalid",
+          onclick: () => act("superHoundCall", r.superHoundCandidate) }, `Call ${call}`)
+          : r.lowConfidence ? h("span", { class: "ctry", text: "Low confidence" }) : null));
     }
     return out;
   }) && atBottom) el.scrollTop = el.scrollHeight;
 }
 
 function renderBand() {
-  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !s.ft2 && !wspr;
+  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !s.ft2 && !wspr && !s.superHound?.enabled;
   renderNotices($("bNotices"));
   const lock = !can || s.followingWSJTX;
   modeControls($("bMode"), lock);
   $("p-band").classList.toggle("ft2-listening", !!s.ft2);
-  if (s.ft2) $("externalDecodes").open = true;
+  if (s.ft2 || s.superHound?.enabled) $("externalDecodes").open = true;
   bandSelect($("bBand"), lock);
-  $("bBandHint").textContent = wspr ? "WSPR controls the receive dial" : s.ft2 ? "FT2 · Current dial only" : s.scout?.locked ? "Band Scout controls receive sampling"
+  $("bBandHint").textContent = s.superHound?.enabled ? "Super Hound stays on the current dial" : wspr ? "WSPR controls the receive dial" : s.ft2 ? "FT2 · Current dial only" : s.scout?.locked ? "Band Scout controls receive sampling"
     : s.followingWSJTX ? "Following WSJT-X's band and mode"
     : s.mode.name === "FT2" && !s.ft2DialReady ? "Select a preset or set a custom FT2 dial." : "";
   $("ft2Dial").hidden = s.mode.name !== "FT2" || !s.local || !!s.ft2;
@@ -1506,7 +1540,7 @@ function renderBand() {
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
   tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
-  $("tuneHint").textContent = wspr ? "Stop WSPR to restore station controls." : s.ft2 ? "Stop FT2 listening to restore station controls." : s.tuning
+  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? "Stop WSPR to restore station controls." : s.ft2 ? "Stop FT2 listening to restore station controls." : s.tuning
     ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
     : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most." + (s.tuner.supported ? " Antenna Tuner: the radio's automatic tuner." : " Monitor SWR on the radio.");
   const pane = pref("pane", "all");

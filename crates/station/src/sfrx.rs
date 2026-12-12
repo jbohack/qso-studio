@@ -1,5 +1,6 @@
-//! Optional SuperFox decoding of locally captured FT8 audio. Only complete,
-//! even, idle receive periods qualify. Nothing here feeds the QSO sequencer.
+//! SuperFox decoding of complete even FT8 periods on the locally controlled radio.
+//! Native frames alone carry typed messages suitable for sequencing. The optional
+//! WSJT-X helper's untyped text is for display.
 use crate::core::Job;
 use crate::files;
 use crate::receive::Period;
@@ -13,6 +14,8 @@ use std::sync::mpsc::{self, Sender, SyncSender};
 struct Work {
     period: Period,
     generation: u64,
+    sequence: u64,
+    native: bool,
     samples: Vec<f32>,
 }
 
@@ -22,19 +25,21 @@ pub(crate) struct AudioRx {
     pub(crate) generation: u64,
     pub(crate) version: u64,
     pub(crate) failed: bool,
+    pub(crate) fallback: bool,
     pub(crate) rows: VecDeque<Value>,
 }
 
 impl AudioRx {
     pub(crate) fn from_env(jobs: Sender<Job>) -> Result<Option<Self>, &'static str> {
-        let Some(exe) = std::env::var_os("QSOSTUDIO_SFRX") else {
-            return Ok(None);
-        };
         if files::simulate() {
             return Ok(None);
         }
-        let decoder = Sfrx::new(Path::new(&exe), files::support_dir())
-            .ok_or("QSOSTUDIO_SFRX requires the absolute path to a local sfrx executable.")?;
+        let exe = std::env::var_os("QSOSTUDIO_SFRX");
+        let fallback = exe
+            .as_ref()
+            .and_then(|path| Sfrx::new(Path::new(path), files::support_dir()));
+        let helper_available = fallback.is_some();
+        let bad_fallback = exe.is_some() && !helper_available;
         let (input, work) = mpsc::sync_channel::<Work>(1);
         let (finished, done) = mpsc::channel();
         std::thread::Builder::new()
@@ -43,27 +48,36 @@ impl AudioRx {
                 for Work {
                     period,
                     generation,
+                    sequence,
+                    native,
                     samples,
                 } in work
                 {
                     let at = period.receiver.mode.start_of_slot(period.slot);
-                    let output = decoder.decode(&files::all_stamp(at), &samples);
+                    let (rows, verification) = if native {
+                        qso_ftx::superfox::decode_frame(&samples)
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    // Give the native result priority. The helper can't distinguish free
+                    // text from structured call/report records, so it never drives Tx.
+                    let use_fallback = rows.is_empty() && fallback.is_some();
+                    let output = if use_fallback {
+                        fallback
+                            .as_ref()
+                            .and_then(|decoder| decoder.decode(&files::all_stamp(at), &samples))
+                    } else {
+                        Some(rows)
+                    };
                     let post = jobs.send(Box::new(move |me| {
-                        let current = me.receive_identity();
-                        if me.s.privacy_mode
-                            || me.receiver_busy()
-                            || me.scout.locked()
-                            || me.ft2.is_some()
-                            || current != period.receiver
-                            || me.receive_epoch() != period.epoch
-                            || !(0.0..=30.0).contains(&(qso_common::now() - at))
-                        {
-                            return;
-                        }
-                        if let Some(rx) = me.sfrx.as_mut().filter(|rx| rx.generation == generation)
-                        {
-                            rx.install(period, output);
-                        }
+                        me.superfox_decoded(
+                            period,
+                            sequence,
+                            generation,
+                            native && !use_fallback,
+                            output,
+                            verification,
+                        );
                     }));
                     if post.is_err() {
                         break;
@@ -77,7 +91,8 @@ impl AudioRx {
             done,
             generation: 0,
             version: 0,
-            failed: false,
+            failed: bad_fallback,
+            fallback: helper_available,
             rows: VecDeque::new(),
         }))
     }
@@ -95,7 +110,13 @@ impl AudioRx {
         self.version = self.version.wrapping_add(1);
     }
 
-    pub(crate) fn submit(&mut self, period: Period, samples: Vec<f32>) {
+    pub(crate) fn submit(
+        &mut self,
+        period: Period,
+        sequence: u64,
+        samples: Vec<f32>,
+        native: bool,
+    ) {
         if !eligible(&period) {
             return;
         }
@@ -104,6 +125,8 @@ impl AudioRx {
             .try_send(Work {
                 period,
                 generation: self.generation,
+                sequence,
+                native,
                 samples,
             })
             .is_err()
@@ -113,14 +136,26 @@ impl AudioRx {
         }
     }
 
-    fn install(&mut self, period: Period, output: Option<Vec<Raw>>) {
-        self.failed = output.is_none();
+    pub(crate) fn install(
+        &mut self,
+        period: Period,
+        native: bool,
+        rows: &[(Raw, Option<u64>)],
+        failed: bool,
+    ) {
+        self.failed = failed;
         self.version = self.version.wrapping_add(1);
         let utc_ms = period.slot.rem_euclid(5760) * 15_000;
-        for row in output.into_iter().flatten() {
+        let source = if native {
+            "Local audio"
+        } else {
+            "Local audio · WSJT-X sfrx"
+        };
+        for (row, id) in rows {
             self.rows.push_back(json!({
-                "mode": "SuperFox", "source": "Local audio · WSJT-X sfrx", "utcMs": utc_ms, "dialHz": period.receiver.dial,
+                "mode": "SuperFox", "source": source, "utcMs": utc_ms, "dialHz": period.receiver.dial,
                 "snr": row.snr, "dt": row.dt, "freq": row.freq, "message": row.text,
+                "verified": false, "superHoundCandidate": id.map(|id| id.to_string()),
             }));
             if self.rows.len() > 120 {
                 self.rows.pop_front();

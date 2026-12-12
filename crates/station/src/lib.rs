@@ -23,6 +23,8 @@ pub mod settings;
 pub mod sound;
 mod sfrx;
 mod superfox;
+mod superhound;
+mod fox_verify;
 pub mod timer;
 pub mod web;
 pub(crate) mod wspr;
