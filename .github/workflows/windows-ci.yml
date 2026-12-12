@@ -1,0 +1,47 @@
+name: Windows CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked --workspace --release
+      - name: Clippy
+        run: cargo clippy --locked --workspace --release --all-targets -- -D warnings
+      - name: Headless build (no window)
+        run: cargo build --locked --release -p qso-studio --no-default-features
+      - name: Decode a WAV recording with the C test
+        shell: pwsh
+        run: |
+          $ftx = 'Sources/FTX'
+          $sources = Get-ChildItem $ftx, "$ftx/ft8", "$ftx/fft", "$ftx/common" -Filter '*.c' -File |
+            Select-Object -ExpandProperty FullName
+          $engineTest = Join-Path $env:RUNNER_TEMP 'qso-engine-test.exe'
+          gcc -O3 -ffast-math -I $ftx Tests/engine_test.c @sources -lm -o $engineTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:VERBOSE = '1'
+          $decodes = & $engineTest 'Tests/wav/191111_110115.wav'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $decodes
+          if (-not ($decodes -cmatch '\bGJ0KYZ RK9AX MO05$')) {
+            throw 'Expected GJ0KYZ RK9AX MO05 from Tests/wav/191111_110115.wav'
+          }

@@ -356,8 +356,7 @@ pub struct Inner {
 impl Inner {
     // MARK: Setup
 
-    fn new(jobs: Sender<Job>, decode_tx: Sender<DecodeJob>) -> Inner {
-        let (s, origin) = Settings::load();
+    fn new(s: Settings, origin: Origin, jobs: Sender<Job>, decode_tx: Sender<DecodeJob>) -> Inner {
         let resources = crate::resources_dir();
         let cty = Arc::new(CountryFile::open_default(Some(&resources)));
         let psk_ctx = Arc::new(Mutex::new(PskContext::default()));
@@ -2631,16 +2630,27 @@ pub fn clear_spot(signals: &[i32], from: i32, bw: i32, range: (i32, i32)) -> Opt
 /// worker, and the web server.
 pub struct Station {
     pub inner: Arc<Mutex<Inner>>,
-    web: Mutex<Option<Arc<crate::web::WebServer>>>,
     _awake: Option<keepawake::KeepAwake>,
     port: u16,
 }
 
 impl Station {
-    pub fn launch(port: u16) -> Arc<Station> {
+    pub fn launch(port: u16) -> std::io::Result<Arc<Station>> {
+        let (settings, origin) = Settings::load();
+        let local_only = !settings.web_enabled;
+        // Own the port before opening audio, importing logs, or scheduling a radio connection.
+        let listener = crate::web::bind(port, local_only)?;
+        let port = listener.local_addr()?.port();
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
         let (dec_tx, dec_rx) = mpsc::channel::<DecodeJob>();
-        let inner = Arc::new(Mutex::new(Inner::new(jobs_tx.clone(), dec_tx)));
+        let inner = Arc::new(Mutex::new(Inner::new(settings, origin, jobs_tx.clone(), dec_tx)));
+        let handler = Arc::new(crate::api::Api { inner: inner.clone() });
+        let web = crate::web::WebServer::new(port, local_only, handler);
+        {
+            let mut state = inner.lock().unwrap();
+            state.web_server = Some(web.clone());
+            state.apply_web_enabled();
+        }
         // Keeps the computer awake while QSO Studio is open (the display may still turn off). Idle
         // sleep suspends USB: the radio's audio stops, and its USB sound device can stay stuck.
         let awake = keepawake::Builder::default()
@@ -2653,8 +2663,8 @@ impl Station {
         crate::platform::latency_critical();
         spawn_main_loop(inner.clone(), jobs_rx);
         spawn_decoder(jobs_tx, dec_rx);
-        let st = Arc::new(Station { inner, web: Mutex::new(None), _awake: awake, port });
-        st.update_web();
+        let st = Arc::new(Station { inner, _awake: awake, port });
+        web.start(listener);
         {
             // Windows logging off or shutting down under the app: after the radio's raw unkey,
             // close everything properly.
@@ -2678,24 +2688,11 @@ impl Station {
                 }
             });
         }
-        st
+        Ok(st)
     }
 
-    /// Starts or stops the web server to match the setting.
-    pub fn update_web(self: &Arc<Self>) {
-        let enabled = self.inner.lock().unwrap().s.web_enabled;
-        let mut web = self.web.lock().unwrap();
-        if web.is_none() {
-            // The desktop window uses the server too: it always runs, on localhost at least.
-            let handler: Arc<dyn crate::web::Handler> = Arc::new(crate::api::Api { inner: self.inner.clone() });
-            let w = crate::web::WebServer::new(self.port, handler);
-            w.set_local_only(!enabled);
-            w.start();
-            self.inner.lock().unwrap().web_server = Some(w.clone());
-            *web = Some(w);
-        }
-        drop(web);
-        self.inner.lock().unwrap().apply_web_enabled();
+    pub fn web_port(&self) -> u16 {
+        self.port
     }
 
     pub fn web_urls(&self) -> Vec<String> {
@@ -2838,7 +2835,8 @@ mod tests {
 
         let (jobs, _jobs_rx) = mpsc::channel();
         let (decode_tx, _decode_rx) = mpsc::channel();
-        let mut station = Inner::new(jobs, decode_tx);
+        let (settings, origin) = Settings::load();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
         assert!(station.radio_connected());
         assert!(station.radio.simulated());
         assert!(matches!(station.rx.state(), RxState::Off));
