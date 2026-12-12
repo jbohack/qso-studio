@@ -561,6 +561,9 @@ impl Inner {
     // MARK: Controls
 
     pub fn web_perform(&mut self, action: &str, value: Option<&str>) -> ActionResult {
+        if self.shutting_down {
+            return ActionResult::fail("QSO Studio is shutting down");
+        }
         if files::simulate() {
             match action {
                 "lotwRetry" | "lotwUploadLog" => return ActionResult::fail("LoTW uploads are disabled in a dry run"),

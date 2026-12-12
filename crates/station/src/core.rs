@@ -357,6 +357,7 @@ pub struct Inner {
     last_alert: HashMap<String, f64>,
     /// Set by the main loop when the computer has just woken: what was scheduled is stale.
     woke_from_sleep: bool,
+    pub(crate) shutting_down: bool,
 
     audio_retry_at: f64,
     audio_lost_at: Option<f64>,
@@ -459,6 +460,7 @@ impl Inner {
             disconnected_by_hand: false,
             last_alert: HashMap::new(),
             woke_from_sleep: false,
+            shutting_down: false,
             audio_retry_at: 0.0,
             audio_lost_at: None,
             band_seen: String::new(),
@@ -844,6 +846,7 @@ impl Inner {
     }
 
     fn shutdown(&mut self) -> Receiver<()> {
+        self.shutting_down = true;
         self.halt_tx();
         let closed = self.radio.disconnect_with_completion();
         self.rx.stop();
@@ -2727,6 +2730,7 @@ pub fn clear_spot(signals: &[i32], from: i32, bw: i32, range: (i32, i32)) -> Opt
 pub struct Station {
     pub inner: Arc<Mutex<Inner>>,
     _awake: Option<keepawake::KeepAwake>,
+    shutdown_lock: Mutex<()>,
     port: u16,
 }
 
@@ -2760,7 +2764,7 @@ impl Station {
         crate::platform::latency_critical();
         spawn_main_loop(inner.clone(), jobs_rx);
         spawn_decoder(jobs_tx, dec_rx);
-        let st = Arc::new(Station { inner, _awake: awake, port });
+        let st = Arc::new(Station { inner, _awake: awake, port, shutdown_lock: Mutex::new(()) });
         web.start(listener);
         {
             // Windows logging off or shutting down under the app: after the radio's raw unkey,
@@ -2778,7 +2782,7 @@ impl Station {
             crate::platform::on_will_sleep(move || {
                 if let Some(s) = weak.upgrade() {
                     let mut me = s.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if me.running || me.tuning || me.radio.transmitting() || me.tx_queued() {
+                    if !me.shutting_down && (me.running || me.tuning || me.radio.transmitting() || me.tx_queued()) {
                         me.halt_tx();
                         me.log("The computer is going to sleep: stopped transmitting");
                     }
@@ -2798,8 +2802,13 @@ impl Station {
 
     /// Stops transmitting and lets go of the radio (closing the window, Ctrl-C, shutdown).
     pub fn shutdown(&self) {
+        // Concurrent exit paths wait for the first caller to finish closing the radio.
+        let _shutdown = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (closed, local_log) = {
             let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if me.shutting_down {
+                return;
+            }
             (me.shutdown(), me.local_log.clone())
         };
         // Wait outside the station lock. The status flag clears before the CAT worker closes.
@@ -2823,12 +2832,13 @@ fn spawn_main_loop(inner: Arc<Mutex<Inner>>, jobs: Receiver<Job>) {
                 let idle_from = qso_common::now();
                 let got = jobs.recv_timeout(wait);
                 let slept = qso_common::now() - idle_from > 5.0;
-                if slept {
-                    inner.lock().unwrap_or_else(|e| e.into_inner()).woke_from_sleep = true;
+                let mut me = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if me.shutting_down {
+                    return;
                 }
+                me.woke_from_sleep |= slept;
                 match got {
                     Ok(job) => {
-                        let mut me = inner.lock().unwrap_or_else(|e| e.into_inner());
                         if me.woke_from_sleep {
                             me.tick(); // stop a stale transmission before anything else runs
                         }
@@ -2840,7 +2850,6 @@ fn spawn_main_loop(inner: Arc<Mutex<Inner>>, jobs: Receiver<Job>) {
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         next_tick = Instant::now() + Duration::from_millis(50);
-                        let mut me = inner.lock().unwrap_or_else(|e| e.into_inner());
                         me.tick();
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -2981,6 +2990,30 @@ mod tests {
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
         assert!(!api.perform("set", Some("depth=1"), false).ok);
         assert!(api.api("settings", &HashMap::new(), false).is_none());
+        assert!(api.perform("connect", None, true).ok);
+        let (jobs, jobs_rx) = mpsc::channel::<Job>();
+        let (would_run, ran) = mpsc::channel();
+        jobs.send(Box::new(move |_: &mut Inner| would_run.send(()).unwrap())).unwrap();
+        let (on, off, closed) = {
+            let mut station = api.inner.lock().unwrap();
+            station.schedule(TxPlan { slot, message: "CQ K1ABC FN42".into(), kind: TxKind::Cq, call: None });
+            let pending = station.pending.last().unwrap();
+            let (on, off) = (pending.on.clone(), pending.off.clone());
+            station.radio.ptt(true, 10.0, 0);
+            assert!(station.radio.transmitting());
+            (on, off, station.shutdown())
+        };
+        // The closing station must reject a request arriving before the caller has finished shutdown.
+        assert!(!api.perform("connect", None, true).ok);
+        assert!(!api.perform("tune", Some("1"), true).ok);
+        assert!(on.is_cancelled() && off.is_cancelled());
+        on.perform();
+        off.perform();
+        closed.recv_timeout(Duration::from_secs(1)).unwrap();
+        spawn_main_loop(api.inner.clone(), jobs_rx);
+        assert_eq!(ran.recv_timeout(Duration::from_secs(1)), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert!(!api.inner.lock().unwrap().radio_connected());
+        assert!(!api.inner.lock().unwrap().radio.transmitting());
         drop(api); // Join the radio worker before checking the listener.
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
