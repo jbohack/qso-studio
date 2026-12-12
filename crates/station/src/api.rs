@@ -41,6 +41,16 @@ impl Handler for Api {
         }
         // Recheck access after building a potentially large report off the station lock.
         let private = me.s.privacy_mode;
+        if name == "catalog" {
+            if !local || private {
+                return None;
+            }
+            let catalog = me.catalog.as_ref()?.clone();
+            drop(me);
+            let bytes = serde_json::to_vec(&catalog.search(q)).ok()?;
+            let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            return (!me.shutting_down && !me.s.privacy_mode).then_some(bytes);
+        }
         let generation = me.log_generation;
         let report = |bytes: Vec<u8>| {
             let current = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -131,6 +141,22 @@ impl Handler for Api {
         }
         if !local && (!me.s.web_enabled || !remote_control(action, value)) {
             return ActionResult::fail("Use QSO Studio on the station computer to change this");
+        }
+        if matches!(action, "catalogImport" | "catalogSave" | "catalogPin") {
+            if !local || me.s.privacy_mode {
+                return ActionResult::fail("The catalogue is available on the station computer with privacy mode off.");
+            }
+            let Some(catalog) = me.catalog.clone() else {
+                return ActionResult::fail("The catalogue is unavailable.");
+            };
+            drop(me);
+            return match value {
+                Some(value) => match catalog.action(action, value) {
+                    Ok(message) => ActionResult::ok_with(message),
+                    Err(message) => ActionResult::fail(message),
+                },
+                None => ActionResult::fail("Catalogue action requires a value."),
+            };
         }
         if me.beacon.is_some() && !beacon_action_allowed(action, value) {
             return ActionResult::fail("Stop the WSPR beacon before changing station controls.");

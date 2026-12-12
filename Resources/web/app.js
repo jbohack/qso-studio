@@ -120,7 +120,7 @@ async function act(action, value = null, confirm = null, report = toast) {
     return false;
   }
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), action === "awardDownload" ? 35000 : 8000);
+  const timer = setTimeout(() => ctl.abort(), ["awardDownload", "catalogImport"].includes(action) ? 35000 : 8000);
   try {
     const r = await fetch("/api/action", {
       method: "POST", cache: "no-store", signal: ctl.signal,
@@ -298,6 +298,7 @@ async function refreshState() {
     const off = s.now * 1000 - (t0 + t1) / 2;
     if (t1 - t0 < 400 || !lastOK) clockOffset = !lastOK || Math.abs(off - clockOffset) > 1000 ? off : clockOffset * 0.75 + off * 0.25;
     const privacyChanged = S && S.privacy !== s.privacy;
+    const atlasAccessChanged = S && (privacyChanged || S.local !== s.local);
     const newGoalNotice = s.goal?.notice && s.goal.notice !== S?.goal?.notice;
     S = s; lastOK = t1;
     if (privacyChanged) {
@@ -307,6 +308,7 @@ async function refreshState() {
       clearExternalDecodes();
       clearWsprData();
     }
+    if (atlasAccessChanged) clearPrivateAtlasState();
     if (newGoalNotice && !s.privacy && !s.swrAlert && !s.notice && $("toast").hidden) toast(s.goal.notice);
     setOffline(false);
   } catch {
@@ -2182,6 +2184,7 @@ function portableLastQso(last) {
 }
 
 function renderPotaPage() {
+  renderAtlasAvailability();
   const enabled = potaReady();
   $("potaContent").hidden = !enabled || !POTA;
   const unavailable = $("potaUnavailable");
@@ -4493,6 +4496,322 @@ $("wsprBeaconStop").addEventListener("click", () => changeWspr("beaconStop"));
 $("wsprBeaconForm").addEventListener("submit", startWsprBeacon);
 $("wsprReportLookup").addEventListener("click", lookupWsprReports);
 $("wsprFit").addEventListener("click", fitWsprMap);
+
+// ---------------------------------------------------------------- offline reference atlas
+
+let atlasPosition = null, atlasItems = [], atlasSearchSeq = 0, atlasGpsSeq = 0;
+let atlasSession = 0, atlasBusy = false, atlasGpsPending = false, atlasLoaded = false;
+const atlasAvailable = () => !!(S?.local && loopbackPage && !S.privacy);
+const atlasOnline = () => atlasAvailable() && $("offline").hidden && !document.body.classList.contains("stale");
+const atlasPoint = (lat, lon) => Number.isFinite(lat) && Math.abs(lat) <= 90
+  && Number.isFinite(lon) && Math.abs(lon) <= 180;
+const atlasStatus = (id, message) => setText($(id), message);
+const atlasSource = (item) => join(item.source === "csv" ? "Local CSV" : item.source === "manual" ? "Manual entry" : item.source,
+  item.sourceDate ? (item.source === "csv" ? "file date " : "") + item.sourceDate : "",
+  item.ageDays == null ? "" : plural(item.ageDays, "day") + " old");
+
+function clearPrivateAtlasState() {
+  atlasSession++;
+  atlasSearchSeq++;
+  atlasGpsSeq++;
+  atlasPosition = null;
+  atlasItems = [];
+  atlasBusy = atlasGpsPending = atlasLoaded = false;
+  for (const id of ["atlasSearchForm", "atlasCoordinateForm", "atlasLocatorForm", "atlasManualForm"]) $(id).reset();
+  for (const id of ["atlasMap", "atlasMapCaption", "atlasResults", "atlasSources", "atlasSearchStatus", "atlasPositionStatus", "atlasToolsStatus"])
+    $(id).replaceChildren();
+  $("atlasPanel").hidden = true;
+  $("atlasPanel").open = false;
+}
+
+function renderAtlasAvailability() {
+  const available = atlasAvailable();
+  const panel = $("atlasPanel");
+  if (!available && !panel.hidden) clearPrivateAtlasState();
+  panel.hidden = !available;
+  if (!available || !panel.open) return;
+  const writable = atlasOnline() && !atlasBusy;
+  $("atlasUseGrid").hidden = !atlasPosition;
+  $("atlasUseGrid").disabled = !atlasCanCopy();
+  $("atlasClearPosition").hidden = !atlasPosition && !atlasGpsPending;
+  $("atlasGps").disabled = atlasGpsPending;
+  for (const el of panel.querySelectorAll("#atlasImportPota, #atlasImportSota, #atlasManualForm button, .atlas-pin"))
+    el.disabled = !writable;
+  for (const el of panel.querySelectorAll(".atlas-copy")) el.disabled = !atlasCanCopy();
+  if (!atlasLoaded && atlasOnline()) searchAtlas();
+}
+
+async function searchAtlas() {
+  if (!atlasAvailable()) return;
+  if (!atlasOnline()) {
+    atlasStatus("atlasSearchStatus", "Reconnect to QSO Studio to search its local reference lists.");
+    return;
+  }
+  atlasLoaded = true;
+  const seq = ++atlasSearchSeq;
+  const params = new URLSearchParams();
+  const q = $("atlasQuery").value.trim(), program = $("atlasProgram").value, date = $("atlasDate").value;
+  if (q) params.set("q", q);
+  if (program) params.set("program", program);
+  if (date) params.set("date", date);
+  if ($("atlasSaved").checked) params.set("saved", "1");
+  if (atlasPosition) {
+    params.set("lat", atlasPosition.latitude);
+    params.set("lon", atlasPosition.longitude);
+  }
+  atlasItems = [];
+  $("atlasResults").replaceChildren();
+  drawAtlasMap();
+  atlasStatus("atlasSearchStatus", "Searching local reference lists…");
+  try {
+    const data = await getJSON("/api/catalog?" + params);
+    if (seq !== atlasSearchSeq || !atlasAvailable()) return;
+    if (!data.available) {
+      $("atlasSources").replaceChildren();
+      atlasStatus("atlasSearchStatus", data.message || "Reference lists are unavailable.");
+      return;
+    }
+    atlasItems = data.items || [];
+    const sources = (data.sources || []).map((s) => join(s.program?.toUpperCase(), atlasSource(s)));
+    atlasStatus("atlasSources", sources.join("  /  "));
+    atlasStatus("atlasSearchStatus", atlasItems.length
+      ? join(plural(atlasItems.length, "reference"), atlasPosition ? "closest mapped references first" : "",
+        data.asOfDate ? "validity checked for " + data.asOfDate + " UTC" : "", data.message)
+      : data.message || "No matching references. Import a local list or add a reference manually.");
+    renderAtlasResults();
+    drawAtlasMap();
+  } catch {
+    if (seq !== atlasSearchSeq || !atlasAvailable()) return;
+    atlasStatus("atlasSearchStatus", "Could not read the local reference lists. Try searching again.");
+  }
+}
+
+function atlasCanCopy() {
+  return atlasOnline() && !$("potaContent").hidden && !$("potaActivationForm").hidden;
+}
+
+function copyAtlasReference(item) {
+  if (!atlasCanCopy()) return;
+  if (item.program === "sota") {
+    const summit = $("sotaSummit");
+    if (!summit) return;
+    summit.value = item.reference;
+    summit.focus();
+    return;
+  }
+  const park = $("potaPark"), location = $("potaLocation");
+  const existing = park.value.trim().toUpperCase();
+  if (existing.split(/[\s,]+/).includes(item.reference)) {
+    park.focus();
+    return;
+  }
+  const region = /^[A-Z]{2}-[A-Z0-9]{1,3}$/.test(item.region || "") ? item.region : "";
+  if (existing) {
+    if (typeof addPortableParkRow === "function") addPortableParkRow(item.reference, region);
+    else atlasStatus("atlasSearchStatus", "Clear or add to the existing park field before copying another park.");
+    return;
+  }
+  park.value = item.reference;
+  if (region) location.value = region;
+  park.focus();
+}
+
+function renderAtlasResults() {
+  $("atlasResults").replaceChildren(...atlasItems.map((item, i) => {
+    const details = join(item.region, item.distanceKm == null ? "" : formatAtlasDistance(item.distanceKm),
+      item.validFrom || item.validTo ? `Valid ${item.validFrom || "…"} to ${item.validTo || "…"}` : "",
+      item.active === false ? "Marked inactive" : item.valid === false ? "Outside validity dates" : "");
+    const source = atlasSource(item);
+    return h("div", { class: "pota-list-row", id: "atlasResult" + i, tabindex: "-1" },
+      h("div", null, h("strong", { class: "mono", text: item.reference }), item.name ? " · " + item.name : "",
+        h("div", { class: "hint", text: join(item.program?.toUpperCase(), details) }),
+        source ? h("div", { class: "hint", text: source }) : null),
+      h("div", { class: "pota-actions" },
+        h("button", { class: "btn small atlas-pin", type: "button", "aria-pressed": String(!!item.saved),
+          "aria-label": `${item.saved ? "Unsave" : "Save"} ${item.reference}`, onclick: () => changeAtlas("catalogPin",
+            JSON.stringify({ program: item.program, reference: item.reference, saved: !item.saved }), "atlasSearchStatus") },
+        item.saved ? "Saved" : "Save"),
+        h("button", { class: "btn small atlas-copy", type: "button", "aria-label": "Copy " + item.reference + " to activation",
+          onclick: () => copyAtlasReference(item) }, "Copy to activation")));
+  }));
+  renderAtlasAvailability();
+}
+
+function formatAtlasDistance(km) {
+  return (km < 10 ? km.toFixed(1) : Math.round(km).toLocaleString()) + " km";
+}
+
+// North is up. Use great-circle distance and initial bearing so nearby markers across
+// the antimeridian stay close and the radial scale works at high latitudes.
+function atlasPolar(center, point) {
+  const rad = Math.PI / 180, from = center.latitude * rad, to = point.latitude * rad;
+  const lon = (point.longitude - center.longitude) * rad;
+  const hav = Math.sin((to - from) / 2) ** 2 + Math.cos(from) * Math.cos(to) * Math.sin(lon / 2) ** 2;
+  return {
+    km: 12742 * Math.asin(Math.sqrt(Math.min(1, hav))),
+    bearing: Math.atan2(Math.sin(lon) * Math.cos(to), Math.cos(from) * Math.sin(to) - Math.sin(from) * Math.cos(to) * Math.cos(lon)),
+  };
+}
+
+function drawAtlasMap() {
+  const map = $("atlasMap");
+  const mapped = atlasItems.map((item, i) => ({ item, i })).filter(({ item }) => atlasPoint(item.latitude, item.longitude));
+  const center = atlasPosition || mapped[0]?.item;
+  map.hidden = !center;
+  if (!center) {
+    map.replaceChildren();
+    atlasStatus("atlasMapCaption", "Enter a position or find references with coordinates to plot them.");
+    return;
+  }
+  const points = mapped.map(({ item, i }) => ({ item, i, ...atlasPolar(center, item) }));
+  const farthest = Math.max(1, ...points.map(({ km }) => km));
+  const radius = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 21000].find((km) => km >= farthest);
+  const label = (text, className) => h("span", { class: "atlas-map-label " + className, "aria-hidden": "true", text });
+  map.replaceChildren(label("N", "north"), label("E", "east"), label("S", "south"), label("W", "west"),
+    h("i", { class: "atlas-map-ring atlas-map-ring-outer", "aria-hidden": "true" }),
+    h("i", { class: "atlas-map-ring atlas-map-ring-inner", "aria-hidden": "true" }),
+    ...points.map(({ item, i, km, bearing }) => {
+      const title = join(item.reference, item.name, formatAtlasDistance(km));
+      const x = 50 + Math.sin(bearing) * km / radius * 43;
+      const y = 50 - Math.cos(bearing) * km / radius * 43;
+      return h("button", { class: "atlas-marker " + (item.program === "sota" ? "atlas-summit" : "atlas-park"),
+        type: "button", "aria-label": title, title, style: `left:${x}%;top:${y}%`,
+        onclick: () => $("atlasResult" + i)?.focus() });
+    }));
+  if (atlasPosition) map.append(h("span", { class: "atlas-marker atlas-origin", role: "img",
+    "aria-label": "Portable position", title: "Portable position" }));
+  atlasStatus("atlasMapCaption", join(atlasPosition ? "Centered on your portable position" : "Centered on " + center.reference,
+    `outer ring ${formatAtlasDistance(radius)}`, "circle park / diamond summit", "local reference lists and Maidenhead"));
+}
+
+// Use half-open Maidenhead fields, including the longitude wrap and the northern endpoint.
+function atlasGrid(latitude, longitude) {
+  const x = longitude === 180 ? 0 : Math.min(longitude + 180, 360 - 1e-12);
+  const y = Math.min(latitude + 90, 180 - 1e-12);
+  const fieldX = Math.floor(x / 20), fieldY = Math.floor(y / 10);
+  const squareX = Math.floor(x / 2) % 10, squareY = Math.floor(y) % 10;
+  const subX = Math.min(23, Math.floor((x % 2) * 12));
+  const subY = Math.min(23, Math.floor((y % 1) * 24));
+  const alpha = (i) => String.fromCharCode(65 + i);
+  return alpha(fieldX) + alpha(fieldY) + squareX + squareY + alpha(subX) + alpha(subY);
+}
+
+function useAtlasPosition(latitude, longitude, grid, note) {
+  if (!atlasAvailable()) return;
+  if (!atlasPoint(latitude, longitude)) {
+    atlasStatus("atlasPositionStatus", "Enter a latitude from −90 to 90 and a longitude from −180 to 180.");
+    return;
+  }
+  atlasGpsSeq++;
+  atlasGpsPending = false;
+  atlasPosition = { latitude, longitude, grid: grid || atlasGrid(latitude, longitude) };
+  atlasStatus("atlasPositionStatus", join(atlasPosition.grid, note));
+  renderAtlasAvailability();
+  drawAtlasMap();
+  searchAtlas();
+}
+
+function clearAtlasPosition() {
+  atlasSearchSeq++;
+  atlasGpsSeq++;
+  atlasGpsPending = false;
+  atlasPosition = null;
+  atlasItems = [];
+  $("atlasResults").replaceChildren();
+  $("atlasCoordinateForm").reset();
+  $("atlasLocatorForm").reset();
+  atlasStatus("atlasPositionStatus", "");
+  renderAtlasAvailability();
+  drawAtlasMap();
+  searchAtlas();
+}
+
+function getAtlasGps() {
+  if (!atlasAvailable() || atlasGpsPending) return;
+  if (!navigator.geolocation || !window.isSecureContext) {
+    atlasStatus("atlasPositionStatus", "Device location is unavailable here. Enter coordinates or a Maidenhead locator.");
+    return;
+  }
+  const seq = ++atlasGpsSeq;
+  atlasGpsPending = true;
+  renderAtlasAvailability();
+  atlasStatus("atlasPositionStatus", "Requesting location permission…");
+  const failed = (error) => {
+    if (seq !== atlasGpsSeq || !atlasAvailable()) return;
+    atlasGpsPending = false;
+    renderAtlasAvailability();
+    atlasStatus("atlasPositionStatus", (error?.code === 1 ? "Location access was denied." : "Device location is unavailable.")
+      + " Enter coordinates or a Maidenhead locator.");
+  };
+  try {
+    navigator.geolocation.getCurrentPosition(({ coords }) => {
+      if (seq !== atlasGpsSeq || !atlasAvailable()) return;
+      const { latitude, longitude, accuracy } = coords;
+      if (!atlasPoint(latitude, longitude)) { failed(); return; }
+      useAtlasPosition(latitude, longitude, "", `device location, accuracy about ${Math.round(accuracy)} m`);
+    }, failed, { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 });
+  } catch { failed(); }
+}
+
+async function changeAtlas(action, value, status) {
+  if (atlasBusy || !atlasOnline()) return false;
+  const session = atlasSession;
+  atlasBusy = true;
+  renderAtlasAvailability();
+  atlasStatus(status, action === "catalogImport" ? "Importing local reference list…" : "Saving…");
+  let report = "";
+  const ok = await act(action, value, null, (message) => { report = message; });
+  if (session !== atlasSession || !atlasAvailable()) return false;
+  atlasBusy = false;
+  renderAtlasAvailability();
+  atlasStatus(status, report || (ok ? "Saved." : "Could not save the reference list."));
+  if (ok) await searchAtlas();
+  return session === atlasSession && ok;
+}
+
+$("atlasPanel").addEventListener("toggle", renderAtlasAvailability);
+$("atlasSearchForm").addEventListener("submit", (e) => { e.preventDefault(); searchAtlas(); });
+$("atlasSaved").addEventListener("change", searchAtlas);
+$("atlasCoordinateForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  useAtlasPosition($("atlasLatitude").valueAsNumber, $("atlasLongitude").valueAsNumber, "", "operator-entered coordinates");
+});
+$("atlasLocatorForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const grid = $("atlasLocator").value.trim().toUpperCase();
+  const center = wsprGridCentre(grid);
+  if (!center) {
+    atlasStatus("atlasPositionStatus", "Enter a four- or six-character Maidenhead locator, such as FN42 or FN42AB.");
+    return;
+  }
+  useAtlasPosition(...center, grid, "locator center, approximate");
+});
+$("atlasGps").addEventListener("click", getAtlasGps);
+$("atlasClearPosition").addEventListener("click", clearAtlasPosition);
+$("atlasUseGrid").addEventListener("click", () => {
+  const grid = $("potaGrid");
+  if (!grid || !atlasCanCopy() || !atlasPosition) return;
+  grid.value = atlasPosition.grid;
+  grid.focus();
+});
+$("atlasImportPota").addEventListener("click", () => changeAtlas("catalogImport", "pota", "atlasToolsStatus"));
+$("atlasImportSota").addEventListener("click", () => changeAtlas("catalogImport", "sota", "atlasToolsStatus"));
+$("atlasManualForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!atlasAvailable()) return;
+  const field = (id) => $(id).value.trim();
+  const latitude = $("atlasManualLat").valueAsNumber, longitude = $("atlasManualLon").valueAsNumber;
+  if ((Number.isNaN(latitude) !== Number.isNaN(longitude)) ||
+      (!Number.isNaN(latitude) && !atlasPoint(latitude, longitude))) {
+    atlasStatus("atlasToolsStatus", "Enter both reference coordinates or leave both empty.");
+    return;
+  }
+  const item = { program: field("atlasManualProgram"), reference: field("atlasManualRef").toUpperCase(),
+    name: field("atlasManualName") || undefined, region: field("atlasManualRegion").toUpperCase() || undefined,
+    latitude: Number.isNaN(latitude) ? undefined : latitude, longitude: Number.isNaN(longitude) ? undefined : longitude,
+    validFrom: field("atlasManualFrom") || undefined, validTo: field("atlasManualTo") || undefined };
+  await changeAtlas("catalogSave", JSON.stringify(item), "atlasToolsStatus");
+});
 
 // ---------------------------------------------------------------- start
 

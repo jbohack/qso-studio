@@ -326,6 +326,7 @@ pub struct Inner {
     pub(crate) history: crate::history::History,
     pub(crate) scout: crate::scout::Scout,
     pub(crate) pota: crate::pota::Pota,
+    pub(crate) catalog: Option<Arc<crate::catalog::Store>>,
     psk_ctx: Arc<Mutex<PskContext>>,
     jobs: Sender<Job>,
     decode_tx: SyncSender<DecodeJob>,
@@ -461,6 +462,7 @@ impl Inner {
             history: crate::history::History::start(data.clone(), &s, cty.clone()),
             scout: crate::scout::Scout::new(data.join("scout-recovery-v1.json")),
             pota: crate::pota::Pota::recover_draft(),
+            catalog: None,
             cty,
             psk_ctx,
             jobs,
@@ -3832,6 +3834,7 @@ impl Station {
         let (dec_tx, dec_rx) = mpsc::sync_channel::<DecodeJob>(1);
         let superfox_rx = crate::superfox::SuperFoxRx::from_env(settings.privacy_mode);
         let mut state = Inner::new(settings, origin, jobs_tx.clone(), dec_tx);
+        state.catalog = Some(Arc::new(crate::catalog::Store::open(files::support_dir())));
         state.superfox_rx = superfox_rx;
         match crate::sfrx::AudioRx::from_env(jobs_tx.clone()) {
             Ok(rx) => state.sfrx = rx,
@@ -4629,6 +4632,37 @@ mod tests {
         assert!(get("log", &[("scope", "all")], true)["entries"][0]["confirmed"].is_null());
         assert!(!api.perform("awardPreviewImport", None, true).ok);
     }
+    #[test]
+    fn catalog_actions_and_results_are_local_and_respect_privacy() {
+        if !in_simulated_child("core::tests::catalog_actions_and_results_are_local_and_respect_privacy") {
+            return;
+        }
+        use crate::web::Handler;
+        let (jobs, _jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.web_enabled = true;
+        settings.privacy_mode = false;
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        station.catalog = Some(Arc::new(crate::catalog::Store::open(files::support_dir())));
+        let connected = station.radio_connected();
+        let diagnostics = station.diagnostics.clone();
+        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)), diagnostics };
+        let query = HashMap::new();
+        let input = r#"{"program":"sota","reference":"W1/HA-001","latitude":45.5,"longitude":-70.0}"#;
+        assert!(api.api("catalog", &query, false).is_none());
+        assert!(!api.perform("catalogSave", Some(input), false).ok);
+        assert!(api.perform("catalogSave", Some(input), true).ok);
+        let view: serde_json::Value = serde_json::from_slice(&api.api("catalog", &query, true).unwrap()).unwrap();
+        assert_eq!(view["items"][0]["reference"], "W1/HA-001");
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(api.api("catalog", &query, true).is_none());
+        assert!(!api.perform("catalogSave", Some(input), true).ok);
+        let station = api.inner.lock().unwrap();
+        assert_eq!(station.radio_connected(), connected);
+        assert!(!station.tx_queued());
+    }
+
     #[test]
     fn pending_key_cannot_cross_a_radio_reconnect() {
         if !in_simulated_child("core::tests::pending_key_cannot_cross_a_radio_reconnect") {

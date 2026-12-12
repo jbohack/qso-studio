@@ -1050,3 +1050,52 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 #spotDraftText { user-select: text; overflow-wrap: anywhere; }
 #spotDraft .pota-actions { margin-top: 8px; }
 #huntProgram, #huntScope { width: auto; max-width: 100%; }
+.atlas-panel { margin-top: 12px; min-width: 0; }
+.atlas-panel > summary, .atlas-tools > summary { cursor: pointer; font-weight: 650; }
+.atlas-body { display: grid; gap: 12px; margin-top: 12px; }
+.atlas-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; }
+.atlas-fields > label { min-width: 0; display: grid; align-content: end; gap: 4px; }
+.atlas-fields > button { justify-self: start; }
+.atlas-wide { grid-column: 1 / -1; }
+.atlas-check { display: inline-flex; gap: 6px; align-items: center; }
+.atlas-workspace {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start; gap: 12px;
+}
+.atlas-position { display: grid; gap: 10px; padding: 12px; background: var(--card2); border-radius: 10px; }
+.atlas-position h3 { margin: 0; }
+.atlas-map {
+  width: min(100%, 340px); aspect-ratio: 1; position: relative; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 12px; background:
+    linear-gradient(var(--line), var(--line)) center / 86% 1px no-repeat,
+    linear-gradient(var(--line), var(--line)) center / 1px 86% no-repeat,
+    var(--card2);
+}
+.atlas-map-ring {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  border: 1px solid var(--line); border-radius: 50%; aspect-ratio: 1; pointer-events: none;
+}
+.atlas-map-ring-outer { width: 86%; }
+.atlas-map-ring-inner { width: 43%; }
+.atlas-map-label { position: absolute; color: var(--muted); font-size: 10px; line-height: 1; }
+.atlas-map-label.north { top: 2%; left: 50%; transform: translateX(-50%); }
+.atlas-map-label.south { bottom: 2%; left: 50%; transform: translateX(-50%); }
+.atlas-map-label.east { right: 2%; top: 50%; transform: translateY(-50%); }
+.atlas-map-label.west { left: 2%; top: 50%; transform: translateY(-50%); }
+.atlas-marker {
+  position: absolute; width: 11px; height: 11px; padding: 0; border: 1px solid var(--card);
+  transform: translate(-50%, -50%); border-radius: 50%; background: var(--accent);
+}
+.atlas-marker.atlas-summit { border-radius: 1px; transform: translate(-50%, -50%) rotate(45deg); background: var(--text); }
+.atlas-marker.atlas-origin {
+  left: 50%; top: 50%; width: 17px; height: 17px; border: 2px solid var(--text);
+  background: transparent; pointer-events: none;
+}
+#atlasMapCaption { margin-top: 6px; }
+.atlas-tools { border-top: 1px solid var(--line); padding-top: 10px; }
+.atlas-tools form { margin-top: 12px; }
+#atlasToolsStatus { margin-top: 8px; }
+.atlas-body .hint:empty { display: none; }
+@media (max-width: 650px) {
+  .atlas-workspace { grid-template-columns: minmax(0, 1fr); }
+}
