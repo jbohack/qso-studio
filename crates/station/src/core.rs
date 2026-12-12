@@ -698,20 +698,18 @@ impl Inner {
     fn trip_swr(&mut self, swr: f64, limit: f64) {
         self.halt_tx();
         let band = self.band();
-        let sounded_on = if simulate() { None } else { sound::alarm(&self.s.audio_out) };
+        let id = next_id();
+        self.play_sound("Alarm", Some(id));
         self.log(format!("High SWR ({swr:.1}, the limit is {limit:.1}) on {band}: stopped transmitting"));
-        if sounded_on.is_none() && !simulate() {
-            self.log("SWR alarm not sounded: no speaker here besides the radio");
-        }
         self.diagnostics.record(DiagnosticEvent::HighSwrStop);
         self.swr_alert = Some(SwrAlert {
-            id: next_id(),
+            id,
             at: qso_common::now(),
             swr,
             limit,
             band,
             dial_hz: self.radio.dial_hz(),
-            sounded_on,
+            sounded_on: None,
         });
     }
 
@@ -1509,9 +1507,7 @@ impl Inner {
             if r.kind == Kind::Cq && r.new_country && self.s.alert_new_country && now - self.last_alert.get(&r.country).copied().unwrap_or(0.0) > 600.0 {
                 self.last_alert.insert(r.country.clone(), now);
                 self.log(format!("New country on {}: {} ({}) calling CQ at {} dB", r.band, r.call, r.country, d.snr));
-                if !simulate() {
-                    sound::play(sound::ALERT, &self.s.audio_out);
-                }
+                self.play_sound(sound::country_alert(&self.s.sound_output), None);
             }
         }
         let keep = self.s.roster_minutes.max(1) as f64 * 60.0;
@@ -2616,15 +2612,28 @@ impl Inner {
 
     // MARK: Log
 
-    /// The logged-QSO sound (also Settings' preview). Never into the radio.
-    pub fn play_log_sound(&mut self) {
+    /// Device enumeration and playback must not hold the station lock.
+    fn play_sound(&self, name: &str, alarm: Option<u64>) {
         if simulate() {
             return;
         }
-        if !sound::play(&self.s.log_sound, &self.s.audio_out) {
-            let out = self.s.audio_out.clone();
-            self.log(format!("Logged-QSO sound not played: the computer's sound output is the radio ({out})"));
-        }
+        let jobs = self.jobs.clone();
+        let name = name.to_string();
+        let output = self.s.sound_output.clone();
+        let radio = self.s.audio_out.clone();
+        std::thread::spawn(move || {
+            let played = sound::play(&name, &output, &radio);
+            if alarm.is_some() || played.is_err() {
+                let _ = jobs.send(Box::new(move |me| match played {
+                    Ok(target) => {
+                        if let Some(a) = me.swr_alert.as_mut().filter(|a| Some(a.id) == alarm) {
+                            a.sounded_on = Some(target);
+                        }
+                    }
+                    Err(reason) => me.log(format!("{name} not played: {reason}")),
+                }));
+            }
+        });
     }
 
     fn start_local_log(&mut self) {
@@ -2670,7 +2679,7 @@ impl Inner {
         q.grid = known;
         self.qsos.insert(0, q.clone());
         if self.s.sound_on_log {
-            self.play_log_sound();
+            self.play_sound(&self.s.log_sound, None);
         }
         // How this QSO came about, as recorded when it finished (by the time this runs, the
         // engine may have moved on to the next station).
@@ -3165,11 +3174,34 @@ mod tests {
         assert!(api.perform("set", Some("webEnabled=1"), true).ok);
         assert!(api.perform("set", Some("depth=2"), false).ok);
         assert!(!api.perform("set", Some("rigType=auto"), false).ok);
+        assert!(!api.perform("set", Some("soundOutput=Simulated headphones"), false).ok);
+        assert!(api.perform("set", Some("audioOut=Simulated speakers"), true).ok);
+        let local = || -> serde_json::Value {
+            serde_json::from_slice(&api.api("settings", &HashMap::new(), true).unwrap()).unwrap()
+        };
+        let audio = &local()["audio"];
+        assert_eq!(audio["sounds"]["default"], "Simulated speakers");
+        assert!(audio["sounds"]["problem"].as_str().unwrap().contains("radio"));
+        assert_eq!(audio["sounds"]["options"].as_array().unwrap().len(), 1);
+        assert!(!api.perform("set", Some("soundOutput=Simulated speakers"), true).ok);
+        assert!(!api.perform("set", Some("soundOutput=missing"), true).ok);
+        assert!(api.perform("set", Some("soundOutput=Simulated headphones"), true).ok);
+        let saved = Settings::load().0;
+        assert_eq!(saved.audio_out, "Simulated speakers");
+        assert_eq!(saved.sound_output, "Simulated headphones");
+        assert!(local()["audio"]["sounds"]["problem"].is_null());
+        assert!(api.perform("testSound", None, true).message.contains("silent"));
+        assert!(api.perform("set", Some("audioOut=Simulated headphones"), true).ok);
+        assert!(local()["audio"]["sounds"]["problem"].is_string());
+        assert!(api.perform("set", Some("soundOutput="), true).ok);
+        assert_eq!(local()["audio"]["sounds"]["output"], "");
+        assert!(local()["audio"]["sounds"]["problem"].is_null());
         assert!(api.perform("halt", None, false).ok);
         let phone: serde_json::Value = serde_json::from_slice(&api.api("settings", &HashMap::new(), false).unwrap()).unwrap();
         assert_eq!(phone["local"], false);
         assert!(phone["lotw"].is_null());
         assert!(phone["audio"]["in"].is_null() && phone["audio"]["out"].is_null());
+        assert!(phone["audio"]["sounds"].is_null());
         assert_eq!(phone["log"]["path"], "");
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
         assert!(!api.perform("set", Some("depth=1"), false).ok);
@@ -3190,6 +3222,8 @@ mod tests {
         // The closing station must reject a request arriving before the caller has finished shutdown.
         assert!(!api.perform("connect", None, true).ok);
         assert!(!api.perform("tune", Some("1"), true).ok);
+        assert!(!api.perform("testSound", None, true).ok);
+        assert!(!api.perform("set", Some("soundOutput=Simulated speakers"), true).ok);
         assert!(on.is_cancelled() && off.is_cancelled());
         on.perform();
         off.perform();

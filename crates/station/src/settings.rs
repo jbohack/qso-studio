@@ -14,6 +14,8 @@ pub struct Settings {
     pub my_grid: String,
     pub audio_in: String,
     pub audio_out: String,
+    /// Exact notification output name. Empty follows the system default.
+    pub sound_output: String,
     pub in_right: bool,
     pub serial_port: String,
     pub baud: u32,
@@ -80,6 +82,7 @@ impl Default for Settings {
             my_grid: String::new(),
             audio_in: "USB Audio CODEC".into(),
             audio_out: "USB Audio CODEC".into(),
+            sound_output: String::new(),
             in_right: false,
             serial_port: String::new(),
             baud: 38_400,
@@ -111,7 +114,7 @@ impl Default for Settings {
             alert_new_country: true,
             swr_limit: 3.0,
             sound_on_log: true,
-            log_sound: crate::sound::DEFAULT.into(),
+            log_sound: crate::sound::default_name("").into(),
             manual_band: "20m".into(),
             web_enabled: false,
             privacy_mode: false,
@@ -238,8 +241,8 @@ impl Settings {
         self.roster_minutes = self.roster_minutes.clamp(1, 15);
         self.tx_freq = self.tx_freq.clamp(200, 2900);
         self.rx_freq = self.rx_freq.clamp(200, 2900);
-        if !crate::sound::NAMES.contains(&self.log_sound.as_str()) {
-            self.log_sound = crate::sound::DEFAULT.into();
+        if !crate::sound::names(&self.sound_output).contains(&self.log_sound.as_str()) {
+            self.log_sound = crate::sound::default_name(&self.sound_output).into();
         }
         self
     }
@@ -302,6 +305,17 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"rigType":"icom","civAddress":"94","pttMethod":"rts","pttPort":"COM4"}"#).unwrap();
         let c = s.rig_config();
         assert_eq!((c.kind, c.civ_address, c.ptt, c.ptt_port.as_deref()), (RigKind::Icom, Some(0x94), PttMethod::Rts, Some("COM4")));
+    }
+
+    #[test]
+    fn notification_output_is_independent_of_radio_audio() {
+        let mut s: Settings = serde_json::from_str(r#"{"audioOut":"Speakers (FX-4CR)"}"#).unwrap();
+        assert_eq!(s.sound_output, "");
+        s.sound_output = "Headphones".into();
+        let saved = serde_json::to_value(&s).unwrap();
+        assert_eq!(saved["soundOutput"], "Headphones");
+        assert_eq!(saved["audioOut"], "Speakers (FX-4CR)");
+        assert_eq!(serde_json::from_value::<Settings>(saved).unwrap(), s);
     }
 
     #[test]

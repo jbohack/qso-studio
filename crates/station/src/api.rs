@@ -5,7 +5,7 @@
 use crate::core::{tuner_text, DecodeRow, Inner, Kind, TUNE_LIMIT};
 use crate::web::{ActionResult, Handler};
 use crate::{files, fmt, sound};
-use qso_audio::RxState;
+use qso_audio::{AudioDevices, DeviceInfo, RxState};
 use qso_common::{Bands, Calls, CqInfo, FtxMode, Geo};
 use qso_ftx::OpMode;
 use qso_radio::{PttMethod, RigKind, State as RadioState};
@@ -18,12 +18,23 @@ pub struct Api {
     pub(crate) diagnostics: crate::diagnostics::Diagnostics,
 }
 
+fn outputs_for_settings() -> Vec<DeviceInfo> {
+    if files::simulate() {
+        let mut speakers = DeviceInfo::new("Simulated speakers");
+        speakers.is_default = true;
+        vec![speakers, DeviceInfo::new("Simulated headphones")]
+    } else {
+        AudioDevices::output_devices()
+    }
+}
+
 impl Handler for Api {
     fn support_report(&self) -> Option<Vec<u8>> {
         self.diagnostics.export()
     }
 
     fn api(&self, name: &str, q: &HashMap<String, String>, local: bool) -> Option<Vec<u8>> {
+        let outputs = if local && name == "settings" { outputs_for_settings() } else { Vec::new() };
         let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !local && !me.s.web_enabled {
             return None;
@@ -42,7 +53,7 @@ impl Handler for Api {
             "stats" => me.web_stats(),
             "propagation" => me.web_propagation(),
             "psk" => me.web_psk(q.get("window").and_then(|s| s.parse().ok()).unwrap_or(3600.0), q.get("all").map(String::as_str) == Some("1")),
-            "settings" => me.web_settings(local),
+            "settings" => me.web_settings(local, &outputs),
             "events" => me.web_events(),
             _ => return None,
         };
@@ -51,9 +62,30 @@ impl Handler for Api {
     }
 
     fn perform(&self, action: &str, value: Option<&str>, local: bool) -> ActionResult {
+        let selection = value.and_then(|v| v.strip_prefix("soundOutput=")).filter(|_| local && action == "set");
+        let outputs = selection.map(|_| outputs_for_settings());
         let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !local && (!me.s.web_enabled || !remote_control(action, value)) {
             return ActionResult::fail("Use QSO Studio on the station computer to change this");
+        }
+        // Apply the same shutdown guard to requests that release the lock for audio I/O.
+        if me.shutting_down {
+            return me.web_perform(action, value);
+        }
+        if let (Some(output), Some(devices)) = (selection, outputs) {
+            return me.set_sound_output(output, &devices);
+        }
+        if action == "testSound" {
+            if files::simulate() {
+                return ActionResult::ok_with("Audio is silent in a dry run");
+            }
+            let (name, output, radio) = (me.s.log_sound.clone(), me.s.sound_output.clone(), me.s.audio_out.clone());
+            drop(me);
+            return match sound::play(&name, &output, &radio) {
+                Ok(_) => ActionResult::ok(),
+                Err(reason) if local => ActionResult::fail(reason),
+                Err(_) => ActionResult::fail("Check the application sound output on the station computer"),
+            };
         }
         me.web_perform(action, value)
     }
@@ -80,7 +112,7 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
         assert!(remote_control(action, None), "{action}");
     }
     assert!(remote_control("set", Some("depth=2")));
-    for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
+    for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "soundOutput", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
         assert!(!remote_control("set", Some(&format!("{key}=1"))), "{key}");
     }
     for action in ["connect", "importWSJTX", "openLogFolder", "reloadLog", "lotwUploadLog", "future"] {
@@ -277,7 +309,7 @@ impl Inner {
             "notice": self.notice.clone().unwrap_or_default(),
             "swrAlert": self.swr_alert.as_ref().map(|a| json!({
                 "id": a.id.to_string(), "at": a.at, "swr": a.swr, "limit": a.limit, "band": a.band,
-                "dialHz": a.dial_hz, "soundedOn": a.sounded_on,
+                "dialHz": a.dial_hz, "soundedOn": local.then_some(&a.sounded_on),
             })),
             "audio": audio,
             "qsoCall": self.qso_call(),
@@ -516,7 +548,22 @@ impl Inner {
         }
     }
 
-    fn web_settings(&self, local: bool) -> Value {
+    fn set_sound_output(&mut self, output: &str, devices: &[DeviceInfo]) -> ActionResult {
+        // Allow returning to the system default even if it is currently unsafe or missing.
+        if !output.is_empty() {
+            if let Err(reason) = sound::resolve(devices, output, &self.s.audio_out) {
+                return ActionResult::fail(reason);
+            }
+        }
+        self.s.sound_output = output.into();
+        if !sound::names(output).contains(&self.s.log_sound.as_str()) {
+            self.s.log_sound = sound::default_name(output).into();
+        }
+        self.save("soundOutput");
+        ActionResult::ok()
+    }
+
+    fn web_settings(&self, local: bool, devices: &[DeviceInfo]) -> Value {
         let radio_text = match self.radio.state() {
             RadioState::Connected(rig) => format!("{rig} connected · {:.3} MHz", self.radio.dial_hz() as f64 / 1e6),
             RadioState::Failed(why) => why,
@@ -535,7 +582,7 @@ impl Inner {
             (
                 qso_radio::ports::port_infos().into_iter().map(|p| json!({"id": p.name, "label": p.label})).collect(),
                 qso_audio::AudioDevices::inputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
-                qso_audio::AudioDevices::outputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
+                devices.iter().map(|d| json!({"id": d.name, "label": d.name})).collect(),
             )
         };
         let locations = if simulated || !local { Vec::new() } else { qso_data::LoTW::station_locations() };
@@ -551,12 +598,13 @@ impl Inner {
                         "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
             "radio": if local { self.web_radio(radio_text, ports) } else { json!({"text": radio_text}) },
             "audio": {"in": local.then_some(&self.s.audio_in), "right": self.s.in_right, "out": local.then_some(&self.s.audio_out), "attenuation": self.s.attenuation,
-                      "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs},
+                      "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs,
+                      "sounds": local.then(|| sound_settings(devices, &self.s.sound_output, &self.s.audio_out))},
             "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4,
                           "skipWorked": self.s.skip_worked, "dxOnly": self.s.dx_only, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
                           "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
                           "depth": self.s.depth, "decoder": decoder},
-            "log": {"path": if local { files::log_path().display().to_string() } else { String::new() }, "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
+            "log": {"path": if local { files::log_path().display().to_string() } else { String::new() }, "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::names(&self.s.sound_output)},
             "lotw": local.then(|| json!({"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
                      "busy": self.lotw.busy(), "storageFailed": self.lotw.storage_failed(),
                      "tqsl": !simulated && qso_data::LoTW::find_tqsl().is_some(),
@@ -735,7 +783,6 @@ impl Inner {
                     return ActionResult::fail("Couldn't read WSJT-X's settings");
                 }
             }
-            "testSound" => self.play_log_sound(),
             "reloadLog" => {
                 self.reload_log();
                 return ActionResult::ok_with("Reloading the log");
@@ -844,7 +891,7 @@ impl Inner {
             "writeWSJTXLog" => self.s.write_wsjtx_log = on,
             "soundOnLog" => self.s.sound_on_log = on,
             "logSound" => {
-                if !sound::NAMES.contains(&v) {
+                if !sound::names(&self.s.sound_output).contains(&v) {
                     return bad();
                 }
                 self.s.log_sound = v.to_string();
@@ -958,6 +1005,18 @@ impl Inner {
         }
         ActionResult::ok()
     }
+}
+
+fn sound_settings(devices: &[DeviceInfo], selected: &str, radio: &str) -> Value {
+    let default = devices.iter().find(|d| d.is_default).map(|d| &d.label);
+    let options: Vec<_> = devices.iter()
+        .filter(|d| sound::resolve(devices, &d.name, radio).is_ok())
+        .map(|d| json!({"id": d.name, "label": d.label}))
+        .collect();
+    json!({
+        "output": selected, "default": default, "options": options,
+        "problem": sound::resolve(devices, selected, radio).err(),
+    })
 }
 
 /// Shows `file` in the system's file manager, on this computer (selected, where the system can).

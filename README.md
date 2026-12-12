@@ -56,6 +56,19 @@ package for your computer under **Assets**. To compile the app yourself, see [Bu
 
 Want to explore without a radio? [Try a dry run](#dry-run) with simulated hardware and silent audio.
 
+### Application sounds
+
+In **Settings › Audio › Application sounds** on the station computer, choose speakers or
+headphones and press **Test** to hear the log sound. This also sets the output for new
+country alerts and the high-SWR alarm. **Output (to radio)** stays dedicated to transmit
+audio. The system-wide playback device stays unchanged.
+
+**System default** follows the computer's current output. If that output is the radio,
+QSO Studio mutes chimes and shows a warning. A selected device that is unplugged or
+ambiguous also stays silent until it is available again. The high-SWR alarm can still
+use another safe output. On macOS, System default uses macOS sounds and a specific
+device uses QSO Studio's synthesized chimes.
+
 ## Features
 
 | Feature | What you can do |

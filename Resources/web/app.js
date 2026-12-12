@@ -1736,6 +1736,7 @@ async function loadSettings() {
   };
   const host = d.hostName || "this computer";
   const o = d.operating, a = d.audio;
+  const sounds = a.sounds;
   const fx4cr = d.radio.fx4cr;
   $("setBody").replaceChildren(...[
     d.local ? section("Station", [
@@ -1789,7 +1790,16 @@ async function loadSettings() {
         return h("div", { class: "slider-row" }, r, lab);
       })()),
       step("PTT to audio delay", "txDelay", a.txDelay, 0, 0.5, 0.1, (v) => `${v.toFixed(1)} s`),
-    ], d.local && fx4cr ? "Select the FX-4CR’s USB audio device for both input and output." : null),
+      d.local && fx4cr ? h("div", { class: "set-note", text: "Select the FX-4CR’s USB audio device for radio input and output." }) : null,
+      sounds ? row("Application sounds", h("div", { class: "sound-output" },
+        h("select", { class: "select", "aria-label": "Application sound output", onchange: (e) => set("soundOutput", e.target.value) },
+          new Option(join("System default", sounds.default), "", false, !sounds.output),
+          sounds.output && sounds.problem ? h("option", { value: sounds.output, selected: true, disabled: true, text: sounds.output }) : null,
+          sounds.options.map((x) => new Option(x.label, x.id, false, x.id === sounds.output))),
+        h("button", { class: "btn small", disabled: !!sounds.problem, title: "Play the log sound", onclick: () => act("testSound") }, "Test")),
+        "Log chime, new country alerts and high SWR alarm") : null,
+      sounds && sounds.problem ? h("div", { class: "set-note sound-warning", text: sounds.problem }) : null,
+    ]),
     section("Operating", [
       seg("Call CQ on", "txFirst", o.txFirst ? 1 : 0, [[1, "Even (first)"], [0, "Odd (second)"]]),
       row("Directed CQ", h("input", { type: "text", value: o.cqWord, placeholder: S && S.dxOnly ? "DX (DX only is on)" : "DX, NA, POTA", maxlength: 4, disabled: !can,
@@ -1820,7 +1830,7 @@ async function loadSettings() {
       row("Sound", h("div", { class: "btn-row" },
         h("select", { class: "select", disabled: !can || !d.log.soundOnLog,
           // Picked: heard at once.
-          onchange: (e) => set("logSound", e.target.value).then(() => act("testSound")) },
+          onchange: (e) => set("logSound", e.target.value).then((ok) => ok && act("testSound")) },
           d.log.sounds.map((x) => new Option(x, x, false, x === d.log.logSound))),
         h("button", { class: "btn small", title: "Play it", disabled: !can || !d.log.soundOnLog, onclick: () => act("testSound") }, "▶"))),
     ], "Every QSO goes into QSO Studio's own log. Worked-before (new country, band, grid) also counts anything in WSJT-X's log."),
