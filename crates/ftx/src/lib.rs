@@ -7,6 +7,7 @@ mod ffi;
 pub mod ftx;
 pub mod jt9;
 pub mod sfrx;
+pub mod superfox;
 pub mod wspr;
 
 pub use engine::{
