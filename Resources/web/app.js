@@ -20,6 +20,7 @@ const desk = () => document.documentElement.classList.contains("desk");
 // ---------------------------------------------------------------- helpers
 
 const $ = (id) => document.getElementById(id);
+const loopbackPage = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(location.hostname);
 function h(tag, props, ...kids) {
   const e = document.createElement(tag);
   if (props) for (const [k, v] of Object.entries(props)) {
@@ -277,8 +278,7 @@ function renderSwrAlert() {
     h("button", { class: "btn primary", onclick: () => act("dismissSwr") }, "OK")));
   el.hidden = false;
   el.querySelector("button").focus();
-  const local = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(location.hostname);
-  if (!local && swrBeeped !== a.id && Date.now() / 1000 - a.at < 120) { swrBeeped = a.id; beepAlarm(); }
+  if (!loopbackPage && swrBeeped !== a.id && Date.now() / 1000 - a.at < 120) { swrBeeped = a.id; beepAlarm(); }
 }
 
 /** Three falling two-tone beeps, on this device (a phone or tablet), and a buzz where there's one. */
@@ -1543,7 +1543,7 @@ $("actCopy").addEventListener("click", async () => {
 });
 
 const supportReport = $("supportReport");
-supportReport.hidden = !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+supportReport.hidden = !loopbackPage;
 supportReport.addEventListener("click", async () => {
   supportReport.disabled = true;
   try {
