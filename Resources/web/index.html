@@ -46,6 +46,7 @@
       <!-- Dashboard -->
       <section class="page" id="p-dash">
         <div class="notices" id="dNotices"></div>
+        <button class="btn small" type="button" id="ft2Dash" hidden>FT2 · View decodes or stop listening</button>
         <button type="button" class="btn small pota-dash" id="potaDash" hidden></button>
         <div class="card controls" id="controls">
           <div class="status-row">
@@ -142,20 +143,29 @@
           <div class="form-grid">
             <label>Mode</label><div class="seg" id="bMode"></div>
             <label>Band</label><div><select id="bBand" class="select"></select> <span class="hint" id="bBandHint"></span></div>
-            <label>Tx / Rx</label>
-            <div class="wrap-row">
+            <label class="band-operating">Tx / Rx</label>
+            <div class="wrap-row band-operating">
               <div class="stepper tx" id="bTx"><button data-d="-10">−</button><span class="mono">Tx</span><button data-d="10">+</button></div>
               <div class="stepper rx" id="bRx"><button data-d="-10">−</button><span class="mono">Rx</span><button data-d="10">+</button></div>
               <button class="btn small" id="bClear">Clear Spot</button>
             </div>
-            <label>Tune</label>
-            <div class="wrap-row">
+            <label class="band-operating">Tune</label>
+            <div class="wrap-row band-operating">
               <button class="btn" id="tuneBtn">Tune</button>
               <button class="btn" id="autotuneBtn">Antenna Tuner</button>
               <div class="hint" id="tuneHint"></div>
             </div>
           </div>
         </div>
+        <details class="card" id="externalDecodes">
+          <summary class="panel-title" id="externalDecodeTitle">FT2 and SuperFox · Receive only</summary>
+          <div class="ft2-controls">
+            <button class="btn small primary" type="button" id="ft2Listen">Listen for FT2</button>
+            <span class="hint" id="ft2Status" role="status"></span>
+          </div>
+          <p class="hint" id="externalDecodeHint"></p>
+          <div class="decodes" id="externalDecodeRows" tabindex="0" aria-label="FT2 and SuperFox decoded messages"></div>
+        </details>
         <div class="filter-row">
           <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
           <button class="btn small toggle dx-toggle">DX only</button>

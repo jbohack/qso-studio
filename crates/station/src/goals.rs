@@ -377,6 +377,7 @@ impl Inner {
             .current
             .active()
             .is_some_and(|(g, p)| available(g, p, now) && !g.complete(p) && g.spec.in_scope(&self.band(), self.mode()))
+            && self.ft2.is_none() && !self.scout.locked()
             && !self.goals.saving_contact
             && !self.goals.busy
             && !self.s.privacy_mode

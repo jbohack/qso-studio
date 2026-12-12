@@ -300,6 +300,19 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 .panes { display: block; }
 .pane { margin-bottom: 10px; }
 .decodes { max-height: calc(100vh - 360px); min-height: 260px; overflow-y: auto; font-family: var(--mono); font-size: 12.5px; }
+#externalDecodes .decodes { min-height: 0; max-height: min(250px, 40vh); }
+#externalDecodes .decodes:empty { display: none; }
+#externalDecodes .dline .m { white-space: normal; overflow-wrap: anywhere; flex: 1; }
+#externalDecodes .dline .ctry { flex: 0 1 auto; }
+#externalDecodes summary { cursor: pointer; }
+.ft2-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
+.ft2-controls .hint { flex: 1 1 210px; }
+#ft2Dash { margin-bottom: 8px; color: var(--accent); }
+#p-band.ft2-listening :is(.panes, #paneSeg, .filter-row, .band-operating) { display: none; }
+#externalDecodeRows .dsep { color: var(--muted); }
+#externalDecodes .ft2-controls .btn { min-height: 44px; }
+.desk #externalDecodes .ft2-controls .btn { min-height: 30px; }
+#p-band.ft2-listening #externalDecodes .decodes { max-height: min(60vh, 540px); }
 .dsep { display: flex; align-items: center; gap: 6px; padding: 4px 10px; font: 10.5px -apple-system, system-ui, sans-serif; color: var(--faint); }
 .dsep::before, .dsep::after { content: ""; flex: 1; height: 0.5px; background: var(--line); }
 .dline { display: flex; align-items: center; gap: 6px; padding: 4px 10px; min-height: 30px; }
@@ -440,7 +453,8 @@ h2.prop-heading { margin-bottom: 10px; }
 #operatingHistory { scroll-margin-top: 70px; }
 @media (max-width: 480px) {
   #top.scout-active { flex-wrap: wrap; gap: 4px 8px; }
-  #top.scout-active .top-right { flex-wrap: wrap; gap: 4px; }
+  #top.scout-active .top-left { flex: 1 1 128px; }
+  #top.scout-active .top-right { flex-wrap: wrap; gap: 4px; margin-left: auto; }
   #top.scout-active .top-right .btn { min-height: 44px; }
 }
 
@@ -783,6 +797,11 @@ a.qrz:hover, a.qrz:focus-visible { color: var(--accent); text-decoration: underl
 .award-context > p, .award-context > details, .award-context > .award-notice { grid-column: 1 / -1; margin: 0; }
 .award-kicker { color: var(--muted); font-size: .82em; }
 .award-meta { color: var(--muted); }
+#awardSummary .tile .d { white-space: normal; }
+#awardSummary .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (min-width: 760px) { #awardSummary .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+#awardContext .award-evidence { max-height: 240px; overflow: auto; }
+#awardContext summary { cursor: pointer; }
 .award-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
 .award-filters label, .award-download label { display: flex; flex-direction: column; gap: 4px; font-size: .88em; font-weight: 600; min-width: 0; }
 .award-filters select, .award-filters input, .award-download input {
@@ -898,6 +917,7 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 .pota-card form { display: grid; gap: 10px; }
 .pota-card form > .btn, .pota-card > .btn { justify-self: start; }
 .pota-fields, .pota-actions { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; }
+.pota-fields { align-items: flex-end; }
 .pota-fields label { flex: 1 1 110px; min-width: 0; display: grid; gap: 4px; }
 .pota-current:empty { display: none; }
 .pota-current progress { display: block; width: 100%; height: 12px; margin-top: 8px; accent-color: var(--accent); }

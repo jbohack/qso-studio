@@ -138,8 +138,12 @@ unsafe impl Send for FtxDecoder {}
 
 impl FtxDecoder {
     pub fn new(mode: FtxMode) -> FtxDecoder {
+        Self::with_band(mode, 100.0, 3100.0)
+    }
+
+    pub(crate) fn with_band(mode: FtxMode, min_hz: f32, max_hz: f32) -> FtxDecoder {
         // SAFETY: plain constructor; returns NULL only when out of memory.
-        let ptr = unsafe { ffi::qs_decoder_new(proto(mode), 100.0, 3100.0) };
+        let ptr = unsafe { ffi::qs_decoder_new(proto(mode), min_hz, max_hz) };
         assert!(!ptr.is_null(), "qs_decoder_new: out of memory");
         FtxDecoder { mode, ptr }
     }
@@ -166,6 +170,15 @@ impl FtxDecoder {
 
     /// `samples`: 12000 Hz audio from the start of the period. Depth 1-3 (usually 2).
     pub fn decode(&mut self, samples: &[f32], depth: i32) -> Vec<Raw> {
+        self.decode_with_frequency_scale(samples, depth, 1.0)
+    }
+
+    pub(crate) fn decode_with_frequency_scale(
+        &mut self,
+        samples: &[f32],
+        depth: i32,
+        frequency_scale: f32,
+    ) -> Vec<Raw> {
         let mut out = vec![ffi::qs_decode_t::default(); 200];
         let n = samples.len().min(i32::MAX as usize) as i32;
         // SAFETY: valid decoder; `samples` has `n` floats and `out` has room for `out.len()`.
@@ -183,7 +196,7 @@ impl FtxDecoder {
             .take(k.max(0) as usize)
             .map(|r| Raw {
                 text: trim_ws(&text_of(&r.text)).to_string(),
-                freq: r.freq_hz.round() as i32,
+                freq: (r.freq_hz * frequency_scale).round() as i32,
                 dt: r.dt as f64,
                 snr: r.snr,
                 ap: r.ap,
@@ -236,15 +249,25 @@ impl FtxEncoder {
 
     /// The transmit audio, amplitude 1 (scale it for the output level).
     pub fn audio(tones: &[u8], mode: FtxMode, base_hz: f64, sample_rate: f64) -> Vec<f32> {
+        let symbol_period = if mode == FtxMode::Ft8 { 0.16 } else { 0.048 };
+        Self::synthesize(tones, proto(mode), symbol_period, base_hz, sample_rate)
+    }
+
+    pub(crate) fn synthesize(
+        tones: &[u8],
+        protocol: i32,
+        symbol_period: f64,
+        base_hz: f64,
+        sample_rate: f64,
+    ) -> Vec<f32> {
         // Sized as qs_synth counts (whole samples per symbol, rounded): FT4 at 44.1 kHz has 2116.8,
         // rounded up to 2117, and a buffer of the exact length was too short (no audio at all).
-        let sym = if mode == FtxMode::Ft8 { 0.16 } else { 0.048 };
-        let max = tones.len() * ((sample_rate * sym).round() as usize + 1) + 16;
+        let max = tones.len() * ((sample_rate * symbol_period).round() as usize + 1) + 16;
         let mut out = vec![0f32; max];
         // SAFETY: `tones` has `tones.len()` entries; `out` has room for `max` samples.
         let n = unsafe {
             ffi::qs_synth(
-                proto(mode),
+                protocol,
                 tones.as_ptr(),
                 tones.len() as i32,
                 base_hz as f32,

@@ -23,10 +23,10 @@ pub fn wsjtx_running() -> bool {
     v
 }
 
-/// A process name that is WSJT-X (its executable is "wsjtx", "wsjtx.exe" on Windows).
+/// WSJT-X and the successor to WSJT-X Improved (WS) can both own the serial port.
 pub fn is_wsjtx(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
-    n == "wsjtx" || n == "wsjtx.exe"
+    matches!(n.as_str(), "wsjtx" | "wsjtx.exe" | "ws" | "ws.exe")
 }
 
 #[cfg(target_os = "macos")]
@@ -107,6 +107,9 @@ mod tests {
         assert!(is_wsjtx("wsjtx"));
         assert!(is_wsjtx("wsjtx\n"));
         assert!(is_wsjtx("WSJTX.EXE"));
+        assert!(is_wsjtx("WS.exe"));
+        assert!(is_wsjtx("ws"));
+        assert!(!is_wsjtx("ws-helper.exe"));
         assert!(!is_wsjtx("wsjtx_app_version"));
         assert!(!is_wsjtx("jt9"));
         // Reads the process list only.

@@ -228,6 +228,30 @@ Refreshing spots fetches the public POTA feed over HTTPS. Check the source and a
 can show an approximate park location, filter the roster or prefill a park for review.
 Only locally heard stations can be called from the roster.
 
+### FT2 and SuperFox reception
+
+Select **FT2 RX** on the Dashboard or open **Band Activity › FT2 and SuperFox**.
+For native FT2, set the receiver to the desired dial before choosing **Listen for FT2**
+on the station computer. The experimental decoder uses 3.75-second periods and the first
+3.2 seconds of complete 12 kHz audio. Signal strength is an estimate. Stop listening to
+resume ordinary decoding. A dial change, disconnect, sleep, Privacy mode or Halt Tx also
+ends the session. TX, automatic replies, logging and uploads from these rows are disabled.
+
+You can also set these optional environment variables before launch.
+
+- `QSOSTUDIO_WSJTX_UDP_PORT` selects an unused local UDP port for FT2. In WS or WSJT-X
+  Improved, configure the [UDP server](https://wsjt-x-improved.sourceforge.io/ws-main_en.html#_udp_server)
+  for that port on `127.0.0.1`. New [FT2 Decode messages](https://sourceforge.net/p/wsjt-x-improved/mailman/message/59300908/)
+  appear with their sender and playback flag.
+- `QSOSTUDIO_SUPERFOX_ALL` selects the absolute path of a WSJT-X `ALL.TXT`. Enable logging
+  and [Super Hound reception](https://wsjt.sourceforge.io/SuperFox_User_Guide.pdf) there.
+  QSO Studio follows newly appended `Rx FT8_SH` lines from 00 and 30 seconds UTC. Change
+  the path if the log filename changes. A recent playback can look live. These rows do
+  not establish Fox identity or authentication.
+
+The app labels each source. The external feeds have no control over the radio or sequencer.
+Privacy mode clears the received rows. FT2 in an imported ADIF submode appears in Log.
+
 ### Keyboard shortcuts
 
 | Action | Windows and Linux | macOS |
@@ -377,8 +401,8 @@ What each type reads besides the dial:
   ("A RR73; B <FOX> -05") is treated as WSJT-X's Hound mode treats a Fox. It's called above
   1000 Hz, even with the automatic move off. Calling continues while the Fox works others, for up
   to 5 minutes (WSJT-X's Hound watchdog). The R+report goes out on the frequency the Fox called
-  you on (300 Hz off it if that brings no RR73), and its RR73 logs the QSO with no 73. SuperFox
-  signals can't be decoded; use WSJT-X for those.
+  you on (300 Hz off it if that brings no RR73), and its RR73 logs the QSO with no 73. [SuperFox reception](#ft2-and-superfox-reception)
+  is read-only and separate from these contacts.
 - **Split safety:** every dial move is read back. The dial goes back 0.1 s after unkeying, since
   the FT-991 can miss a change sent right after TX0. If the radio doesn't follow a move, that
   transmission is stopped rather than sent off frequency, and split stays off until the radio
@@ -460,7 +484,7 @@ the WSJT-X log. Writing new contacts back to `wsjtx_log.adi` is optional.
 lookups, PSK Reporter and LoTW need internet access. Pending uploads survive restarts.
 
 **Does it support DXpeditions?** QSO Studio recognizes standard Fox/Hound exchanges.
-Use WSJT-X for SuperFox signals. See [frequency handling](#transmit-and-receive-frequencies).
+See [SuperFox reception](#ft2-and-superfox-reception). See [frequency handling](#transmit-and-receive-frequencies).
 
 **Can I try it without a radio?** Yes. Use a [dry run](#dry-run). The `--headless` option
 alone only hides the window and can still operate real hardware.

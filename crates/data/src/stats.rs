@@ -87,7 +87,7 @@ impl LogEntry {
             (Some(a), Some(b)) => Some(Maidenhead::distance_km(a, b)),
             _ => None,
         };
-        // FT4, not MFSK
+        // Prefer ADIF submodes such as FT4 and FT2.
         let mode = adif::mode(r).to_uppercase();
         let evidence = match (contact_mode(&get("mode"), &get("submode")), utc_start(d, &get("time_on"))) {
             (Some(_), Some((utc, minute_precision))) => Some(LogEvidence {
@@ -550,6 +550,15 @@ mod tests {
 
     // 2024-05-01 18:00 UTC
     const NOW: f64 = 1_714_586_400.0;
+
+    #[test]
+    fn log_recognizes_ft2_adif_submode() {
+        let adif = b"<adif_ver:5>3.1.7 <eoh> <call:5>K1ABC <qso_date:8>20240501 \
+            <time_on:6>134500 <band:3>20m <mode:4>MFSK <submode:3>FT2 <eor>";
+        let stats = LogStats::from_adif(adif, &cty(), NOW);
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.entries[0].mode, "FT2");
+    }
 
     #[test]
     fn stats_on_a_small_log() {

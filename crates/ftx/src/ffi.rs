@@ -6,6 +6,7 @@ use std::os::raw::{c_char, c_float, c_int};
 
 pub const QS_FT8: c_int = 0;
 pub const QS_FT4: c_int = 1;
+pub const QS_FT2_SYNTH: c_int = 2;
 pub const QS_MAX_TEXT: usize = 40;
 #[allow(dead_code)]
 pub const QS_FT8_TONES: usize = 79;

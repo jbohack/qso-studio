@@ -111,6 +111,10 @@ async function act(action, value = null, confirm = null, report = toast) {
     const ok = await ask(confirm);
     if (!ok) return false;
   }
+  if (S?.ft2 && scoutBlockedActions.has(action) && !(action === "set" && value === "privacyMode=1")) {
+    report("Stop FT2 listening in Band Activity first.", false);
+    return false;
+  }
   if (S?.scout?.locked && scoutBlockedActions.has(action)) {
     report("Finish Band Scout and verify the return dial to use this control.", false);
     return false;
@@ -297,6 +301,7 @@ async function refreshState() {
       clearPrivateGoalState();
       clearPrivateAwardState();
       clearPrivatePathState();
+      clearExternalDecodes();
     }
     if (newGoalNotice && !s.privacy && !s.swrAlert && !s.notice && $("toast").hidden) toast(s.goal.notice);
     setOffline(false);
@@ -397,6 +402,7 @@ function fetchForPage(force = false) {
   const v = S.versions;
   const changed = (k, ver) => { if (force || seen[k] !== ver) { seen[k] = ver; return true; } return false; };
   if (page === "band" && changed("decodes", v.rows)) loadDecodes();
+  if (page === "band" && $("externalDecodes").open && changed("externalDecodes", v.externalDecodes + "|" + S.privacy)) loadExternalDecodes();
   if (page === "roster" && changed("roster", goalRowsKey())) loadRoster();
   if (page === "goals" && changed("goals", goalsKey())) loadGoals();
   if ((page === "dash" || page === "map") && changed("map", goalRowsKey() + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000))) loadMap();
@@ -417,14 +423,14 @@ function fetchForPage(force = false) {
   // Also every 3 s while open (as on the Mac): a radio or sound device plugged in shows up, and
   // the radio and LoTW lines stay current. Not while a control here is in use.
   const idle = !$("setBody").contains(document.activeElement);
-  const settingsKey = JSON.stringify([v.settings, S.scout?.locked, S.scout?.phase === "checkDial"]);
+  const settingsKey = JSON.stringify([v.settings, !!S.ft2, S.scout?.locked, S.scout?.phase === "checkDial"]);
   if (page === "settings" && (changed("settings", settingsKey) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
   if (page === "settings" && changed("awards", awardKey())) loadAwards();
   if (page === "settings") renderAwardSettings();
 }
 
 function onPageShown() {
-  for (const k of ["decodes", "roster", "map", "goals", "pota", "log", "stats", "awards", "events", "prop", "paths", "scout", "settings"]) delete seen[k];
+  for (const k of ["decodes", "externalDecodes", "roster", "map", "goals", "pota", "log", "stats", "awards", "events", "prop", "paths", "scout", "settings"]) delete seen[k];
   if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
   if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
   if (page === "prop") renderPropagation();
@@ -454,6 +460,7 @@ function renderShell() {
   else if (s.tuner.starting) { cls = "atu"; text = "Tuner starting"; }
   else if (s.transmitting) { cls = "tx"; text = s.tuning ? "Tuning" : "Transmitting"; }
   else if (s.running) { cls = "on"; text = "Tx Enabled"; }
+  else if (s.ft2) text = "FT2 RX";
   else if (s.scout?.locked) text = s.scout.phase === "checkDial" ? "Check dial" : "Receive only";
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
   b.className = "txbadge " + cls;
@@ -475,14 +482,14 @@ function renderShell() {
   const r = s.radio, au = s.audio;
   const radioLine = r.state === "connected" ? `CAT · ${r.port}` : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
   const canConnect = s.local && (!s.scout?.locked || s.scout.phase === "checkDial");
-  fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
+  fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, !!s.ft2, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
       h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
     !canConnect || r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (au.ok ? "ok" : "bad") }),
       h("div", null, h("b", { text: au.name || "Audio" }),
         h("small", { text: au.ok ? join(`${Math.round(au.level)} dBFS`, s.decodeMs > 0 ? `decode ${s.decodeMs} ms` : "") : "Check Settings › Audio" }))),
-    h("div", { class: "ss-foot", text: join(s.mode.name, s.band, s.counts.today + " today", s.privacy ? "privacy on" : "") }),
+    h("div", { class: "ss-foot", text: join(s.ft2 ? "FT2 RX" : s.mode.name, s.band, s.counts.today + " today", s.privacy ? "privacy on" : "") }),
     s.appVersion ? h("div", { class: "ss-version", text: "QSO Studio " + s.appVersion }) : null,
   ]);
 }
@@ -538,7 +545,7 @@ function segment(el, items, current, onPick, disabled) {
 }
 
 function renderDash() {
-  const s = S, can = !s.scout?.locked;
+  const s = S, can = !s.scout?.locked && !s.ft2;
   renderNotices($("dNotices"));
 
   // Status
@@ -549,7 +556,8 @@ function renderDash() {
     icon.innerHTML = iconKind === "atu" ? ICON.fork : iconKind === "tx" ? ICON.tx : iconKind === "run" ? ICON.antenna : ICON.ear;
   }
   const head = $("stHead");
-  head.textContent = can || s.swrAlert || s.notice ? s.headline : "Band Scout";
+  $("ft2Dash").hidden = !s.ft2;
+  head.textContent = can || s.swrAlert || s.notice ? s.headline : s.ft2 ? "Listening for FT2" : "Band Scout";
   head.className = "headline" + (s.tuner.busy ? " atu" : "");
   const sub = $("stSub");
   if (s.tuner.busy) {
@@ -559,6 +567,8 @@ function renderDash() {
   } else if (s.transmitting || (s.running && s.txText)) {
     fill(sub, "x" + s.transmitting + s.txText, () => [s.transmitting ? "Sending " : "Next ",
       h("span", { class: "sending" + (s.transmitting ? " tx" : ""), text: s.txText })]);
+  } else if (s.ft2) {
+    fill(sub, "ft2" + s.ft2.periods, () => [join("Receive only", dialLabel(s.ft2.dialHz), plural(s.ft2.periods, "period"))]);
   } else if (!can && !s.swrAlert && !s.notice) {
     const progress = s.scout.legCount > 0 && s.scout.legIndex != null ? `Band ${s.scout.legIndex + 1} of ${s.scout.legCount}` : "";
     const status = join(s.scout.phase === "checkDial" ? "Check dial" : "Receive only", s.scout.band, progress, scoutPhase(s.scout.phase, s.scout.simulated));
@@ -586,7 +596,7 @@ function renderDash() {
 
   // Mode, band, Tx
   const lockBand = !can || s.followingWSJTX;
-  segment($("modeSeg"), s.modes.map((m) => [m, m]), s.mode.name, (v) => act("mode", v), lockBand);
+  modeControls($("modeSeg"), lockBand);
   bandSelect($("bandSel"), lockBand);
   stepper($("txStep"), "Tx", s.txFreq, "txFreq", !can);
   $("clearSpot").disabled = !can;
@@ -822,12 +832,12 @@ function periodFrame(t) {
 }
 function drawPeriod() {
   if (!S || page !== "dash") return;
-  const m = S.mode;
+  const m = S.ft2 || S.mode;
   const now = (Date.now() + clockOffset) / 1000;
   const slot = Math.floor(now / m.period);
   const into = now - slot * m.period;
   const atu = S.tuner.busy;
-  const tx = S.tuning || isTx(slot) || atu;
+  const tx = S.tuning || (!S.ft2 && isTx(slot)) || atu;
   if (!themeColors.text) readTheme();
   const color = atu ? themeColors.warn : tx ? TXC : RXC;
   const cap = $("pCap");
@@ -852,7 +862,7 @@ function drawPeriod() {
     g.beginPath(); g.moveTo(x(m.decodeAt), 0); g.lineTo(x(m.decodeAt), hh); g.stroke(); g.globalAlpha = 1;
   }
   setText($("pSec"), Math.max(0, m.period - into).toFixed(1) + " s");
-  const nextTx = isTx(slot + 1);
+  const nextTx = !S.ft2 && isTx(slot + 1);
   const n = $("pNext");
   setText(n, "Next: " + (nextTx ? "Tx" : "Rx"));
   n.classList.toggle("tx", nextTx);
@@ -938,7 +948,7 @@ function drawWF() {
   if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
   const g = c.getContext("2d");
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const s = S, m = s.mode, bw = m.bandwidth;
+  const s = S, m = s.ft2 || s.mode, bw = m.bandwidth;
   const stripH = 22, scaleH = 20;
   const specH = Math.max(50, (H - stripH - scaleH) * 0.28), fallH = H - stripH - scaleH - specH;
   const y0 = stripH + scaleH;
@@ -1347,24 +1357,124 @@ async function loadDecodes() {
   renderDecodes();
 }
 
+function showReceivers() {
+  setPage("band");
+  $("externalDecodes").open = true;
+  $("externalDecodes").scrollIntoView({ block: "nearest" });
+}
+function modeControls(el, locked) {
+  const options = [...S.modes.map((m) => [m, m]), ["FT2", "FT2 RX"]];
+  segment(el, options, S.ft2 ? "FT2" : S.mode.name, (v) => v === "FT2" ? showReceivers() : act("mode", v), locked);
+}
+$("ft2Dash").addEventListener("click", showReceivers);
+$("ft2Listen").addEventListener("click", async () => {
+  if (S.ft2) return act("ft2Stop");
+  const hz = S.receiveDialHz;
+  if (!hz || !S.local || S.privacy || S.scout?.locked) return;
+  await act("ft2Start", hz, {
+    title: "Listen for FT2?",
+    text: `Keep the radio at ${dialLabel(hz)}. FT2 replaces normal decoding until stopped. Transmitting and tuning will be locked.`,
+    ok: "Listen for FT2",
+  });
+});
+
+let externalDecodes = null, externalDecodeRequest = 0;
+$("externalDecodes").addEventListener("toggle", () => {
+  if ($("externalDecodes").open) fetchForPage();
+});
+
+function clearExternalDecodes() {
+  externalDecodeRequest++;
+  delete seen.externalDecodes;
+  externalDecodes = null;
+  const el = $("externalDecodeRows");
+  el.replaceChildren();
+  el._sig = null;
+}
+
+async function loadExternalDecodes() {
+  const request = ++externalDecodeRequest;
+  try {
+    const data = await getJSON("/api/externalDecodes");
+    if (request !== externalDecodeRequest) return;
+    externalDecodes = data;
+  } catch {
+    if (request !== externalDecodeRequest) return;
+    delete seen.externalDecodes;
+    externalDecodes = null;
+  }
+  renderExternalDecodes();
+}
+
+function renderExternalDecodes() {
+  const el = $("externalDecodeRows");
+  if (S.privacy && externalDecodes) externalDecodes.rows = [];
+  const data = externalDecodes;
+  const rx = S.ft2;
+  $("ft2Listen").textContent = rx ? "Stop FT2" : "Listen for FT2";
+  $("ft2Listen").disabled = !S.local || (!rx && (S.privacy || !S.connected || !S.receiveDialHz || S.running || S.tuning || S.transmitting || S.scout?.locked || S.followingWSJTX));
+  $("ft2Status").textContent = rx
+    ? join(dialLabel(rx.dialHz), rx.simulated ? "Simulated · silent audio" : "Native FT2", plural(rx.periods, "period"),
+        rx.skipped ? rx.skipped + " skipped" : "", rx.lastMs == null ? "" : rx.lastMs + " ms")
+    : !S.local ? "Start listening from the station computer." : S.privacy ? "Turn off Privacy mode to listen."
+      : !S.connected ? "Connect the radio and set the receive dial first."
+      : "Experimental · 3.75 s periods on this dial. Signal strength is approximate.";
+  const hint = S.privacy ? "Decodes are hidden in Privacy mode."
+    : !data ? "Loading receiver status…"
+      : data.port ? `In WS or WSJT-X Improved, set the UDP server to 127.0.0.1:${data.port} and select FT2.`
+        : "Optional external receivers use QSOSTUDIO_WSJTX_UDP_PORT for FT2 and QSOSTUDIO_SUPERFOX_ALL for WSJT-X SuperFox.";
+  $("externalDecodeHint").textContent = !S.privacy && data?.superFoxRxEnabled
+    ? hint + " SuperFox reads frame decodes from the configured WSJT-X ALL.TXT."
+    : hint;
+  const rows = data?.rows || [];
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+  const sig = JSON.stringify([S.versions.externalDecodes, rows.length, rows.at(-1), S.privacy, data?.port, data?.superFoxRxEnabled, !!rx]);
+  if (fill(el, sig, () => {
+    if (!rows.length) return !S.privacy && (rx || data?.port || data?.superFoxRxEnabled)
+      ? h("div", { class: "empty", text: rx?.simulated ? "Simulated radio · No live audio" : "Waiting for decodes." }) : [];
+    const out = [];
+    let last = "";
+    for (const r of rows) {
+      const utc = new Date(r.utcMs).toISOString().slice(11, 23);
+      const dial = r.dialHz == null ? "" : `${(r.dialHz / 1e6).toFixed(3)} MHz`;
+      const group = join(utc + " UTC", r.mode, dial, r.source, r.offAir ? "WAV playback" : "");
+      if (last !== group) {
+        last = group;
+        out.push(h("div", { class: "dsep", text: group }));
+      }
+      out.push(h("div", { class: "dline" },
+        h("span", { class: "n snr", text: signed(r.snr), title: "Signal-to-noise ratio (dB)" }),
+        h("span", { class: "n dt", text: r.dt.toFixed(1), title: "Time offset (s)" }),
+        h("span", { class: "n df", text: r.freq, title: "Audio offset (Hz)" }),
+        h("span", { class: "bar" }),
+        h("span", { class: "m", text: r.message }),
+        r.lowConfidence ? h("span", { class: "ctry", text: "Low confidence" }) : null));
+    }
+    return out;
+  }) && atBottom) el.scrollTop = el.scrollHeight;
+}
+
 function renderBand() {
-  const s = S, can = !s.scout?.locked;
+  const s = S, can = !s.scout?.locked && !s.ft2;
   renderNotices($("bNotices"));
   const lock = !can || s.followingWSJTX;
-  segment($("bMode"), s.modes.map((m) => [m, m]), s.mode.name, (v) => act("mode", v), lock);
+  modeControls($("bMode"), lock);
+  $("p-band").classList.toggle("ft2-listening", !!s.ft2);
+  if (s.ft2) $("externalDecodes").open = true;
   bandSelect($("bBand"), lock);
-  $("bBandHint").textContent = s.scout?.locked ? "Band Scout controls receive sampling" : s.followingWSJTX ? "Following WSJT-X's band and mode" : "";
+  $("bBandHint").textContent = s.ft2 ? "FT2 · Current dial only" : s.scout?.locked ? "Band Scout controls receive sampling" : s.followingWSJTX ? "Following WSJT-X's band and mode" : "";
   stepper($("bTx"), "Tx", s.txFreq, "txFreq", !can);
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
   tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
-  $("tuneHint").textContent = s.tuning
+  $("tuneHint").textContent = s.ft2 ? "Stop FT2 listening to restore station controls." : s.tuning
     ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
     : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most. Antenna Tuner: the radio's automatic tuner.";
   const pane = pref("pane", "all");
   segment($("paneSeg"), [["all", "Band Activity"], ["rx", "Rx Frequency"]], pane, (v) => { setPref("pane", v); renderBand(); }, false);
   $("p-band").querySelector(".panes").className = "panes show-" + pane;
   if (DECODES) renderDecodes();
+  renderExternalDecodes();
 }
 /** Tune and Antenna Tuner, on the Dashboard and the Band page alike. */
 function tuneButtons(tb, ab, can) {
@@ -1400,7 +1510,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   let done = true;
   if (k === "." && !e.shiftKey) act("halt");
-  else if (sheetDone || S.swrAlert || S.scout?.locked || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
+  else if (sheetDone || S.swrAlert || S.ft2 || S.scout?.locked || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
   else if (k === "enter" && !e.shiftKey) {
     if (S.running) act("stop"); else if (S.canStart) act(S.manual ? "callCQ" : "start"); else toast(S.startWhy || "Can't start yet");
   } else if (e.shiftKey && k === "m") act("manual", S.manual ? "0" : "1");
@@ -2339,8 +2449,8 @@ function renderAwards() {
   const current = awardDataKey === awardScopeKey() ? awardData : null;
   const { scope, programs = [], bands = [], hasConfirmations, issues = [], lastUpdateUtc, earliestUtc, latestUtc, error } = current || {};
   const scopeLabel = join(scope?.call, scope?.grid) || "Unavailable";
-  const coverage = earliestUtc && latestUtc
-    ? `${awardTimestamp(earliestUtc).slice(0, 10)} to ${awardTimestamp(latestUtc).slice(0, 10)} UTC` : "";
+  const firstDay = awardTimestamp(earliestUtc)?.slice(0, 10), lastDay = awardTimestamp(latestUtc)?.slice(0, 10);
+  const coverage = firstDay && lastDay ? (firstDay === lastDay ? firstDay + " UTC" : `${firstDay} to ${lastDay} UTC`) : "";
   const bandPicker = $("awardBand");
   const band = bands.includes(bandPicker.value) ? bandPicker.value : "all";
   fill(bandPicker, JSON.stringify(bands), () =>
@@ -3141,8 +3251,9 @@ function renderScout() {
   const locked = !!S?.scout?.locked;
   if (!$("scoutSetup")) {
     root.replaceChildren(h("h2", { class: "prop-heading", text: "Band Scout" }),
-      h("div", { id: "scoutSetup" }), h("div", { id: "scoutProgress" }), h("div", { id: "scoutResults" }));
+      h("div", { id: "scoutProgress" }), h("div", { id: "scoutResults" }), h("div", { id: "scoutSetup" }));
   }
+  $("scoutSetup").hidden = locked;
   fill($("scoutSetup"), JSON.stringify([d.bands, d.mode, d.dialHz, d.local, d.readiness, d.simulated, locked, scoutPending,
     scoutSelection().join("|")]), () => scoutSetup(d, locked));
   updateScoutSetup();
@@ -3296,7 +3407,7 @@ async function loadSettings() {
   const typing = document.activeElement;
   body.classList.remove("busy");
   if (typing && body.contains(typing) && typing.tagName === "INPUT" && typing.type === "text") { delete seen.settings; return; }
-  const can = !S?.scout?.locked;
+  const can = !S?.scout?.locked && !S?.ft2;
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };

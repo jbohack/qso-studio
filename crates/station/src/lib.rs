@@ -6,8 +6,10 @@ pub mod api;
 mod awards;
 pub mod core;
 mod diagnostics;
+mod external_rx;
 pub mod files;
 pub mod fmt;
+mod ft2_monitor;
 mod goals;
 pub(crate) mod history;
 mod local_log;
@@ -19,6 +21,7 @@ mod pota;
 mod pota_spots;
 pub mod settings;
 pub mod sound;
+mod superfox;
 pub mod timer;
 pub mod web;
 

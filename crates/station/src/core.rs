@@ -274,6 +274,9 @@ fn uptime() -> f64 {
 }
 
 pub struct Inner {
+    pub(crate) ft2: Option<crate::ft2_monitor::Monitor>,
+    pub(crate) ft2_version: u64,
+    pub(crate) external_rx: Option<crate::external_rx::ExternalRx>,
     diagnostics: Diagnostics,
     pub s: Settings,
     pub radio: Arc<Radio>,
@@ -329,6 +332,7 @@ pub struct Inner {
     pub tune_started: Option<f64>,
     pub wsjtx_dial_hz: u64,
     pub wsjtx_running: bool,
+    pub(crate) superfox_rx: Option<crate::superfox::SuperFoxRx>,
     pub last_decode_ms: i64,
     pub notice: Option<String>,
     pub swr_alert: Option<SwrAlert>,
@@ -394,6 +398,9 @@ impl Inner {
             Radio::new()
         };
         let mut me = Inner {
+            ft2: None,
+            ft2_version: 0,
+            external_rx: None,
             diagnostics,
             radio: Arc::new(radio),
             rx: Arc::new(RxAudio::new()),
@@ -443,6 +450,7 @@ impl Inner {
             tune_started: None,
             wsjtx_dial_hz: 0,
             wsjtx_running: false,
+            superfox_rx: None,
             last_decode_ms: 0,
             notice: None,
             swr_alert: None,
@@ -528,6 +536,18 @@ impl Inner {
             me.log("Imported station, radio and audio settings from WSJT-X");
         }
         me.log("QSO Studio started");
+        if let Some(value) = std::env::var_os(crate::external_rx::PORT_ENV) {
+            match value.to_str().and_then(|v| v.parse::<u16>().ok()).filter(|port| *port != 0) {
+                Some(port) => match crate::external_rx::ExternalRx::bind(port) {
+                    Ok(receiver) => {
+                        me.log(format!("FT2 receive-only listener on 127.0.0.1:{port}"));
+                        me.external_rx = Some(receiver);
+                    }
+                    Err(e) => me.log(format!("FT2 receive-only listener couldn't bind to 127.0.0.1:{port} ({e})")),
+                },
+                None => me.log(format!("{} requires a UDP port from 1 to 65535", crate::external_rx::PORT_ENV)),
+            }
+        }
         if simulate() {
             me.log("DRY RUN: simulated radio, silent audio");
         }
@@ -887,7 +907,22 @@ impl Inner {
         let closed = self.radio.disconnect_with_completion();
         self.rx.stop();
         self.tx.close();
+        self.superfox_rx = None;
         closed
+    }
+
+    pub(crate) fn reset_listening(&mut self) {
+        self.goals.reset_preference();
+        self.rows.clear();
+        self.roster.clear();
+        self.last_decode_ms = 0;
+        self.invalidate_receive();
+    }
+
+    pub(crate) fn receiver_busy(&self) -> bool {
+        self.running || self.engine.running() || self.engine.target().is_some() || self.engine.plan().is_some()
+            || self.tx_queued() || self.tx.is_playing() || self.radio.transmitting() || self.tuning || self.tuner_busy()
+            || self.tuner_requested_at.is_some() || self.swr_alert.is_some() || self.wsjtx_running
     }
 
     /// Checks both the station thread and asynchronous jobs before a survey can acquire the radio.
@@ -901,11 +936,9 @@ impl Inner {
                 qso_radio::rig::hamlib::port_type(self.s.hamlib_model) != qso_radio::rig::hamlib::PortType::Serial))
         {
             Some("Band Scout requires a directly controlled serial receiver.")
-        } else if self.running || self.engine.running() || self.engine.target().is_some() ||
-            self.engine.plan().is_some() || self.tx_queued() || self.tx.is_playing() ||
-            self.radio.transmitting() || self.tuning || self.tuner_busy() || self.tuner_requested_at.is_some() ||
-            self.swr_alert.is_some()
-        {
+        } else if self.ft2.is_some() {
+            Some("Stop FT2 listening before starting a survey.")
+        } else if self.receiver_busy() {
             Some("Stop operation and resolve any pending transmission, tuning or SWR alert.")
         } else if require_audio && !simulate() &&
             (!matches!(self.rx.state(), RxState::Running(_)) || self.rx.status().all_zero)
@@ -934,11 +967,7 @@ impl Inner {
         let goal = self.scout_goal();
         let options = crate::scout::Start { simulated: simulate(), now: Instant::now(), goal };
         self.scout.begin(input, mode, read, options, || self.radio.begin_receive_only())?;
-        self.goals.reset_preference();
-        self.rows.clear();
-        self.roster.clear();
-        self.last_decode_ms = 0;
-        self.invalidate_receive();
+        self.reset_listening();
         self.log("Band Scout started in receive-only mode");
         Ok(())
     }
@@ -1197,7 +1226,7 @@ impl Inner {
     }
 
     pub fn can_start(&self) -> bool {
-        !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty() && self.s.my_grid.len() >= 4 && !self.tuning
+        self.ft2.is_none() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty() && self.s.my_grid.len() >= 4 && !self.tuning
     }
 
     pub fn home(&self) -> Option<Coord> {
@@ -1317,8 +1346,12 @@ impl Inner {
     // MARK: Clock
 
     pub fn tick(&mut self) {
+        if let Some(receiver) = &mut self.external_rx {
+            receiver.poll(self.s.privacy_mode);
+        }
         let now = qso_common::now();
         if self.woke_from_sleep {
+            self.ft2_stop();
             self.invalidate_receive();
         }
         self.goals.expire(now as i64);
@@ -1333,6 +1366,7 @@ impl Inner {
         }
         self.watch_swr();
         self.scout_tick(now);
+        self.ft2_tick(now);
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;
@@ -1389,7 +1423,9 @@ impl Inner {
             if self.processed.len() > 200 {
                 self.processed.retain(|s| *s > slot - 100);
             }
-            self.finish_slot(slot, m);
+            if self.ft2.is_none() {
+                self.finish_slot(slot, m);
+            }
         }
         if now - self.last_follow > 3.0 {
             self.last_follow = now;
@@ -2047,6 +2083,7 @@ impl Inner {
     /// Stops the automation. A transmission already on the air finishes (as in WSJT-X); one that
     /// hasn't started yet is cancelled. Halt Tx stops the current one too.
     pub fn stop(&mut self) {
+        self.ft2_stop();
         self.scout_stop("Survey stopped.", true);
         self.goals.reset_preference();
         self.engine.stop("Stopped");
@@ -2096,6 +2133,7 @@ impl Inner {
 
     /// Stops transmitting now (and the automation).
     pub fn halt_tx(&mut self) {
+        self.ft2_stop();
         self.goals.reset_preference();
         self.cancel_pending_tx(true);
         self.pending.clear();
@@ -2131,7 +2169,7 @@ impl Inner {
 
     /// A click on a decode or a roster entry: call that station.
     pub fn call(&mut self, d: Decode) {
-        if self.scout.locked() {
+        if self.ft2.is_some() || self.scout.locked() {
             return;
         }
         if !self.can_start() {
@@ -2213,7 +2251,7 @@ impl Inner {
     }
 
     pub fn set_band(&mut self, b: &str) {
-        if self.scout.locked() {
+        if self.ft2.is_some() || self.scout.locked() {
             return;
         }
         self.invalidate_receive();
@@ -2233,7 +2271,7 @@ impl Inner {
     }
 
     pub fn set_mode(&mut self, m: FtxMode) {
-        if self.scout.locked() {
+        if self.ft2.is_some() || self.scout.locked() {
             return;
         }
         if m == self.mode() {
@@ -2255,7 +2293,7 @@ impl Inner {
     }
 
     pub fn set_op_mode(&mut self, m: OpMode) {
-        if self.scout.locked() {
+        if self.ft2.is_some() || self.scout.locked() {
             return;
         }
         if self.op_mode() != m {
@@ -2270,7 +2308,7 @@ impl Inner {
     /// Manual: nothing is called by itself; you pick a station (or Call CQ) and that one QSO is
     /// worked, then it waits for you again. Automatic: Start runs the strategy.
     pub fn set_manual_control(&mut self, on: bool) {
-        if self.scout.locked() {
+        if self.ft2.is_some() || self.scout.locked() {
             return;
         }
         if self.s.manual_control != on {
@@ -2322,7 +2360,7 @@ impl Inner {
     }
 
     fn schedule(&mut self, plan: TxPlan) {
-        if self.scout.locked() {
+        if self.ft2.is_some() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() {
@@ -2616,7 +2654,7 @@ impl Inner {
     }
 
     fn start_tune(&mut self) {
-        if self.scout.locked() {
+        if self.ft2.is_some() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() {
@@ -2656,7 +2694,7 @@ impl Inner {
 
     /// The radio's automatic antenna tuner.
     pub fn auto_tune(&mut self) {
-        if self.scout.locked() {
+        if self.ft2.is_some() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() || self.tuning || self.tuner_busy() || self.tuner_requested_at.is_some() {
@@ -2701,7 +2739,7 @@ impl Inner {
 
     /// Copies station, radio and audio settings from WSJT-X again.
     pub fn import_wsjtx(&mut self) -> bool {
-        if simulate() || self.scout.locked() {
+        if simulate() || self.ft2.is_some() || self.scout.locked() {
             return false;
         }
         let Some(w) = qso_common::WsjtxSettings::load() else {
@@ -2732,7 +2770,7 @@ impl Inner {
     // MARK: Radio
 
     pub fn connect_radio(&mut self) {
-        if self.scout.active() {
+        if self.ft2.is_some() || self.scout.active() {
             return;
         }
         self.invalidate_receive();
@@ -2789,7 +2827,7 @@ impl Inner {
 
     /// The logged-QSO sound (also Settings' preview). Never into the radio.
     pub fn play_log_sound(&mut self) {
-        if self.scout.active() {
+        if self.ft2.is_some() || self.scout.active() {
             return;
         }
         if simulate() {
@@ -3103,7 +3141,10 @@ impl Station {
         let port = listener.local_addr()?.port();
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
         let (dec_tx, dec_rx) = mpsc::channel::<DecodeJob>();
-        let inner = Arc::new(Mutex::new(Inner::new(settings, origin, jobs_tx.clone(), dec_tx)));
+        let superfox_rx = crate::superfox::SuperFoxRx::from_env(settings.privacy_mode);
+        let mut state = Inner::new(settings, origin, jobs_tx.clone(), dec_tx);
+        state.superfox_rx = superfox_rx;
+        let inner = Arc::new(Mutex::new(state));
         let diagnostics = inner.lock().unwrap().diagnostics.clone();
         let handler = Arc::new(crate::api::Api { inner: inner.clone(), diagnostics });
         let web = crate::web::WebServer::new(port, local_only, handler);
@@ -3343,7 +3384,9 @@ mod tests {
         assert!(phone["lotw"].is_null());
         assert!(phone["audio"]["in"].is_null() && phone["audio"]["out"].is_null());
         assert_eq!(phone["log"]["path"], "");
+        exercise_external_rx(&api);
         exercise_scout(&api);
+        exercise_ft2(&api);
         exercise_goals(&api, &jobs_rx);
         exercise_awards(&api, &jobs_rx);
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
@@ -3415,6 +3458,71 @@ mod tests {
         let scout: Value = serde_json::from_slice(&api.api("scout", &HashMap::new(), true).unwrap()).unwrap();
         assert_eq!(scout["dialHz"], initial["dialHz"]);
         assert!(scout["readiness"].is_null());
+    }
+
+    fn exercise_ft2(api: &crate::api::Api) {
+        use crate::web::Handler;
+        let dial = api.inner.lock().unwrap().radio.dial_hz().to_string();
+        assert!(!api.perform("ft2Start", Some(&dial), false).ok);
+        assert!(!api.perform("ft2Start", Some("0"), true).ok);
+        assert!(api.perform("ft2Start", Some(&dial), true).ok);
+        for cmd in ["start", "call", "callCQ", "band", "tune", "autotune", "scoutStart"] {
+            assert!(!api.perform(cmd, None, true).ok, "{cmd}");
+        }
+        {
+            let mut station = api.inner.lock().unwrap();
+            station.tick();
+            assert!(station.ft2.is_some() && !station.can_start());
+            assert!(!station.running && !station.tx_queued() && !station.radio.transmitting());
+        }
+        assert!(api.perform("halt", None, false).ok);
+        assert!(api.inner.lock().unwrap().ft2.is_none());
+        assert!(api.perform("ft2Start", Some(&dial), true).ok);
+        assert!(api.perform("ft2Stop", None, true).ok);
+        assert!(api.perform("ft2Start", Some(&dial), true).ok);
+        assert!(api.perform("disconnect", None, true).ok);
+        assert!(api.inner.lock().unwrap().ft2.is_none());
+        assert!(api.perform("connect", None, true).ok);
+    }
+
+    fn exercise_external_rx(api: &crate::api::Api) {
+        use crate::external_rx::{tests::FT2_DECODE, ExternalRx};
+        use crate::web::Handler;
+        use std::net::{Ipv4Addr, UdpSocket};
+
+        let get = |name| -> serde_json::Value {
+            serde_json::from_slice(&api.api(name, &HashMap::new(), true).unwrap()).unwrap()
+        };
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        let original_mode = get("state")["mode"].clone();
+        let receiver = ExternalRx::bind(0).unwrap();
+        let port = receiver.port;
+        api.inner.lock().unwrap().external_rx = Some(receiver);
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.send_to(FT2_DECODE, (Ipv4Addr::LOCALHOST, port)).unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            api.inner.lock().unwrap().tick();
+            if get("state")["versions"]["externalDecodes"] == 1 || Instant::now() >= until {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let snapshot = get("externalDecodes");
+        assert_eq!(snapshot["port"], port);
+        assert_eq!(snapshot["rows"][0]["mode"], "FT2");
+        assert_eq!(snapshot["rows"][0]["offAir"], true);
+        assert_eq!(snapshot["rows"][0]["message"], "CQ K1ABC FN42");
+        assert!(get("decodes")["rows"].as_array().unwrap().is_empty());
+        let state = get("state");
+        assert_eq!(state["mode"], original_mode);
+        assert_eq!(state["running"], false);
+        assert_eq!(state["transmitting"], false);
+
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(get("externalDecodes")["rows"].as_array().unwrap().is_empty());
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        assert!(get("externalDecodes")["rows"].as_array().unwrap().is_empty());
     }
 
     // Run inside the existing isolated child, using its real logger, simulated rig and API.

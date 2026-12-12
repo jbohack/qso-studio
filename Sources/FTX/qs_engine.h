@@ -11,6 +11,7 @@ extern "C" {
 #endif
 
 enum { QS_FT8 = 0, QS_FT4 = 1 };
+enum { QS_FT2_SYNTH = 2 }; ///< qs_synth only; FT2 decoding reuses FT4 at half speed.
 enum { QS_MAX_TEXT = 40, QS_FT8_TONES = 79, QS_FT4_TONES = 105 };
 
 typedef struct {

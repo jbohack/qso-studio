@@ -93,6 +93,7 @@ impl Handler for Api {
             "goals" => me.web_goals(local),
             "scout" => me.web_scout(local),
             "decodes" => me.web_decodes(),
+            "externalDecodes" => me.web_external_decodes(),
             "roster" => me.web_roster(),
             "map" => me.web_map(q.get("all").map(String::as_str) == Some("1")),
             "waterfall" => me.rx.web_waterfall(q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0)),
@@ -113,6 +114,11 @@ impl Handler for Api {
             return ActionResult::fail("Use QSO Studio on the station computer to change this");
         }
         match action {
+            "ft2Start" => return me.ft2_start(value),
+            "ft2Stop" if value.is_none() => {
+                me.ft2_stop();
+                return ActionResult::ok();
+            }
             "scoutStart" => return match me.scout_start(value.unwrap_or("")) {
                 Ok(()) => ActionResult::ok(),
                 Err(reason) => ActionResult::fail(reason),
@@ -341,6 +347,7 @@ impl Inner {
             "now": now, "local": local, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "goal": self.web_goal(),
+            "ft2": self.ft2_state(), "receiveDialHz": self.radio.dial_hz(),
             "scout": self.scout.summary(files::simulate()),
             "pota": self.pota.state(&self.s, now, local),
             "versions": {
@@ -348,6 +355,8 @@ impl Inner {
                 "paths": self.history.version(now, self.receive_epoch()),
                 "scout": self.scout.version,
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
+                "externalDecodes": self.external_rx.as_ref().map_or(0, |rx| rx.version)
+                    .wrapping_add(self.superfox_rx.as_ref().map_or(0, |rx| rx.version())).wrapping_add(self.ft2_version),
                 "log": format!("{}|{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0), self.goals.evidence_version()),
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
                 "settings": self.settings_version, "psk": psk_version,
@@ -359,7 +368,7 @@ impl Inner {
             "running": self.running, "manual": self.s.manual_control, "opMode": self.op_mode().id(),
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
-            "startWhy": if self.can_start() { "" } else if self.radio_connected() { "Set your callsign and grid in Settings" } else { "Connect the radio to transmit" },
+            "startWhy": if self.can_start() { "" } else if self.ft2.is_some() { "FT2 is receive only" } else if self.radio_connected() { "Set your callsign and grid in Settings" } else { "Connect the radio to transmit" },
             "headline": headline, "subline": sub.join(" · "),
             "txText": self.redact(&self.tx_text), "transmitting": self.transmitting, "tuning": self.tuning, "tuneLeft": tune_left,
             "tuner": {
@@ -413,6 +422,17 @@ impl Inner {
     }
 
     // MARK: Band Activity
+
+    fn web_external_decodes(&self) -> Value {
+        let rx = self.external_rx.as_ref();
+        let mut rows = Vec::new();
+        if !self.s.privacy_mode {
+            rows.extend(rx.iter().flat_map(|rx| rx.rows.iter()).map(|row| json!(row)));
+            rows.extend(self.superfox_rx.iter().flat_map(|rx| rx.rows()).map(|row| json!(row)));
+            rows.extend(self.ft2.iter().flat_map(|rx| rx.rows.iter().cloned()));
+        }
+        json!({"port": rx.map(|rx| rx.port), "superFoxRxEnabled": self.superfox_rx.is_some(), "rows": rows})
+    }
 
     fn web_decodes(&self) -> Value {
         let rx = self.s.rx_freq;
@@ -681,6 +701,11 @@ impl Inner {
     // MARK: Controls
 
     pub fn web_perform(&mut self, action: &str, value: Option<&str>) -> ActionResult {
+        if self.ft2.is_some() && !matches!(action, "halt" | "stop" | "disconnect" | "dismissNotice" | "dismissSwr")
+            && !(action == "set" && value == Some("privacyMode=1"))
+        {
+            return ActionResult::fail("Stop FT2 listening before changing station controls.");
+        }
         if (self.scout.locked() && matches!(action,
             "start" | "callCQ" | "call" | "callStation" | "tune" | "autotune" | "mode" | "band" |
             "set" | "manual" | "strategy" | "importWSJTX" | "testSound" | "txFreq" | "rxFreq" | "clearSpot" |
@@ -962,9 +987,16 @@ impl Inner {
             "lotwUpload" => self.s.lotw_upload = on,
             "alertNewCountry" => self.s.alert_new_country = on,
             "privacyMode" => {
+                if on { self.ft2_stop(); }
                 self.s.privacy_mode = on;
                 self.goals.privacy_changed();
                 self.awards.invalidate();
+                if let Some(rx) = self.external_rx.as_mut().filter(|_| on) {
+                    rx.clear_rows();
+                }
+                if let Some(rx) = &self.superfox_rx {
+                    rx.set_privacy(on);
+                }
             }
             "connectAtLaunch" => self.s.connect_at_launch = on,
             "webEnabled" => {
