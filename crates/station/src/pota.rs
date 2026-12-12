@@ -573,8 +573,10 @@ fn valid_band(band: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_log::LocalLog;
+    use crate::local_log::{LocalLog, Update};
     use std::fs;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::{Duration, Instant};
 
     fn station() -> Settings {
         Settings {
@@ -737,14 +739,31 @@ mod tests {
 
     #[test]
     fn durable_activation_export_counts_unique_qsos_by_utc_day_and_location() {
-        let path = std::env::temp_dir()
-            .join(format!("qso-pota-test-{}", std::process::id()))
-            .join("test.adi");
-        // Only this test owns these generated files. Starting with a unique filename also
-        // protects a previous failed test's files from being mistaken for fresh evidence.
-        let path = path.with_file_name(format!("test-{}.adi", crate::core::next_id()));
-        let writer = LocalLog::start(path.clone(), |_| ()).unwrap();
-        let write = |call: &str, station: &str, date: &str, time: &str, band: &str, location: &str, partner: &str| {
+        check_activation_export(false);
+    }
+
+    #[test]
+    fn durable_activation_export_after_a_blocked_write() {
+        check_activation_export(true);
+    }
+
+    fn check_activation_export(block_write: bool) {
+        let dir = std::env::temp_dir().join(format!("qso-pota-test-{}-{}", std::process::id(), crate::core::next_id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.adi");
+        // Hold the real journal lock until the worker reports the blocked write.
+        let mut guard = block_write.then(|| {
+            let lock = fs::File::create(path.with_extension("lock")).unwrap();
+            lock.try_lock().unwrap();
+            lock
+        });
+        let (tx, updates) = mpsc::channel();
+        let writer = LocalLog::start(path.clone(), move |update| {
+            let _ = tx.send(update);
+        })
+        .unwrap();
+        let mut submitted = 0;
+        let mut write = |call: &str, station: &str, date: &str, time: &str, band: &str, location: &str, partner: &str| {
             let mut fields = vec![
                 ("station_callsign", station.into()),
                 ("call", call.into()),
@@ -765,6 +784,7 @@ mod tests {
                 add_partner_parks(&mut fields, &[partner.into()]);
             }
             assert!(writer.append(adif::record(&fields)));
+            submitted += 1;
         };
         write("JA1ABC/P", "K1ABC", "20260401", "010203", "20m", "US-MA", "JP-55555");
         write("JA1ABC/P", "K1ABC", "20260401", "020304", "20m", "US-MA", "JP-55555"); // duplicate
@@ -775,7 +795,31 @@ mod tests {
         write("W1AAA", "K1ABC", "20260402", "0000", "20m", "US-MA", ""); // new UTC day
         write("W1AAA", "K1ABC", "20260401", "0203", "20m", "US-NH", ""); // another location
         write("W1AAA", "K9XYZ", "20260401", "0203", "20m", "US-MA", ""); // different station
-        writer.flush();
+
+        // Shutdown flush is best effort. Only Saved confirms the journal reached
+        // the log, and one recovery notification may cover several queued QSOs.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saved = 0;
+        let mut warning = None;
+        while saved < submitted {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "Saved {saved}/{submitted} records. Last warning: {warning:?}");
+            match updates.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(Update::Saved { count, .. }) => saved += count,
+                Ok(Update::Warning(message)) => {
+                    warning = Some(message);
+                    drop(guard.take());
+                }
+                // Prompt a retry of pending writes without submitting a contact twice.
+                Err(RecvTimeoutError::Timeout) => writer.flush(),
+                Err(RecvTimeoutError::Disconnected) => panic!("Writer stopped after {saved}/{submitted} records"),
+            }
+        }
+        assert!(guard.is_none(), "Expected a blocked write");
+        assert_eq!(saved, submitted);
+        drop(writer);
+        assert_eq!(adif::records(&path).len(), submitted);
+        assert!(!path.with_extension("pending.json").exists());
 
         let mut reopened = Pota::default();
         let _ = reopened.install_log(Index::load(&path).map(Arc::new));
@@ -810,10 +854,9 @@ mod tests {
         assert_eq!(records[0]["mode"], "MFSK");
         assert_eq!(records[0]["submode"], "FT4");
         assert!(!adi.contains("2500") && !adi.contains("K9XYZ") && !adi.contains("20260402"));
-        drop(writer);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("lock"));
-        let _ = fs::remove_dir(path.parent().unwrap());
+        let _ = fs::remove_dir(dir);
         assert_eq!(reopened.state(&s, now, false), Value::Null);
         assert_eq!(reference(" 3da-00121 "), Some("3DA-00121".into()));
         assert_eq!(reference("US-123"), None);
