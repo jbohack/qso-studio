@@ -28,6 +28,7 @@ pub struct Fact {
     pub sources: Vec<String>,
     pub confirmation_sources: BTreeSet<&'static str>,
     pub(crate) location: String,
+    pub(crate) location_issue: Option<LocationIssue>,
     pub(crate) grid_conflict: bool,
     pub(crate) boundary_conflict: bool,
     pub(crate) entity_conflict: bool,
@@ -36,12 +37,21 @@ pub struct Fact {
     pub(crate) qsl_no: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocationIssue {
+    MissingStation,
+    MissingGrid,
+    InvalidGrid,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GoalLog {
     pub entries: Vec<Fact>,
     /// At least one in-scope contact has a recognized LoTW receipt status.
     pub has_confirmations: bool,
     pub excluded: usize,
+    /// A bounded sample for inspection. The total can be larger than this list.
+    pub exclusions: Vec<Exclusion>,
     pub review: usize,
     pub earliest: Option<i64>,
     pub latest: Option<i64>,
@@ -50,6 +60,32 @@ pub struct GoalLog {
     // Same station, outside the chosen location. Used to reject scope ambiguity.
     pub(crate) other_locations: Vec<Fact>,
     pub(crate) dxcc_names: HashMap<u16, String>,
+}
+
+const MAX_EXCLUSION_DETAILS: usize = 250;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Exclusion {
+    pub call: String,
+    pub band: String,
+    pub mode: String,
+    pub utc: Option<i64>,
+    pub station_call: String,
+    pub station_grid: String,
+    pub reason: &'static str,
+    pub source: &'static str,
+}
+
+fn source_name(source: usize) -> &'static str {
+    if source == 0 { "QSO Studio log" } else { "WSJT-X log" }
+}
+
+/// Keep malformed fields useful for diagnosis without retaining arbitrary log text.
+fn exclusion_field(value: &str) -> String {
+    value.chars().take(32).map(|ch| {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '+' | '.') { ch } else { '?' }
+    }).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +126,7 @@ pub struct GoalLogIndex {
     station_call: String,
     station_grid: String,
     excluded: usize,
+    rejected: Vec<(usize, Exclusion)>,
     sources: Vec<Vec<(Fact, usize)>>,
     facts: HashMap<FactKey, (usize, usize)>,
 }
@@ -100,6 +137,7 @@ impl GoalLogIndex {
             station_call: call.trim().to_ascii_uppercase(),
             station_grid: grid.trim().to_ascii_uppercase(),
             excluded: 0,
+            rejected: Vec::new(),
             sources: (0..sources).map(|_| Vec::new()).collect(),
             facts: HashMap::new(),
         }
@@ -120,21 +158,62 @@ impl GoalLogIndex {
         let call = get("call").to_ascii_uppercase();
         let band = get("band").to_ascii_lowercase();
         let identity = get("station_callsign");
-        let mode = contact_mode(get("mode"), get("submode")).filter(|mode| Bands::supports(&band, *mode));
+        let mode = contact_mode(get("mode"), get("submode"));
         let utc = utc_start(get("qso_date"), get("time_on"));
-        let (Some(mode), Some((utc, minute_precision))) = (mode, utc) else {
-            self.excluded += 1;
-            return true;
+        let reason = if mode.is_none() {
+            Some("Missing or unsupported mode")
+        } else if mode.is_some_and(|mode| !Bands::supports(&band, mode)) {
+            Some("Missing or unsupported band for this mode")
+        } else if utc.is_none() {
+            Some("Missing or invalid UTC start time")
+        } else if !identity.eq_ignore_ascii_case(&self.station_call) && !identity.is_empty() {
+            Some("Different station callsign")
+        } else if !valid_call(&call) {
+            Some("Missing or invalid contact callsign")
+        } else if call == self.station_call {
+            Some("Contact callsign matches the station callsign")
+        } else {
+            None
         };
-        if (!identity.eq_ignore_ascii_case(&self.station_call) && !identity.is_empty())
-            || !valid_call(&call)
-            || call == self.station_call
-        {
+        if let Some(reason) = reason {
             self.excluded += 1;
+            // Keep source order even if a local file grows after the WSJT-X log was read.
+            let position = self.rejected.partition_point(|(index, _)| *index <= source);
+            if position < MAX_EXCLUSION_DETAILS {
+                let raw_mode = get("mode");
+                let submode = get("submode");
+                let mode = match mode {
+                    Some(mode) => mode.name().into(),
+                    None if submode.is_empty() => exclusion_field(raw_mode),
+                    None => format!("{}/{}", exclusion_field(raw_mode), exclusion_field(submode)),
+                };
+                self.rejected.insert(position, (source, Exclusion {
+                    call: exclusion_field(&call),
+                    band: exclusion_field(&band),
+                    mode,
+                    utc: utc.map(|(seconds, _)| seconds),
+                    station_call: exclusion_field(&identity.to_ascii_uppercase()),
+                    station_grid: exclusion_field(&location),
+                    reason,
+                    source: source_name(source),
+                }));
+                self.rejected.truncate(MAX_EXCLUSION_DETAILS);
+            }
             return true;
         }
+        let mode = mode.expect("checked supported mode");
+        let (utc, minute_precision) = utc.expect("checked UTC start time");
+        let location_issue = if identity.is_empty() {
+            Some(LocationIssue::MissingStation)
+        } else if location.is_empty() {
+            Some(LocationIssue::MissingGrid)
+        } else if !Locator::is_grid(&location) {
+            Some(LocationIssue::InvalidGrid)
+        } else {
+            None
+        };
         // Preserve an unassigned station or invalid locator as a possible ambiguity.
-        let location = if !identity.is_empty() && Locator::is_grid(&location) { location } else { String::new() };
+        let location = if location_issue.is_some() { String::new() } else { location };
         let key = (call.clone(), band.clone(), mode, utc, minute_precision, location.clone());
         let grid = grid_square(get("gridsquare"));
         let boundary = boundary_grids(get("vucc_grids"), &grid);
@@ -147,7 +226,7 @@ impl GoalLogIndex {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let entries = &mut self.sources[source];
                 slot.insert((source, entries.len()));
-                entries.push((Fact { call, band, mode, utc, minute_precision, location, entity, ..Fact::default() }, source));
+                entries.push((Fact { call, band, mode, utc, minute_precision, location, location_issue, entity, ..Fact::default() }, source));
                 &mut entries.last_mut().expect("just inserted a fact").0
             }
             std::collections::hash_map::Entry::Occupied(entry) => {
@@ -170,7 +249,7 @@ impl GoalLogIndex {
         fact.qsl_no |= no;
         fact.merge_grids(&grid, boundary.as_ref());
         merge_text(&mut fact.state, &state, &mut fact.state_conflict);
-        let source = if source == 0 { "QSO Studio log" } else { "WSJT-X log" };
+        let source = source_name(source);
         if !fact.sources.iter().any(|name| name == source) {
             fact.sources.push(source.into());
         }
@@ -182,13 +261,40 @@ impl GoalLogIndex {
             station_call: self.station_call.clone(),
             station_grid: self.station_grid.clone(),
             excluded: self.excluded,
+            exclusions: self.rejected.iter().map(|(_, row)| row.clone()).collect(),
             dxcc_names: cty.dxcc_names.clone(),
             ..GoalLog::default()
         };
-        for (fact, _) in self.sources.iter().flatten() {
+        let sourced_facts = self.sources.iter().enumerate()
+            .flat_map(|(source, facts)| facts.iter().map(move |(fact, _)| (source, fact)));
+        for (source, fact) in sourced_facts {
             let mut fact = fact.clone();
             if fact.location != log.station_grid {
                 log.excluded += 1;
+                if log.exclusions.len() < MAX_EXCLUSION_DETAILS {
+                    let reason = match fact.location_issue {
+                        Some(LocationIssue::MissingStation) => "Missing station callsign",
+                        Some(LocationIssue::MissingGrid) => "Missing station grid",
+                        Some(LocationIssue::InvalidGrid) => "Invalid station grid",
+                        None if fact.location.starts_with(&log.station_grid) || log.station_grid.starts_with(&fact.location)
+                            => "Station grid precision differs",
+                        None => "Different station grid",
+                    };
+                    log.exclusions.push(Exclusion {
+                        call: exclusion_field(&fact.call),
+                        band: exclusion_field(&fact.band),
+                        mode: fact.mode.name().into(),
+                        utc: Some(fact.utc),
+                        station_call: if fact.location_issue == Some(LocationIssue::MissingStation) {
+                            String::new()
+                        } else {
+                            exclusion_field(&self.station_call)
+                        },
+                        station_grid: exclusion_field(&fact.location),
+                        reason,
+                        source: source_name(source),
+                    });
+                }
                 log.other_locations.push(fact);
                 continue;
             }
@@ -537,6 +643,76 @@ mod tests {
         assert_eq!(confirmed.entries.len(), 1);
         assert!(confirmed.entries[0].confirmed);
         assert!(confirmed.has_confirmations);
+    }
+
+    #[test]
+    fn exclusions_explain_rejected_fields_and_deduplicated_locations() {
+        let files = Fixture::new();
+        let local = files.log("studio.adi", &[
+            row(&[]),
+            row(&[("station_callsign", "K1ABC")]),
+            row(&[("my_gridsquare", "FN31")]),
+            row(&[("my_gridsquare", "FN31AB")]),
+            row(&[("my_gridsquare", "")]),
+            row(&[("my_gridsquare", "X99ZZ"), ("time_on", "234508")]),
+            row(&[("station_callsign", ""), ("time_on", "234509")]),
+            row(&[("time_on", "24:00")]),
+            row(&[("band", "unknown")]),
+            row(&[("mode", "SSB"), ("submode", "")]),
+            row(&[("call", "/JA1ABC")]),
+        ]);
+        let mirror = files.log("wsjtx.adi", &[
+            row(&[("my_gridsquare", "FN31")]),
+            row(&[("station_callsign", "N0CALL")]),
+        ]);
+        let log = load(&[local, mirror]).unwrap();
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(log.excluded, 11);
+        assert_eq!(log.exclusions.iter().map(|row| row.reason).collect::<Vec<_>>(), [
+            "Different station callsign",
+            "Missing or invalid UTC start time",
+            "Missing or unsupported band for this mode",
+            "Missing or unsupported mode",
+            "Missing or invalid contact callsign",
+            "Different station callsign",
+            "Station grid precision differs",
+            "Different station grid",
+            "Missing station grid",
+            "Invalid station grid",
+            "Missing station callsign",
+        ]);
+        assert!(log.exclusions[1].utc.is_none());
+        let precision = serde_json::to_value(&log.exclusions[6]).unwrap();
+        assert_eq!(precision["stationCall"], "K1ABC/P");
+        assert_eq!(precision["stationGrid"], "FN31");
+        assert_eq!(precision["source"], "QSO Studio log");
+        assert_eq!(log.exclusions[5].source, "WSJT-X log");
+    }
+
+    #[test]
+    fn exclusion_details_keep_rebuild_order_under_the_display_limit() {
+        let cty = CountryFile::from_bytes(include_bytes!("../../../Resources/cty.dat"));
+        let mut clean = GoalLogIndex::new("K1ABC/P", "FN31AA", 2);
+        let mut incremental = GoalLogIndex::new("K1ABC/P", "FN31AA", 2);
+        let make_record = |call: &str| {
+            adif::parse_strict(row(&[("station_callsign", "N0CALL"), ("call", call)]).as_bytes()).pop().unwrap()
+        };
+        let local = make_record("W1ABC");
+        let mirror = make_record(&"N9ABC".repeat(20));
+        for _ in 0..MAX_EXCLUSION_DETAILS + 5 {
+            assert!(incremental.append(1, &mirror, &cty));
+        }
+        assert!(incremental.append(0, &local, &cty));
+        assert!(clean.append(0, &local, &cty));
+        for _ in 0..MAX_EXCLUSION_DETAILS + 5 {
+            assert!(clean.append(1, &mirror, &cty));
+        }
+        let snapshot = incremental.snapshot(&cty);
+        assert_eq!(snapshot.excluded, MAX_EXCLUSION_DETAILS + 6);
+        assert_eq!(snapshot.exclusions.len(), MAX_EXCLUSION_DETAILS);
+        assert_eq!(snapshot.exclusions[0].call, "W1ABC");
+        assert_eq!(snapshot.exclusions[1].call.len(), 32);
+        assert_eq!(snapshot, clean.snapshot(&cty));
     }
 
     #[test]
