@@ -111,6 +111,10 @@ async function act(action, value = null, confirm = null, report = toast) {
     const ok = await ask(confirm);
     if (!ok) return false;
   }
+  if (S?.scout?.locked && scoutBlockedActions.has(action)) {
+    report("Finish Band Scout and verify the return dial to use this control.", false);
+    return false;
+  }
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), action === "awardDownload" ? 35000 : 8000);
   try {
@@ -147,8 +151,8 @@ document.addEventListener("keydown", (e) => {
   if (!sheetDone || S?.swrAlert) return;
   if (e.key === "Escape") { e.preventDefault(); closeSheet(false); }
   if (e.key !== "Tab") return;
-  const buttons = [...$("sheet").querySelectorAll("button:not(:disabled)")];
-  const first = buttons[0], last = buttons.at(-1);
+  const focusable = [...$("sheet").querySelectorAll("button:not(:disabled), summary")];
+  const first = focusable[0], last = focusable.at(-1);
   if (e.shiftKey ? document.activeElement === first : document.activeElement === last) {
     e.preventDefault();
     (e.shiftKey ? last : first).focus();
@@ -156,7 +160,7 @@ document.addEventListener("keydown", (e) => {
 });
 /** A bottom sheet: title, text, an optional message (mono), and buttons. Resolves with the value
  *  of the button pressed (false for Cancel). */
-function sheet({ title, text, msg, actions = [], list = null }) {
+function sheet({ title, text, msg, content, actions = [], list = null }) {
   return new Promise((resolve) => {
     if (sheetDone) closeSheet(false);
     sheetDone = resolve;
@@ -166,6 +170,7 @@ function sheet({ title, text, msg, actions = [], list = null }) {
     if (title) kids.push(h("div", { id: "sheetTitle", class: "s-title", text: title }));
     if (text) kids.push(h("div", { class: "s-text", text }));
     if (msg) kids.push(h("div", { class: "s-msg", text: msg }));
+    if (content) kids.push(content);
     if (list) kids.push(h("div", { class: "s-list" }, list.map((it) =>
       h("button", { onclick: () => closeSheet(it.value) }, h("span", { html: it.icon || "" }), it.label))));
     kids.push(h("div", { class: "s-actions" },
@@ -180,10 +185,10 @@ const ask = (q) => sheet({ title: q.title || q, text: q.text, actions: [{ label:
 
 /** Tap on a station anywhere: what it sent, and Call. */
 async function stationSheet({ call, info, message, id, freq, goalReason, goalGrid, fresh, listInfo }) {
-  const can = S && S.canStart;
+  const can = S && S.canStart && !S.scout?.locked;
   const actions = [];
   if (id || call) actions.push({ label: "Call " + call, cls: "primary", value: "call", disabled: !can });
-  if (freq != null) actions.push({ label: `Set Rx to ${freq} Hz`, value: "rx", disabled: !S });
+  if (freq != null) actions.push({ label: `Set Rx to ${freq} Hz`, value: "rx", disabled: !S || !!S.scout?.locked });
   const band = S?.band, mode = S?.mode.name;
   const valid = () => !!S && $("offline").hidden && !S.swrAlert && S.band === band && S.mode.name === mode && (!fresh || fresh());
   const canDraft = !!call && S && !S.privacy;
@@ -194,6 +199,7 @@ async function stationSheet({ call, info, message, id, freq, goalReason, goalGri
     const validRow = valid();
     for (const button of $("sheet").querySelectorAll("[data-choice]")) {
       button.disabled = !validRow || (button.dataset.choice === "call" && !S.canStart);
+      if (["call", "rx"].includes(button.dataset.choice) && S.scout?.locked) button.disabled = true;
     }
     let note = $("stationSheetStale");
     if (!validRow && !note) {
@@ -204,6 +210,7 @@ async function stationSheet({ call, info, message, id, freq, goalReason, goalGri
   };
   const r = await response;
   if (!r || !valid()) return;
+  if ((r === "call" || r === "rx") && S.scout?.locked) return;
   if (r === "call") act(id ? "call" : "callStation", id || call);
   if (r === "rx") act("rxFreq", freq);
   if (canDraft && !S.privacy && (r === "watchCall" || r === "watchGrid")) {
@@ -250,6 +257,7 @@ function setPage(id) {
     awardMessage = "";
   }
   if (page !== id) invalidateAwardView();
+  if (page === "prop" && id !== page) leavePropagation();
   page = id; setPref("page", id);
   for (const p of PAGES) $("p-" + p.id).classList.toggle("on", p.id === id);
   const inMore = !PAGES.find((p) => p.id === id).tab;
@@ -284,6 +292,7 @@ async function refreshState() {
     if (privacyChanged) {
       clearPrivateGoalState();
       clearPrivateAwardState();
+      clearPrivatePathState();
     }
     if (newGoalNotice && !s.privacy && !s.swrAlert && !s.notice && $("toast").hidden) toast(s.goal.notice);
     setOffline(false);
@@ -312,6 +321,8 @@ function setOffline(off) {
   document.body.classList.toggle("stale", off);
   sheetUpdate?.();
   if (page === "goals") renderGoals();
+  if (page === "prop" && propView === "scout") renderScout();
+  $("topScoutStop").disabled = off;
 }
 
 // ---------------------------------------------------------------- high-SWR alert
@@ -369,6 +380,8 @@ function render() {
   if (page === "roster") renderRoster();
   if (page === "dash") renderDash();
   if (page === "band") renderBand();
+  if (isPropView("station")) renderPaths();
+  if (isPropView("scout")) renderScout();
   fetchForPage();
 }
 
@@ -387,21 +400,27 @@ function fetchForPage(force = false) {
     if (awardSubview === "awards" && changed("awards", awardKey())) loadAwards();
   }
   if (page === "activity" && changed("events", v.events)) loadEvents();
-  if (page === "prop" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
+  if (page === "prop") {
+    if (propView === "weather" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
+    if (propView === "station" && changed("paths", pathKey())) loadPaths();
+    if (propView === "scout" && changed("scout", scoutKey())) loadScout();
+  }
   // New reports, or a minute on (the "ago" times, and it keeps the Mac asking while the page is open).
   if (page === "psk" && changed("psk", v.psk + "|" + Math.floor(Date.now() / 60000))) loadPSK();
   // Also every 3 s while open (as on the Mac): a radio or sound device plugged in shows up, and
   // the radio and LoTW lines stay current. Not while a control here is in use.
   const idle = !$("setBody").contains(document.activeElement);
-  if (page === "settings" && (changed("settings", v.settings) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
+  const settingsKey = JSON.stringify([v.settings, S.scout?.locked, S.scout?.phase === "checkDial"]);
+  if (page === "settings" && (changed("settings", settingsKey) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
   if (page === "settings" && changed("awards", awardKey())) loadAwards();
   if (page === "settings") renderAwardSettings();
 }
 
 function onPageShown() {
-  for (const k of ["decodes", "roster", "map", "goals", "log", "stats", "awards", "events", "prop", "settings"]) delete seen[k];
+  for (const k of ["decodes", "roster", "map", "goals", "log", "stats", "awards", "events", "prop", "paths", "scout", "settings"]) delete seen[k];
   if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
   if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
+  if (page === "prop") renderPropagation();
   if (S) render();
 }
 
@@ -412,6 +431,7 @@ function renderShell() {
   // DX only: the buttons, and the lists again when it changed (here or on another device).
   const dx = dxOn();
   for (const b of document.querySelectorAll(".dx-toggle")) {
+    b.disabled = !!s.scout?.locked;
     b.classList.toggle("on", dx);
     b.title = `Show and hunt only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
@@ -427,14 +447,18 @@ function renderShell() {
   else if (s.tuner.starting) { cls = "atu"; text = "Tuner starting"; }
   else if (s.transmitting) { cls = "tx"; text = s.tuning ? "Tuning" : "Transmitting"; }
   else if (s.running) { cls = "on"; text = "Tx Enabled"; }
+  else if (s.scout?.locked) text = s.scout.phase === "checkDial" ? "Check dial" : "Receive only";
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
   b.className = "txbadge " + cls;
   b.replaceChildren(h("span", { class: "dot" }), text);
   // Halt and Skip on every page, as in the Mac toolbar (the touch Dashboard has its own, bigger
   // ones); on a computer, Auto Zoom there too.
   const onDash = page === "dash" && !desk();
-  $("topHalt").hidden = onDash;
-  $("topZoom").hidden = !(desk() && page === "dash");
+  $("top").classList.toggle("scout-active", !!s.scout?.locked);
+  $("topScoutStop").hidden = !canStopScout(s.scout?.phase);
+  $("topScoutStop").disabled = scoutPending || !propagationOnline();
+  $("topHalt").hidden = onDash && !s.scout?.locked;
+  $("topZoom").hidden = !(desk() && page === "dash") || !!s.scout?.locked;
   $("topZoom").classList.toggle("on", pref("autoZoom", true));
   $("topHalt").disabled = !s.connected;
   const sk = $("topSkip"), skip = s.running && s.contact.working && s.qsoCall;
@@ -443,10 +467,11 @@ function renderShell() {
   // As in the Mac sidebar: the radio and the audio, each with a dot, and Connect when it isn't.
   const r = s.radio, au = s.audio;
   const radioLine = r.state === "connected" ? `CAT · ${r.port}` : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
-  fill($("sideStatus"), JSON.stringify([r, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
+  const canConnect = s.local && (!s.scout?.locked || s.scout.phase === "checkDial");
+  fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
       h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
-    !s.local || r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
+    !canConnect || r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (au.ok ? "ok" : "bad") }),
       h("div", null, h("b", { text: au.name || "Audio" }),
         h("small", { text: au.ok ? join(`${Math.round(au.level)} dBFS`, s.decodeMs > 0 ? `decode ${s.decodeMs} ms` : "") : "Check Settings › Audio" }))),
@@ -485,8 +510,8 @@ function renderNotices(el) {
     h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss")));
   if (!s.audio.ok && (s.audio.title === "Microphone access is off" || s.audio.title === "No sound from the radio")) out.push(notice("red", ICON.micOff, s.audio.title, s.audio.detail));
   if (s.radio.state === "failed") out.push(notice("red", ICON.cable, "Radio", s.radio.text,
-    s.local ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
-  fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio]), () => out);
+    s.local && (!s.scout?.locked || s.scout.phase === "checkDial") ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
+  fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio, s.scout?.phase]), () => out);
 }
 
 // ---------------------------------------------------------------- Dashboard
@@ -506,7 +531,7 @@ function segment(el, items, current, onPick, disabled) {
 }
 
 function renderDash() {
-  const s = S, can = true;
+  const s = S, can = !s.scout?.locked;
   renderNotices($("dNotices"));
 
   // Status
@@ -517,7 +542,8 @@ function renderDash() {
     icon.innerHTML = iconKind === "atu" ? ICON.fork : iconKind === "tx" ? ICON.tx : iconKind === "run" ? ICON.antenna : ICON.ear;
   }
   const head = $("stHead");
-  head.textContent = s.headline; head.className = "headline" + (s.tuner.busy ? " atu" : "");
+  head.textContent = can || s.swrAlert || s.notice ? s.headline : "Band Scout";
+  head.className = "headline" + (s.tuner.busy ? " atu" : "");
   const sub = $("stSub");
   if (s.tuner.busy) {
     fill(sub, "t" + s.tuner.seconds + s.tuner.swr, () => [`${s.tuner.seconds} s` + (s.tuner.swr > 0 ? ` · SWR ${s.tuner.swr.toFixed(1)}` : "") + " · QSO Studio waits until it's done"]);
@@ -526,6 +552,10 @@ function renderDash() {
   } else if (s.transmitting || (s.running && s.txText)) {
     fill(sub, "x" + s.transmitting + s.txText, () => [s.transmitting ? "Sending " : "Next ",
       h("span", { class: "sending" + (s.transmitting ? " tx" : ""), text: s.txText })]);
+  } else if (!can && !s.swrAlert && !s.notice) {
+    const progress = s.scout.legCount > 0 && s.scout.legIndex != null ? `Band ${s.scout.legIndex + 1} of ${s.scout.legCount}` : "";
+    const status = join(s.scout.phase === "checkDial" ? "Check dial" : "Receive only", s.scout.band, progress, scoutPhase(s.scout.phase, s.scout.simulated));
+    fill(sub, "scout" + status, () => [status]);
   } else {
     fill(sub, "s" + s.subline, () => [s.subline]);
   }
@@ -545,7 +575,7 @@ function renderDash() {
   }
   go.disabled = !can || (!s.running && !s.canStart);
   go.title = s.running ? "" : s.startWhy;
-  $("haltBtn").disabled = !can || !s.connected;
+  $("haltBtn").disabled = !s.connected;
 
   // Mode, band, Tx
   const lockBand = !can || s.followingWSJTX;
@@ -600,11 +630,11 @@ function stepper(el, label, value, action, disabled) {
       act(action, next);
     });
   }
+  for (const b of el.querySelectorAll("button")) b.disabled = disabled;
   // Show what was pressed until the Mac reports it back.
   if (el._hold && Date.now() - el._hold < 2500 && el._value !== value) return;
   el._value = value; el._hold = 0;
   span.textContent = `${label} ${value} Hz`;
-  for (const b of el.querySelectorAll("button")) b.disabled = disabled;
 }
 
 /** The call QRZ.com knows a station by: "F4MXT/P" → F4MXT, "VE3/W1AW" → W1AW. Empty if
@@ -631,11 +661,14 @@ function renderContact() {
     h("span", { text: `${c.tries} ${c.tries === 1 ? "try" : "tries"}` }),
     h("button", { class: "btn small", onclick: () => act("skip", who) }, "Skip"),
   ] : []);
-  const goal = !s.privacy && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
-  fill($("cBody"), JSON.stringify([c, s.manual, goal]), () => {
+  const locked = !!s.scout?.locked;
+  const goal = !s.privacy && !locked && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
+  fill($("cBody"), JSON.stringify([c, s.manual, goal, locked]), () => {
     if (goal) return h("div", { class: "contact-goal" },
       h("div", null, h("b", { text: goal.label }), h("div", { class: "hint", text: join(goal.status, matchingCQs(goal.matches)) })),
-      goalButton("View goal", () => setPage("goals")));
+      goalButton("View path", () => openPropagation("station", GOALS?.items.find((item) => item.id === goal.id))));
+    if (!c.call && locked) return h("div", { class: "empty" }, "QSO controls are paused during Band Scout. ",
+      propButton("Survey status", () => openPropagation("scout")));
     if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station."
       : s.running ? "No contact yet: the station that answers shows here." : "Press Start: the contact in progress shows here." });
     const kids = [h("div", { class: "c-call" }, h("b", null, qrzLink(c.call)), h("span", { class: "where", text: join(c.country, c.region) }))];
@@ -697,7 +730,7 @@ function rerenderDx() {
 }
 for (const b of document.querySelectorAll(".dx-toggle")) {
   b.addEventListener("click", () => {
-    if (!S) return;
+    if (!S || S.scout?.locked) return;
     const on = !S.dxOnly;
     S.dxOnly = on;                                    // at once; the app confirms on the next refresh
     rerenderDx();
@@ -1013,7 +1046,7 @@ function drawWF() {
 (() => {
   const c = $("wfCanvas");
   const hzAt = (e) => { const r = c.getBoundingClientRect(); return clamp(Math.round((((e.clientX - r.left) / r.width) * WF.maxHz) / 5) * 5, 200, 2900); };
-  c.addEventListener("pointerdown", (e) => { if (!S) return; WF.preview = hzAt(e); drawWF(); });
+  c.addEventListener("pointerdown", (e) => { if (!S || S.scout?.locked) return; WF.preview = hzAt(e); drawWF(); });
   c.addEventListener("pointermove", (e) => {
     if (WF.preview != null) { WF.preview = hzAt(e); drawWF(); return; }
     if (e.pointerType === "mouse" && S) { const f = hzAt(e); if (f !== WF.hover) { WF.hover = f; drawWF(); } }
@@ -1021,6 +1054,7 @@ function drawWF() {
   c.addEventListener("pointerup", (e) => {
     if (WF.preview == null) return;
     const f = hzAt(e); WF.preview = null; drawWF();
+    if (S?.scout?.locked) return;
     if (e.ctrlKey || e.metaKey) { act("rxFreq", f); act("txFreq", f); }
     else act(e.shiftKey || WF.tap === "tx" ? "txFreq" : "rxFreq", f);
   });
@@ -1307,12 +1341,12 @@ async function loadDecodes() {
 }
 
 function renderBand() {
-  const s = S, can = true;
+  const s = S, can = !s.scout?.locked;
   renderNotices($("bNotices"));
   const lock = !can || s.followingWSJTX;
   segment($("bMode"), s.modes.map((m) => [m, m]), s.mode.name, (v) => act("mode", v), lock);
   bandSelect($("bBand"), lock);
-  $("bBandHint").textContent = s.followingWSJTX ? "Following WSJT-X's band and mode" : "";
+  $("bBandHint").textContent = s.scout?.locked ? "Band Scout controls receive sampling" : s.followingWSJTX ? "Following WSJT-X's band and mode" : "";
   stepper($("bTx"), "Tx", s.txFreq, "txFreq", !can);
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
@@ -1359,7 +1393,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   let done = true;
   if (k === "." && !e.shiftKey) act("halt");
-  else if (sheetDone || S.swrAlert || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
+  else if (sheetDone || S.swrAlert || S.scout?.locked || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
   else if (k === "enter" && !e.shiftKey) {
     if (S.running) act("stop"); else if (S.canStart) act(S.manual ? "callCQ" : "start"); else toast(S.startWhy || "Can't start yet");
   } else if (e.shiftKey && k === "m") act("manual", S.manual ? "0" : "1");
@@ -1519,6 +1553,8 @@ function renderGoals() {
         h("div", { class: "goal-meta", text: join(live?.status || active.status, live?.progress || active.progress, matchingCQs(live?.matches ?? active.matches)) }),
         live?.notice ? h("div", { class: "goal-notice", text: live.notice }) : null,
         h("div", { class: "goal-actions" },
+          goalButton("View path", () => openPropagation("station", active)),
+          goalButton("Scout bands", () => openPropagation("scout", active)),
           goalButton("Pause", () => changeGoal("goalPause", active.id), busy),
           data.local ? goalButton(data.prefer ? "Return to Watch" : "Prefer in Hunt",
             () => changeGoal("goalPreference", active.id, { enabled: !data.prefer }), busy || (!data.prefer && !data.canPrefer)) : null,
@@ -2510,15 +2546,441 @@ async function loadPSK() {
 
 // ---------------------------------------------------------------- Propagation
 
+const propViews = { station: "pathBody", scout: "scoutBody", weather: "propBody" };
+let propView = pref("propView", "weather");
+if (!Object.hasOwn(propViews, propView)) propView = "weather";
+let propTimer = 0, weatherSeq = 0, pathSeq = 0, scoutSeq = 0;
+let paths = null, pathError = false, pathBand = "", pathMode = "", pathDestination = "";
+let scout = null, scoutError = false, scoutBands = [], scoutPreset = "standard", scoutPending = false;
+let showOperatingHistory = false;
+const isPropView = (view) => page === "prop" && propView === view;
+const propagationOnline = () => $("offline").hidden && !document.body.classList.contains("stale");
+const propButton = (label, onclick, disabled = false, style = "") =>
+  h("button", { type: "button", class: "btn small " + style, onclick, disabled }, label);
+const propNote = (text) => h("p", { class: "prop-note", text });
+const propStatus = (text) => h("div", { class: "card prop-status", role: "status", text });
+const dialLabel = (hz) => hz ? `${(hz / 1e6).toFixed(6)} MHz` : "Waiting for verified dial";
+const utcTime = (seconds) => seconds ? new Date(seconds * 1000).toISOString().slice(11, 16) + " UTC" : "";
+const utcWindow = (hour) => `${String(hour).padStart(2, "0")}:00–${String((hour + 1) % 24).padStart(2, "0")}:00 UTC`;
+const equivalentTime = (seconds) => seconds >= 60 ? `${+(seconds / 60).toFixed(1)} min` : `${seconds || 0} s`;
+const plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+
+function leavePropagation() {
+  clearTimeout(propTimer);
+  weatherSeq++;
+  pathSeq++;
+  scoutSeq++;
+}
+function clearPrivatePathState() {
+  leavePropagation();
+  paths = scout = null;
+  pathError = scoutError = false;
+  pathBand = pathMode = pathDestination = "";
+  scoutBands = [];
+  showOperatingHistory = false;
+  settingsSeq++;
+  for (const key of ["paths", "scout", "settings", "prop"]) delete seen[key];
+  for (const id of ["pathBody", "scoutBody", "setBody"]) {
+    $(id).replaceChildren();
+    delete $(id)._sig;
+  }
+  if (sheetDone) closeSheet(false);
+  if (page === "prop") renderPropagation();
+}
+function openPropagation(view, goal = null) {
+  leavePropagation();
+  if (goal && view === "station") {
+    pathBand = goal.bands.includes(S.band) ? S.band : goal.bands[0] || "";
+    pathMode = goal.modes.includes(S.mode.name) ? S.mode.name : goal.modes[0] || "";
+    pathDestination = goal.kind === "entity" && goal.targets.length === 1 ? goal.targets[0] : "";
+    paths = null;
+  }
+  if (goal && view === "scout") scoutBands = goal.bands.slice(0, 6);
+  propView = view;
+  setPref("propView", view);
+  if (page !== "prop") setPage("prop");
+  else {
+    renderPropagation();
+    fetchForPage(true);
+  }
+}
+for (const button of document.querySelectorAll(".prop-views button")) {
+  button.addEventListener("click", () => {
+    if (propView !== button.dataset.prop) openPropagation(button.dataset.prop);
+  });
+}
+function renderPropagation() {
+  for (const button of document.querySelectorAll(".prop-views button")) {
+    const selected = button.dataset.prop === propView;
+    button.classList.toggle("on", selected);
+    button.setAttribute("aria-pressed", String(selected));
+    $(propViews[button.dataset.prop]).hidden = !selected;
+  }
+  if (propView === "station") renderPaths();
+  if (propView === "scout") renderScout();
+}
+
+const pathScope = () => [pathBand || S?.band, pathMode || S?.mode.name];
+const pathKey = () => JSON.stringify([S?.versions.paths, S?.versions.psk, S?.versions.goals, S?.privacy,
+  S?.scout?.locked, S?.band, S?.mode.name, ...pathScope(), Math.floor(Date.now() / 30000)]);
+async function loadPaths() {
+  const seq = ++pathSeq, key = pathKey();
+  if (S.privacy) { renderPaths(); return; }
+  const [band, mode] = pathScope();
+  try {
+    const query = new URLSearchParams({ mode });
+    if (band && S.bands.includes(band)) query.set("band", band);
+    const result = await getJSON("/api/paths?" + query);
+    if (seq !== pathSeq || !isPropView("station") || key !== pathKey()) return;
+    if (result.stale) { delete seen.paths; return; }
+    paths = result;
+    pathError = false;
+  } catch {
+    if (seq !== pathSeq || !isPropView("station")) return;
+    pathError = true;
+    delete seen.paths;
+  }
+  renderPaths();
+}
+function pathSelect(label, value, choices, choose) {
+  return h("label", { class: "prop-select" }, label,
+    h("select", { class: "select", onchange: (e) => choose(e.target.value) },
+      choices.map(([key, text]) => new Option(text, key, false, key === value))));
+}
+function changePathScope(band, mode) {
+  pathBand = band;
+  pathMode = mode;
+  pathDestination = "";
+  pathError = false;
+  paths = null;
+  renderPaths();
+  fetchForPage(true);
+}
+function pathHistory(history, destination) {
+  if (history?.status === "unavailable") return "Listening history is unavailable.";
+  if (history?.status === "clearing" || history?.status === "loading") return "Updating listening history…";
+  const base = destination?.baseline;
+  if (!base?.daysMonitored) return history?.enabled
+    ? "No comparable listening days in the last 30 days."
+    : "Listening history recording is off.";
+  return `${base.daysHeard} of ${plural(base.daysMonitored, "monitored day")} heard · ${equivalentTime(base.equivalentSeconds)} equivalent listening.`;
+}
+function renderPaths() {
+  const el = $("pathBody"), s = S;
+  if (s?.privacy || paths?.private) {
+    fill(el, "private", () => propStatus("My station is hidden while Privacy mode is on."));
+    return;
+  }
+  if (!s) {
+    fill(el, "loading state", () => propStatus("Waiting for station state…"));
+    return;
+  }
+  const [band, mode] = pathScope();
+  const d = paths?.band === band && paths?.mode === mode ? paths : null;
+  const destinations = d?.destinations || [];
+  const target = pathDestination ? destinations.find((p) => p.name === pathDestination) : destinations[0];
+  const current = d?.status === "current" && band === s.band && mode === s.mode.name && !s.scout?.locked;
+  const latest = utcTime(d?.latestSampleAt);
+  if (!$("pathControls")) {
+    el.replaceChildren(
+      h("div", { class: "prop-heading" }, h("h2", { text: "My station" }), h("div", { id: "pathControls", class: "prop-controls" })),
+      h("div", { id: "pathDestinations", class: "prop-destinations" }),
+      h("div", { id: "pathEvidence" }));
+  }
+  fill($("pathControls"), JSON.stringify([pathBand, pathMode, s.bands, s.modes]), () => [
+    pathSelect("Band", pathBand, [["", "Station band"], ...s.bands.map((b) => [b, b])], (value) => changePathScope(value, pathMode)),
+    pathSelect("Mode", pathMode, [["", "Station mode"], ...s.modes.map((m) => [m, m])], (value) => changePathScope(pathBand, value)),
+  ]);
+  const names = destinations.map((p) => [p.name, p.name]);
+  if (pathDestination && !target) names.push([pathDestination, pathDestination]);
+  fill($("pathDestinations"), JSON.stringify([names, pathDestination, !!target]), () => names.length ? [
+    pathSelect("Destination", pathDestination, [["", "Best available evidence"], ...names], (value) => {
+      pathDestination = value;
+      renderPaths();
+    }),
+    d && pathDestination && !target ? propNote("No observations for this destination in the selected scope.") : null,
+  ] : []);
+  fill($("pathEvidence"), JSON.stringify([{ ...d, asOf: null }, band, mode, current, pathDestination, pathError]), () => {
+    if (!d) return propStatus(pathError ? "Can’t load listening evidence. Retrying…" : "Collecting listening evidence…");
+    const state = current ? "Recent local listening" : latest ? `Last sampled at ${latest}` : "No monitoring coverage";
+    const evidence = target?.active && current ? `${target.name} is active on ${band} ${mode}.`
+      : target?.uniqueCalls ? `${target.name} was heard on ${band} ${mode}.`
+        : `Collecting local evidence on ${band} ${mode}.`;
+    const details = target ? join(
+      target.matchesGoal && current ? "Matches active goal" : "",
+      target.uncommon && current ? "Uncommon here" : "",
+      target.trendDb != null && current ? `${dB(target.trendDb)} across repeat stations` : "") : "";
+    const heard = target?.uniqueCalls
+      ? `${plural(target.uniqueCalls, "distinct call")} across ${plural(target.qualifyingPeriods, "period")}.`
+      : d.uniqueCalls ? `${plural(d.uniqueCalls, "distinct call")} across this band and mode.`
+        : d.monitoredPeriods ? "No stations decoded in the sampled periods." : "Waiting for usable receive periods.";
+    const reports = target?.heardYou;
+    return [
+      pathError ? propStatus("Can’t refresh listening evidence. Retrying…") : null,
+      h("article", { class: "card prop-overview" },
+        h("div", { class: "prop-state", text: state }),
+        h("h3", { text: evidence }),
+        details ? propNote(details) : null,
+        propNote(join(plural(d.monitoredPeriods, "monitored period"), equivalentTime(d.equivalentSeconds) + " equivalent listening",
+          d.excludedPeriods ? plural(d.excludedPeriods, "excluded period") : "",
+          d.source === "scout" ? "Scout sample" : "")),
+        d.incompletePeriods ? propNote(`Decode lists were truncated in ${plural(d.incompletePeriods, "period")}.`) : null,
+        d.droppedPeriods ? propNote(`The listening recorder missed ${plural(d.droppedPeriods, "period")} since launch.`) : null,
+        d.exclusions?.length ? h("details", { class: "prop-exclusions" },
+          h("summary", { text: "Why periods were excluded" }),
+          h("ul", null, d.exclusions.map((e) => h("li", { text: `${e.reason} · ${e.periods}` })))) : null),
+      h("div", { class: "prop-evidence" },
+        h("article", { class: "card prop-card" }, h("h3", { text: "Heard here" }),
+          propNote(join(d.source === "scout" ? "Scout receiver sample" : "Local receiver", utcTime(target?.lastHeardAt) || latest)),
+          h("p", { text: heard }),
+          current && target?.currentCqs ? propNote(`${plural(target.currentCqs, "CQ")} in the latest period.`) : null,
+          target?.stations?.length ? propButton("View stations", () => showPathStations(target)) : null),
+        h("article", { class: "card prop-card" }, h("h3", { text: "Heard you" }),
+          propNote(join("PSK Reporter", utcTime(reports?.latestAt) || (d.psk?.lastFetchAt ? `Checked ${utcTime(d.psk.lastFetchAt)}` : ""))),
+          h("p", { text: reports?.receivers ? `${plural(reports.receivers, "receiver")} reported your signal.` : "No recent reports." }),
+          propNote(`Reports can take ${d.psk?.delayMinutes || 10} minutes to arrive.`),
+          propButton("View reports", () => setPage("psk"))),
+        h("article", { class: "card prop-card" }, h("h3", { text: "History" }),
+          propNote("Past 30 days · comparable listening during this UTC hour"),
+          h("p", { text: pathHistory(d.history, target) }),
+          target?.hours?.length ? propButton("View UTC hours", () => showPathHours(target)) : null)),
+      h("div", { class: "prop-actions" },
+        propButton("Scout bands", () => openPropagation("scout", { bands: band ? [band] : [] })),
+        s.local ? propButton("Operating record", () => {
+          showOperatingHistory = true;
+          setPage("settings");
+        }) : null),
+    ];
+  });
+}
+function showPathStations(target) {
+  if (S?.privacy || S?.swrAlert) return;
+  sheet({ title: `${target.name} · Recent stations`,
+    text: "Local decodes from the recent listening sample.",
+    content: h("ul", { class: "prop-sample-list" }, target.stations.map((s) => h("li", null,
+      h("b", { class: "mono", text: s.call }), h("span", { text: join(s.grid, dB(s.snr), s.cq ? "CQ" : "", utcTime(s.lastHeardAt),
+        s.heardYouAt ? `Reported you at ${utcTime(s.heardYouAt)}` : "") })))) });
+}
+async function showPathHours(target) {
+  if (S?.privacy || S?.swrAlert) return;
+  const hours = target.hours.filter((hour) => hour.daysMonitored > 0);
+  const grid = h("div", { class: "prop-hour-grid", role: "img", "aria-label": "UTC hour grid. Exact values follow in a list." },
+    Array.from({ length: 24 }, (_, hour) => {
+      const entry = hours.find((value) => value.hour === hour);
+      const heard = entry ? entry.daysHeard / entry.daysMonitored * 36 + 8 : 0;
+      return h("div", { class: "prop-hour", "aria-hidden": "true", style: `--heard: ${heard}%` },
+        h("span", { text: String(hour).padStart(2, "0") }), h("b", { text: entry ? `${entry.daysHeard}/${entry.daysMonitored}` : "—" }));
+    }));
+  const details = h("div", { class: "prop-hour-details" });
+  sheet({
+    title: `${target.name} · UTC hours`,
+    text: "Days heard out of days monitored. An hour counts after five equivalent minutes of listening that day.",
+    content: hours.length ? h("div", null, grid, h("ul", { class: "prop-sample-list", "aria-label": "UTC hour observations" },
+      hours.map((entry) => h("li", null, h("b", { text: utcWindow(entry.hour) }),
+        h("span", { text: `${entry.daysHeard} of ${entry.daysMonitored} days heard · ${equivalentTime(entry.equivalentSeconds)}` })))), details)
+      : propNote("No hours with comparable listening time."),
+  });
+  if (!hours.length) return;
+  const [band, mode] = pathScope();
+  try {
+    const query = new URLSearchParams({ band, mode, destination: target.name });
+    const result = await getJSON("/api/paths?" + query);
+    if (!details.isConnected || !isPropView("station") || S?.privacy || S?.swrAlert || result.private) return;
+    if (result.stale) { details.append(propNote("The listening scope changed. Reopen this view to see the latest dates.")); return; }
+    const dated = result.destinations.find((entry) => entry.name === target.name)?.hours.filter((hour) => hour.dates?.length) || [];
+    for (const hour of dated) {
+      details.append(h("details", null,
+        h("summary", { text: `Dates for ${utcWindow(hour.hour)}` }),
+        h("ul", { class: "prop-sample-list" }, hour.dates.map((entry) => h("li", {
+          text: join(entry.day, entry.heard ? "Heard" : "No qualifying reception", equivalentTime(entry.equivalentSeconds)),
+        })))));
+    }
+  } catch {
+    if (details.isConnected) details.append(propNote("Can’t load the detailed dates."));
+  }
+}
+
+const scoutPhase = (phase, simulated) => ({
+  preflight: "Waiting for radio",
+  moving: simulated ? "Moving simulated radio" : "Set the radio dial",
+  settling: "Waiting for a complete receive period",
+  listening: "Listening",
+  returning: simulated ? "Returning" : "Return the radio dial",
+  finished: "Restored",
+  stopped: "Stopped",
+  checkDial: "Check dial",
+}[phase] || "Waiting for radio");
+const scoutBlockedActions = new Set([
+  "start", "callCQ", "call", "callStation", "tune", "autotune", "mode", "band",
+  "set", "manual", "strategy", "importWSJTX", "testSound", "txFreq", "rxFreq", "clearSpot",
+]);
+const canStopScout = (phase) => ["preflight", "moving", "settling", "listening"].includes(phase);
+const scoutKey = () => JSON.stringify([S?.versions.scout, S?.band, S?.mode.name, S?.privacy, Math.floor(Date.now() / 3000)]);
+async function loadScout() {
+  const seq = ++scoutSeq, privacy = S?.privacy;
+  try {
+    const result = await getJSON("/api/scout");
+    if (seq !== scoutSeq || !isPropView("scout") || privacy !== S?.privacy) return;
+    scout = result;
+    scoutError = false;
+  } catch {
+    if (seq !== scoutSeq || !isPropView("scout")) return;
+    scoutError = true;
+    delete seen.scout;
+  }
+  renderScout();
+}
+function scoutSelection() {
+  return scoutBands.filter((name) => scout?.bands?.some((b) => b.band === name));
+}
+function scoutCanStart() {
+  return scout?.local && !scout.readiness && !!scout.dialHz && !scoutPending && !scoutError && !S?.scout?.locked
+    && !canStopScout(scout.survey?.phase) && !["returning", "checkDial"].includes(scout.survey?.phase)
+    && !S?.swrAlert && !S?.notice && propagationOnline() && scoutSelection().length > 0;
+}
+const scoutListenSeconds = () => scoutPreset === "quick" ? 30 : 60;
+async function changeScout(action, value = null) {
+  if (scoutPending || !propagationOnline()) return;
+  scoutPending = true;
+  $("topScoutStop").disabled = true;
+  if (isPropView("scout")) renderScout();
+  await act(action, value);
+  await refreshState();
+  if (isPropView("scout")) await loadScout();
+  scoutPending = false;
+  $("topScoutStop").disabled = !propagationOnline();
+  if (isPropView("scout")) renderScout();
+}
+$("topScoutStop").addEventListener("click", () => changeScout("scoutStop"));
+
+async function confirmScout() {
+  if (!scoutCanStart()) return;
+  const { dialHz, mode, simulated } = scout;
+  const bands = scoutSelection(), preset = scoutPreset;
+  const plan = bands.map((name) => {
+    const item = scout.bands.find((entry) => entry.band === name);
+    return join(name, dialLabel(item.dialHz));
+  });
+  const valid = () => isPropView("scout") && scoutCanStart() && S.mode.name === mode
+    && scout.mode === mode && scout.dialHz === dialHz;
+  const result = sheet({
+    title: "Start receive-only survey?",
+    text: join(mode, `${scoutListenSeconds()} s per band plus retuning and alignment`,
+      `Return to ${dialLabel(dialHz)}`,
+      simulated ? "The simulated radio follows the survey automatically." : "Set each frequency on the radio when prompted and return to the original dial at the end."),
+    msg: plan.join("\n") + "\n\nQSO, Tune and band controls are paused until the survey ends and the return dial is verified.",
+    actions: [{ label: "Start receive-only survey", value: "scout", cls: "primary" }],
+  });
+  sheetUpdate = () => {
+    if (S.swrAlert || S.notice) { closeSheet(false); return; }
+    $("sheet").querySelector('[data-choice="scout"]').disabled = !valid();
+  };
+  if (await result && valid()) await changeScout("scoutStart", JSON.stringify({ bands, preset, dialHz, mode }));
+}
+function scoutSetup(d, locked) {
+  const selection = scoutSelection();
+  const change = (name, checked) => {
+    if (checked) scoutBands.push(name);
+    else scoutBands = scoutBands.filter((band) => band !== name);
+    updateScoutSetup();
+  };
+  return h("article", { class: "card prop-scout-setup" },
+    h("h3", { text: "Survey setup" }),
+    propNote(join(d.mode, dialLabel(d.dialHz), d.simulated ? "Simulated radio" : "Operator-guided")),
+    !d.simulated ? propNote("Scout checks the dial frequency only. Check your VFO, split, antenna and data mode before operating again.") : null,
+    d.readiness ? propNote(d.readiness) : null,
+    !d.local ? propNote("Start a survey on the station computer. You can watch and stop it here.") : null,
+    d.local ? h("fieldset", { class: "prop-field", disabled: locked || scoutPending },
+      h("legend", { text: "Bands to sample in selection order" }),
+      h("div", { class: "prop-bandlist" }, d.bands.map((item) =>
+        h("label", { class: "prop-bandcheck" },
+          h("input", { type: "checkbox", value: item.band, checked: selection.includes(item.band),
+            onchange: (e) => change(item.band, e.target.checked) }),
+          h("span", null, h("b", { text: item.band }), h("small", { text: dialLabel(item.dialHz) }))))),
+      d.bands.length ? propNote("Choose up to six bands supported by your radio and antenna.") : propNote("No bands available for this mode."),
+      pathSelect("Listening per band", scoutPreset, [["quick", "Quick · 30 s"], ["standard", "Standard · 60 s"]],
+        (value) => { scoutPreset = value; updateScoutSetup(); }),
+      h("div", { id: "scoutEstimate", class: "prop-note", role: "status" }),
+      h("div", { class: "prop-actions" }, h("button", {
+        type: "button", id: "scoutStart", class: "btn primary", onclick: confirmScout,
+      }, "Review receive-only survey"))) : null);
+}
+function updateScoutSetup() {
+  const start = $("scoutStart");
+  if (!start) return;
+  const selection = scoutSelection();
+  start.disabled = !scoutCanStart();
+  for (const field of $("scoutSetup").querySelectorAll("input[type=checkbox]")) field.disabled = !field.checked && selection.length >= 6;
+  $("scoutEstimate").textContent = selection.length
+    ? `${selection.join(" → ")} · ${equivalentTime(selection.length * scoutListenSeconds())} listening, plus retuning and alignment.`
+    : "Select bands to see the plan.";
+}
+function renderScout() {
+  const root = $("scoutBody"), d = scout;
+  if (!d) {
+    fill(root, "scout waiting " + scoutError, () => propStatus(scoutError ? "Can’t load Band Scout. Retrying…" : "Loading Band Scout…"));
+    return;
+  }
+  const locked = !!S?.scout?.locked;
+  if (!$("scoutSetup")) {
+    root.replaceChildren(h("h2", { class: "prop-heading", text: "Band Scout" }),
+      h("div", { id: "scoutSetup" }), h("div", { id: "scoutProgress" }), h("div", { id: "scoutResults" }));
+  }
+  fill($("scoutSetup"), JSON.stringify([d.bands, d.mode, d.dialHz, d.local, d.readiness, d.simulated, locked, scoutPending,
+    scoutSelection().join("|")]), () => scoutSetup(d, locked));
+  updateScoutSetup();
+  const survey = d.survey;
+  fill($("scoutProgress"), JSON.stringify([survey?.phase, survey?.reason, survey?.legIndex, survey?.originalHz, survey?.finalHz,
+    survey?.legs[survey?.legIndex]?.dialHz, survey?.legs.length, d.simulated, d.local, scoutPending, propagationOnline(), scoutError]),
+  () => {
+    if (!survey) return scoutError ? propStatus("Can’t refresh Band Scout. Retrying…") : [];
+    const leg = survey.legs[survey.legIndex], phase = survey.phase;
+    const guidance = phase === "moving" ? (d.simulated ? `Tuning to ${dialLabel(leg?.dialHz)}` : `Set your radio to ${dialLabel(leg?.dialHz)}`)
+      : phase === "returning" || phase === "checkDial" ? (survey.originalHz ? `Return to ${dialLabel(survey.originalHz)}` : "Original dial unavailable")
+        : phase === "finished" || phase === "stopped" ? join(survey.finalHz ? dialLabel(survey.finalHz) : "", "Operating stopped") : "";
+    return [
+      scoutError ? propStatus("Can’t refresh Band Scout. Retrying…") : null,
+      h("article", { class: "card prop-overview" },
+        h("div", { class: "prop-state", role: "status", text: scoutPhase(phase, d.simulated) }),
+        h("h3", { text: guidance || (leg && locked ? `${leg.band} · Band ${survey.legIndex + 1} of ${survey.legs.length}` : "Receive-only survey") }),
+        locked && survey.originalHz ? propNote(`Return dial ${dialLabel(survey.originalHz)}`) : null,
+        survey.reason ? propNote(survey.reason) : null,
+        canStopScout(phase) ? propButton("Stop scout", () => changeScout("scoutStop"), scoutPending || !propagationOnline(), "danger-outline") : null,
+        phase === "checkDial" && d.local ? propButton("Verify return dial", () => changeScout("scoutVerify"), scoutPending || !propagationOnline() || !!S?.swrAlert) : null),
+    ];
+  });
+  fill($("scoutResults"), JSON.stringify([survey?.legs, survey?.expectedPeriods, survey?.recommendedBand, survey?.rankingStale, survey?.preview, S?.privacy]), () => survey?.legs?.length
+    ? [!S?.privacy && survey.preview?.length ? h("section", { class: "card prop-card" },
+        h("h3", { text: "Latest Scout decodes" }),
+        survey.preview.map((row) => h("div", { class: "prop-note", text: join(row.utc, row.band, signed(row.snr) + " dB", row.freq + " Hz", row.message) }))) : null,
+      h("h3", { class: "prop-results-heading", text: "Survey results" }),
+      survey.recommendedBand && !survey.rankingStale ? propNote(`${survey.recommendedBand} had the most useful sampled activity.`) : null,
+      survey.rankingStale ? propNote("The goal or station scope changed. Goal matches reflect the time of the survey.") : null,
+      h("div", { class: "prop-scout-results" }, survey.legs.map((leg) => h("article", { class: "card prop-card" },
+        h("div", { class: "prop-heading" }, h("h3", { text: leg.band }), h("span", { class: "prop-state", text: ({
+          pending: "Waiting", sampling: "Sampling", complete: "Sampled", incomplete: "Partial sample",
+        })[leg.status] || "Waiting" })),
+        propNote(join(dialLabel(leg.dialHz), utcTime(leg.startedAt), leg.endedAt ? `Ended ${utcTime(leg.endedAt)}` : "")),
+        h("p", { text: `${leg.validPeriods} of ${plural(survey.expectedPeriods, "receive period")} monitored` }),
+        leg.excludedPeriods ? propNote(`${plural(leg.excludedPeriods, "period")} excluded`) : null,
+        leg.validPeriods ? propNote(join(plural(leg.calls, "distinct call"), plural(leg.cqs, "CQ"))) : null,
+        leg.validPeriods && leg.eligibleCqs != null ? propNote(join(plural(leg.eligibleCqs, "eligible CQ"),
+          `${leg.entities} ${leg.entities === 1 ? "entity" : "entities"}`,
+          leg.newEntities ? `${leg.newEntities} new` : "",
+          leg.goalMatches ? `${leg.goalMatches} goal ${leg.goalMatches === 1 ? "match" : "matches"}` : "")) : null)))] : []);
+  sheetUpdate?.();
+}
+
 const STATUS_COLOR = { good: "#0aac23", warning: "#fbb315", serious: "#f18a59", critical: "#dc3c3d" };
 const bandStatus = (s) => ({ good: "good", fair: "warning" }[String(s).toLowerCase()] || "critical");
 const kpStatus = (k) => (k < 4 ? "good" : k < 5 ? "warning" : k < 7 ? "serious" : "critical");
-let propTimer = 0;
 async function loadProp() {
+  const seq = ++weatherSeq;
   let d;
-  try { d = await getJSON("/api/propagation"); } catch { delete seen.prop; return; }
+  try { d = await getJSON("/api/propagation"); } catch { if (seq === weatherSeq) delete seen.prop; return; }
+  if (seq !== weatherSeq || !isPropView("weather")) return;
   clearTimeout(propTimer);
-  if (d.loading || (!d.kp.length && !d.error)) propTimer = setTimeout(() => page === "prop" && loadProp(), 4000);   // still fetching
+  if (d.loading || (!d.kp.length && !d.error)) propTimer = setTimeout(() => isPropView("weather") && loadProp(), 4000);
   const el = $("propBody");
   const chip = (st, text, now) => h("span", { class: "chipst", style: `background:${STATUS_COLOR[st]}` + (now ? ";outline:1px solid var(--text);outline-offset:1px" : ""), text });
   const kpCard = h("div", { class: "card" }, h("h3", null, "Planetary K index", h("small", { text: "last 7 days, every 3 hours" })));
@@ -2530,7 +2992,12 @@ async function loadProp() {
       h("div", { class: "summary", style: "align-items:center" },
         h("div", { class: "sun st-" + d.status, html: ICON.sun }),
         h("div", { class: "h", style: "flex:1;min-width:0", text: d.headline + (d.loading ? " …" : "") }),
-        h("button", { class: "btn small", onclick: async () => { await act("refreshPropagation"); setTimeout(loadProp, 4000); } }, "Refresh")),
+        h("button", { class: "btn small", onclick: async () => {
+          await act("refreshPropagation");
+          if (!isPropView("weather") || seq !== weatherSeq) return;
+          clearTimeout(propTimer);
+          propTimer = setTimeout(loadProp, 4000);
+        } }, "Refresh")),
       h("div", { class: "summary-body" },
         h("div", { class: "d", text: d.detail }),
         d.qth ? h("div", { class: "d", text: d.qth }) : null,
@@ -2574,18 +3041,45 @@ async function loadProp() {
 // ---------------------------------------------------------------- Settings
 
 let settingsSeq = 0, settingsAt = 0;
+let historyPending = false, historyRevision;
+async function changeHistory(action, payload) {
+  if (historyPending || !S?.local || S.swrAlert || !propagationOnline()) return;
+  historyPending = true;
+  $("setBody").classList.add("busy");
+  try {
+    await act(action, JSON.stringify(payload));
+  } finally {
+    historyPending = false;
+    if (page === "settings") await loadSettings();
+  }
+}
+async function confirmHistoryClear(history) {
+  const dateRange = history.firstDay && history.lastDay && history.firstDay !== history.lastDay
+    ? `${history.firstDay}–${history.lastDay}` : history.firstDay;
+  const ok = await ask({
+    title: "Clear listening history?",
+    text: join(dateRange ? `Recorded dates ${dateRange}` : "", "This permanently deletes the local listening aggregates."),
+    ok: "Clear history", cls: "danger",
+  });
+  if (!ok || page !== "settings" || S?.privacy) return;
+  if (historyRevision === history.revision) {
+    await changeHistory("historyClear", { confirm: true, revision: history.revision });
+  } else toast("Listening history settings changed. Review the latest details and try again.");
+}
 async function loadSettings() {
+  if (historyPending) return;
   const seq = ++settingsSeq;
+  const privacy = S?.privacy;
   let d;
   try { d = await getJSON("/api/settings"); } catch { delete seen.settings; return; }
-  if (seq !== settingsSeq) return;                         // a newer load is on its way
+  if (seq !== settingsSeq || historyPending || S?.privacy !== privacy) return;
   settingsAt = Date.now();
   const body = $("setBody");
   // Don't wipe what's being typed (Directed CQ): try again once it's done.
   const typing = document.activeElement;
   body.classList.remove("busy");
   if (typing && body.contains(typing) && typing.tagName === "INPUT" && typing.type === "text") { delete seen.settings; return; }
-  const can = true;
+  const can = !S?.scout?.locked;
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
@@ -2612,8 +3106,35 @@ async function loadSettings() {
     return sel;
   };
   const host = d.hostName || "this computer";
-  const o = d.operating, a = d.audio;
+  const o = d.operating, a = d.audio, history = d.history;
+  historyRevision = history?.revision;
+  const operatingHistory = () => {
+    const canEdit = !S?.swrAlert && propagationOnline() && !historyPending
+      && history.status !== "loading" && history.status !== "clearing";
+    const setHistory = (enabled, retentionDays) => changeHistory("historySet", {
+      enabled, retentionDays, revision: history.revision,
+    });
+    const retentionDays = history.retentionDays;
+    const options = [...new Set([1, 7, 14, 30, 60, 90, retentionDays])].sort((left, right) => left - right);
+    const size = history.bytes == null ? "" : history.bytes >= 1048576 ? `${(history.bytes / 1048576).toFixed(1)} MiB`
+      : history.bytes >= 1024 ? `${(history.bytes / 1024).toFixed(1)} KiB` : `${history.bytes} B`;
+    const range = history.firstDay ? join(history.firstDay === history.lastDay || !history.lastDay ? history.firstDay
+      : `${history.firstDay}–${history.lastDay}`, size) : size;
+    return h("div", { id: "operatingHistory", class: "set-section" },
+      h("h4", { text: "Operating record" }),
+      h("div", { class: "set-group" },
+        row("Record listening history", h("label", { class: "switch" },
+          h("input", { type: "checkbox", "aria-label": "Record listening history", checked: history.enabled, disabled: !canEdit,
+            onchange: (e) => setHistory(e.target.checked, retentionDays) }), h("span"))),
+        row("Retention", h("select", { class: "select", "aria-label": "History retention", disabled: !canEdit,
+          onchange: (e) => setHistory(history.enabled, Number(e.target.value)) },
+          options.map((days) => new Option(plural(days, "day"), days, false, days === retentionDays)))),
+        !privacy ? row("Stored history", propButton("Clear history", () => confirmHistoryClear(history), !canEdit, "danger-outline"),
+          history.status === "unavailable" ? "Listening history unavailable" : range || "No history stored") : null),
+      h("div", { class: "foot", text: "Saves local listening aggregates. Turning recording off keeps the history already stored." }));
+  };
   $("setBody").replaceChildren(...[
+    !can ? propStatus("Radio and operating settings are paused during Band Scout.") : null,
     d.local ? section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
       d.alerts.privacyMode ? ro("Callsign", d.station.call) : row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),
@@ -2627,8 +3148,8 @@ async function loadSettings() {
       const ports = r.ports || [];
       return section("Radio", [
         row(r.text, r.connected
-          ? h("button", { class: "btn small", disabled: !can, onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
-          : h("button", { class: "btn small primary", disabled: !can || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
+          ? h("button", { class: "btn small", onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
+          : h("button", { class: "btn small primary", disabled: (!can && S.scout.phase !== "checkDial") || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
         row("Radio type", pick("rigType", r.kind, r.kinds, "")),
         ...(r.kind === "hamlib" ? [r.hamlibFound
           ? row("Model", pick("hamlibModel", r.hamlibModel, r.hamlibModels, "Choose your radio's model"))
@@ -2683,10 +3204,11 @@ async function loadSettings() {
       ro("Decoder", o.decoder),
       h("div", { class: "set-note", text: "WSJT-X's own decoder (jt9) decodes each period when it's installed, so you see what WSJT-X would. QSO Studio's decoder runs alongside: it names hashed calls (<...>) and adds the few weak signals jt9 misses." }),
     ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
+    d.local && history ? operatingHistory() : null,
     section("Log", [
       ...(d.log.path ? [row("QSO Studio's log", h("div", { class: "btn-row" },
-        h("button", { class: "btn small", disabled: !can, onclick: () => act("openLogFolder") }, `Show on ${host}`),
-        h("button", { class: "btn small", disabled: !can, onclick: () => act("reloadLog") }, "Reload")), d.log.path)] : []),
+        h("button", { class: "btn small", onclick: () => act("openLogFolder") }, `Show on ${host}`),
+        h("button", { class: "btn small", onclick: () => act("reloadLog") }, "Reload")), d.log.path)] : []),
       d.local ? toggle("Also add QSOs to WSJT-X's log (wsjtx_log.adi), if WSJT-X is installed", "writeWSJTXLog", d.log.writeWSJTXLog) : null,
       toggle("Play a sound when a QSO is logged", "soundOnLog", d.log.soundOnLog, `plays on ${host}`),
       row("Sound", h("div", { class: "btn-row" },
@@ -2705,7 +3227,7 @@ async function loadSettings() {
             d.lotw.locations.map((x) => (typeof x === "string" ? { id: x, label: x } : x)), "Choose"))
         : ro("TQSL station location", d.lotw.location),
       row(d.lotw.status, h("div", { class: "btn-row" },
-        d.lotw.queued > 0 ? h("button", { class: "btn small", disabled: !can || d.lotw.busy, onclick: () => act("lotwRetry") }, "Retry Now") : null,
+        d.lotw.queued > 0 ? h("button", { class: "btn small", disabled: d.lotw.busy, onclick: () => act("lotwRetry") }, "Retry Now") : null,
         h("button", { class: "btn small", disabled: !can || d.lotw.busy || d.lotw.tqsl === false,
           onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO in QSO Studio's log goes through TQSL. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload Whole Log"))),
       row("Matched confirmations", h("button", { class: "btn small", onclick: () => {
@@ -2735,6 +3257,10 @@ async function loadSettings() {
         h("a", { class: "btn small kofi", href: "https://ko-fi.com/jbohack", target: "_blank", rel: "noopener noreferrer" }, "♥ Ko-fi")),
     ]),
   ].filter(Boolean));
+  if (showOperatingHistory) {
+    showOperatingHistory = false;
+    if (page === "settings") $("operatingHistory")?.scrollIntoView({ block: "start" });
+  }
 }
 
 // ---------------------------------------------------------------- start
@@ -2754,7 +3280,7 @@ document.addEventListener("visibilitychange", () => {
   // Back from the background (or the lock screen): what's shown is old until the Mac answers.
   markStale();
   if (Date.now() - reqStart > 4000) inflight = false;      // frozen while suspended: its answer is old anyway
-  for (const k of ["settings", "stats", "awards", "log", "events", "prop"]) delete seen[k];
+  for (const k of ["settings", "stats", "awards", "log", "events", "prop", "paths", "scout"]) delete seen[k];
   refreshState(); if (page === "dash") loadWaterfall();
 });
 // iOS can restore the page from its back/forward cache, timers and all, long after it was left.

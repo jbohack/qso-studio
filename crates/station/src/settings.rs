@@ -63,6 +63,8 @@ pub struct Settings {
     pub web_enabled: bool,
     pub privacy_mode: bool,
     pub roster_minutes: i32,
+    pub record_listening_history: bool,
+    pub history_retention_days: u16,
     pub lotw_upload: bool,
     pub lotw_location: String,
     pub connect_at_launch: bool,
@@ -116,6 +118,8 @@ impl Default for Settings {
             web_enabled: false,
             privacy_mode: false,
             roster_minutes: 3,
+            record_listening_history: false,
+            history_retention_days: 90,
             lotw_upload: true,
             lotw_location: String::new(),
             connect_at_launch: true,
@@ -226,6 +230,7 @@ impl Settings {
         self.tx_max_hz = self.tx_max_hz.clamp(1000, 3000);
         self.depth = self.depth.clamp(1, 3);
         self.roster_minutes = self.roster_minutes.clamp(1, 15);
+        self.history_retention_days = self.history_retention_days.clamp(1, 90);
         self.tx_freq = self.tx_freq.clamp(200, 2900);
         self.rx_freq = self.rx_freq.clamp(200, 2900);
         if !crate::sound::NAMES.contains(&self.log_sound.as_str()) {

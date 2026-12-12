@@ -35,6 +35,7 @@
       <div class="top-right">
         <button class="btn small" id="topSkip" hidden></button>
         <button class="btn small toggle" id="topZoom" hidden title="The map follows the action. Moving the map turns this off.">Auto Zoom</button>
+        <button class="btn small danger-outline" id="topScoutStop" hidden>Stop scout</button>
         <button class="btn small danger-outline" id="topHalt" hidden>Halt Tx</button>
         <span class="txbadge" id="txBadge"></span>
       </div>
@@ -199,7 +200,14 @@
 
       <!-- Propagation -->
       <section class="page" id="p-prop">
-        <div id="propBody"></div>
+        <div class="seg prop-views" role="group" aria-label="Propagation views">
+          <button type="button" data-prop="station" aria-controls="pathBody">My station</button>
+          <button type="button" data-prop="scout" aria-controls="scoutBody">Band Scout</button>
+          <button type="button" data-prop="weather" aria-controls="propBody">Space weather</button>
+        </div>
+        <div id="pathBody" hidden></div>
+        <div id="scoutBody" hidden></div>
+        <div id="propBody" hidden></div>
       </section>
 
       <!-- PSK Reporter -->

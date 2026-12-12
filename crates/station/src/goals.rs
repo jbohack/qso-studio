@@ -159,7 +159,7 @@ impl Snapshot {
         }).collect()
     }
 
-    fn matches(&self, c: Candidate<'_>, now: i64) -> bool {
+    pub(crate) fn matches(&self, c: Candidate<'_>, now: i64) -> bool {
         self.active().is_some_and(|(g, p)| matches!(g.evaluate(c, p, now), Evaluation::Match(_)))
     }
 }
@@ -180,6 +180,20 @@ pub(crate) struct Goals {
 }
 
 impl Goals {
+    pub(crate) fn scout_goal(&self, now: i64) -> Option<(String, u128)> {
+        let (goal, progress) = self.current.active()?;
+        if !available(goal, progress, now) || goal.complete(progress) {
+            return None;
+        }
+        let revision = (u128::from(self.current.book.revision) << 64) | u128::from(self.log_version);
+        Some((goal.id.clone(), revision))
+    }
+
+    pub(crate) fn scout_match(&self, d: &Decode, call: &str, grid: Option<&str>, entity: Option<&str>, now: i64) -> bool {
+        let band = d.band();
+        self.current.matches(Candidate { call, grid, entity, band: &band, mode: d.mode, reliable: d.ap == 0 }, now)
+    }
+
     pub fn open(data: &Path, s: &Settings, cty: &CountryFile) -> Self {
         let path = data.join("goals-v1.json");
         let entities = Arc::new(qso_data::country::entity_names(cty).into_iter().collect());
@@ -378,6 +392,10 @@ impl Inner {
             && self.swr_alert.is_none()
             && !self.radio.transmitting()
             && !self.tx_queued()
+    }
+
+    pub(crate) fn path_goal_snapshot(&self) -> Arc<Snapshot> {
+        self.goals.current.clone()
     }
 
     pub(crate) fn goal_version(&self) -> String {

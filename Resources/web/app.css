@@ -379,6 +379,71 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 .you { font-size: 10.5px; font-weight: 700; padding: 1px 5px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 25%, transparent); margin-left: 4px; }
 .legend-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 
+/* ---------- Personal propagation and Band Scout ---------- */
+.prop-views { width: min(100%, 480px); margin-bottom: 14px; }
+.prop-views button { min-height: 44px; white-space: normal; }
+.prop-heading, .prop-controls, .prop-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+}
+.prop-heading { justify-content: space-between; margin: 0 0 10px; }
+.prop-heading h2, h2.prop-heading { margin: 0 0 2px; font-size: 20px; }
+h2.prop-heading { margin-bottom: 10px; }
+.prop-select {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px;
+  color: var(--muted); font-size: 13px; min-width: 0;
+}
+.prop-select .select { min-width: 0; max-width: 100%; min-height: 44px; color: var(--text); }
+.prop-overview {
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 8%, var(--card)), var(--card) 64%);
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--line));
+}
+.prop-overview h3 { font-size: 19px; letter-spacing: -.015em; margin: 6px 0; }
+.prop-state { color: var(--muted); font-size: 12px; font-weight: 650; }
+.prop-note { margin: 5px 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.prop-status { color: var(--muted); }
+.prop-exclusions summary { cursor: pointer; color: var(--muted); min-height: 44px; align-content: center; }
+.prop-exclusions ul { margin: 0 0 0 1rem; padding: 0 .5rem; }
+.prop-destinations { margin: 10px 0; }
+.prop-evidence, .prop-scout-results {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 218px), 1fr)); gap: 10px; margin-bottom: 10px;
+}
+.prop-card { margin: 0; min-width: 0; }
+.prop-card h3, .prop-scout-setup h3, .prop-results-heading { margin: 0; font-size: 15px; }
+.prop-card p:not(.prop-note) { margin: 8px 0; }
+.prop-card .prop-heading { margin-bottom: 2px; }
+.prop-actions .btn, .prop-card .btn, .prop-overview .btn { min-height: 44px; white-space: normal; }
+.prop-field { margin: 10px 0 0; border: 0; padding: 0; min-width: 0; }
+.prop-field legend { color: var(--muted); font-size: 13px; font-weight: 600; padding: 0; margin-bottom: 6px; }
+.prop-bandlist { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 132px), 1fr)); gap: 6px; }
+.prop-bandcheck {
+  display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 4px 8px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--card2); cursor: pointer;
+}
+.prop-bandcheck:has(input:checked) { border-color: var(--accent); }
+.prop-bandcheck:has(input:disabled) { cursor: default; opacity: .65; }
+.prop-bandcheck input { accent-color: var(--accent); flex: none; }
+.prop-bandcheck small { display: block; color: var(--muted); font-size: 11px; }
+.prop-scout-setup .prop-select { margin-top: 12px; }
+.prop-scout-setup .prop-actions, .prop-overview .btn { margin-top: 8px; }
+.prop-results-heading { margin: 14px 0 8px; }
+.prop-hour-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; margin: 10px 0; }
+.prop-hour {
+  display: grid; place-items: center; min-height: 40px; border: 1px solid var(--line); border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) var(--heard), var(--card2)); font-variant-numeric: tabular-nums;
+}
+.prop-hour span { color: var(--muted); font-size: 11px; }
+.prop-sample-list { list-style: none; max-height: 35dvh; overflow: auto; margin: 8px 0; padding: 0; }
+.prop-sample-list li {
+  display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 8px 3px; border-top: 1px solid var(--line);
+}
+.prop-sample-list li span { color: var(--muted); }
+#operatingHistory { scroll-margin-top: 70px; }
+@media (max-width: 480px) {
+  #top.scout-active { flex-wrap: wrap; gap: 4px 8px; }
+  #top.scout-active .top-right { flex-wrap: wrap; gap: 4px; }
+  #top.scout-active .top-right .btn { min-height: 44px; }
+}
+
 /* ---------- Settings ---------- */
 
 .set-section { margin-bottom: 18px; }

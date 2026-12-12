@@ -7,6 +7,7 @@ pub mod ftx;
 pub mod jt9;
 
 pub use engine::{
+    eligible_cq,
     Directed, EngineContext, EngineSettings, Event, OpMode, QSOEngine, QSORecord, Step, Target,
     TxKind, TxPlan,
 };

@@ -164,6 +164,23 @@ impl Default for EngineContext {
     }
 }
 
+/// Classify a CQ against the station's Hunt rules. Live sequencing also
+/// considers the period and temporarily skipped or ignored calls.
+pub fn eligible_cq(d: &Decode, settings: &EngineSettings, ctx: &EngineContext) -> Option<CqInfo> {
+    let cq = CqInfo::parse(&d.message)?;
+    let call = Calls::clean(&cq.call);
+    if Calls::same(&call, &settings.my_call) || d.snr < settings.min_snr {
+        return None;
+    }
+    if cq.directed.as_ref().is_some_and(|word| CqInfo::is_contest_word(word) || !(ctx.directed_for_me)(word, &call)) {
+        return None;
+    }
+    if (settings.dx_only && !(ctx.is_dx)(&call)) || (settings.skip_worked && (ctx.worked_on_band)(&call)) {
+        return None;
+    }
+    Some(cq)
+}
+
 impl EngineContext {
     pub fn new(band: &str, dial_hz: u64, mode: FtxMode, tx_freq: i32) -> EngineContext {
         EngineContext {
@@ -1333,27 +1350,12 @@ impl QSOEngine {
                 if d.slot != slot {
                     return None;
                 }
-                let cq = CqInfo::parse(&d.message)?;
+                let cq = eligible_cq(d, &self.settings, ctx)?;
                 let call = Calls::clean(&cq.call);
-                if Calls::same(&call, &self.settings.my_call)
-                    || self.skip_until.contains_key(&call)
-                    || self.ignore_until.contains_key(&call)
-                    || d.snr < self.settings.min_snr
-                {
-                    return None;
-                }
-                if let Some(w) = &cq.directed {
-                    if CqInfo::is_contest_word(w) || !(ctx.directed_for_me)(w, &call) {
-                        return None;
-                    }
-                }
-                if self.settings.dx_only && !(ctx.is_dx)(&call) {
+                if self.skip_until.contains_key(&call) || self.ignore_until.contains_key(&call) {
                     return None;
                 }
                 let tier = (ctx.tier)(&call, cq.grid.as_deref());
-                if self.settings.skip_worked && (ctx.worked_on_band)(&call) {
-                    return None;
-                }
                 let matched =
                     goal_match.is_some_and(|matches| matches(d, &call, cq.grid.as_deref()));
                 Some((d, cq, tier, matched))

@@ -58,9 +58,28 @@ impl Handler for Api {
             );
             return report(serde_json::to_vec(&value).ok()?);
         }
+        if name == "paths" {
+            let stamp = me.path_stamp();
+            let request = me.path_request(q);
+            drop(me);
+            let value = request.map_or_else(|| json!({"private": true}), |request| request.json());
+            let body = serde_json::to_vec(&value).ok();
+            let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !local && !me.s.web_enabled {
+                return None;
+            }
+            return if me.s.privacy_mode {
+                Some(br#"{"private":true}"#.to_vec())
+            } else if me.path_stamp() != stamp {
+                Some(br#"{"stale":true}"#.to_vec())
+            } else {
+                body
+            };
+        }
         let v = match name {
             "state" => me.web_state(local),
             "goals" => me.web_goals(local),
+            "scout" => me.web_scout(local),
             "decodes" => me.web_decodes(),
             "roster" => me.web_roster(),
             "map" => me.web_map(q.get("all").map(String::as_str) == Some("1")),
@@ -81,11 +100,29 @@ impl Handler for Api {
         if !local && (!me.s.web_enabled || !remote_control(action, value)) {
             return ActionResult::fail("Use QSO Studio on the station computer to change this");
         }
+        match action {
+            "scoutStart" => return match me.scout_start(value.unwrap_or("")) {
+                Ok(()) => ActionResult::ok(),
+                Err(reason) => ActionResult::fail(reason),
+            },
+            "scoutStop" => {
+                me.scout_stop("Survey stopped.", true);
+                return ActionResult::ok();
+            }
+            "scoutVerify" => return match me.scout_verify() {
+                Ok(()) => ActionResult::ok(),
+                Err(reason) => ActionResult::fail(reason),
+            },
+            _ => {}
+        }
         if action.starts_with("award") {
             return crate::awards::perform(&self.inner, me, action, value);
         }
         if action.starts_with("goal") {
             return crate::goals::perform(&self.inner, me, action, value);
+        }
+        if matches!(action, "historySet" | "historyClear") {
+            return me.history_action(action, value);
         }
         me.web_perform(action, value)
     }
@@ -95,7 +132,7 @@ impl Handler for Api {
 /// until explicitly reviewed for use from the network.
 fn remote_control(action: &str, value: Option<&str>) -> bool {
     match action {
-        "goalActivate" | "goalPause" => true,
+        "goalActivate" | "goalPause" | "scoutStop" => true,
         "set" => matches!(value.and_then(|s| s.split_once('=')).map(|(key, _)| key),
             Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "watchdogMinutes" | "rosterMinutes"
                 | "txMaxHz" | "depth" | "attenuation" | "txDelay" | "skipWorked" | "dxOnly" | "autoClearFreq"
@@ -113,7 +150,7 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
         assert!(remote_control(action, None), "{action}");
     }
     assert!(remote_control("set", Some("depth=2")));
-    for action in ["goalSave", "goalSaveList", "goalPin", "goalPreview", "goalDelete", "goalRestart", "goalPreference"] {
+    for action in ["goalSave", "goalSaveList", "goalPin", "goalPreview", "goalDelete", "goalRestart", "goalPreference", "historySet", "historyClear"] {
         assert!(!remote_control(action, None), "{action}");
     }
     for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
@@ -134,6 +171,25 @@ fn host_name() -> &'static str {
 }
 
 impl Inner {
+    fn web_scout(&self, local: bool) -> Value {
+        let mode = self.mode();
+        let bands = Bands::all().iter().filter_map(|b| Bands::dial(b.name, mode)
+            .map(|hz| json!({"band": b.name, "dialHz": hz}))).collect::<Vec<_>>();
+        let mut survey = self.scout.snapshot(&self.scout_goal());
+        if let Some(object) = survey.as_object_mut() {
+            let rows = self.scout.preview().iter().filter(|_| !self.s.privacy_mode).map(|d| json!({
+                "utc": d.utc(), "band": d.band(), "freq": d.freq, "snr": d.snr,
+                "message": self.redact(&d.message),
+            })).collect();
+            object.insert("preview".into(), Value::Array(rows));
+        }
+        json!({
+            "mode": mode.name(), "dialHz": self.radio.receive_reading().map(|r| r.hz),
+            "readiness": self.scout_readiness(), "simulated": files::simulate(), "local": local,
+            "bands": bands, "survey": survey,
+        })
+    }
+
     // MARK: State (the Dashboard, every second)
 
     fn web_state(&self, local: bool) -> Value {
@@ -267,8 +323,11 @@ impl Inner {
             "now": now, "local": local, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "goal": self.web_goal(),
+            "scout": self.scout.summary(files::simulate()),
             "versions": {
                 "goals": self.goal_version(), "awards": self.awards.revision(),
+                "paths": self.history.version(now, self.receive_epoch()),
+                "scout": self.scout.version,
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
                 "log": format!("{}|{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0), self.goals.evidence_version()),
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
@@ -578,6 +637,7 @@ impl Inner {
         };
         json!({
             "hostName": host_name(), "local": local,
+            "history": local.then(|| self.history.web_summary(self.s.privacy_mode)),
             "wsjtxFound": local && !simulated && qso_common::paths::wsjtx_ini().exists(),
             "station": {"call": if self.s.privacy_mode { self.shown_call() } else { self.s.my_call.clone() },
                         "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
@@ -602,6 +662,14 @@ impl Inner {
     // MARK: Controls
 
     pub fn web_perform(&mut self, action: &str, value: Option<&str>) -> ActionResult {
+        if (self.scout.locked() && matches!(action,
+            "start" | "callCQ" | "call" | "callStation" | "tune" | "autotune" | "mode" | "band" |
+            "set" | "manual" | "strategy" | "importWSJTX" | "testSound" | "txFreq" | "rxFreq" | "clearSpot" |
+            "lotwRetry" | "lotwUploadLog"))
+            || (self.scout.active() && action == "connect")
+        {
+            return ActionResult::fail("Finish Band Scout or verify the return dial first.");
+        }
         if files::simulate() {
             match action {
                 "lotwRetry" | "lotwUploadLog" => return ActionResult::fail("LoTW uploads are disabled in a dry run"),

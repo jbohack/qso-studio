@@ -122,6 +122,16 @@ impl PskReporter {
         self.state.lock().unwrap().snap.clone()
     }
 
+    /// Cached reports for the current sender context, without starting a fetch.
+    pub fn snapshot_for(&self, call: &str) -> PskSnapshot {
+        let st = self.state.lock().unwrap();
+        if !call.is_empty() && st.for_call.eq_ignore_ascii_case(call) {
+            st.snap.clone()
+        } else {
+            PskSnapshot::default()
+        }
+    }
+
     /// Bumped on every change.
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::SeqCst)

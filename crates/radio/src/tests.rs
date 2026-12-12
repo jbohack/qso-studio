@@ -64,6 +64,34 @@ fn index_of(cmds: &[String], c: &str) -> usize {
 }
 
 #[test]
+fn receive_only_lease_observes_the_dial_without_writing_or_keying() {
+    let r = ready();
+    wait_for("an idle physical readback", 3.0, || r.radio.receive_reading().is_some());
+    let start = r.radio.receive_reading().unwrap();
+    let tx_generation = r.radio.tx_generation();
+    assert!(r.radio.begin_receive_only());
+    assert!(!r.radio.begin_receive_only());
+    r.mock.clear_log();
+    r.radio.set_dial(7_074_000);
+    r.radio.auto_tune();
+    r.radio.key_line(true, 1.0, 0);
+    assert!(!r.radio.key_scheduled(tx_generation, 1.0, 0));
+    assert!(!r.radio.scout_simulate_dial(start.generation, 7_074_000));
+    r.mock.state().dial = 7_075_123;
+    wait_for("operator's new dial", 3.0, || {
+        r.radio.receive_reading().is_some_and(|reading| {
+            reading.hz == 7_075_123 && reading.generation == start.generation && reading.at > start.at
+        })
+    });
+    assert!(r.mock.sets().is_empty(), "{:?}", r.mock.sets());
+    r.mock.state().own_tx = true;
+    wait_for("idle readback withheld during external transmission", 3.0, || r.radio.receive_reading().is_none());
+    r.radio.end_receive_only();
+    assert!(!r.radio.key_scheduled(tx_generation, 1.0, 0));
+    assert!(!r.mock.state().cat_tx);
+}
+
+#[test]
 fn connects_and_polls() {
     let r = rig();
     let v0 = r.radio.version();

@@ -184,6 +184,32 @@ receipts in the scope panel. Explicit [ADIF DXCC codes](https://www.adif.org/316
 take precedence over current prefix estimates. Deleted or conflicting codes stay unresolved.
 Historical eligibility, applications and official credit remain with the award issuer.
 
+### Personal propagation and Band Scout
+
+Under **Propagation › My station**, compare recent reception by destination, band and mode.
+**Active** requires at least one minute monitored, three distinct calls and two periods in
+the current five-minute window. **Uncommon** also requires ten or more monitored days for
+this UTC hour with that path heard on at most two. Time spent transmitting, retuning, missing
+audio and interrupted periods don't qualify as quiet listening. PSK Reporter provides separate,
+delayed evidence of who heard you. An opening is an observation, never a command to call.
+
+Turn on **Record listening history** in **Settings › Operating** to retain local aggregates
+in `history-v1/` for 1–90 days. Recording defaults off. History is scoped by station call
+and grid and stores no archive of decoded calls. The hourly comparison uses up to 30 days,
+requiring five monitored minutes per qualifying hour. Clear history separately from your log.
+
+In **Propagation › Band Scout**, select up to six bands in the current mode, review the order
+and choose 30 or 60 seconds per band. Start locally while idle. On a supported direct serial
+connection, move the dial **by hand** when prompted. Scout checks idle receive readback and
+the exact requested frequency, waits for complete periods and ranks samples using goal matches,
+new entities and eligible CQs. Only the simulator changes frequencies automatically. A phone
+can follow and stop a survey. Scout samples never queue a call or start operation.
+
+Return to the original dial and verify it before resuming. If disrupted, reconnect the same
+receiver, restore the original frequency and use **Verify return dial**. A pending check in
+`scout-recovery-v1.json` blocks operating across restarts. Frequency readback cannot establish
+VFO, split, mode or antenna configuration. Check those yourself. Select **Start** separately.
+
 ### Keyboard shortcuts
 
 | Action | Windows and Linux | macOS |
@@ -204,7 +230,7 @@ Historical eligibility, applications and official credit remain with the award i
 | **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
 | **[Goals](#goals)** | Watch a call, country or grid, follow progress and optionally prefer matching CQs in Hunt |
 | **Map** | Stations on the air and the grids you've worked |
-| **Propagation** | Band conditions |
+| **Propagation** | Space weather, personal paths, UTC listening history and receive-only Band Scout |
 | **PSK Reporter** | Reception map, signal reports, distances and receivers by band and continent |
 | **Log** | Your log |
 | **Statistics** | Contact counts and other figures |

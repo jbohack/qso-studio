@@ -70,15 +70,19 @@ pub(crate) struct Ring {
     /// The first sample written since the audio (re)started or jumped: anything older in the ring
     /// is from before a gap, possibly 90 s old (the ring's length), and must read as silence.
     valid_from: i64,
+    /// Padded samples are fine for the decoder but cannot establish listening time.
+    /// This is the start of the latest gap-free range, even after a short dropout.
+    continuous_from: i64,
 }
 
 impl Ring {
     pub(crate) fn new() -> Ring {
-        Ring { ring: vec![0.0; RING_SIZE], write_pos: -1, valid_from: i64::MAX }
+        Ring { ring: vec![0.0; RING_SIZE], write_pos: -1, valid_from: i64::MAX, continuous_from: i64::MAX }
     }
 
     pub(crate) fn reset(&mut self) {
         self.write_pos = -1;
+        self.continuous_from = i64::MAX;
     }
 
     /// Writes `out`, whose first sample was measured at absolute index `measured`.
@@ -88,7 +92,9 @@ impl Ring {
         if self.write_pos < 0 {
             self.write_pos = measured;
             self.valid_from = measured;
+            self.continuous_from = measured;
         } else if measured - self.write_pos > 480 {
+            self.continuous_from = measured;
             // A gap (capture stalled, device restarted, sleep): what's between is silence, not
             // whatever the ring held from 90 s ago.
             if measured - self.write_pos >= size {
@@ -101,11 +107,19 @@ impl Ring {
             self.write_pos = measured;
         } else if self.write_pos - measured > 480 {
             self.write_pos = measured; // clock stepped back: rewrite from here
+            self.continuous_from = measured;
         }
         for (i, v) in out.iter().enumerate() {
             self.ring[(self.write_pos + i as i64).rem_euclid(size) as usize] = *v;
         }
         self.write_pos += out.len() as i64;
+    }
+
+    fn covers(&self, start: i64, count: usize) -> bool {
+        count != 0
+            && self.write_pos > 0
+            && start >= self.continuous_from.max(self.valid_from).max(self.write_pos - RING_SIZE as i64)
+            && start.checked_add_unsigned(count as u64).is_some_and(|end| end <= self.write_pos)
     }
 
     /// `count` samples from absolute index `start`. Missing audio is silence.
@@ -497,6 +511,18 @@ impl RxAudio {
         lock(&self.shared.data).ring.samples(start, count)
     }
 
+    /// Copy exactly the samples used for decoding and snapshot their continuity under one
+    /// lock. Inspect silence after releasing the lock so the capture worker can continue.
+    pub fn period_samples(&self, from: f64, count: usize) -> (Vec<f32>, bool) {
+        let start = (from * Self::RATE).round() as i64;
+        let (audio, covered) = {
+            let data = lock(&self.shared.data);
+            (data.ring.samples(start, count), !data.all_zero && data.ring.covers(start, count))
+        };
+        let usable = covered && audio.iter().any(|x| x.is_finite() && *x != 0.0);
+        (audio, usable)
+    }
+
     /// UTC time of the newest sample, or 0 before any audio.
     pub fn newest_time(&self) -> f64 {
         lock(&self.shared.data).ring.newest_time()
@@ -764,6 +790,40 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_rejects_padding_stalls_clock_steps_and_overwrites() {
+        let mut ring = Ring::new();
+        let first = 12_000_000;
+        assert!(!ring.covers(first, 1));
+        ring.write(first, &[1.0; 1200]);
+        assert!(ring.covers(first, 1200));
+        assert!(!ring.covers(first - 1, 1200));
+        assert!(!ring.covers(first, 1201));
+        ring.write(first + 1200 + 481, &[1.0; 1000]);
+        assert!(!ring.covers(first, 2681));
+        assert!(ring.covers(first + 1681, 1000));
+        ring.write(first + 2000, &[1.0; 700]);
+        assert!(!ring.covers(first + 1681, 1000));
+        assert!(ring.covers(first + 2000, 700));
+        ring.write(first + 2700, &vec![1.0; RING_SIZE]);
+        assert!(!ring.covers(first + 2000, 1));
+        ring.reset();
+        assert!(!ring.covers(first + 2700, 1));
+    }
+
+    #[test]
+    fn observed_period_distinguishes_audio_from_silent_padding() {
+        let rx = RxAudio::new();
+        let t = 1_765_000_000.0;
+        rx.inject(12_000, t, &tone(12_000, 500., 12_000, 0.5, 0));
+        let (samples, valid) = rx.period_samples(t, 11900);
+        assert!(valid);
+        assert_eq!(samples, rx.samples(t, 11900));
+        assert!(!rx.period_samples(t, 13000).1);
+        rx.inject(12_000, t + 1.0, &[0.0; 12000]);
+        assert!(!rx.period_samples(t + 1.1, 9000).1);
+    }
 
     #[test]
     fn ring_bookkeeping() {

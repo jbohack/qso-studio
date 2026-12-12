@@ -333,7 +333,9 @@ impl TxAudio {
 
     /// Whether a transmission is scheduled or playing.
     pub fn is_playing(&self) -> bool {
-        self.shared.playing.load(Ordering::Relaxed) || lock(&self.shared.pending).is_some()
+        // The callback publishes the hand-off from pending to playing under this lock.
+        let pending = lock(&self.shared.pending);
+        pending.is_some() || self.shared.playing.load(Ordering::Relaxed)
     }
 
     /// How the last transmission started.
@@ -576,8 +578,12 @@ where
             let latency = ts.playback.duration_since(ts.callback).as_secs_f64();
             s.latency_bits.store(latency.to_bits(), Ordering::Relaxed);
             let utc0 = qso_common::now() + latency;
-            let new = s.pending.try_lock().ok().and_then(|mut p| p.take());
-            player.update(new, s.stop_seq.load(Ordering::SeqCst));
+            if let Ok(mut pending) = s.pending.try_lock() {
+                player.update(pending.take(), s.stop_seq.load(Ordering::SeqCst));
+                s.playing.store(player.is_playing(), Ordering::Relaxed);
+            } else {
+                player.update(None, s.stop_seq.load(Ordering::SeqCst));
+            }
             let frames = data.len() / chans;
             mono.clear();
             mono.resize(frames, 0.0);
@@ -586,7 +592,6 @@ where
                     *r = Some(rep);
                 }
             }
-            s.playing.store(player.is_playing(), Ordering::Relaxed);
             // Mono to every channel.
             for (frame, v) in data.chunks_mut(chans).zip(&mono) {
                 let x = T::from_sample(*v);
@@ -594,6 +599,7 @@ where
                     *o = x;
                 }
             }
+            s.playing.store(player.is_playing(), Ordering::Relaxed);
         },
         move |e| err_shared.stream_error(gen, e),
         Some(Duration::from_secs(5)),

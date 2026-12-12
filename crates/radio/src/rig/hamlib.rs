@@ -178,7 +178,11 @@ impl Protocol for Hamlib {
             return None;
         }
         match run(p, "get_ptt", "")? {
-            r @ Reply::Ok(_) => Some(value(&r, "PTT")? != "0"),
+            r @ Reply::Ok(_) => match value(&r, "PTT")?.as_str() {
+                "0" => Some(false),
+                "1" | "2" | "3" => Some(true),
+                _ => None,
+            },
             Reply::Err(code) => {
                 if code != -5 {
                     self.no_ptt_read.store(true, Ordering::Relaxed);

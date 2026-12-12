@@ -6,6 +6,7 @@
 use crate::diagnostics::{DiagnosticEvent, Diagnostics};
 use crate::files::{self, simulate};
 use crate::local_log::{LocalLog, Update as LogUpdate};
+use crate::receive::{Period, Receiver as ReceiveIdentity, Reception};
 use crate::settings::{Origin, Settings, OPERATING_KEYS};
 use crate::timer::{self, WorkItem};
 use crate::{fmt, sound};
@@ -257,10 +258,8 @@ impl LogScope {
 /// What the decode worker is asked to decode.
 struct DecodeJob {
     samples: Vec<f32>,
-    slot: i64,
-    mode: FtxMode,
+    period: Period,
     depth: i32,
-    dial: u64,
     me: String,
     dx: String,
     dx_freq: Option<i32>,
@@ -288,9 +287,12 @@ pub struct Inner {
     pub cty: Arc<CountryFile>,
     pub(crate) goals: crate::goals::Goals,
     pub(crate) awards: crate::awards::Awards,
+    pub(crate) history: crate::history::History,
+    pub(crate) scout: crate::scout::Scout,
     psk_ctx: Arc<Mutex<PskContext>>,
     jobs: Sender<Job>,
     decode_tx: Sender<DecodeJob>,
+    reception: Reception,
 
     /// The last time the radio was keyed for a transmission (not Tune).
     pub last_tx_at: Option<f64>,
@@ -402,10 +404,13 @@ impl Inner {
             psk: Arc::new(PskReporter::new(cty.clone())),
             goals: crate::goals::Goals::open(&data, &s, &cty),
             awards: crate::awards::Awards::open(&data),
+            history: crate::history::History::start(data.clone(), &s, cty.clone()),
+            scout: crate::scout::Scout::new(data.join("scout-recovery-v1.json")),
             cty,
             psk_ctx,
             jobs,
             decode_tx,
+            reception: Reception::default(),
             last_tx_at: None,
             settings_version: 0,
             tuner_started: None,
@@ -603,16 +608,17 @@ impl Inner {
         }
     }
 
-    fn save_station_settings(&mut self) {
+    fn save_station_settings(&mut self) -> bool {
         // A file repaired in place belongs to the next startup, not these temporary settings.
         if self.settings_recovery && !Settings::path().symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            return;
+            return false;
         }
         let result = self.s.save().err().map(|e| format!(
             "Couldn't save settings to {}. Check the file and folder permissions and try saving again ({e}).",
             Settings::path().display()
         ));
-        if result.is_none() {
+        let saved = result.is_none();
+        if saved {
             self.settings_recovery = false;
         }
         if result != self.settings_warning {
@@ -623,6 +629,20 @@ impl Inner {
                 self.notice = None;
             }
             self.settings_warning = result;
+        }
+        saved
+    }
+
+    pub(crate) fn save_history_settings(&mut self, enabled: bool, retention_days: u16) -> bool {
+        let previous = (self.s.record_listening_history, self.s.history_retention_days);
+        self.s.record_listening_history = enabled;
+        self.s.history_retention_days = retention_days;
+        if self.save_station_settings() {
+            self.settings_version += 1;
+            true
+        } else {
+            (self.s.record_listening_history, self.s.history_retention_days) = previous;
+            false
         }
     }
 
@@ -696,6 +716,8 @@ impl Inner {
 
     pub fn sync_engine(&mut self) {
         if self.goals.change_station(&self.s) {
+            self.invalidate_receive();
+            self.scout.station_changed();
             self.reload_log();
         }
         // A manual Call CQ runs the engine in Run whatever the operating mode: a settings change
@@ -717,6 +739,7 @@ impl Inner {
     }
 
     pub fn restart_audio(&mut self) {
+        self.invalidate_receive();
         if !simulate() {
             self.rx.start(&self.s.audio_in, self.s.in_right);
         }
@@ -855,11 +878,162 @@ impl Inner {
     }
 
     fn shutdown(&mut self) -> Receiver<()> {
+        self.invalidate_receive();
         self.halt_tx();
+        self.scout_stop("Station shut down before the return was verified.", false);
         let closed = self.radio.disconnect_with_completion();
         self.rx.stop();
         self.tx.close();
         closed
+    }
+
+    /// Checks both the station thread and asynchronous jobs before a survey can acquire the radio.
+    fn scout_issue(&self, require_audio: bool) -> Option<&'static str> {
+        if !self.radio_connected() {
+            Some("Connect the radio before scouting.")
+        } else if !simulate() && (self.wsjtx_running || Radio::wsjtx_running()) {
+            Some("WSJT-X owns the radio.")
+        } else if !simulate() && (self.s.rig_type == RigKind::Rigctld ||
+            (self.s.rig_type == RigKind::Hamlib &&
+                qso_radio::rig::hamlib::port_type(self.s.hamlib_model) != qso_radio::rig::hamlib::PortType::Serial))
+        {
+            Some("Band Scout requires a directly controlled serial receiver.")
+        } else if self.running || self.engine.running() || self.engine.target().is_some() ||
+            self.engine.plan().is_some() || self.tx_queued() || self.tx.is_playing() ||
+            self.radio.transmitting() || self.tuning || self.tuner_busy() || self.tuner_requested_at.is_some() ||
+            self.swr_alert.is_some()
+        {
+            Some("Stop operation and resolve any pending transmission, tuning or SWR alert.")
+        } else if require_audio && !simulate() &&
+            (!matches!(self.rx.state(), RxState::Running(_)) || self.rx.status().all_zero)
+        {
+            Some("Start receiving radio audio before scouting.")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn scout_readiness(&self) -> Option<&'static str> {
+        if self.scout.locked() {
+            return Some("A survey or return verification is in progress.");
+        }
+        self.scout_issue(true).or_else(|| self.radio.receive_reading().is_none().then_some(
+            "Waiting for a supported receiver to report a readable dial and idle transmit state."
+        ))
+    }
+
+    pub(crate) fn scout_start(&mut self, input: &str) -> Result<(), &'static str> {
+        if let Some(issue) = self.scout_readiness() {
+            return Err(issue);
+        }
+        let Some(read) = self.radio.receive_reading() else { return Err("An idle receive dial could not be confirmed.") };
+        let mode = self.mode();
+        let goal = self.scout_goal();
+        let options = crate::scout::Start { simulated: simulate(), now: Instant::now(), goal };
+        self.scout.begin(input, mode, read, options, || self.radio.begin_receive_only())?;
+        self.goals.reset_preference();
+        self.rows.clear();
+        self.roster.clear();
+        self.last_decode_ms = 0;
+        self.invalidate_receive();
+        self.log("Band Scout started in receive-only mode");
+        Ok(())
+    }
+
+    pub(crate) fn scout_stop(&mut self, reason: &str, try_return: bool) {
+        let was_locked = self.scout.locked();
+        let before = self.scout.capture_context();
+        self.scout.stop(Instant::now(), reason, try_return);
+        if was_locked && !self.scout.locked() {
+            self.radio.end_receive_only();
+        }
+        if before != self.scout.capture_context() {
+            self.invalidate_receive();
+        }
+    }
+
+    fn scout_rig(&self) -> String {
+        let cfg = self.s.rig_config();
+        format!("{} / {} / {} / {} / {:?} / {}", self.radio.rig_id(), cfg.kind.name(), cfg.port,
+            cfg.baud, cfg.civ_address, cfg.hamlib_model)
+    }
+
+    pub(crate) fn scout_verify(&mut self) -> Result<(), &'static str> {
+        if let Some(issue) = self.scout_issue(false) {
+            return Err(issue);
+        }
+        let Some(mut read) = self.radio.receive_reading() else { return Err("Wait for a fresh idle dial reading.") };
+        if let Some(hz) = self.scout.simulated_return_target().filter(|hz| *hz != read.hz) {
+            if !self.radio.scout_simulate_dial(read.generation, hz) {
+                return Err("The simulated receiver could not return to its original dial.");
+            }
+            let Some(confirmed) = self.radio.receive_reading().filter(|r| r.hz == hz && r.generation == read.generation)
+            else { return Err("Could not confirm the simulated receiver's return dial.") };
+            read = confirmed;
+        }
+        let rig = self.scout_rig();
+        let was_locked = self.scout.locked();
+        self.scout.verify(Instant::now(), &rig, read)?;
+        if was_locked && !self.scout.locked() {
+            self.radio.end_receive_only();
+            self.invalidate_receive();
+        }
+        Ok(())
+    }
+
+    fn scout_tick(&mut self, utc: f64) {
+        if !self.scout.locked() {
+            return;
+        }
+        let before = self.scout.capture_context();
+        let read = self.radio.receive_reading();
+        let rig = self.scout_rig();
+        let safe = self.scout_issue(self.scout.active()).is_none();
+        self.scout.tick(crate::scout::Tick { mono: Instant::now(), utc, read, safe, rig: &rig },
+            |generation, hz| self.radio.scout_simulate_dial(generation, hz));
+        if !self.scout.locked() {
+            self.radio.end_receive_only();
+            self.log("Band Scout ended. Operating remains stopped.");
+        }
+        if before != self.scout.capture_context() || !self.scout.locked() {
+            self.invalidate_receive();
+        }
+    }
+
+    pub(crate) fn scout_capturing(&self) -> bool {
+        self.scout.locked()
+    }
+
+    pub(crate) fn scout_period_token(&self, slot: i64, mode: FtxMode) -> Option<(u64, usize)> {
+        self.scout.token(slot, mode)
+    }
+
+    pub(crate) fn scout_goal(&self) -> Option<(String, u128)> {
+        if self.s.privacy_mode {
+            return None;
+        }
+        self.goals.scout_goal(qso_common::now() as i64)
+    }
+
+    pub(crate) fn scout_period(&mut self, token: (u64, usize), slot: i64, mode: FtxMode, decodes: Option<&[Decode]>) -> bool {
+        if self.scout.token(slot, mode) != Some(token) {
+            return false;
+        }
+        let context = decodes.filter(|ds| !ds.is_empty()).map(|_| self.context());
+        let goal = self.scout_goal();
+        let now = qso_common::now() as i64;
+        let worked = &self.worked_entities;
+        let settings = &self.engine.settings;
+        let (cty, goals) = (&self.cty, &self.goals);
+        self.scout.period(token, slot, mode, decodes, &goal, |d, call| {
+            let entity = cty.entity(call).map(|e| e.name.clone());
+            let new_entity = entity.as_ref().is_some_and(|e| !worked.contains(e));
+            let eligible = context.as_ref().and_then(|ctx| qso_ftx::eligible_cq(d, settings, ctx));
+            let goal_match = goal.is_some() && eligible.as_ref().is_some_and(|cq| {
+                goals.scout_match(d, call, cq.grid.as_deref(), entity.as_deref(), now)
+            });
+            crate::scout::Heard { entity, eligible: eligible.is_some(), goal_match, new_entity }
+        })
     }
 
     // MARK: Derived
@@ -1020,7 +1194,7 @@ impl Inner {
     }
 
     pub fn can_start(&self) -> bool {
-        self.radio_connected() && !self.s.my_call.is_empty() && self.s.my_grid.len() >= 4 && !self.tuning
+        !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty() && self.s.my_grid.len() >= 4 && !self.tuning
     }
 
     pub fn home(&self) -> Option<Coord> {
@@ -1141,16 +1315,21 @@ impl Inner {
 
     pub fn tick(&mut self) {
         let now = qso_common::now();
+        if self.woke_from_sleep {
+            self.invalidate_receive();
+        }
         self.goals.expire(now as i64);
         if self.woke_from_sleep || self.wsjtx_running {
             self.goals.reset_preference();
         }
         // The computer slept (the clock jumped): what was scheduled is stale; never key late.
-        if std::mem::take(&mut self.woke_from_sleep) && (self.running || self.tuning || self.radio.transmitting() || self.tx_queued()) {
+        if std::mem::take(&mut self.woke_from_sleep) && (self.running || self.tuning || self.radio.transmitting() || self.tx_queued() || self.scout.active()) {
             self.halt_tx();
-            self.log("The computer was asleep: stopped transmitting");
+            self.scout_stop("Computer slept before the return was verified.", false);
+            self.log("The computer was asleep: stopped");
         }
         self.watch_swr();
+        self.scout_tick(now);
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;
@@ -1184,6 +1363,9 @@ impl Inner {
         self.watch_audio();
         self.watch_radio();
         self.watch_band();
+        let receiver = self.receive_identity();
+        let interrupted = self.tuning || self.tuner_busy() || t || self.radio.transmitting_on_its_own();
+        self.reception.observe(receiver, now, interrupted);
         // Keep "running" in step with the sequencer (it can stop by itself).
         if self.running && !self.engine.running() && !self.tuning {
             self.goals.reset_preference();
@@ -1195,7 +1377,11 @@ impl Inner {
             self.log(format!("Automation stopped: {p}"));
         }
         // Decode (or account for our own transmission) once per period.
-        if into >= m.decode_at() && !self.processed.contains(&slot) {
+        // An idle receiver can wait briefly for the last audio callback. Never delay an
+        // operating decision or treat a padded tail as evidence of an empty band.
+        let awaiting_audio = !self.running && !simulate() && into >= m.decode_at() && into < m.decode_at() + 0.2
+            && self.rx.newest_time() < m.start_of_slot(slot) + m.decode_at();
+        if into >= m.decode_at() && !awaiting_audio && !self.processed.contains(&slot) {
             self.processed.insert(slot);
             if self.processed.len() > 200 {
                 self.processed.retain(|s| *s > slot - 100);
@@ -1205,7 +1391,7 @@ impl Inner {
         if now - self.last_follow > 3.0 {
             self.last_follow = now;
             self.follow_wsjtx();
-            if self.s.lotw_upload && !simulate() {
+            if self.s.lotw_upload && !simulate() && !self.scout.locked() {
                 self.lotw.pump(&self.s.lotw_location, false);
             }
             if let Some(t) = self.tune_started {
@@ -1261,17 +1447,87 @@ impl Inner {
         }
     }
 
+    pub(crate) fn receive_epoch(&self) -> u64 {
+        self.reception.epoch()
+    }
+
+    fn invalidate_receive(&mut self) {
+        self.reception.invalidate();
+    }
+
+    fn receive_identity(&self) -> ReceiveIdentity {
+        ReceiveIdentity {
+            mode: self.mode(),
+            dial: self.dial_hz(),
+            connected: self.radio_connected() && self.radio.dial_hz() != 0,
+            following: self.wsjtx_running,
+        }
+    }
+
+    /// Both the early return and the final decoder response pass through this gate.
+    /// A survey never enters the actionable roster, alerts or QSO sequencer.
+    fn publish_period(&mut self, period: Period, rows: &[Decode], fallback: bool) -> bool {
+        use crate::history::ReceiveSource;
+        let current = self.receive_identity();
+        if !self.reception.accept(&period, current) || self.scout_capturing() != period.scout.is_some() {
+            return false;
+        }
+        let mut result = period.excluded.map_or(Ok(rows), Err);
+        let source = if let Some(token) = period.scout {
+            if self.scout_period_token(period.slot, current.mode) != Some(token) {
+                return false;
+            }
+            if !self.radio.receive_reading().is_some_and(|r| self.scout.receiving(r)) {
+                result = Err("Dial readback unavailable");
+            }
+            if !self.scout_period(token, period.slot, current.mode, result.ok()) && result.is_ok() {
+                result = Err("Decode no longer belongs to this sample");
+            }
+            if result.is_ok() && !simulate() {
+                Self::write_received(rows);
+            }
+            ReceiveSource::Scout
+        } else {
+            ReceiveSource::Operator
+        };
+        if !simulate() {
+            self.observe_receive(current.mode, current.dial, period.slot, source, result, fallback);
+        }
+        period.scout.is_none()
+    }
+
     fn finish_slot(&mut self, slot: i64, m: FtxMode) {
+        let token = self.scout_period_token(slot, m);
+        if self.scout_capturing() && token.is_none() {
+            return;
+        }
+        let mut period = self.reception.period(self.receive_identity(), slot, token);
+        if token.is_some() && simulate() {
+            // Explicit synthetic empty periods exercise survey timing with no capture device.
+            self.publish_period(period, &[], false);
+            return;
+        }
         let heard = !self.tx_slots.contains(&slot) && !self.tuning;
         let audio_ok = matches!(self.rx.state(), RxState::Running(_)) && self.rx.newest_time() > m.start_of_slot(slot) + m.decode_at() - 0.3;
         if !heard || !audio_ok {
+            period.excluded = Some(if heard { "Audio unavailable" } else { "Transmitting or tuning" });
+            if !self.publish_period(period, &[], false) {
+                return;
+            }
             if !heard {
                 self.add_own_row(slot);
             }
             self.run_engine(slot, Vec::new(), false);
             return;
         }
-        let samples = self.rx.samples(m.start_of_slot(slot), (m.decode_at() * RxAudio::RATE) as usize);
+        let (samples, continuous) = self.rx.period_samples(m.start_of_slot(slot), (m.decode_at() * RxAudio::RATE) as usize);
+        if !continuous {
+            period.excluded = Some("Missing or silent audio");
+        }
+        if token.is_some() && period.excluded.is_some() {
+            self.publish_period(period, &[], false);
+            return;
+        }
         // Deep decoding of a busy band can take most of a second; while transmitting, keep the
         // answer in time for the next period.
         let depth = Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms);
@@ -1291,27 +1547,23 @@ impl Inner {
                 Some(Step::SeventyThree) => 5,
             },
         };
-        let _ = self.decode_tx.send(DecodeJob {
-            samples,
-            slot,
-            mode: m,
+        let sent = self.decode_tx.send(DecodeJob {
+            samples, period,
             depth,
-            dial: self.dial_hz(),
             me: self.s.my_call.clone(),
             dx: target.as_ref().map(|t| t.call.clone()).unwrap_or_default(),
             dx_freq: target.as_ref().map(|t| t.freq),
             ctx,
             use_jt9: self.use_jt9,
         });
+        if sent.is_err() {
+            period.excluded = Some("Decoder unavailable");
+            self.publish_period(period, &[], false);
+        }
     }
 
-    fn decoded(&mut self, slot: i64, m: FtxMode, decodes: Vec<Decode>, ms: i64, by: &str) {
-        if self.mode() != m {
-            return;
-        }
-        // Recorded on another band (it changed while this period was decoding): those stations
-        // aren't on this band, so they mustn't be filed, ranked or answered as if they were.
-        if decodes.first().is_some_and(|d| d.band() != self.band()) {
+    fn decoded(&mut self, period: Period, decodes: Vec<Decode>, ms: i64, by: &str) {
+        if !self.publish_period(period, &decodes, by == "own-late") {
             return;
         }
         self.last_decode_ms = ms;
@@ -1327,7 +1579,7 @@ impl Inner {
             self.decoder_in_use = name.into();
         }
         self.ingest(&decodes);
-        self.run_engine(slot, decodes, true);
+        self.run_engine(period.slot, decodes, true);
     }
 
     // MARK: Decodes, roster, alerts
@@ -1387,7 +1639,7 @@ impl Inner {
         r
     }
 
-    fn ingest(&mut self, decodes: &[Decode]) {
+    fn write_received(decodes: &[Decode]) {
         files::all_log(
             decodes
                 .iter()
@@ -1406,6 +1658,10 @@ impl Inner {
                 })
                 .collect(),
         );
+    }
+
+    fn ingest(&mut self, decodes: &[Decode]) {
+        Self::write_received(decodes);
         let mut sorted: Vec<&Decode> = decodes.iter().collect();
         sorted.sort_by_key(|d| d.freq);
         let new: Vec<DecodeRow> = sorted.into_iter().map(|d| self.classify(d)).collect();
@@ -1788,6 +2044,7 @@ impl Inner {
     /// Stops the automation. A transmission already on the air finishes (as in WSJT-X); one that
     /// hasn't started yet is cancelled. Halt Tx stops the current one too.
     pub fn stop(&mut self) {
+        self.scout_stop("Survey stopped.", true);
         self.goals.reset_preference();
         self.engine.stop("Stopped");
         let op = self.op_mode();
@@ -1849,6 +2106,7 @@ impl Inner {
             self.phase = "Stopped".into();
         }
         self.tx_text.clear();
+        self.scout_stop("Survey stopped with Halt Tx.", true);
     }
 
     /// Drops the station being worked now: the transmission to them stops, even mid-period.
@@ -1870,6 +2128,9 @@ impl Inner {
 
     /// A click on a decode or a roster entry: call that station.
     pub fn call(&mut self, d: Decode) {
+        if self.scout.locked() {
+            return;
+        }
         if !self.can_start() {
             self.notice = Some(if self.radio_connected() {
                 "Set your callsign and grid in Settings first.".into()
@@ -1949,6 +2210,10 @@ impl Inner {
     }
 
     pub fn set_band(&mut self, b: &str) {
+        if self.scout.locked() {
+            return;
+        }
+        self.invalidate_receive();
         if self.radio_connected() {
             if let Some(hz) = Bands::dial(b, self.mode()) {
                 // Never retune while keyed or with a transmission queued for the old band.
@@ -1965,10 +2230,14 @@ impl Inner {
     }
 
     pub fn set_mode(&mut self, m: FtxMode) {
+        if self.scout.locked() {
+            return;
+        }
         if m == self.mode() {
             return;
         }
         self.s.mode = m.name().into();
+        self.invalidate_receive();
         self.goals.reset_preference();
         self.save("mode");
         self.processed.clear();
@@ -1983,6 +2252,9 @@ impl Inner {
     }
 
     pub fn set_op_mode(&mut self, m: OpMode) {
+        if self.scout.locked() {
+            return;
+        }
         if self.op_mode() != m {
             self.goals.reset_preference();
         }
@@ -1995,6 +2267,9 @@ impl Inner {
     /// Manual: nothing is called by itself; you pick a station (or Call CQ) and that one QSO is
     /// worked, then it waits for you again. Automatic: Start runs the strategy.
     pub fn set_manual_control(&mut self, on: bool) {
+        if self.scout.locked() {
+            return;
+        }
         if self.s.manual_control != on {
             self.goals.reset_preference();
         }
@@ -2044,6 +2319,9 @@ impl Inner {
     }
 
     fn schedule(&mut self, plan: TxPlan) {
+        if self.scout.locked() {
+            return;
+        }
         if !self.radio_connected() {
             return;
         }
@@ -2161,6 +2439,7 @@ impl Inner {
         // PTT runs on its own timing thread, so a busy station can't make it late; only the
         // display updates come back here.
         let radio = self.radio.clone();
+        let tx_generation = radio.tx_generation();
         let dial = self.dial_hz();
         let audio_hz = freq - shift;
         let jobs = self.jobs.clone();
@@ -2171,8 +2450,10 @@ impl Inner {
                 radio.key_line(false, 0.0, 0);
                 let _ = jobs.send(Box::new(move |me: &mut Inner| {
                     me.transmitting = false;
-                    me.add_own_row(slot);
-                    me.note_tx_meters(audio_hz);
+                    if me.radio.tx_generation() == tx_generation {
+                        me.add_own_row(slot);
+                        me.note_tx_meters(audio_hz);
+                    }
                 }));
             })
         };
@@ -2202,7 +2483,12 @@ impl Inner {
                     }));
                     return;
                 }
-                radio.key_line(true, duration + 1.5, shift as i64);
+                if !radio.key_scheduled(tx_generation, duration + 1.5, shift as i64) {
+                    off.cancel();
+                    tx.stop();
+                    let _ = jobs.send(Box::new(move |me: &mut Inner| me.not_sent(slot)));
+                    return;
+                }
                 timer::log_timing("PTT on", ptt_at);
                 files::all_log(vec![format!(
                     "{} {:9.3} Tx {:<4} {:6} {:4.1} {:4} {}",
@@ -2215,9 +2501,11 @@ impl Inner {
                     text
                 )]);
                 let _ = jobs.send(Box::new(move |me: &mut Inner| {
-                    me.last_tx_at = Some(qso_common::now());
-                    me.tx_text = text;
-                    me.transmitting = true;
+                    if me.radio.tx_generation() == tx_generation {
+                        me.last_tx_at = Some(qso_common::now());
+                        me.tx_text = text;
+                        me.transmitting = true;
+                    }
                 }));
             })
         };
@@ -2325,6 +2613,9 @@ impl Inner {
     }
 
     fn start_tune(&mut self) {
+        if self.scout.locked() {
+            return;
+        }
         if !self.radio_connected() {
             return;
         }
@@ -2362,6 +2653,9 @@ impl Inner {
 
     /// The radio's automatic antenna tuner.
     pub fn auto_tune(&mut self) {
+        if self.scout.locked() {
+            return;
+        }
         if !self.radio_connected() || self.tuning || self.tuner_busy() || self.tuner_requested_at.is_some() {
             return;
         }
@@ -2404,7 +2698,7 @@ impl Inner {
 
     /// Copies station, radio and audio settings from WSJT-X again.
     pub fn import_wsjtx(&mut self) -> bool {
-        if simulate() {
+        if simulate() || self.scout.locked() {
             return false;
         }
         let Some(w) = qso_common::WsjtxSettings::load() else {
@@ -2435,6 +2729,10 @@ impl Inner {
     // MARK: Radio
 
     pub fn connect_radio(&mut self) {
+        if self.scout.active() {
+            return;
+        }
+        self.invalidate_receive();
         self.goals.reset_preference();
         self.disconnected_by_hand = false;
         self.radio.connect(&self.s.rig_config());
@@ -2446,8 +2744,10 @@ impl Inner {
     }
 
     pub fn disconnect_radio(&mut self) {
+        self.invalidate_receive();
         self.disconnected_by_hand = true;
         self.halt_tx();
+        self.scout_stop("Disconnected before the return was verified.", false);
         self.radio.disconnect();
         self.tx.close();
         self.log("Radio disconnected");
@@ -2486,6 +2786,9 @@ impl Inner {
 
     /// The logged-QSO sound (also Settings' preview). Never into the radio.
     pub fn play_log_sound(&mut self) {
+        if self.scout.active() {
+            return;
+        }
         if simulate() {
             return;
         }
@@ -2845,15 +3148,16 @@ impl Station {
 
     /// Stops transmitting and lets go of the radio (closing the window, Ctrl-C, shutdown).
     pub fn shutdown(&self) {
-        let (closed, local_log) = {
+        let (closed, local_log, history) = {
             let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (me.shutdown(), me.local_log.clone())
+            (me.shutdown(), me.local_log.clone(), me.history.clone())
         };
         // Wait outside the station lock. The status flag clears before the CAT worker closes.
         let _ = closed.recv_timeout(Duration::from_secs(1));
         if let Some(log) = local_log {
             log.flush();
         }
+        history.flush();
     }
 }
 
@@ -2913,7 +3217,8 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
             let jt9 = Jt9Decoder::new();
             for job in rx {
                 let t0 = Instant::now();
-                let m = job.mode;
+                let period = job.period;
+                let m = period.receiver.mode;
                 let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
                 dec.set_ap(&job.me, &job.dx, job.dx_freq);
                 let (raw, by) = if let Some(j) = jt9.as_ref().filter(|_| job.use_jt9) {
@@ -2926,13 +3231,12 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
                 let decodes: Vec<Decode> = raw
                     .iter()
                     .map(|r| {
-                        let mut d = Decode::new(job.slot, m, r.snr, r.dt, r.freq, r.text.clone(), job.dial);
+                        let mut d = Decode::new(period.slot, m, r.snr, r.dt, r.freq, r.text.clone(), period.receiver.dial);
                         d.ap = r.ap;
                         d
                     })
                     .collect();
-                let slot = job.slot;
-                let _ = jobs.send(Box::new(move |me: &mut Inner| me.decoded(slot, m, decodes, ms, by)));
+                let _ = jobs.send(Box::new(move |me: &mut Inner| me.decoded(period, decodes, ms, by)));
             }
         })
         .expect("decode thread");
@@ -3025,6 +3329,7 @@ mod tests {
         assert!(phone["lotw"].is_null());
         assert!(phone["audio"]["in"].is_null() && phone["audio"]["out"].is_null());
         assert_eq!(phone["log"]["path"], "");
+        exercise_scout(&api);
         exercise_goals(&api, &jobs_rx);
         exercise_awards(&api, &jobs_rx);
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
@@ -3033,6 +3338,69 @@ mod tests {
         assert!(api.api("settings", &HashMap::new(), false).is_none());
         drop(api); // Join the radio worker before checking the listener.
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    fn exercise_scout(api: &crate::api::Api) {
+        use crate::web::Handler;
+        use serde_json::{json, Value};
+        assert!(api.perform("connect", None, true).ok);
+        let initial: Value = serde_json::from_slice(&api.api("scout", &HashMap::new(), false).unwrap()).unwrap();
+        assert!(initial["readiness"].is_null(), "{initial}");
+        let request = json!({
+            "mode": initial["mode"], "dialHz": initial["dialHz"], "bands": ["40m"], "preset": "quick",
+        }).to_string();
+        let bad_request = json!({"mode":"FT8", "dialHz":13900000, "bands":["20m","20m"], "preset":"quick"}).to_string();
+        assert!(!api.perform("scoutStart", Some(&bad_request), true).ok);
+        assert!(!api.perform("scoutStart", Some(&request), false).ok);
+        assert!(api.perform("scoutStart", Some(&request), true).ok);
+        assert!(!api.perform("scoutStart", Some(&request), true).ok);
+        for (action, value) in [("start", None), ("call", Some("1")), ("callStation", Some("K1ABC")),
+            ("callCQ", None), ("tune", Some("1")), ("autotune", None), ("band", Some("40m")),
+            ("mode", Some("FT4")), ("set", Some("depth=2")), ("txFreq", Some("1500"))]
+        {
+            assert!(!api.perform(action, value, false).ok, "{action} bypassed the Scout lock");
+        }
+        {
+            let station = api.inner.lock().unwrap();
+            let old_generation = station.radio.tx_generation().wrapping_sub(1);
+            assert!(!station.radio.key_scheduled(old_generation, 1.0, 0));
+            station.radio.key_line(true, 1.0, 0);
+            assert!(!station.radio.transmitting());
+            assert!(!station.tx.is_playing());
+            assert!(!station.tx_queued());
+            assert!(!station.running && !station.tuning && station.qsos.is_empty());
+            assert!(station.roster.is_empty() && station.rows.is_empty());
+        }
+        assert!(api.perform("scoutStop", None, false).ok);
+        assert!(api.perform("scoutStop", None, false).ok);
+        let scout: Value = serde_json::from_slice(&api.api("scout", &HashMap::new(), true).unwrap()).unwrap();
+        assert_eq!(scout["survey"]["phase"], "stopped");
+        assert_eq!(scout["dialHz"], initial["dialHz"]);
+        assert!(scout["readiness"].is_null());
+        {
+            let station = api.inner.lock().unwrap();
+            assert!(!station.radio.key_scheduled(station.radio.tx_generation().wrapping_sub(1), 1.0, 0));
+            assert!(!station.radio.transmitting());
+        }
+
+        assert!(api.perform("scoutStart", Some(&request), true).ok);
+        {
+            let mut station = api.inner.lock().unwrap();
+            for _ in 0..20 {
+                station.scout_tick(qso_common::now());
+                if station.radio.dial_hz() != initial["dialHz"].as_u64().unwrap() {
+                    break;
+                }
+            }
+            assert_ne!(station.radio.dial_hz(), initial["dialHz"].as_u64().unwrap());
+        }
+        assert!(api.perform("disconnect", None, true).ok);
+        assert!(api.perform("connect", None, true).ok);
+        assert!(!api.perform("scoutVerify", None, false).ok);
+        assert!(api.perform("scoutVerify", None, true).ok);
+        let scout: Value = serde_json::from_slice(&api.api("scout", &HashMap::new(), true).unwrap()).unwrap();
+        assert_eq!(scout["dialHz"], initial["dialHz"]);
+        assert!(scout["readiness"].is_null());
     }
 
     // Run inside the existing isolated child, using its real logger, simulated rig and API.

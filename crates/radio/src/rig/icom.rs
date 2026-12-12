@@ -281,7 +281,11 @@ impl Protocol for Icom {
     /// 1C 00: 00 receiving, 01 transmitting.
     fn read_own_tx(&self, p: &mut dyn Port) -> Option<bool> {
         let d = self.query(p, &[0x1C, 0x00], 2)?;
-        Some(*d.first()? == 1)
+        match d.first()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
     }
 
     fn reads_own_tx(&self) -> bool {
