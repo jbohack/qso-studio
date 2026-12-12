@@ -1172,6 +1172,9 @@ impl Inner {
             self.log("The computer was asleep: stopped transmitting");
         }
         self.watch_swr();
+        if !simulate() {
+            self.check_tx_output();
+        }
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;
@@ -2065,6 +2068,17 @@ impl Inner {
 
     // MARK: Transmit
 
+    /// A stream may fail between preparing the waveform and the PTT deadline,
+    /// or disappear during a transmission. Reopening it must not resume the plan.
+    fn check_tx_output(&mut self) {
+        if (self.tuning || self.tx_queued()) && !self.tx.is_open() {
+            self.halt_tx();
+            let message = "Tx audio output stopped. Check the device before restarting.";
+            self.notice = Some(message.into());
+            self.log(message);
+        }
+    }
+
     fn open_tx_audio(&mut self) -> Option<String> {
         if simulate() {
             return None;
@@ -2198,6 +2212,14 @@ impl Inner {
         }
         // A new plan replaces any transmission that hasn't started yet.
         self.cancel_pending_tx(false);
+        // The timer thread may run immediately. Never arm it for a waveform
+        // the output refused, or cancel its release after it has already keyed.
+        let dry_run = simulate();
+        if !dry_run && !self.tx.play(&samples, play_at, self.gain()) {
+            self.halt_tx();
+            self.log("Couldn't play the Tx audio. Stopped.");
+            return;
+        }
         self.tx_slots.insert(slot);
         self.sent_in_slot.insert(slot, (text.clone(), freq));
         if self.sent_in_slot.len() > 100 {
@@ -2229,7 +2251,18 @@ impl Inner {
             let off = off.clone();
             let text = text.clone();
             let tx = self.tx.clone();
+            let key = radio.scheduled_key(duration + 1.5, shift as i64);
             WorkItem::new(move || {
+                if !dry_run && !tx.is_open() {
+                    off.cancel();
+                    tx.stop();
+                    let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                        me.not_sent(slot);
+                        me.halt_tx();
+                        me.log("Tx skipped because the audio output stopped");
+                    }));
+                    return;
+                }
                 // Late by more than a moment (the computer slept, say): the audio isn't there; don't key.
                 if qso_common::now() >= play_at + 0.5 {
                     off.cancel(); // nothing was sent
@@ -2251,7 +2284,15 @@ impl Inner {
                     }));
                     return;
                 }
-                radio.key_line(true, duration + 1.5, shift as i64);
+                if !key() {
+                    off.cancel();
+                    tx.stop();
+                    let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                        me.not_sent(slot);
+                        me.log("Tx skipped because the radio connection or split setting changed");
+                    }));
+                    return;
+                }
                 timer::log_timing("PTT on", ptt_at);
                 files::all_log(vec![format!(
                     "{} {:9.3} Tx {:<4} {:6} {:4.1} {:4} {}",
@@ -2278,14 +2319,6 @@ impl Inner {
         }
         timer::run_at(ptt_at, on.clone());
         timer::run_at(off_at, off.clone());
-        if !simulate() && !self.tx.play(&samples, play_at, self.gain()) {
-            on.cancel();
-            off.cancel();
-            self.tx_slots.remove(&slot);
-            self.sent_in_slot.remove(&slot);
-            self.log("Couldn't play the Tx audio; nothing sent");
-            return;
-        }
         self.tx_text = text.clone();
         if simulate() {
             let late = play_at - (m.start_of_slot(slot) + FtxMode::TX_START);
@@ -2402,8 +2435,10 @@ impl Inner {
         self.tune_started = Some(qso_common::now());
         self.radio.poll_faster(TUNE_LIMIT + 2.0); // live SWR and power while tuning
         self.radio.ptt(true, TUNE_LIMIT + 2.0, shift as i64);
-        if !simulate() {
-            let _ = self.tx.play(&tone, qso_common::now() + self.s.tx_delay.max(0.05), self.gain());
+        if !simulate() && !self.tx.play(&tone, qso_common::now() + self.s.tx_delay.max(0.05), self.gain()) {
+            self.stop_tune();
+            self.notice = Some("Couldn't play the tuning tone. Check the audio output.".into());
+            return;
         }
         let f = self.s.tx_freq;
         self.log(format!("Tune: steady tone at {f} Hz"));
@@ -3107,6 +3142,71 @@ mod tests {
         assert!(!api.inner.lock().unwrap().radio.transmitting());
         drop(api); // Join the radio worker before checking the listener.
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn pending_key_cannot_cross_a_radio_reconnect() {
+        if !in_simulated_child("core::tests::pending_key_cannot_cross_a_radio_reconnect") {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (settings, origin) = Settings::load();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        let slot = station.mode().slot(qso_common::now()) + 2;
+        station.schedule(TxPlan { slot, message: "CQ K1ABC FN42".into(), kind: TxKind::Cq, call: None });
+        let pending = station.pending.last().unwrap();
+        let (on, off) = (pending.on.clone(), pending.off.clone());
+        // The CAT worker can change the link before the station's next tick.
+        station.radio.disconnect();
+        station.radio.connect(&station.s.rig_config());
+        assert!(station.radio_connected());
+        on.perform();
+        assert!(!station.radio.transmitting());
+        assert!(off.is_cancelled());
+        while let Ok(job) = jobs_rx.try_recv() {
+            job(&mut station);
+        }
+        assert!(!station.is_tx_slot(slot));
+        assert!(station.last_tx_at.is_none());
+    }
+
+    #[test]
+    fn output_loss_and_sleep_cancel_pending_transmissions() {
+        if !in_simulated_child("core::tests::output_loss_and_sleep_cancel_pending_transmissions") {
+            return;
+        }
+        let (jobs, _jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (settings, origin) = Settings::load();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        for slept in [false, true] {
+            let slot = station.mode().slot(qso_common::now()) + 2;
+            station.schedule(TxPlan { slot, message: "CQ K1ABC FN42".into(), kind: TxKind::Cq, call: None });
+            let pending = station.pending.last().unwrap();
+            let (on, off) = (pending.on.clone(), pending.off.clone());
+            if slept {
+                station.woke_from_sleep = true;
+                station.tick();
+            } else {
+                // The dry run's closed output stands in for a removed USB device.
+                station.check_tx_output();
+            }
+            assert!(on.is_cancelled() && off.is_cancelled());
+            on.perform();
+            assert!(!station.radio.transmitting());
+            assert!(!station.tx_queued());
+            assert!(!station.is_tx_slot(slot));
+        }
+        // Wait for both queued releases before starting the next simulated operation.
+        let (done, released) = mpsc::channel();
+        timer::run_soon(move || done.send(()).unwrap());
+        released.recv_timeout(Duration::from_secs(2)).unwrap();
+        station.start_tune();
+        assert!(station.radio.transmitting());
+        station.check_tx_output();
+        assert!(!station.tuning && !station.radio.transmitting());
+        assert!(station.notice.as_deref().unwrap().contains("Tx audio output"));
     }
 
     #[test]

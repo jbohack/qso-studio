@@ -621,6 +621,7 @@ impl Radio {
     pub fn connect(&self, cfg: &RigConfig) {
         if self.simulated() {
             self.inner.update(|p| {
+                p.generation += 1;
                 p.set_state(State::Connected(p.status.rig_id.clone()));
                 true
             });
@@ -689,6 +690,7 @@ impl Radio {
     fn request_disconnect(&self, done: Option<Sender<()>>) {
         if self.simulated() {
             self.inner.update(|p| {
+                p.generation += 1;
                 p.set_state(State::Disconnected);
                 p.status.transmitting = false;
                 true
@@ -747,6 +749,18 @@ impl Radio {
     /// With `split_shift` (split, Fake It), the dial is moved by that many Hz before keying, as
     /// WSJT-X does, and back after unkeying.
     pub fn key_line(&self, on: bool, max_seconds: f64, split_shift: i64) {
+        self.key_line_checked(on, max_seconds, split_shift, None);
+    }
+
+    /// Prepare a one-shot key request for this connection only. A true result
+    /// means the software accepted the request, not that RF was measured.
+    pub fn scheduled_key(self: &Arc<Self>, max_seconds: f64, split_shift: i64) -> impl FnOnce() -> bool + Send + 'static {
+        let radio = self.clone();
+        let generation = self.inner.published().generation;
+        move || radio.key_line_checked(true, max_seconds, split_shift, Some(generation))
+    }
+
+    fn key_line_checked(&self, on: bool, max_seconds: f64, split_shift: i64, expected: Option<u64>) -> bool {
         let shift = split_shift;
         let simulated = self.simulated();
         // State and command together under one lock, so two threads keying and unkeying at once
@@ -756,20 +770,20 @@ impl Radio {
             // locks in connect's order, then release published before any I/O.
             // A release must always be allowed, even on a failed link.
             let state = on.then(|| self.inner.published());
-            if state.as_ref().is_some_and(|p| !p.status.connected) {
-                return;
+            if state.as_ref().is_some_and(|p| !p.status.connected || expected.is_some_and(|g| g != p.generation)) {
+                return false;
             }
             let mut io = self.inner.io();
             let generation = state.map(|p| p.generation);
             if on && !simulated && io.proto.is_none() {
-                return;
+                return false;
             }
             if on && !simulated && shift != 0 && (io.rx_dial == 0 || io.split_failed) {
                 // The audio was made for a moved dial that can't be moved now: sending it unmoved
                 // would put the signal up to 1.5 kHz off. Don't key.
                 drop(io);
                 self.inner.problem("Transmission skipped: the radio's dial couldn't be moved for split.");
-                return;
+                return false;
             }
             let was_keyed = io.line_keyed;
             io.line_keyed = on;
@@ -812,10 +826,12 @@ impl Radio {
             }
             generation
         };
+        let mut accepted = false;
         self.inner.update(|p| {
             if generation.is_some_and(|g| !p.status.connected || p.generation != g) {
                 return false;
             }
+            accepted = true;
             let mut ch = false;
             if on && !p.status.transmitting {
                 p.status.tx_peaks = TxPeaks::default();
@@ -828,6 +844,7 @@ impl Radio {
             }
             ch
         });
+        accepted
     }
 
     /// Starts the radio's automatic antenna tuner (it transmits briefly to tune).

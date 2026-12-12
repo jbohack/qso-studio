@@ -321,6 +321,22 @@ fn late_timer_cannot_key_after_disconnect() {
 }
 
 #[test]
+fn delayed_key_belongs_only_to_the_original_link() {
+    let r = ready();
+    let old = r.radio.scheduled_key(16.0, 1000);
+    r.radio.disconnect_with_completion().recv_timeout(Duration::from_secs(2)).unwrap();
+    let replacement = MockRadio::new();
+    r.radio.connect_link("replacement", 38_400, replacement.link());
+    wait_for("replacement", 2.0, || r.radio.is_connected() && r.radio.split_ready());
+    assert!(!old());
+    assert!(!r.radio.transmitting());
+    assert!(!replacement.commands().iter().any(|c| c == "TX1;" || c.starts_with("FA0")));
+    assert!(r.radio.scheduled_key(16.0, 0)());
+    assert!(r.radio.transmitting());
+    r.radio.key_line(false, 0.0, 0);
+}
+
+#[test]
 fn disconnect_unkeys_and_restores_split_now() {
     let r = ready();
     r.radio.key_line(true, 16.0, 1000);
