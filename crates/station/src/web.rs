@@ -195,6 +195,7 @@ fn bind_exclusive(ip: Ipv4Addr, port: u16) -> std::io::Result<TcpListener> {
     let address = ws::SOCKADDR_IN {
         sin_family: ws::AF_INET,
         sin_port: port.to_be(),
+        // The octets are already in network order. Preserve those bytes in S_addr's memory.
         sin_addr: ws::IN_ADDR { S_un: ws::IN_ADDR_0 { S_addr: u32::from_ne_bytes(ip.octets()) } },
         sin_zero: [0; 8],
     };
@@ -783,8 +784,10 @@ mod tests {
     fn loopback_and_wildcard_listeners_cannot_both_reserve_a_port() {
         for local_only in [false, true] {
             let listener = bind(0, local_only).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            assert!(bind(port, !local_only).is_err());
+            let bound = listener.local_addr().unwrap();
+            let expected = if local_only { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+            assert_eq!(bound.ip(), expected);
+            assert!(bind(bound.port(), !local_only).is_err());
         }
     }
 
