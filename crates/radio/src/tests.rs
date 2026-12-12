@@ -572,23 +572,48 @@ fn radio_is_send_and_sync() {
 
 #[test]
 fn dropping_the_radio_unkeys_and_stops() {
-    let mock;
-    {
-        let r = ready();
-        r.radio.key_line(true, 16.0, 1000);
-        assert!(r.mock.state().cat_tx);
-        mock = r.mock.clone();
-        // The last Arc<Radio> goes here, even with a callback holding a Weak.
-        let w = Arc::downgrade(&r.radio);
-        r.radio.set_on_change(Some(Arc::new(move || {
-            let _ = w.upgrade().map(|radio| radio.status());
-        })));
-    }
-    assert!(!mock.state().cat_tx);
-    assert_eq!(mock.state().dial, 14_074_000);
-    let n = mock.commands().len();
+    let r = ready();
+    r.radio.key_line(true, 16.0, 1000);
+    assert!(r.mock.state().cat_tx);
+    drop(r.radio);
+    assert!(!r.mock.state().cat_tx);
+    assert_eq!(r.mock.state().dial, 14_074_000);
+    let n = r.mock.commands().len();
     std::thread::sleep(Duration::from_millis(1300));
-    assert_eq!(mock.commands().len(), n);
+    assert_eq!(r.mock.commands().len(), n);
+}
+
+#[test]
+fn dropping_the_last_radio_in_a_callback_unkeys_and_restores_split() {
+    use std::sync::mpsc::channel;
+
+    let r = ready();
+    let weak = Arc::downgrade(&r.radio);
+    let timeout = Duration::from_secs(2);
+    let (held, acquired) = channel();
+    r.radio.set_on_change(Some(Arc::new(move || {
+        let Some(radio) = weak.upgrade() else { return };
+        if !radio.transmitting() {
+            return;
+        }
+        // Force the callback to own the last reference before running Radio::drop.
+        let (release, resume) = channel();
+        let (finished, done) = channel();
+        held.send((release, done)).unwrap();
+        resume.recv_timeout(timeout).unwrap();
+        drop(radio);
+        finished.send(()).unwrap();
+    })));
+
+    r.radio.key_line(true, 16.0, 1000);
+    let (release, done) = acquired.recv_timeout(timeout).expect("callback to hold the radio");
+    assert!(r.mock.state().cat_tx);
+    assert_eq!(r.mock.state().dial, 14_075_000);
+    drop(r.radio);
+    release.send(()).unwrap();
+    done.recv_timeout(timeout).expect("shutdown to finish on the events thread");
+    assert!(!r.mock.state().cat_tx);
+    assert_eq!(r.mock.state().dial, 14_074_000);
 }
 
 // MARK: Other protocols, end to end (connect, poll, dial, PTT, split, unkey)
