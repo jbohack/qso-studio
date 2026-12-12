@@ -77,6 +77,7 @@ device uses QSO Studio's synthesized chimes.
 | **Live map** | See who's calling you, today's contacts and lines between stations working each other. Toggle the lines with **QSOs**. |
 | **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. |
 | **Decoding** | Run the built-in FT8 and FT4 decoder alone or alongside WSJT-X's `jt9`. |
+| **Experimental modes** | [FT2](#ft2-operating), [Super Hound](#super-hound) and [WSPR monitoring and beacon](#wspr) use native codecs. |
 | **Radio control** | Use native CAT drivers or Hamlib, with transmit watchdogs and high-SWR protection on radios that report SWR. |
 | **Logging** | Save contacts in ADIF, play an optional sound when logged and queue LoTW uploads while offline. |
 | **PSK Reporter** | See where you're heard and compare signal reports in both directions. |
@@ -250,14 +251,57 @@ Refreshing spots fetches the public POTA feed over HTTPS. Check the source and a
 can show an approximate park location, filter the roster or prefill a park for review.
 Only locally heard stations can be called from the roster.
 
+### FT2 operating
+
+**FT2 (experimental)** on the Dashboard selects the native 3.75-second QSO engine.
+**FT2 RX** opens the separate receive-only monitor. Switching modes does not start a QSO.
+
+1. Synchronize the computer clock. Check your callsign, grid, audio devices and PTT.
+   Start with a simulated contact or a supervised test into a dummy load.
+2. Select a testing preset (7.052, 14.084 or 21.144 MHz) or use **Band Activity › Set FT2 dial**
+   on the station computer. Check local allocations and coordinate a clear frequency with your
+   test partner. The single saved override applies to its band. The app excludes 60 m and
+   WSPR presets. Verify the radio's readback and set Tx delay to 0.4 s or less.
+3. Choose Manual or Automatic as for FT8. Use **Start** only when ready. The 2.52-second
+   waveform needs a fast turnaround. The scheduler drops a late start and stops if it cannot
+   verify the dial. Check Activity for timing or audio failures. Use **Halt Tx** to cancel.
+4. Confirm the exchange with the other station. Completed contacts use ADIF `MODE=MFSK`
+   and `SUBMODE=FT2`. Check support in your logging and award services before uploading.
+
 ### FT2 and SuperFox reception
 
-Select **FT2 RX** on the Dashboard or open **Band Activity › FT2 and SuperFox**.
-For native FT2, set the receiver to the desired dial before choosing **Listen for FT2**
-on the station computer. The experimental decoder uses 3.75-second periods and the first
-3.2 seconds of complete 12 kHz audio. Signal strength is an estimate. Stop listening to
-resume ordinary decoding. A dial change, disconnect, sleep, Privacy mode or Halt Tx also
-ends the session. TX, automatic replies, logging and uploads from these rows are disabled.
+For receive-only FT2 use **FT2 RX** or **Band Activity › FT2 and SuperFox**.
+Set the receiver to the desired dial before choosing **Listen for FT2** on the station
+computer. The monitor uses the first 3.2 seconds of complete 12 kHz audio in each period.
+Signal strength is approximate. A dial change, disconnect, sleep, Privacy mode or Halt Tx
+ends the session. Transmitting, replying, logging and uploads from these rows are disabled.
+
+Native SuperFox reception runs during idle, connected FT8 listening on even periods
+(00 and 30 seconds UTC). Look in **Band Activity › FT2 and SuperFox** for **Local audio**.
+Enable **Super Hound** for priority decoding and contact controls. No external decoder
+is required for FT2, SuperFox or WSPR.
+
+#### Super Hound
+
+Tune to the DXpedition's announced FT8 dial, pick a clear Tx audio offset and check the
+radio's readback. Use CAT, RTS or DTR and a Tx delay of at most 0.5 s. On the station
+computer, choose **Enable Super Hound** and wait for a fresh local decode. Enabling
+listening alone does not start a call.
+
+- A decoded callsign starts unverified. **Verify** optionally sends the Fox callsign,
+  frame time and verification code to DXVerify (9dx.cc) for that frame only. Wait for
+  a result before calling. A pending or invalid check blocks that candidate. A failed
+  network request does not authenticate the Fox.
+- **Call** starts one contact. The app uses odd FT8 periods on the selected offset,
+  waits for another transmission from the same Fox if necessary, and sends its R+report
+  after an addressed report. A matching RR73 after the acknowledgment logs one FT8 QSO.
+  The watchdog caps the attempt at five minutes. **Halt Tx** cancels the session.
+- This implementation requires unambiguous addresses. Unresolved callsign hashes,
+  free text, external decoder rows and stale results cannot authorize a call. Check
+  the [SuperFox operating guide](https://wsjt.sourceforge.io/SuperFox_User_Guide.pdf)
+  and the expedition's own instructions. SuperFox transmission is outside this feature.
+
+#### Optional receiver feeds
 
 You can also set these optional environment variables before launch.
 
@@ -279,6 +323,44 @@ You can also set these optional environment variables before launch.
 
 The app labels each source. The external feeds have no control over the radio or sequencer.
 Privacy mode clears the received rows. FT2 in an imported ADIF submode appears in Log.
+
+### WSPR
+
+Open **WSPR** from the Dashboard or navigation bar. The native codec supports standard
+Type 1 messages with a callsign, four-character grid and power. Compound calls and hashed
+messages are unsupported. Spots are separate from contacts, awards and LoTW.
+
+1. Stop other operating sessions. Set the radio to USB or data USB, select a receive
+   preset and choose **Set dial** if needed. Confirm the readback. After stopping WSPR,
+   select a QSO band and verify the ordinary dial before resuming FT operation.
+2. Choose **Start listening** for the next full two-minute UTC period. **Schedule and upload**
+   also accepts local start and stop times. One session holds one dial. Keep the app open
+   and the computer awake. The session locks transmit controls even while waiting.
+   Changing the dial, losing the receiver or sleeping cancels monitoring. A recording
+   with a gap is skipped. Restarting the app leaves operation stopped.
+3. The map and hourly history show recent reception over 24 hours. Grid positions are
+   approximate. Signal strength and drift are estimates. The station keeps up to seven
+   days of local history and displays up to 200 recent spots. Privacy mode hides history
+   and cancels operating and reporting work. Existing history remains on disk.
+4. **Upload spots to WSPRnet** opts in for this monitoring session only. It sends the
+   station call, grid and received spots to WSPRnet. Looking up reception reports sends
+   your callsign to WSPR.live and shows other receivers' reports separately. Network
+   reporting is disabled in simulation and Privacy mode. Public reports can be delayed.
+
+#### WSPR beacon
+
+Stop monitoring first. On the station computer review the beacon callsign, grid, dial,
+audio tone, power, interval and duration. **The dBm value is the power encoded in the
+message. Set and verify the radio's actual output separately.** Confirm that the station
+can handle a continuous 110.6-second transmission. Check cooling, SWR, time sync and
+frequency accuracy. Use CAT, RTS or DTR with VOX, split, RIT and XIT off.
+
+The explicit confirmation arms a finite session of 1–30 two-minute periods. The first
+eligible period transmits. The 10%, 20% and 25% settings repeat every tenth, fifth or
+fourth period respectively. A short session can therefore spend much more than the
+selected percentage transmitting. The app listens between transmissions and stores
+those spots locally. **Stop beacon** or **Halt Tx** cancels pending and active frames.
+Supervise the whole session. It will not resume after a restart.
 
 ### Keyboard shortcuts
 
@@ -462,7 +544,7 @@ leaves the power setting alone and omits this imprecise value from the display a
   1000 Hz, even with the automatic move off. Calling continues while the Fox works others, for up
   to 5 minutes (WSJT-X's Hound watchdog). The R+report goes out on the frequency the Fox called
   you on (300 Hz off it if that brings no RR73), and its RR73 logs the QSO with no 73. [SuperFox reception](#ft2-and-superfox-reception)
-  is read-only and separate from these contacts.
+  has its own opt-in Super Hound session.
 - **Split safety:** every dial move is read back. The dial goes back 0.1 s after unkeying, since
   the FT-991 can miss a change sent right after TX0. If the radio doesn't follow a move, that
   transmission is stopped rather than sent off frequency, and split stays off until the radio
@@ -599,6 +681,7 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `goals-v1.lock` | Coordinates goal updates across instances |
 | `imports/lotw.adi` | Optional LoTW report for local preview and import |
 | `confirmations-v1.json` | Applied LoTW receipts and per-station update information. Back up before restoring older data. |
+| `wspr-history-v1/` | Local WSPR spots by UTC hour, retained up to seven days. Close the app before removing these files. |
 | `history-v1/` | Optional daily listening aggregates. Manage retention and clearing in Settings. |
 | `scout-recovery-v1.json` | Original receiver settings for an interrupted survey. Resolve the recovery prompt before removing this file. |
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
@@ -748,7 +831,7 @@ data=$(mktemp -d) &&
 ```
 crates/
   common/    shared types: modes, bands, calls, grids, paths
-  ftx/       FT8/FT4 decoding and encoding (wraps Sources/FTX), jt9, the QSO sequencer
+  ftx/       FT8/FT4, FT2, WSPR, SuperFox reception, optional jt9 and QSO sequencing
   radio/     CAT (Yaesu, Kenwood, FX-4CR, Icom, FT-817, Hamlib's rigctld), PTT, serial ports, unkey-on-crash
   audio/     radio audio in and out, resampling, the waterfall
   data/      the log and statistics, LoTW, PSK Reporter, propagation, regions
