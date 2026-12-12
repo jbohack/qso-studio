@@ -411,12 +411,14 @@ h2.prop-heading { margin-bottom: 10px; }
   border-color: color-mix(in srgb, var(--accent) 24%, var(--line));
 }
 .prop-overview h3 { font-size: 19px; letter-spacing: -.015em; margin: 6px 0; }
+.prop-contacts { font-size: 14px; font-weight: 600; margin: 8px 0; }
 .prop-state { color: var(--muted); font-size: 12px; font-weight: 650; }
 .prop-note { margin: 5px 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .prop-status { color: var(--muted); }
 .prop-exclusions summary { cursor: pointer; color: var(--muted); min-height: 44px; align-content: center; }
 .prop-exclusions ul { margin: 0 0 0 1rem; padding: 0 .5rem; }
 .prop-destinations { margin: 10px 0; }
+.prop-openings { margin: 0 0 12px; }
 .prop-evidence, .prop-scout-results {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 218px), 1fr)); gap: 10px; margin-bottom: 10px;
 }

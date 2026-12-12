@@ -32,6 +32,8 @@ pub(crate) struct Request {
     pub(super) psk: PskSnapshot,
     pub(super) cty: Arc<CountryFile>,
     pub(super) goal: Option<Arc<crate::goals::Snapshot>>,
+    pub(super) log: Option<Arc<qso_data::goal_log::GoalLog>>,
+    pub(super) entities: Arc<BTreeSet<String>>,
     pub(super) dropped: u64,
     pub(super) retention_days: u16,
 }
@@ -292,13 +294,14 @@ impl Request {
             .filter(|p| p.result.is_ok())
             .max_by(|a, b| a.at().total_cmp(&b.at()))
             .copied();
+        let fresh_until = latest.map(|p| p.at() + p.mode.decode_at() + 2.0 * p.mode.period());
         let current = latest.is_some_and(|p| {
             p.source == ReceiveSource::Operator
                 && self.band == self.current_band
                 && p.dial == self.current_dial
                 && p.mode == self.current_mode
                 && p.epoch == self.current_epoch
-                && self.now < p.at() + p.mode.decode_at() + 2.0 * p.mode.period()
+                && fresh_until.is_some_and(|deadline| self.now < deadline)
         });
         let end = if current {
             self.now
@@ -391,14 +394,30 @@ impl Request {
                 .or_insert_with(|| Path::new(name))
                 .reports = Some(receivers);
         }
-        let mut paths: Vec<_> = paths
-            .into_values()
-            .filter(|p| {
-                self.destination
-                    .as_ref()
-                    .is_none_or(|q| q.eq_ignore_ascii_case(&p.name))
-            })
+        // A contact is evidence of a past QSO, never of current reception. Keep
+        // log-only destinations out of the default ranking and opening tests.
+        let mut contacts = BTreeMap::<&str, crate::awards::Cell>::new();
+        if let Some(log) = &self.log {
+            for fact in &log.entries {
+                if fact.mode == self.mode && fact.band == self.band && !fact.entity.is_empty() {
+                    contacts.entry(&fact.entity).or_default().add(fact);
+                }
+            }
+        }
+        let choices: BTreeSet<_> = self
+            .entities
+            .iter()
+            .map(String::as_str)
+            .chain(paths.keys().map(String::as_str))
+            .chain(contacts.keys().copied())
+            .map(str::to_owned)
             .collect();
+        if let Some(requested) = &self.destination {
+            if let Some(name) = choices.iter().find(|e| e.eq_ignore_ascii_case(requested)) {
+                paths.entry(name.clone()).or_insert_with(|| Path::new(name));
+            }
+        }
+        let mut paths: Vec<_> = paths.into_values().collect();
         paths.sort_by(|a, b| {
             b.matches_goal
                 .cmp(&a.matches_goal)
@@ -417,16 +436,33 @@ impl Request {
             .or_else(|| last_recorded(&self));
         let at_hour = ((self.now.floor() as i64).rem_euclid(86400) / 3600) as u16;
         let monitored_seconds = live.monitored as f64 * self.mode.period();
-        let destinations: Vec<_> = paths.into_iter().take(MAX_DESTINATIONS).map(|mut path| {
+        let is_active = |path: &Path<'_>| {
+            current
+                && monitored_seconds >= MIN_ACTIVE_SECONDS
+                && path.heard.len() >= 3
+                && path.periods >= 2
+        };
+        // Keep other openings visible even when the operator inspects one path.
+        let openings: Vec<_> = paths
+            .iter()
+            .filter(|path| is_active(path))
+            .map(
+                |path| json!({"name": path.name, "calls": path.heard.len(), "currentCqs": path.cq}),
+            )
+            .collect();
+        let destinations: Vec<_> = paths.into_iter()
+            .filter(|p| self.destination.as_ref().is_none_or(|q| q.eq_ignore_ascii_case(&p.name)))
+            .take(MAX_DESTINATIONS).map(|mut path| {
             let name = path.name.as_str();
             let (baseline, hours) = baseline(&history, at_hour, name, self.destination.is_some());
-            let active = current && monitored_seconds >= MIN_ACTIVE_SECONDS && path.heard.len() >= 3 && path.periods >= 2;
+            let active = is_active(&path);
             let uncommon = active && baseline.days_monitored >= 10 && baseline.days_heard <= 2;
             let trend_db = current.then(|| trend(&live, &previous, self.mode, name)).flatten();
             let receivers = path.reports;
             path.heard.sort_by(|a,b| b.cq.total_cmp(&a.cq).then(b.at.total_cmp(&a.at)).then(a.latest.call.cmp(&b.latest.call)));
             let stations: Vec<_> = path.heard.iter().take(MAX_STATIONS).map(|h| json!({
                 "call": h.latest.call,
+                "watchlists": self.goal.as_ref().map(|g| g.watchlists(&h.latest.call, &self.band, self.mode, self.now as i64)).unwrap_or_default(),
                 "grid": h.latest.grid,
                 "snr": h.latest.snr,
                 "cq": h.latest.cq,
@@ -438,6 +474,7 @@ impl Request {
                 "currentCqs": path.cq, "lastHeardAt": path.last_at, "active": active,
                 "uncommon": uncommon, "matchesGoal": path.matches_goal, "trendDb": trend_db, "baseline": baseline, "hours": hours,
                 "stations": stations,
+                "log": self.log.as_ref().map(|log| contacts.get(name).copied().unwrap_or_default().json(log.has_confirmations)),
                 "heardYou": {
                     "receivers": receivers.map_or(0, BTreeMap::len),
                     "latestAt": receivers.and_then(|rx| rx.values().copied().max_by(f64::total_cmp)),
@@ -457,6 +494,7 @@ impl Request {
             "monitoredPeriods": live.monitored, "equivalentSeconds": monitored_seconds,
             "excludedPeriods": live.exclusions.values().sum::<usize>(), "exclusions": exclusions,
             "fallbackPeriods": live.fallback, "incompletePeriods": live.truncated, "droppedPeriods": self.dropped,
+            "choices": choices, "openings": openings, "freshUntil": fresh_until,
             "uniqueCalls": live.heard.len(), "destinations": destinations, "history": self.history,
             "psk": {"lastFetchAt": self.psk.last_fetch, "delayMinutes": 10},
         })

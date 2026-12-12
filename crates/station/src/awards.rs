@@ -555,20 +555,20 @@ impl View {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Cell {
+pub(crate) struct Cell {
     worked: usize,
     confirmed: usize,
     review: bool,
 }
 
 impl Cell {
-    fn add(&mut self, fact: &Fact) {
+    pub(crate) fn add(&mut self, fact: &Fact) {
         self.worked += 1;
         self.confirmed += usize::from(fact.confirmed);
         self.review |= fact.review();
     }
 
-    fn json(self, known: bool) -> Value {
+    pub(crate) fn json(self, known: bool) -> Value {
         let status = match (self.worked, self.confirmed, self.review) {
             (_, _, true) => "review",
             (_, 1.., _) => "confirmed",

@@ -260,6 +260,7 @@ async function moreSheet() {
 }
 function setPage(id) {
   if (page === "goals" && id !== page) goalsLoadSeq++;
+  if (page === "roster" && id !== page) rosterPath = null;
   if (page === "settings" && id !== page) {
     awardWriteKey = "";
     awardMessage = "";
@@ -331,6 +332,7 @@ function setOffline(off) {
   sheetUpdate?.();
   if (page === "goals") renderGoals();
   if (page === "prop" && propView === "scout") renderScout();
+  if (page === "prop" && propView === "station") renderPaths();
   $("topScoutStop").disabled = off;
   if (page === "pota") renderPota();
 }
@@ -1583,6 +1585,10 @@ function clearPrivateGoalState() {
   goalsLoadSeq++;
   GOALS = null;
   ROSTER = null;
+  rosterPath = null;
+  $("pathRosterNotice").hidden = true;
+  $("pathRosterNotice").replaceChildren();
+  delete $("pathRosterNotice")._sig;
   MAPDATA = null;
   mapSig = "";
   delete seen.goals;
@@ -1907,7 +1913,7 @@ function sendDraft(action) {
 
 // ---------------------------------------------------------------- Call Roster
 
-let ROSTER = null, rosterSeq = 0, rosterGoalId = null;
+let ROSTER = null, rosterSeq = 0, rosterGoalId = null, rosterPath = null;
 async function loadRoster() {
   const seq = ++rosterSeq, key = goalRowsKey();
   try {
@@ -1931,11 +1937,18 @@ function renderRoster() {
   toggle.hidden = !goal;
   toggle.classList.toggle("on", matches);
   toggle.setAttribute("aria-pressed", String(matches));
+  const notice = $("pathRosterNotice");
+  if (rosterPath && (S.privacy || S.band !== rosterPath.band || S.mode.name !== rosterPath.mode)) rosterPath = null;
+  notice.hidden = !rosterPath;
+  if (rosterPath) fill(notice, rosterPath.name, () => [
+    h("span", { text: `Live roster · ${rosterPath.name} ` }),
+    propButton("Clear destination", () => { rosterPath = null; renderRoster(); }),
+  ]);
   if (!ROSTER) return;
   const f = S.privacy && pref("rFilter", "all") === "list" ? "all" : pref("rFilter", "all");
   segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ Only"], ["new", "Needed"], ...(!S.privacy ? [["list", "Watchlists"]] : [])], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
   const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : f === "list" ? !!e.watchlists?.length : true)
-    && (!matches || e.goalReason) && dxKeep(e) && callMatch(e.call, e.message));
+    && (!matches || e.goalReason) && (!rosterPath || e.country === rosterPath.name) && dxKeep(e) && callMatch(e.call, e.message));
   const caption = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
   $("rCaption").textContent = matches ? caption + " · Matches goal only on this screen" : caption;
   const show = (e) => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist),
@@ -1943,6 +1956,7 @@ function renderRoster() {
     fresh: () => !!ROSTER?.entries.some((row) => row.call === e.call && row.message === e.message &&
       row.freq === e.freq && row.goalGrid === e.goalGrid && row.goalReason === e.goalReason) });
   const empty = () => {
+    if (rosterPath) return h("div", { class: "empty", text: "No live stations from this destination match the current filters." });
     if (!matches) return h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." });
     const hidden = ROSTER.entries.filter((e) => !!e.goalReason);
     const hiddenByDx = hidden.length && hidden.every((e) => !dxKeep(e));
@@ -1957,7 +1971,7 @@ function renderRoster() {
   };
   if (desk()) {
     // On a computer, a table with the Mac roster's columns.
-    fill($("rList"), JSON.stringify([list, f, "t", matches, !!goal, dxOn(), callQ]), () => list.length ? table(
+    fill($("rList"), JSON.stringify([list, f, "t", matches, !!goal, dxOn(), callQ, rosterPath]), () => list.length ? table(
       ["Call", "Needed", "Country", "Grid", "Distance", "Heading", ["dB", "num"], ["Hz", "num"], "LoTW", "Last message"],
       list.map((e) => ({ onclick: (event) => !event.target.closest("button") && show(e), cells: [
         h("span", { class: "tcall" + (e.workedBand ? " worked" : "") }, h("i", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }), stationLink(e.call, () => show(e), e.workedBand)),
@@ -1973,7 +1987,7 @@ function renderRoster() {
       : empty());
     return;
   }
-  fill($("rList"), JSON.stringify([list, f, matches, !!goal, dxOn(), callQ]), () => list.length ? list.map((e) => h("div", {
+  fill($("rList"), JSON.stringify([list, f, matches, !!goal, dxOn(), callQ, rosterPath]), () => list.length ? list.map((e) => h("div", {
     class: "r-item tappable", onclick: (event) => !event.target.closest("button") && show(e),
   },
     h("span", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }),
@@ -2561,12 +2575,15 @@ async function showAwardCell(program, row, band) {
   const query = new URLSearchParams({ program: program.id, unit: row.id, band });
   if (awardMode() !== "all") query.set("mode", awardMode());
   const view = band === "all" ? "All bands" : band;
-  const status = awardStates[cell?.status] || "Unworked";
+  const status = cell.status || "unworked";
   const supported = program.id === "entity" || program.id === "grid";
   const reply = sheet({
     title: row.label,
-    text: join(program.label, view, status),
-    actions: supported ? [{ value: "goal", label: "Create goal", cls: "primary", disabled: true }] : [],
+    text: join(program.label, view, awardStates[status]),
+    actions: [
+      ...(program.id === "entity" ? [{ value: "path", label: "View path" }] : []),
+      ...(supported ? [{ value: "goal", label: "Create goal", cls: "primary", disabled: true }] : []),
+    ],
   });
   awardDetailSheet = true;
   const content = h("div", { class: "award-evidence", "aria-live": "polite", text: "Loading contact evidence…" });
@@ -2615,7 +2632,13 @@ async function showAwardCell(program, row, band) {
   });
   const result = await reply;
   awardDetailSheet = false;
-  if (result !== "goal" || key !== awardScopeKey() || seq !== awardDetailSeq || S.privacy || S.swrAlert || !$("offline").hidden) return;
+  if (key !== awardScopeKey() || seq !== awardDetailSeq || S.privacy || S.swrAlert || !$("offline").hidden) return;
+  if (result === "path" && program.id === "entity") {
+    openPropagation("station", { kind: "entity", targets: [row.id],
+      bands: [band === "all" ? S.band : band], modes: [awardMode() === "all" ? S.mode.name : awardMode()] });
+    return;
+  }
+  if (result !== "goal") return;
   const modes = awardMode() === "all" ? ["FT8", "FT4"] : [awardMode()];
   const bands = band === "all" ? awardData.bands : [band];
   setPage("goals");
@@ -2951,7 +2974,7 @@ function renderPropagation() {
 
 const pathScope = () => [pathBand || S?.band, pathMode || S?.mode.name];
 const pathKey = () => JSON.stringify([S?.versions.paths, S?.versions.psk, S?.versions.goals, S?.privacy,
-  S?.scout?.locked, S?.band, S?.mode.name, ...pathScope(), Math.floor(Date.now() / 30000)]);
+  S?.scout?.locked, !!S?.ft2, S?.band, S?.mode.name, pathDestination, ...pathScope(), Math.floor(Date.now() / 30000)]);
 async function loadPaths() {
   const seq = ++pathSeq, key = pathKey();
   if (S.privacy) { renderPaths(); return; }
@@ -2959,6 +2982,7 @@ async function loadPaths() {
   try {
     const query = new URLSearchParams({ mode });
     if (band && S.bands.includes(band)) query.set("band", band);
+    if (pathDestination) query.set("destination", pathDestination);
     const result = await getJSON("/api/paths?" + query);
     if (seq !== pathSeq || !isPropView("station") || key !== pathKey()) return;
     if (result.stale) { delete seen.paths; return; }
@@ -2976,10 +3000,15 @@ function pathSelect(label, value, choices, choose) {
     h("select", { class: "select", onchange: (e) => choose(e.target.value) },
       choices.map(([key, text]) => new Option(text, key, false, key === value))));
 }
+function selectDestination(value) {
+  pathDestination = value;
+  paths = null;
+  renderPaths();
+  fetchForPage(true);
+}
 function changePathScope(band, mode) {
   pathBand = band;
   pathMode = mode;
-  pathDestination = "";
   pathError = false;
   paths = null;
   renderPaths();
@@ -3008,7 +3037,8 @@ function renderPaths() {
   const d = paths?.band === band && paths?.mode === mode ? paths : null;
   const destinations = d?.destinations || [];
   const target = pathDestination ? destinations.find((p) => p.name === pathDestination) : destinations[0];
-  const current = d?.status === "current" && band === s.band && mode === s.mode.name && !s.scout?.locked;
+  const current = d?.status === "current" && s.now < d.freshUntil && !pathError && propagationOnline()
+    && band === s.band && mode === s.mode.name && !s.scout?.locked && !s.ft2;
   const latest = utcTime(d?.latestSampleAt);
   if (!$("pathControls")) {
     el.replaceChildren(
@@ -3020,13 +3050,10 @@ function renderPaths() {
     pathSelect("Band", pathBand, [["", "Station band"], ...s.bands.map((b) => [b, b])], (value) => changePathScope(value, pathMode)),
     pathSelect("Mode", pathMode, [["", "Station mode"], ...s.modes.map((m) => [m, m])], (value) => changePathScope(pathBand, value)),
   ]);
-  const names = destinations.map((p) => [p.name, p.name]);
-  if (pathDestination && !target) names.push([pathDestination, pathDestination]);
+  const names = (d?.choices || destinations.map((p) => p.name)).map((name) => [name, name]);
+  if (pathDestination && !names.some(([name]) => name === pathDestination)) names.push([pathDestination, pathDestination]);
   fill($("pathDestinations"), JSON.stringify([names, pathDestination, !!target]), () => names.length ? [
-    pathSelect("Destination", pathDestination, [["", "Best available evidence"], ...names], (value) => {
-      pathDestination = value;
-      renderPaths();
-    }),
+    pathSelect("Destination", pathDestination, [["", "Best available evidence"], ...names], selectDestination),
     d && pathDestination && !target ? propNote("No observations for this destination in the selected scope.") : null,
   ] : []);
   fill($("pathEvidence"), JSON.stringify([{ ...d, asOf: null }, band, mode, current, pathDestination, pathError]), () => {
@@ -3034,22 +3061,27 @@ function renderPaths() {
     const state = current ? "Recent local listening" : latest ? `Last sampled at ${latest}` : "No monitoring coverage";
     const evidence = target?.active && current ? `${target.name} is active on ${band} ${mode}.`
       : target?.uniqueCalls ? `${target.name} was heard on ${band} ${mode}.`
-        : `Collecting local evidence on ${band} ${mode}.`;
+        : target ? `${target.name} · ${band} ${mode}` : `Collecting local evidence on ${band} ${mode}.`;
     const details = target ? join(
       target.matchesGoal && current ? "Matches active goal" : "",
       target.uncommon && current ? "Uncommon here" : "",
       target.trendDb != null && current ? `${dB(target.trendDb)} across repeat stations` : "") : "";
     const heard = target?.uniqueCalls
       ? `${plural(target.uniqueCalls, "distinct call")} across ${plural(target.qualifyingPeriods, "period")}.`
+      : target && d.monitoredPeriods ? `No recent decodes from ${target.name}.`
       : d.uniqueCalls ? `${plural(d.uniqueCalls, "distinct call")} across this band and mode.`
         : d.monitoredPeriods ? "No stations decoded in the sampled periods." : "Waiting for usable receive periods.";
     const reports = target?.heardYou;
+    const otherOpenings = current ? d.openings.filter((o) => o.name !== target?.name) : [];
     return [
       pathError ? propStatus("Can’t refresh listening evidence. Retrying…") : null,
       h("article", { class: "card prop-overview" },
         h("div", { class: "prop-state", text: state }),
         h("h3", { text: evidence }),
         details ? propNote(details) : null,
+        target?.log ? h("p", { class: "prop-contacts", text: join("Station log", `${target.log.worked} worked`,
+          target.log.confirmed == null ? "Confirmations unknown" : `${target.log.confirmed} confirmed`,
+          target.log.status === "review" ? "Needs review" : "") }) : null,
         propNote(join(plural(d.monitoredPeriods, "monitored period"), equivalentTime(d.equivalentSeconds) + " equivalent listening",
           d.excludedPeriods ? plural(d.excludedPeriods, "excluded period") : "",
           d.source === "scout" ? "Scout sample" : "")),
@@ -3058,12 +3090,29 @@ function renderPaths() {
         d.exclusions?.length ? h("details", { class: "prop-exclusions" },
           h("summary", { text: "Why periods were excluded" }),
           h("ul", null, d.exclusions.map((e) => h("li", { text: `${e.reason} · ${e.periods}` })))) : null),
+      otherOpenings.length ? h("div", { class: "prop-actions prop-openings" },
+        h("span", { class: "prop-state", text: "Active now" }),
+        otherOpenings.map((o) => propButton(join(o.name, plural(o.calls, "call"),
+          o.currentCqs ? plural(o.currentCqs, "CQ") : ""), () => selectDestination(o.name)))) : null,
       h("div", { class: "prop-evidence" },
         h("article", { class: "card prop-card" }, h("h3", { text: "Heard here" }),
           propNote(join(d.source === "scout" ? "Scout receiver sample" : "Local receiver", utcTime(target?.lastHeardAt) || latest)),
           h("p", { text: heard }),
           current && target?.currentCqs ? propNote(`${plural(target.currentCqs, "CQ")} in the latest period.`) : null,
-          target?.stations?.length ? propButton("View stations", () => showPathStations(target)) : null),
+          target?.stations?.length ? h("div", { class: "prop-actions" },
+            current ? propButton("Live roster", () => {
+              if (S.privacy || S.now >= d.freshUntil || S.band !== band || S.mode.name !== mode || !propagationOnline()) return;
+              rosterPath = { name: target.name, band, mode };
+              potaRosterSpot = null;
+              rosterGoalId = null;
+              ROSTER = null;
+              $("rList").replaceChildren();
+              delete $("rList")._sig;
+              $("rCaption").textContent = "";
+              updateCallFilter("");
+              setPage("roster");
+            }) : null,
+            propButton(current ? "View sample" : "Review sample", () => showPathStations(target))) : null),
         h("article", { class: "card prop-card" }, h("h3", { text: "Heard you" }),
           propNote(join("PSK Reporter", utcTime(reports?.latestAt) || (d.psk?.lastFetchAt ? `Checked ${utcTime(d.psk.lastFetchAt)}` : ""))),
           h("p", { text: reports?.receivers ? `${plural(reports.receivers, "receiver")} reported your signal.` : "No recent reports." }),
@@ -3074,6 +3123,12 @@ function renderPaths() {
           h("p", { text: pathHistory(d.history, target) }),
           target?.hours?.length ? propButton("View UTC hours", () => showPathHours(target)) : null)),
       h("div", { class: "prop-actions" },
+        target && s.bands.includes(band) ? propButton("Create goal", () => {
+          if (S.privacy || S.swrAlert || !$("offline").hidden) return;
+          setPage("goals");
+          openGoalEditor(null, { kind: "entity", target: target.name, bands: [band], modes: [mode],
+            completion: target.log?.status === "worked" ? "confirmed" : target.log?.status === "unworked" ? "worked" : "watch" });
+        }) : null,
         propButton("Scout bands", () => openPropagation("scout", { bands: band ? [band] : [] })),
         s.local ? propButton("Operating record", () => {
           showOperatingHistory = true;
@@ -3088,7 +3143,7 @@ function showPathStations(target) {
     text: "Local decodes from the recent listening sample.",
     content: h("ul", { class: "prop-sample-list" }, target.stations.map((s) => h("li", null,
       h("b", { class: "mono", text: s.call }), h("span", { text: join(s.grid, dB(s.snr), s.cq ? "CQ" : "", utcTime(s.lastHeardAt),
-        s.heardYouAt ? `Reported you at ${utcTime(s.heardYouAt)}` : "") })))) });
+        watchInfo(s), s.heardYouAt ? `Reported you at ${utcTime(s.heardYouAt)}` : "") })))) });
 }
 async function showPathHours(target) {
   if (S?.privacy || S?.swrAlert) return;
@@ -3113,7 +3168,7 @@ async function showPathHours(target) {
   const [band, mode] = pathScope();
   try {
     const query = new URLSearchParams({ band, mode, destination: target.name });
-    const result = await getJSON("/api/paths?" + query);
+    const result = hours.every((h) => Array.isArray(h.dates)) ? { destinations: [target] } : await getJSON("/api/paths?" + query);
     if (!details.isConnected || !isPropView("station") || S?.privacy || S?.swrAlert || result.private) return;
     if (result.stale) { details.append(propNote("The listening scope changed. Reopen this view to see the latest dates.")); return; }
     const dated = result.destinations.find((entry) => entry.name === target.name)?.hours.filter((hour) => hour.dates?.length) || [];

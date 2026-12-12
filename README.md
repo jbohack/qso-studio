@@ -187,6 +187,14 @@ Historical eligibility, applications and official credit remain with the award i
 ### Personal propagation and Band Scout
 
 Under **Propagation › My station**, compare recent reception by destination, band and mode.
+Choose **View path** on an entity in Awards to check the same destination here. For an
+all-band or all-mode cell, the station's current band or mode fills in the missing choice.
+Worked and confirmed totals use the same scoped log as Awards. A contact alone never
+counts as listening coverage. **Create goal** carries the destination, band and mode into
+an editable draft. **Active now** lists other openings on this band and mode. Inspect
+a sample to see calls and matching watchlists, or open **Live roster** to filter the
+current roster by destination. Clear the filter or leave the roster to reset it.
+
 **Active** requires at least one minute monitored, three distinct calls and two periods in
 the current five-minute window. **Uncommon** also requires ten or more monitored days for
 this UTC hour with that path heard on at most two. Time spent transmitting, retuning, missing
@@ -527,6 +535,10 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `settings.json` | Settings |
 | `goals-v1.json` | Saved goals, station call and grid, starting points and active selection. If unreadable, back it up and repair it or move it aside before restarting. |
 | `goals-v1.lock` | Coordinates goal updates across instances |
+| `imports/lotw.adi` | Optional LoTW report for local preview and import |
+| `confirmations-v1.json` | Applied LoTW receipts and per-station update information. Back up before restoring older data. |
+| `history-v1/` | Optional daily listening aggregates. Manage retention and clearing in Settings. |
+| `scout-recovery-v1.json` | Original receiver settings for an interrupted survey. Resolve the recovery prompt before removing this file. |
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
 | `ALL.TXT` | Every decode and transmission |
 | `lotw_queue.json` | Contacts waiting to upload |
@@ -534,6 +546,10 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `qsostudio_log.pending.json` | Pending local ADIF writes. Keep this file during recovery. |
 | `qsostudio_log.lock` | Coordinates log updates across instances |
 | `diagnostics-v1.json` | Up to 128 recent diagnostic events |
+
+Before reverting to a build without watchlists, back up the station folder. Older Goals
+builds can reject `goals-v1.json` with pinned lists. Restore a compatible copy when
+downgrading, and keep the newer file for use when upgrading again.
 
 If a log write fails, QSO Studio retries after 15 seconds and checks pending writes on startup.
 If the warning says contacts are only in memory, keep the app open and restore write access.

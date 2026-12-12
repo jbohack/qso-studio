@@ -518,13 +518,14 @@ impl Inner {
         }
     }
 
-    pub(crate) fn path_stamp(&self) -> (String, String, u64, u64) {
+    pub(crate) fn path_stamp(&self) -> (String, String, u64, u64, u64) {
         let config = *self.history.config.lock().unwrap();
         (
             self.s.my_call.clone(),
             self.s.my_grid.clone(),
             self.receive_epoch(),
             config.generation,
+            self.goals.evidence_version(),
         )
     }
 
@@ -573,6 +574,8 @@ impl Inner {
             psk: self.psk.snapshot_for(&self.s.my_call),
             cty: self.cty.clone(),
             goal: Some(self.path_goal_snapshot()),
+            log: self.goals.evidence().0,
+            entities: self.goals.award_entities(),
             dropped: self.history.dropped.load(Ordering::Relaxed),
             retention_days: config.retention_days,
         })

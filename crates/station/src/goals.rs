@@ -148,7 +148,7 @@ impl Snapshot {
         Some((&self.book.find(id)?.goal, self.progress.get(id)?))
     }
 
-    fn watchlists(&self, call: &str, band: &str, mode: FtxMode, now: i64) -> Vec<&str> {
+    pub(crate) fn watchlists(&self, call: &str, band: &str, mode: FtxMode, now: i64) -> Vec<&str> {
         self.book.items.iter().filter_map(|item| {
             if !item.pinned {
                 return None;

@@ -77,9 +77,50 @@ fn request(
         psk: PskSnapshot::default(),
         cty: country_file(),
         goal: None,
+        log: None,
+        entities: Arc::default(),
         dropped: 0,
         retention_days: 90,
     }
+}
+
+#[test]
+fn selected_destination_separates_scoped_contacts_from_receive_coverage() {
+    use qso_data::goal_log::{Fact, GoalLog};
+    let mut log = GoalLog::default();
+    log.has_confirmations = true;
+    for (band, mode) in [
+        ("20m", FtxMode::Ft8),
+        ("40m", FtxMode::Ft8),
+        ("20m", FtxMode::Ft4),
+    ] {
+        let mut contact = Fact::default();
+        contact.entity = "Japan".into();
+        contact.band = band.into();
+        contact.mode = mode;
+        contact.confirmed = true;
+        log.entries.push(contact);
+    }
+    let log = Arc::new(log);
+    let query = |destination: Option<&str>| {
+        let mut r = request(NOW, FtxMode::Ft8, vec![], None);
+        r.log = Some(log.clone());
+        r.entities = Arc::new(["Canada".to_string()].into_iter().collect());
+        r.destination = destination.map(str::to_owned);
+        r.json()
+    };
+    let default = query(None);
+    assert_eq!(default["choices"], json!(["Canada", "Japan"]));
+    assert_eq!(default["destinations"], json!([]));
+    let selected = query(Some("Japan"));
+    assert_eq!(selected["status"], "noCoverage");
+    assert_eq!(japan(&selected)["log"]["worked"], 1);
+    assert_eq!(japan(&selected)["log"]["confirmed"], 1);
+    assert_eq!(japan(&selected)["active"], false);
+    assert_eq!(japan(&selected)["uniqueCalls"], 0);
+    let unworked = query(Some("Canada"));
+    assert_eq!(unworked["destinations"][0]["log"]["status"], "unworked");
+    assert_eq!(query(Some("Unknown"))["destinations"], json!([]));
 }
 
 fn japan(response: &Value) -> &Value {
@@ -157,6 +198,12 @@ fn independent_transmitters_support_an_opening_and_expire_after_retune() {
     assert_eq!(hit["qualifyingPeriods"], 3);
     assert_eq!(hit["active"], true);
     assert_eq!(hit["uncommon"], false);
+    assert_eq!(result["openings"], json!([{"name":"Japan", "calls":3, "currentCqs":1}]));
+    let mut selected = request(NOW, mode, periods(), None);
+    selected.destination = Some("Canada".to_owned());
+    let selected = selected.json();
+    assert_eq!(selected["openings"], result["openings"]);
+    assert_eq!(selected["destinations"], json!([]));
 
     let mut stale = request(NOW, mode, periods(), None);
     stale.current_epoch += 1;
@@ -167,6 +214,8 @@ fn independent_transmitters_support_an_opening_and_expire_after_retune() {
 
     let old = request(NOW + 31.0, mode, periods(), None).json();
     assert_eq!(old["status"], "lastSampled");
+    assert_eq!(old["openings"], json!([]));
+    assert!(old["freshUntil"].as_f64().unwrap() < NOW + 31.0);
 }
 
 #[test]
