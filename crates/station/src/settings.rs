@@ -17,7 +17,7 @@ pub struct Settings {
     pub in_right: bool,
     pub serial_port: String,
     pub baud: u32,
-    /// Which command set the radio speaks (Auto: Yaesu or Kenwood from its ID, else Icom).
+    /// Which command set the radio speaks (Auto: Yaesu, Kenwood or FX-4CR from ID and firmware, else Icom).
     pub rig_type: RigKind,
     /// Icom CI-V address in hex ("94"); empty: found by asking.
     pub civ_address: String,
@@ -208,6 +208,16 @@ impl Settings {
         self.tx_first = w.tx_first;
     }
 
+    /// A manually selected radio type may have different connection defaults.
+    pub(crate) fn select_rig(&mut self, kind: RigKind) {
+        if kind == RigKind::Fx4cr && self.rig_type != kind {
+            self.baud = 115_200;
+            self.ptt_method = PttMethod::Cat;
+            self.ptt_port.clear();
+        }
+        self.rig_type = kind;
+    }
+
     /// How to reach the radio.
     pub fn rig_config(&self) -> RigConfig {
         RigConfig {
@@ -292,6 +302,33 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"rigType":"icom","civAddress":"94","pttMethod":"rts","pttPort":"COM4"}"#).unwrap();
         let c = s.rig_config();
         assert_eq!((c.kind, c.civ_address, c.ptt, c.ptt_port.as_deref()), (RigKind::Icom, Some(0x94), PttMethod::Rts, Some("COM4")));
+    }
+
+    #[test]
+    fn fx4cr_profile_defaults_and_saved_settings() {
+        let mut s = Settings {
+            serial_port: "cat-port".into(),
+            ptt_port: "separate-ptt-port".into(),
+            ptt_method: PttMethod::Dtr,
+            audio_in: "radio input".into(),
+            audio_out: "radio output".into(),
+            connect_at_launch: false,
+            ..Settings::default()
+        };
+        s.select_rig(RigKind::Fx4cr);
+        let c = s.rig_config();
+        assert_eq!((c.kind, c.baud, c.ptt), (RigKind::Fx4cr, 115_200, PttMethod::Cat));
+        assert_eq!(c.port, "cat-port");
+        assert!(c.ptt_port.is_none());
+        assert_eq!((s.audio_in.as_str(), s.audio_out.as_str()), ("radio input", "radio output"));
+        assert!(!s.connect_at_launch);
+
+        s.ptt_method = PttMethod::Rts;
+        s.select_rig(RigKind::Fx4cr);
+        assert_eq!(s.ptt_method, PttMethod::Rts);
+        let saved = serde_json::to_value(&s).unwrap();
+        assert_eq!(saved["rigType"], "fx4cr");
+        assert_eq!(serde_json::from_value::<Settings>(saved).unwrap(), s);
     }
 
     #[test]

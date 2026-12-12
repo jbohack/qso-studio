@@ -204,15 +204,16 @@ Disable sharing to restore local-only access. The desktop window keeps working.
 
 | Radio type | Radios |
 |---|---|
-| **Find out** (the default) | asks the radio: Yaesu and Kenwood by their ID, then Icom |
+| **Find out** (the default) | checks the radio ID, distinguishes F5BUD from Kenwood by firmware reply, then tries Icom |
 | **Yaesu** | FT-991/991A, FT-891, FT-710, FTdx10, FTdx101, FT-450, FT-950, FTdx1200/3000/5000 |
 | **Kenwood, Elecraft, FlexRadio** | TS-480, TS-590S/SG, TS-890, TS-990, TS-2000; K3, K4, KX2, KX3; Flex (SmartSDR CAT); SDRs posing as a TS-2000 |
+| **FX-4CR (F5BUD)** | [BG2FX FX-4CR with F5BUD V2 firmware](#fx-4cr-with-f5bud-firmware), tested with 2.19 over USB |
 | **Icom (CI-V)** | IC-7300, IC-705, IC-7610, IC-9700, IC-905, IC-7100, IC-7851, IC-7600, IC-7410, IC-9100, IC-7200, IC-7000, IC-718, IC-746/756…, and the Xiegu G7250. The CI-V address is found by asking, or set it (the G7250's is in its system menu). |
 | **Yaesu FT-817, FT-818, FT-857, FT-897** | set the radio's DIG MODE to USER-U |
 | **Another radio (Hamlib)** | every radio in WSJT-X's list, more than 300: Xiegu, Ten-Tec, Alinco, AOR, older Yaesu, Kenwood and Icom models, FLRig, SDR consoles… Needs Hamlib: WSJT-X includes it (`rigctld-wsjtx`), or install Hamlib. |
 | **Hamlib rigctld already running** | a radio behind a rigctld you run yourself, here or on another computer |
 
-The first five are spoken directly. **Another radio** runs Hamlib's `rigctld`, the radio library
+The first six are spoken directly. **Another radio** runs Hamlib's `rigctld`, the radio library
 WSJT-X itself uses, for the chosen model; QSO Studio starts and stops it, and stops it if QSO Studio
 is killed.
 
@@ -226,6 +227,7 @@ What each type reads besides the dial:
 |---|---|---|---|---|
 | Yaesu | yes | yes | yes | yes |
 | Kenwood | yes | — | TS models | yes |
+| FX-4CR (F5BUD) | — | — | — | yes |
 | Icom | yes | yes | yes | yes |
 | FT-817 family | — | Po | — | yes |
 | Hamlib | where Hamlib has it | where Hamlib has it | start only | where Hamlib has it |
@@ -233,6 +235,33 @@ What each type reads besides the dial:
 > **FT-991/991A:** set menu **062 DATA MODE** to **OTHERS**. With PSK, the radio reads 1 kHz
 > high in DATA-USB: transmissions land 1 kHz below where you think, and the top of the band isn't
 > received.
+
+### FX-4CR with F5BUD firmware
+
+1. With the radio disconnected in QSO Studio, choose **Settings › Radio › FX-4CR (F5BUD)**.
+   This selects **115200 baud** (8N1) and **CAT** PTT. Use the CH340 serial port on
+   the USB-C model. A second COM port on the USB audio device may not answer CAT.
+   Choose the FX-4CR microphone and speakers under **Audio**. Existing device choices stay
+   in place when you change profiles.
+2. Use **VFO A**, turn off the radio's split and RIT/XIT, and select **DATA-U**.
+   For CAT PTT, turn off **RTS as PTT** in the radio's DATA menu. RTS can key this
+   radio, including outside DATA mode. Some operating systems briefly raise RTS when
+   opening a serial port. Check the radio stays in receive when connecting.
+3. Press **Connect** and check that the firmware version and dial match the radio.
+   Select your band (80 through 6 metres) and FT8 or FT4. Band changes request DATA-U.
+   Before keying, QSO Studio checks the active dial, VFOs, receive state and data mode.
+   **Fake It** works on VFO A and verifies the shifted dial before PTT. A failed check
+   skips the transmission and stops automation. Recheck the radio settings and Activity before retrying.
+
+**Find out** and imported Kenwood TS-590S settings can recognize the radio at the right
+baud rate. The dedicated profile requires the F5BUD version reply. Use it to prevent
+a missing firmware reply from selecting the generic Kenwood driver. The original
+BG2FX firmware and Bluetooth were not tested.
+
+**Monitor SWR and power on the radio.** This profile has no automatic high-SWR stop or
+CAT antenna tuner. The [F5BUD release notes](https://github.com/f5bud/FX-4CR-V2/releases)
+describe meter limitations. On 2.19 the CAT power reply at 2.5 W was 2 W. QSO Studio
+leaves the power setting alone and omits this imprecise value from the display and ADIF.
 
 ## Radio and safety
 
@@ -561,7 +590,7 @@ data=$(mktemp -d) &&
 crates/
   common/    shared types: modes, bands, calls, grids, paths
   ftx/       FT8/FT4 decoding and encoding (wraps Sources/FTX), jt9, the QSO sequencer
-  radio/     CAT (Yaesu, Kenwood, Icom, FT-817, Hamlib's rigctld), PTT, serial ports, unkey-on-crash
+  radio/     CAT (Yaesu, Kenwood, FX-4CR, Icom, FT-817, Hamlib's rigctld), PTT, serial ports, unkey-on-crash
   audio/     radio audio in and out, resampling, the waterfall
   data/      the log and statistics, LoTW, PSK Reporter, propagation, regions
   station/   the station: decoding, Tx timing, logging; the web page's server and API

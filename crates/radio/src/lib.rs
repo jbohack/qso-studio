@@ -1,5 +1,5 @@
 //! Radio control (CAT): PTT, dial, split, meters, antenna tuner, serial port discovery (the port
-//! list the Settings page shows). Yaesu, Kenwood (and Elecraft, Flex), Icom CI-V and the FT-817
+//! list the Settings page shows). Yaesu, Kenwood (and Elecraft, Flex), FX-4CR, Icom CI-V and the FT-817
 //! family are spoken directly; every other radio WSJT-X supports goes through Hamlib's rigctld
 //! (see `rig`).
 //!

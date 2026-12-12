@@ -8,7 +8,7 @@ use crate::{files, fmt, sound};
 use qso_audio::RxState;
 use qso_common::{Bands, Calls, CqInfo, FtxMode, Geo};
 use qso_ftx::OpMode;
-use qso_radio::{RigKind, State as RadioState};
+use qso_radio::{PttMethod, RigKind, State as RadioState};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -100,6 +100,10 @@ fn host_name() -> &'static str {
 impl Inner {
     // MARK: State (the Dashboard, every second)
 
+    fn fx4cr_profile(&self) -> bool {
+        self.s.rig_type == RigKind::Fx4cr || self.radio.is_fx4cr()
+    }
+
     fn web_state(&self, local: bool) -> Value {
         let now = qso_common::now();
         let m = self.mode();
@@ -108,6 +112,10 @@ impl Inner {
         let contact_call = t.as_ref().map(|t| t.call.clone()).or_else(|| self.qsos.first().map(|q| q.call.clone())).unwrap_or_default();
         let band = self.band();
         let dial = self.dial_hz();
+        let fx4cr = self.fx4cr_profile();
+        let bands: Vec<_> = Bands::all().iter()
+            .filter(|b| !fx4cr || qso_radio::rig::fx4cr::supports_tx(b.ft8))
+            .map(|b| b.name).collect();
 
         let (radio_state, radio_text) = match self.radio.state() {
             RadioState::Connected(rig) => ("connected", rig),
@@ -248,7 +256,7 @@ impl Inner {
             "headline": headline, "subline": sub.join(" · "),
             "txText": self.redact(&self.tx_text), "transmitting": self.transmitting, "tuning": self.tuning, "tuneLeft": tune_left,
             "tuner": {
-                "busy": tb, "atu": self.radio.tuner_tuning(), "starting": self.tuner_requested_at.is_some() && !tb,
+                "supported": !fx4cr, "busy": tb, "atu": self.radio.tuner_tuning(), "starting": self.tuner_requested_at.is_some() && !tb,
                 "seconds": self.tuner_started.map(|s| (now - s).max(0.0) as i64).unwrap_or(0),
                 "swr": if tb || self.tuning { self.radio.swr().unwrap_or(-1.0) } else { -1.0 },
                 "po": if tb || self.tuning { self.radio.po_meter().map(|p| p as i64).unwrap_or(-1) } else { -1 },
@@ -260,7 +268,7 @@ impl Inner {
                      "decodeAt": m.decode_at(), "bandwidth": m.bandwidth()},
             "modes": FtxMode::ALL.iter().map(|m| m.name()).collect::<Vec<_>>(),
             "slot": slot, "txSlots": (-1..=2).map(|d| self.is_tx_slot(slot + d)).collect::<Vec<_>>(),
-            "band": band, "bands": Bands::all().iter().map(|b| b.name).collect::<Vec<_>>(), "bandKnown": Bands::band(dial).is_some(),
+            "band": band, "bands": bands, "bandKnown": bands.contains(&band.as_str()),
             "txFreq": self.s.tx_freq, "rxFreq": self.s.rx_freq,
             "meters": meters,
             "clockDT": clock,
@@ -485,7 +493,7 @@ impl Inner {
         };
         json!({
             "connected": self.radio_connected(), "text": text,
-            "kind": kind.name(), "kinds": RIG_TYPES.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(),
+            "kind": kind.name(), "fx4cr": self.fx4cr_profile(), "kinds": RIG_TYPES.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(),
             "serial": serial, "port": self.s.serial_port, "baud": self.s.baud, "bauds": BAUDS, "ports": ports, "portHint": port_hint(),
             "civ": self.s.civ_address,
             "hamlibFound": hamlib_found, "hamlibModel": if self.s.hamlib_model == 0 { String::new() } else { self.s.hamlib_model.to_string() }, "hamlibModels": models,
@@ -636,8 +644,10 @@ impl Inner {
             }
             "band" => {
                 let Some(v) = value.filter(|v| Bands::dial(v, self.mode()).is_some()) else { return ActionResult::fail("Unknown band") };
-                let v = v.to_string();
-                self.set_band(&v);
+                if self.fx4cr_profile() && !Bands::dial(v, self.mode()).is_some_and(qso_radio::rig::fx4cr::supports_tx) {
+                    return ActionResult::fail("Choose an FX-4CR band from 80 m through 6 m");
+                }
+                self.set_band(v);
             }
             "txFreq" | "rxFreq" => {
                 let Some(f) = value.and_then(|v| v.parse::<i32>().ok()).filter(|f| (200..=2900).contains(f)) else {
@@ -693,6 +703,9 @@ impl Inner {
             "autotune" => {
                 if !self.radio_connected() {
                     return ActionResult::fail(not_connected);
+                }
+                if self.fx4cr_profile() {
+                    return ActionResult::fail("The FX-4CR has no CAT antenna tuner");
                 }
                 self.auto_tune();
             }
@@ -885,7 +898,7 @@ impl Inner {
                     }
                     "rigType" => {
                         let Some(kind) = RigKind::from_name(v) else { return bad() };
-                        self.s.rig_type = kind;
+                        self.s.select_rig(kind);
                     }
                     "civAddress" => {
                         if !v.trim().is_empty() && crate::settings::parse_civ(v).is_none() {
@@ -905,7 +918,10 @@ impl Inner {
                         self.s.rig_address = a.to_string();
                     }
                     "pttMethod" => {
-                        let Some(m) = qso_radio::PttMethod::from_name(v) else { return bad() };
+                        let Some(m) = PttMethod::from_name(v) else { return bad() };
+                        if self.s.rig_type == RigKind::Fx4cr && !matches!(m, PttMethod::Cat | PttMethod::Rts) {
+                            return ActionResult::fail("Choose CAT or RTS for the FX-4CR");
+                        }
                         self.s.ptt_method = m;
                     }
                     "pttPort" => self.s.ptt_port = v.to_string(),
@@ -989,12 +1005,13 @@ fn port_hint() -> &'static str {
 const BAUDS: [u32; 8] = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
 
 /// The radio types the Settings page offers, with what each covers.
-const RIG_TYPES: [(&str, &str); 7] = [
-    ("auto", "Find out (Yaesu, Kenwood, Icom)"),
+const RIG_TYPES: [(&str, &str); 8] = [
+    ("auto", "Find out (Yaesu, Kenwood, FX-4CR, Icom)"),
     ("yaesu", "Yaesu: FT-991, FT-891, FT-710, FTdx10, FTdx101, FT-450/950…"),
     ("kenwood", "Kenwood, Elecraft, FlexRadio"),
     ("icom", "Icom (CI-V): IC-7300, IC-705, IC-7610, IC-9700…"),
     ("ft817", "Yaesu FT-817, FT-818, FT-857, FT-897"),
+    ("fx4cr", "FX-4CR (F5BUD)"),
     ("hamlib", "Another radio (Hamlib, as WSJT-X)"),
     ("rigctld", "Hamlib rigctld already running"),
 ];

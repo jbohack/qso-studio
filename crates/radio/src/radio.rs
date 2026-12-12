@@ -250,6 +250,11 @@ struct Io {
     /// This port is the one the crash-time handlers unkey.
     global: bool,
     cmd: Sender<Msg>,
+    // Only the timer keys. A CAT check authorizes a single planned move.
+    // Block further attempts after an unverified dial setting until a successful set or reconnect.
+    dial_failed: bool,
+    check_id: u64,
+    checked: Option<(u64, i64, Instant)>,
     line_keyed: bool,
     line_deadline: Option<Instant>,
     unkeyed_at: Option<Instant>,
@@ -286,6 +291,7 @@ enum Msg {
 
 #[derive(Debug, Clone, Copy)]
 enum Task {
+    CheckTx { id: u64, dial: u64, shift: i64, expires: Instant },
     RestoreDial(u32),
     VerifyMove(i64, u32),
 }
@@ -333,23 +339,19 @@ impl Io {
         !cmd.is_empty() && self.send_locked(&cmd)
     }
 
-    fn ptt_locked(&mut self, on: bool) {
+    fn ptt_locked(&mut self, on: bool) -> bool {
         match self.ptt {
             PttMethod::Cat => {
-                if let Some(cmd) = self.proto.as_ref().map(|p| p.ptt(on)) {
-                    self.send_locked(&cmd);
-                }
+                self.proto.as_ref().map(|p| p.ptt(on)).is_some_and(|cmd| self.send_locked(&cmd))
             }
-            PttMethod::Vox => {}
+            PttMethod::Vox => true,
             PttMethod::Rts | PttMethod::Dtr => {
                 let dtr = self.ptt == PttMethod::Dtr;
                 let link = match self.ptt_line.as_mut() {
                     Some(l) => Some(l),
                     None => self.writer.as_mut(),
                 };
-                if let Some(l) = link {
-                    let _ = if dtr { l.set_dtr(on) } else { l.set_rts(on) };
-                }
+                link.is_some_and(|l| if dtr { l.set_dtr(on) } else { l.set_rts(on) }.is_ok())
             }
         }
     }
@@ -369,10 +371,21 @@ impl Io {
         let _ = self.cmd.send(Msg::Persist(hz));
     }
 
+    fn cancel_check(&mut self) {
+        if self.split_shift != 0 {
+            self.unkey_locked(false);
+        } else {
+            self.check_id += 1;
+            self.checked = None;
+        }
+    }
+
     /// Unkeys and, if the dial was moved for split, moves it back: right away when the port is
     /// about to close, otherwise 0.1 s later (the FT-991 can miss a frequency change sent right
     /// after TX0) and read back. The caller holds `io`.
     fn unkey_locked(&mut self, immediate: bool) {
+        self.check_id += 1;
+        self.checked = None;
         self.ptt_locked(false);
         if self.split_shift == 0 && !(immediate && self.restore_pending) {
             return;
@@ -475,6 +488,9 @@ impl Radio {
                 ptt: PttMethod::Cat,
                 global: false,
                 cmd: cmd_tx.clone(),
+                dial_failed: false,
+                check_id: 0,
+                checked: None,
                 line_keyed: false,
                 line_deadline: None,
                 unkeyed_at: None,
@@ -643,6 +659,7 @@ impl Radio {
         };
         let spec = RigSpec { kind: cfg.kind, civ_address: cfg.civ_address, hamlib_label: label };
         let silent = match cfg.kind {
+            RigKind::Fx4cr => format!("No F5BUD V2 reply on {}. Check the FX-4CR CAT port (CH340), 115200 baud and firmware.", cfg.place()),
             RigKind::Hamlib => "No answer from the radio through Hamlib: check the model, port and baud rate".to_string(),
             RigKind::Rigctld => format!("No answer from the radio through {}", cfg.place()),
             _ => format!("No answer from the radio on {} at {} baud", cfg.place(), cfg.baud),
@@ -734,6 +751,12 @@ impl Radio {
             });
             return;
         }
+        {
+            let mut io = self.inner.io();
+            if io.proto.as_ref().is_some_and(|p| p.is_fx4cr()) && !io.line_keyed {
+                io.cancel_check();
+            }
+        }
         let _ = self.inner.cmd.send(Msg::SetDial(hz));
     }
 
@@ -743,25 +766,62 @@ impl Radio {
         self.key_line(on, max_seconds, split_shift);
     }
 
+    /// FX-4CR callers must use plan_key followed by scheduled_key_with_check for key-up.
     /// Keys or unkeys right now, from any thread. The command goes straight to the radio rather
     /// than waiting behind polling (a poll can wait up to 0.4 s for an answer), so the transmitter
     /// is keyed when the audio starts, as WSJT-X does.
     /// With `split_shift` (split, Fake It), the dial is moved by that many Hz before keying, as
     /// WSJT-X does, and back after unkeying.
     pub fn key_line(&self, on: bool, max_seconds: f64, split_shift: i64) {
-        self.key_line_checked(on, max_seconds, split_shift, None);
+        self.key_line_checked(on, max_seconds, split_shift, None, None);
     }
 
     /// Prepare a one-shot key request for this connection only. A true result
     /// means the software accepted the request, not that RF was measured.
     pub fn scheduled_key(self: &Arc<Self>, max_seconds: f64, split_shift: i64) -> impl FnOnce() -> bool + Send + 'static {
-        let radio = self.clone();
-        let generation = self.inner.published().generation;
-        move || radio.key_line_checked(true, max_seconds, split_shift, Some(generation))
+        self.scheduled_key_with_check(max_seconds, split_shift, None)
     }
 
-    fn key_line_checked(&self, on: bool, max_seconds: f64, split_shift: i64, expected: Option<u64>) -> bool {
-        let shift = split_shift;
+    /// Require both the original connection and, on the FX-4CR, the latest CAT readback.
+    pub fn scheduled_key_with_check(
+        self: &Arc<Self>, max_seconds: f64, shift: i64, ticket: Option<u64>,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        let radio = self.clone();
+        let generation = self.inner.published().generation;
+        move || radio.key_line_checked(true, max_seconds, shift, Some(generation), ticket)
+    }
+
+    pub fn is_fx4cr(&self) -> bool {
+        self.inner.io().proto.as_ref().is_some_and(|p| p.is_fx4cr())
+    }
+
+    /// Reserve a CAT check before PTT. No port waits on the caller's thread.
+    /// Present the ticket at key-up or cancel it when the plan changes.
+    pub fn plan_key(&self, dial: u64, shift: i64, until_key: Duration) -> Option<u64> {
+        let mut io = self.inner.io();
+        if !io.proto.as_ref()?.is_fx4cr() {
+            return None;
+        }
+        if !io.line_keyed && io.split_shift != 0 {
+            io.cancel_check();
+        }
+        io.check_id += 1;
+        io.checked = None;
+        let id = io.check_id;
+        let expires = Instant::now() + until_key + Duration::from_millis(100);
+        io.schedule(until_key.saturating_sub(Duration::from_millis(150)), Task::CheckTx { id, dial, shift, expires });
+        Some(id)
+    }
+
+    pub fn cancel_check(&self, ticket: Option<u64>) {
+        let Some(ticket) = ticket else { return };
+        let mut io = self.inner.io();
+        if ticket == io.check_id && !io.line_keyed {
+            io.cancel_check();
+        }
+    }
+
+    fn key_line_checked(&self, on: bool, max_seconds: f64, shift: i64, expected: Option<u64>, ticket: Option<u64>) -> bool {
         let simulated = self.simulated();
         // State and command together under one lock, so two threads keying and unkeying at once
         // can't leave the radio keyed with no watchdog deadline.
@@ -777,6 +837,17 @@ impl Radio {
             let generation = state.map(|p| p.generation);
             if on && !simulated && io.proto.is_none() {
                 return false;
+            }
+            if on && (ticket.is_some() || io.proto.as_ref().is_some_and(|p| p.is_fx4cr())) {
+                if ticket != Some(io.check_id) || io.line_keyed {
+                    return false;
+                }
+                if !io.checked.take().is_some_and(|(dial, offset, expires)| {
+                    dial == io.rx_dial && shift == offset && shift == io.split_shift && Instant::now() < expires
+                }) {
+                    io.cancel_check();
+                    return false;
+                }
             }
             if on && !simulated && shift != 0 && (io.rx_dial == 0 || io.split_failed) {
                 // The audio was made for a moved dial that can't be moved now: sending it unmoved
@@ -812,7 +883,12 @@ impl Radio {
                         io.moved_at = Some(Instant::now());
                         io.restore_pending = false;
                     }
-                    io.ptt_locked(true);
+                    if !io.ptt_locked(true) && ticket.is_some() {
+                        io.line_keyed = false;
+                        io.line_deadline = None;
+                        io.unkey_locked(false);
+                        return false;
+                    }
                     if moving {
                         // Back on the receive dial: nothing to restore any more.
                         if shift == 0 {
@@ -911,7 +987,7 @@ fn open(cfg: &RigConfig) -> Result<Opened, String> {
             if cfg.port.is_empty() {
                 return Err("Choose the radio's serial port".into());
             }
-            open_serial(&cfg.port, cfg.baud, cfg.kind.two_stop_bits(), cfg.ptt, cfg.ptt_port.as_deref())
+            open_serial(&cfg.port, cfg.baud, cfg.kind, cfg.ptt, cfg.ptt_port.as_deref())
         }
     }
 }
@@ -960,8 +1036,14 @@ fn open_rigctld(cfg: &RigConfig) -> Result<Opened, String> {
 }
 
 /// Opens the CAT port (and a separate PTT port, if keying by RTS / DTR on another port).
-fn open_serial(port: &str, baud: u32, two_stop_bits: bool, ptt: PttMethod, ptt_port: Option<&str>) -> Result<Opened, String> {
-    let mut cat_link = SerialLink::open(port, baud, two_stop_bits).map_err(|e| open_error(port, &e))?;
+fn open_serial(port: &str, baud: u32, kind: RigKind, ptt: PttMethod, ptt_port: Option<&str>) -> Result<Opened, String> {
+    // Resolve the interface before opening it: some systems assert RTS on open.
+    let keep_low = kind == RigKind::Fx4cr || (matches!(kind, RigKind::Kenwood | RigKind::Auto)
+        && rig::fx4cr::possible_port(port, baud, &ports::port_infos()));
+    let mut cat_link = SerialLink::open(port, baud, kind.two_stop_bits()).map_err(|e| open_error(port, &e))?;
+    if keep_low {
+        cat_link.set_rts(false).map_err(|e| format!("Couldn't lower RTS on {port}: {e}"))?;
+    }
     let ptt_line = open_ptt_line(port, baud, ptt, ptt_port)?;
     // Opening a port on macOS and Linux raises DTR and RTS; Windows leaves them low, and an FT-991A
     // with CAT RTS enabled (or a radio wanting RTS / CTS handshake) then doesn't answer. Raise
@@ -971,7 +1053,7 @@ fn open_serial(port: &str, baud: u32, two_stop_bits: bool, ptt: PttMethod, ptt_p
         if !(same_port_line && ptt == PttMethod::Dtr) {
             let _ = cat_link.set_dtr(true);
         }
-        if !(same_port_line && ptt == PttMethod::Rts) {
+        if !(keep_low || same_port_line && ptt == PttMethod::Rts) {
             let _ = cat_link.set_rts(true);
         }
     }
@@ -1125,6 +1207,7 @@ impl Cat {
             let Some(i) = due else { break };
             let (_, task) = self.tasks.remove(i);
             match task {
+                Task::CheckTx { id, dial, shift, expires } => self.check_tx(id, dial, shift, expires),
                 Task::RestoreDial(attempt) => self.restore_dial(attempt),
                 Task::VerifyMove(shift, attempt) => self.verify_move(shift, attempt),
             }
@@ -1154,7 +1237,14 @@ impl Cat {
             Msg::SetDial(hz) => self.set_dial(hz),
             Msg::AutoTune => self.auto_tune(),
             Msg::PollFaster(s) => self.poll_faster(s),
-            Msg::At(at, task) => self.tasks.push((at, task)),
+            Msg::At(at, task) => {
+                // A new plan supersedes any outstanding check. Keep the queue bounded
+                // when the operator repeatedly changes contacts before a slot.
+                if matches!(task, Task::CheckTx { .. }) {
+                    self.tasks.retain(|(_, t)| !matches!(t, Task::CheckTx { .. }));
+                }
+                self.tasks.push((at, task));
+            }
             Msg::Persist(hz) => self.persist(hz),
             Msg::Shutdown => {
                 self.polling = false;
@@ -1193,6 +1283,13 @@ impl Cat {
         } else {
             None
         };
+        let err = if found.as_ref().is_some_and(|(proto, _)| proto.is_fx4cr())
+            && !matches!(self.inner.io().ptt, PttMethod::Cat | PttMethod::Rts)
+        {
+            Some("Choose CAT or RTS for the FX-4CR".into())
+        } else {
+            err
+        };
         let mut close = false;
         {
             let inner = self.inner.clone();
@@ -1201,7 +1298,10 @@ impl Cat {
                 return; // superseded: its port is closed (or reused) by the next message
             }
             match (err, found) {
-                (Some(e), _) => p.set_state(State::Failed(e)),
+                (Some(e), _) => {
+                    close = true;
+                    p.set_state(State::Failed(e));
+                }
                 (None, None) => {
                     close = true;
                     p.set_state(State::Failed(silent));
@@ -1215,6 +1315,7 @@ impl Cat {
                         io.proto = Some(proto.clone());
                     }
                     self.proto = Some(proto);
+                    p.status.power_w = None;
                     p.status.rig_id = name;
                     let rig = p.status.rig_id.clone();
                     p.set_state(State::Connected(rig));
@@ -1266,6 +1367,9 @@ impl Cat {
         io.writer = None;
         io.proto = None;
         io.ptt_line = None;
+        io.dial_failed = false;
+        io.check_id += 1;
+        io.checked = None;
         io.line_keyed = false;
         io.line_deadline = None;
         // learnt again on the next connect
@@ -1295,6 +1399,7 @@ impl Cat {
         // Mid-transmission with the dial moved for split: keep the move, come back to `hz`.
         let moved = {
             let mut io = self.inner.io();
+            io.checked = None;
             io.rx_dial = hz;
             io.shift_gen += 1;
             io.moved_at = Some(Instant::now());
@@ -1304,6 +1409,14 @@ impl Cat {
         };
         self.with(|p, port| p.set_data_mode(port));
         let dial = self.read_freq().map(|f| shifted(f, -moved));
+        if self.proto.as_ref().is_some_and(|p| p.is_fx4cr()) {
+            let mut io = self.inner.io();
+            io.dial_failed = dial != Some(hz);
+            if io.dial_failed {
+                io.cancel_check();
+                self.inner.problem("FX-4CR dial change failed. Check VFO A and select the band again before transmitting.");
+            }
+        }
         if let Some(d) = dial {
             self.inner.update(|p| {
                 let ch = p.status.dial_hz != d;
@@ -1359,6 +1472,47 @@ impl Cat {
         std::fs::read_to_string(path).ok()?.trim().parse().ok()
     }
 
+    fn check_tx(&mut self, id: u64, dial: u64, shift: i64, expires: Instant) {
+        let valid = |io: &Io| {
+            io.check_id == id && io.rx_dial == dial && dial != 0 && !io.line_keyed && !io.dial_failed
+                && !io.own_tx && !io.restore_pending && Instant::now() < expires
+        };
+        if !valid(&self.inner.io()) || !self.with(|p, port| p.check_tx(port, dial)).unwrap_or(false) {
+            return;
+        }
+        if shift != 0 {
+            let want = shifted(dial, shift);
+            {
+                let mut io = self.inner.io();
+                if !valid(&io) || io.split_failed || io.split_shift != 0 {
+                    return;
+                }
+                io.arm_restore(Some(dial));
+                io.split_shift = shift;
+                io.shift_gen += 1;
+                io.moved_at = Some(Instant::now());
+                if !io.send_freq_locked(want) {
+                    io.split_failed = true;
+                    io.cancel_check();
+                    return;
+                }
+            }
+            if self.read_freq() != Some(want) || !self.with(|p, port| p.check_tx(port, want)).unwrap_or(false) {
+                let mut io = self.inner.io();
+                if io.check_id == id {
+                    io.split_failed = true;
+                    io.cancel_check();
+                    self.inner.problem("Split readback failed. Transmission stopped and split disabled until reconnect.");
+                }
+                return;
+            }
+        }
+        let mut io = self.inner.io();
+        if valid(&io) && io.split_shift == shift {
+            io.checked = Some((dial, shift, expires));
+        }
+    }
+
     /// Puts the dial back to the receive dial and checks it took.
     fn restore_dial(&mut self, attempt: u32) {
         let want = {
@@ -1392,6 +1546,7 @@ impl Cat {
                 let mut io = self.inner.io();
                 io.restore_pending = false;
                 io.split_failed = true;
+                io.dial_failed = true;
             }
             self.inner.problem(format!(
                 "The radio didn't go back to {:.3} MHz after transmitting (split): check its dial. Split is off until the radio reconnects.",

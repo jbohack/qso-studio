@@ -213,6 +213,7 @@ struct PendingTx {
     ptt_at: f64,
     off_at: f64,
     shift: i32,
+    ticket: Option<u64>,
     on: Arc<WorkItem>,
     off: Arc<WorkItem>,
 }
@@ -220,7 +221,7 @@ struct PendingTx {
 impl PendingTx {
     /// Cancels both jobs and returns whether the slot was far enough ahead to mark unsent.
     fn cancel(&self, now: f64, current: bool) -> bool {
-        let pending = self.ptt_at > now + 0.02;
+        let pending = self.ptt_at > now + if self.ticket.is_some() { 0.0 } else { 0.02 };
         if pending || current {
             self.on.cancel();
             self.off.cancel();
@@ -1859,6 +1860,7 @@ impl Inner {
         let mut cancelled = false;
         for p in &self.pending {
             if p.cancel(now, current) {
+                self.radio.cancel_check(p.ticket);
                 self.tx_slots.remove(&p.slot);
                 self.sent_in_slot.remove(&p.slot);
                 cancelled = true;
@@ -2205,7 +2207,11 @@ impl Inner {
             }
         }
         let duration = samples.len() as f64 / sr;
-        let ptt_at = m.start_of_slot(slot).max(play_at - lead);
+        let mut ptt_at = m.start_of_slot(slot).max(play_at - lead);
+        if self.radio.is_fx4cr() {
+            // Even on a late start leave time for fresh CAT readback before keying.
+            ptt_at = ptt_at.max(qso_common::now() + 0.15);
+        }
         // On the air with an earlier period's message, or a different split move: end it now.
         if self.pending.iter().any(|p| (p.slot != slot || p.shift != shift) && p.ptt_at <= now && p.off_at > now) {
             self.cancel_pending_tx(true);
@@ -2233,6 +2239,7 @@ impl Inner {
         // display updates come back here.
         let radio = self.radio.clone();
         let dial = self.dial_hz();
+        let ticket = radio.plan_key(dial, shift as i64, Duration::from_secs_f64((ptt_at - qso_common::now()).max(0.0)));
         let audio_hz = freq - shift;
         let jobs = self.jobs.clone();
         let off = {
@@ -2251,9 +2258,10 @@ impl Inner {
             let off = off.clone();
             let text = text.clone();
             let tx = self.tx.clone();
-            let key = radio.scheduled_key(duration + 1.5, shift as i64);
+            let key = radio.scheduled_key_with_check(duration + 1.5, shift as i64, ticket);
             WorkItem::new(move || {
                 if !dry_run && !tx.is_open() {
+                    radio.cancel_check(ticket);
                     off.cancel();
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
@@ -2265,6 +2273,7 @@ impl Inner {
                 }
                 // Late by more than a moment (the computer slept, say): the audio isn't there; don't key.
                 if qso_common::now() >= play_at + 0.5 {
+                    radio.cancel_check(ticket);
                     off.cancel(); // nothing was sent
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
@@ -2276,6 +2285,7 @@ impl Inner {
                 // The radio is transmitting by itself (its tuner tuning): don't key over it, and
                 // don't unkey it either. This period's message isn't sent.
                 if radio.busy_on_its_own() {
+                    radio.cancel_check(ticket);
                     off.cancel();
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
@@ -2289,7 +2299,12 @@ impl Inner {
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
                         me.not_sent(slot);
-                        me.log("Tx skipped because the radio connection or split setting changed");
+                        if ticket.is_some() {
+                            me.stop();
+                            me.tx_check_failed();
+                        } else {
+                            me.log("Tx skipped because the radio connection or split setting changed");
+                        }
                     }));
                     return;
                 }
@@ -2312,7 +2327,7 @@ impl Inner {
             })
         };
         let off_at = play_at + duration + 0.12;
-        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, on: on.clone(), off: off.clone() });
+        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, ticket, on: on.clone(), off: off.clone() });
         if self.pending.len() > 20 {
             let n = self.pending.len() - 20;
             self.pending.drain(..n);
@@ -2434,14 +2449,47 @@ impl Inner {
         self.tuning = true;
         self.tune_started = Some(qso_common::now());
         self.radio.poll_faster(TUNE_LIMIT + 2.0); // live SWR and power while tuning
-        self.radio.ptt(true, TUNE_LIMIT + 2.0, shift as i64);
-        if !simulate() && !self.tx.play(&tone, qso_common::now() + self.s.tx_delay.max(0.05), self.gain()) {
-            self.stop_tune();
-            self.notice = Some("Couldn't play the tuning tone. Check the audio output.".into());
-            return;
+        let key_at = qso_common::now() + 0.15;
+        if let Some(ticket) = self.radio.plan_key(self.dial_hz(), shift as i64, Duration::from_millis(150)) {
+            let radio = self.radio.clone();
+            let jobs = self.jobs.clone();
+            let started = self.tune_started;
+            if !self.tx.play(&tone, key_at + self.s.tx_delay.max(0.25), self.gain()) {
+                self.stop_tune();
+                self.notice = Some("Couldn't play the Tune audio".into());
+                return;
+            }
+            let key = radio.scheduled_key_with_check(TUNE_LIMIT + 2.0, shift as i64, Some(ticket));
+            timer::run_at(key_at, WorkItem::new(move || {
+                if !key() {
+                    let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                        if me.tune_started == started {
+                            me.stop_tune();
+                            me.tx_check_failed();
+                        }
+                    }));
+                }
+            }));
+        } else {
+            self.radio.ptt(true, TUNE_LIMIT + 2.0, shift as i64);
+            if !simulate() && !self.tx.play(&tone, qso_common::now() + self.s.tx_delay.max(0.05), self.gain()) {
+                self.stop_tune();
+                self.notice = Some("Couldn't play the tuning tone. Check the audio output.".into());
+                return;
+            }
         }
         let f = self.s.tx_freq;
         self.log(format!("Tune: steady tone at {f} Hz"));
+    }
+
+    fn tx_check_failed(&mut self) {
+        let why = if self.radio.is_fx4cr() {
+            "Tx skipped. Check the FX-4CR dial, DATA-U, VFO A, split off and RIT/XIT off."
+        } else {
+            "Tx skipped. Check the radio connection and dial."
+        };
+        self.log(why);
+        self.notice = Some(why.into());
     }
 
     /// The radio's automatic antenna tuner.
@@ -3061,6 +3109,16 @@ mod tests {
         assert!(station.web_perform("disconnect", None).ok);
         assert!(!station.radio_connected());
 
+        assert!(station.web_perform("set", Some("rigType=fx4cr")).ok);
+        assert_eq!(station.s.rig_type, RigKind::Fx4cr);
+        assert_eq!(station.s.baud, 115_200);
+        assert!(!station.web_perform("band", Some("2m")).ok);
+        assert!(!station.web_perform("band", Some("160m")).ok);
+        assert!(station.web_perform("band", Some("20m")).ok);
+        assert!(!station.web_perform("set", Some("pttMethod=dtr")).ok);
+        assert!(!station.web_perform("set", Some("pttMethod=vox")).ok);
+        assert!(station.web_perform("set", Some("pttMethod=rts")).ok);
+        assert!(station.web_perform("set", Some("pttMethod=cat")).ok);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = format!("rigAddress={}", listener.local_addr().unwrap());
@@ -3290,6 +3348,7 @@ mod tests {
                 ptt_at,
                 off_at: now + 2.0,
                 shift: 0,
+                ticket: None,
                 on: WorkItem::new(|| panic!("cancelled key job ran")),
                 off: WorkItem::new(|| panic!("cancelled unkey job ran")),
             };

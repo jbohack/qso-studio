@@ -1,6 +1,6 @@
 [package]
 name = "qso-radio"
-description = "Radio control (CAT): Yaesu, Kenwood / Elecraft / Flex, Icom CI-V, FT-817 family, and every Hamlib radio through rigctld; PTT, dial, split, meters, tuner, serial ports"
+description = "Radio control (CAT): Yaesu, Kenwood / Elecraft / Flex, FX-4CR, Icom CI-V, FT-817 family, and every Hamlib radio through rigctld; PTT, dial, split, meters, tuner, serial ports"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
