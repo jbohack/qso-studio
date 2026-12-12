@@ -36,6 +36,18 @@ impl Handler for Api {
             ((local || current.s.web_enabled) && private == current.s.privacy_mode && generation == current.log_generation)
                 .then_some(bytes)
         };
+        if matches!(name, "pota" | "pota-export") {
+            if !local || private {
+                return None;
+            }
+            let (pota, settings) = (me.pota.clone(), me.s.clone());
+            drop(me);
+            return report(if name == "pota-export" {
+                pota.export(&settings, q)?
+            } else {
+                serde_json::to_vec(&pota.view(&settings, qso_common::now())).ok()?
+            });
+        }
         if name == "awards" {
             let view = crate::awards::View::capture(&me, local);
             drop(me);
@@ -118,6 +130,9 @@ impl Handler for Api {
         if action.starts_with("award") {
             return crate::awards::perform(&self.inner, me, action, value);
         }
+        if action.starts_with("pota") {
+            return me.pota_action(action, value);
+        }
         if action.starts_with("goal") {
             return crate::goals::perform(&self.inner, me, action, value);
         }
@@ -155,6 +170,9 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
     }
     for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
         assert!(!remote_control("set", Some(&format!("{key}=1"))), "{key}");
+    }
+    for action in ["potaStart", "potaEnd", "potaConfirmPartner", "potaClearPartner", "potaRefreshSpots"] {
+        assert!(!remote_control(action, None), "{action}");
     }
     for action in ["connect", "importWSJTX", "openLogFolder", "reloadLog", "lotwUploadLog", "future"] {
         assert!(!remote_control(action, None), "{action}");
@@ -324,6 +342,7 @@ impl Inner {
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "goal": self.web_goal(),
             "scout": self.scout.summary(files::simulate()),
+            "pota": self.pota.state(&self.s, now, local),
             "versions": {
                 "goals": self.goal_version(), "awards": self.awards.revision(),
                 "paths": self.history.version(now, self.receive_epoch()),

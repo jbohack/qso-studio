@@ -289,6 +289,7 @@ pub struct Inner {
     pub(crate) awards: crate::awards::Awards,
     pub(crate) history: crate::history::History,
     pub(crate) scout: crate::scout::Scout,
+    pub(crate) pota: crate::pota::Pota,
     psk_ctx: Arc<Mutex<PskContext>>,
     jobs: Sender<Job>,
     decode_tx: Sender<DecodeJob>,
@@ -406,6 +407,7 @@ impl Inner {
             awards: crate::awards::Awards::open(&data),
             history: crate::history::History::start(data.clone(), &s, cty.clone()),
             scout: crate::scout::Scout::new(data.join("scout-recovery-v1.json")),
+            pota: crate::pota::Pota::default(),
             cty,
             psk_ctx,
             jobs,
@@ -647,6 +649,7 @@ impl Inner {
     }
 
     pub fn save(&mut self, key: &str) {
+        self.pota.discard_changed_station(&self.s);
         self.save_station_settings();
         if !OPERATING_KEYS.contains(&key) {
             self.settings_version += 1;
@@ -2798,6 +2801,11 @@ impl Inner {
         }
     }
 
+    pub(crate) fn pota_action(&mut self, action: &str, value: Option<&str>) -> crate::web::ActionResult {
+        let jobs = self.jobs.clone();
+        crate::pota::perform(self, action, value, &jobs)
+    }
+
     fn start_local_log(&mut self) {
         let jobs = self.jobs.clone();
         match LocalLog::start(files::log_path(), move |update| {
@@ -2876,7 +2884,11 @@ impl Inner {
             fields.push(("tx_pwr", format!("{}", p as i64)));
         }
         let record = adif::record(&fields);
-        if self.local_log.as_ref().is_some_and(|log| log.append(record.clone())) {
+        // Keep park metadata in the station's own journal and log. Other configured
+        // destinations continue to receive the ordinary QSO record.
+        let attribution = self.pota.attribution(&self.s, &q);
+        if self.local_log.as_ref().is_some_and(|log| log.append(attribution.log_record(&record, &fields))) {
+            self.pota.queued(attribution);
             self.goals.pending(&q, &self.cty);
         } else {
             let text = format!("Couldn't queue {} for the local log. Copy the contact from this session before closing QSO Studio.", q.call);
@@ -2948,6 +2960,7 @@ impl Inner {
             let st = LogStats::load(&files::logs_read(), &cty);
             let progress = load_goals(&cty);
             let stamp = stamp.filter(|expected| crate::awards::LogStamp::read().is_ok_and(|after| after == *expected));
+            let pota_index = crate::pota::Index::load(&files::log_path());
             let mut cb = HashSet::new();
             let mut calls = HashSet::new();
             let mut ents = HashSet::new();
@@ -2971,6 +2984,7 @@ impl Inner {
                     return;
                 }
                 me.stats = Arc::new(st);
+                me.pota.install_log(pota_index);
                 if me.goals.install_log(progress) {
                     me.awards.stamp = stamp.map(Arc::new);
                     me.awards.invalidate();

@@ -15,6 +15,8 @@ mod lotw_download;
 pub mod platform;
 mod receive;
 mod scout;
+mod pota;
+mod pota_spots;
 pub mod settings;
 pub mod sound;
 pub mod timer;

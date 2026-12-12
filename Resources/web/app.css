@@ -888,3 +888,25 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 @media (prefers-reduced-motion: reduce) {
   .sheet { animation: none; }
 }
+
+/* Parks on the Air */
+.pota-dash { margin-bottom: 8px; }
+.pota-content { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.pota-content[hidden] { display: none; }
+.pota-card { display: grid; gap: 12px; padding: 14px; min-width: 0; }
+.pota-card h2 { font-size: 17px; margin: 0; }
+.pota-card form { display: grid; gap: 10px; }
+.pota-card form > .btn, .pota-card > .btn { justify-self: start; }
+.pota-fields, .pota-actions { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; }
+.pota-fields label { flex: 1 1 110px; min-width: 0; display: grid; gap: 4px; }
+.pota-current:empty { display: none; }
+.pota-current progress { display: block; width: 100%; height: 12px; margin-top: 8px; accent-color: var(--accent); }
+.pota-list { display: grid; gap: 6px; max-height: 450px; overflow: auto; scrollbar-gutter: stable; }
+.pota-list-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; padding: 8px 4px; border-bottom: 1px solid var(--line); }
+.pota-list-row:last-child { border-bottom: 0; }
+.pota-list-row .hint { margin-top: 3px; }
+.pota-site { color: var(--accent); }
+#potaRosterNotice { flex-basis: 100%; }
+@media (max-width: 760px) {
+  .pota-content { grid-template-columns: minmax(0, 1fr); }
+}

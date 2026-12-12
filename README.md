@@ -210,6 +210,24 @@ receiver, restore the original frequency and use **Verify return dial**. A pendi
 `scout-recovery-v1.json` blocks operating across restarts. Frequency readback cannot establish
 VFO, split, mode or antenna configuration. Check those yourself. Select **Start** separately.
 
+### Parks on the Air
+
+On the station computer, open **Parks on the Air**. Enter your park reference and optional
+location code, then **Start activation logging**. This only labels contacts. Use Call,
+Answer or Manual Call CQ for each contact. Automatic contacts stay in the ordinary log.
+End the activation before leaving. Start it again after restart, a station change or a
+new UTC day. To log a hunter or park-to-park contact, confirm the other station's park
+for its next matching call, band and mode. That confirmation expires after 15 minutes.
+
+Progress and [POTA ADIF exports](https://docs.pota.app/docs/activator_reference/ADIF_for_POTA_reference.html)
+are grouped by station call, park, location and UTC day using the saved station log.
+Review the file and [operating rules](https://docs.pota.app/docs/rules.html) before uploading
+it yourself. The POTA screen is local only. Privacy mode clears active labels and spots.
+
+Refreshing spots fetches the public POTA feed over HTTPS. Check the source and age. A spot
+can show an approximate park location, filter the roster or prefill a park for review.
+Only locally heard stations can be called from the roster.
+
 ### Keyboard shortcuts
 
 | Action | Windows and Linux | macOS |

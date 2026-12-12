@@ -194,11 +194,13 @@ async function stationSheet({ call, info, message, id, freq, goalReason, goalGri
   const canDraft = !!call && S && !S.privacy;
   if (canDraft) actions.push({ label: "Watch call", value: "watchCall", disabled: !valid() });
   if (canDraft && goalGrid) actions.push({ label: "Create goal for this grid", value: "watchGrid", disabled: !valid() });
+  if (call && potaOnline()) actions.push({ label: "Confirm POTA park", value: "potaPark", disabled: !valid() });
   const response = sheet({ title: call, text: join(info, listInfo, goalReason ? `Goal match — ${goalReason}` : ""), msg: message, actions });
   sheetUpdate = () => {
     const validRow = valid();
     for (const button of $("sheet").querySelectorAll("[data-choice]")) {
-      button.disabled = !validRow || (button.dataset.choice === "call" && !S.canStart);
+      button.disabled = !validRow || (button.dataset.choice === "call" && !S.canStart)
+        || (button.dataset.choice === "potaPark" && !potaOnline());
       if (["call", "rx"].includes(button.dataset.choice) && S.scout?.locked) button.disabled = true;
     }
     let note = $("stationSheetStale");
@@ -213,6 +215,7 @@ async function stationSheet({ call, info, message, id, freq, goalReason, goalGri
   if ((r === "call" || r === "rx") && S.scout?.locked) return;
   if (r === "call") act(id ? "call" : "callStation", id || call);
   if (r === "rx") act("rxFreq", freq);
+  if (r === "potaPark" && potaOnline()) openPotaPartner(call);
   if (canDraft && !S.privacy && (r === "watchCall" || r === "watchGrid")) {
     const grid = r === "watchGrid";
     setPage("goals");
@@ -228,6 +231,7 @@ const PAGES = [
   { id: "roster", title: "Call Roster", icon: "roster", tab: "Roster" },
   { id: "goals", title: "Goals", icon: "goals" },
   { id: "map", title: "Map", icon: "map" },
+  { id: "pota", title: "Parks on the Air", icon: "map" },
   { id: "prop", title: "Propagation", icon: "prop" },
   { id: "psk", title: "PSK Reporter", icon: "psk" },
   { id: "log", title: "Log", icon: "log", tab: "Log" },
@@ -323,6 +327,7 @@ function setOffline(off) {
   if (page === "goals") renderGoals();
   if (page === "prop" && propView === "scout") renderScout();
   $("topScoutStop").disabled = off;
+  if (page === "pota") renderPota();
 }
 
 // ---------------------------------------------------------------- high-SWR alert
@@ -375,6 +380,7 @@ function beepAlarm() {
 function render() {
   renderShell();
   renderSwrAlert();
+  renderPota();
   sheetUpdate?.();
   if (page === "goals") renderGoals();
   if (page === "roster") renderRoster();
@@ -394,6 +400,7 @@ function fetchForPage(force = false) {
   if (page === "roster" && changed("roster", goalRowsKey())) loadRoster();
   if (page === "goals" && changed("goals", goalsKey())) loadGoals();
   if ((page === "dash" || page === "map") && changed("map", goalRowsKey() + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000))) loadMap();
+  if (page === "pota" && potaReady() && changed("pota", JSON.stringify([potaKey(), Math.floor(S.now / 60)]))) loadPota();
   if (page === "log" && changed("log", awardKey())) loadLog();
   if (page === "stats") {
     if (awardSubview === "overview" && changed("stats", JSON.stringify([v.log, S.privacy]))) loadStats();
@@ -417,7 +424,7 @@ function fetchForPage(force = false) {
 }
 
 function onPageShown() {
-  for (const k of ["decodes", "roster", "map", "goals", "log", "stats", "awards", "events", "prop", "paths", "scout", "settings"]) delete seen[k];
+  for (const k of ["decodes", "roster", "map", "goals", "pota", "log", "stats", "awards", "events", "prop", "paths", "scout", "settings"]) delete seen[k];
   if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
   if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
   if (page === "prop") renderPropagation();
@@ -1871,6 +1878,216 @@ function renderRoster() {
       e.tag ? null : e.workedBand ? h("div", { text: "Worked today" }) : e.workedAny === false ? h("div", { class: "newcall", text: "New Call" }) : null)))
     : empty());
 }
+
+// ---------------------------------------------------------------- Parks on the Air
+
+let POTA = null;
+let potaIdentity = null;
+let potaLoad = 0;
+let potaRosterSpot = null;
+let potaMapMarker = null;
+let potaMapSpot = null;
+
+const potaReady = () => S?.pota && !S.privacy && S.local && loopbackPage;
+const potaOnline = () => potaReady() && !document.body.classList.contains("stale");
+const potaKey = () => JSON.stringify([S.pota, S.station.call, S.station.grid]);
+const potaDate = (s) => `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+const potaFreshSpot = (s) => potaOnline() && S.now < s.expires;
+
+function potaParkLink(park) {
+  return h("a", { class: "pota-site mono", href: "https://pota.app/#/park/" + encodeURIComponent(park),
+    target: "_blank", rel: "noopener noreferrer" }, park);
+}
+
+async function loadPota() {
+  if (!potaReady()) return;
+  const sequence = ++potaLoad;
+  const identity = S.station.call;
+  try {
+    const data = await getJSON("/api/pota");
+    if (sequence !== potaLoad || !potaReady() || S.station.call !== identity) return;
+    POTA = data;
+    potaIdentity = identity;
+    if (page === "pota") renderPotaPage();
+  } catch {
+    delete seen.pota;
+  }
+}
+
+function renderPota() {
+  const usable = potaReady();
+  const dash = $("potaDash");
+  dash.hidden = !usable || !S.pota.activePark;
+  dash.textContent = dash.hidden ? "" : `POTA logging · ${S.pota.activePark}`;
+  if (POTA && (!usable || potaIdentity !== S.station.call)) {
+    POTA = null;
+    potaIdentity = null;
+    potaLoad++;
+    for (const id of ["potaActivationForm", "potaPartnerForm"]) $(id).reset();
+    for (const id of ["potaCurrent", "potaPartnerStatus", "potaHistory", "potaSpots"]) fill($(id), null, () => []);
+    delete seen.pota;
+  }
+  if (potaMapSpot && !potaFreshSpot(potaMapSpot)) {
+    potaMapMarker?.remove();
+    potaMapMarker = potaMapSpot = null;
+  }
+  if (potaRosterSpot && !potaFreshSpot(potaRosterSpot)) potaRosterSpot = null;
+  const notice = $("potaRosterNotice");
+  notice.hidden = !potaRosterSpot || !usable;
+  if (notice.hidden) fill(notice, null, () => []);
+  else fill(notice, JSON.stringify(potaRosterSpot), () => [
+    h("span", { text: `POTA spot for ${potaRosterSpot.call} · ${potaRosterSpot.park}. The roster shows locally heard stations. ` }),
+    h("button", { class: "btn small", type: "button", onclick: () => { potaRosterSpot = null; updateCallFilter(""); renderPota(); } }, "Clear"),
+  ]);
+  if (page === "pota") renderPotaPage();
+}
+
+function renderPotaPage() {
+  const enabled = potaReady();
+  $("potaContent").hidden = !enabled || !POTA;
+  const unavailable = $("potaUnavailable");
+  unavailable.hidden = !!(enabled && POTA);
+  if (!enabled) {
+    unavailable.textContent = !S ? "Connecting to QSO Studio…" : S.privacy ? "Turn off Privacy mode to use Parks on the Air."
+      : "Open Parks on the Air on the station computer.";
+    return;
+  }
+  if (!POTA) { unavailable.textContent = "Loading Parks on the Air…"; return; }
+
+  const current = POTA.current;
+  const ready = POTA.logStatus === "ready";
+  const can = potaOnline();
+  const startBtn = $("potaStart");
+  $("potaActivationForm").hidden = !!current;
+  startBtn.disabled = !can || !POTA.validCall || S.running || S.tuning || S.transmitting || !!S.qsoCall;
+  startBtn.title = !POTA.validCall ? "Set your station callsign in Settings" : startBtn.disabled ? "Stop operating before starting an activation" : "";
+  $("potaEnd").hidden = !current;
+  $("potaEnd").disabled = !can;
+  fill($("potaCurrent"), JSON.stringify([current, ready, POTA.target]), () => current ? [
+    h("strong", { class: "mono", text: join(current.day.park, current.day.location) }),
+    h("div", { class: "hint", text: join(`${potaDate(current.day.date)} UTC`,
+      ready ? `${current.qsos} of ${POTA.target} unique QSOs · ${current.parkToPark} park-to-park` : "Saved progress unavailable") }),
+    ready ? h("progress", { max: POTA.target, value: Math.min(current.qsos, POTA.target), "aria-label": "Unique QSOs needed for activation" }) : null,
+  ] : h("span", { class: "hint", text: "No activation logging in progress." }));
+
+  const partner = POTA.partner;
+  $("potaConfirmPartner").disabled = !can || !POTA.validCall;
+  $("potaClearPartner").hidden = !partner;
+  $("potaClearPartner").disabled = !can;
+  $("potaPartnerHelp").textContent = `Applies once to the next matching ${S.mode.name} QSO on ${S.band} within 15 minutes.`;
+  $("potaPartnerStatus").textContent = partner
+    ? join(`${partner.call} · ${partner.park}`, `${partner.mode} on ${partner.band}`, `until ${new Date(partner.expires * 1000).toISOString().slice(11, 16)} UTC`)
+    : "";
+
+  fill($("potaHistory"), JSON.stringify([POTA.logStatus, POTA.history, can]), () => {
+    if (!ready || !POTA.history.length) return h("div", { class: "empty", text:
+      POTA.logStatus === "error" ? "Couldn't read the station log. Reload it from Settings after restoring access."
+        : !ready ? "Reading the station log…" : "No saved POTA activation contacts for this callsign." });
+    return h("div", { class: "pota-list" }, POTA.history.map((p) => h("div", { class: "pota-list-row" },
+      h("div", null, h("strong", { class: "mono", text: join(p.day.park, p.day.location) }),
+        h("div", { class: "hint", text: join(`${potaDate(p.day.date)} UTC`, `${p.qsos} QSO${p.qsos === 1 ? "" : "s"}`,
+          `${p.parkToPark} park-to-park`) })),
+      h("button", { class: "btn small", type: "button", disabled: !can, onclick: () => exportPota(p.day),
+        "aria-label": `Export ADIF for ${p.day.park}, ${potaDate(p.day.date)}` }, "Export ADIF"))));
+  });
+  renderPotaSpots();
+}
+
+async function exportPota(day) {
+  if (!potaOnline()) return;
+  const identity = S.station.call;
+  try {
+    const data = await getJSON("/api/pota-export?" + new URLSearchParams(day));
+    if (!potaOnline() || identity !== S.station.call) return;
+    const uri = URL.createObjectURL(new Blob([data.adif], { type: "application/octet-stream" }));
+    const link = h("a", { href: uri, download: data.filename });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(uri), 30000);
+  } catch { toast("Couldn't export the activation log"); }
+}
+
+function renderPotaSpots() {
+  const s = POTA.spots, cooldown = (s.refreshAt || 0) > S.now;
+  const refresh = $("potaRefresh");
+  refresh.disabled = !potaOnline() || POTA.simulate || s.loading || cooldown;
+  refresh.title = cooldown ? "Refresh available one minute after the last request" : "";
+  $("potaSpotsStatus").textContent = POTA.simulate ? "Public spot requests are disabled in a dry run."
+    : s.loading ? "Fetching public spots…" : s.error ? "Couldn't refresh POTA spots. Showing any unexpired spots from the previous refresh."
+    : s.fetchedAt == null ? "Refresh to fetch public spots from POTA. Verify a callsign and reference before logging a park."
+    : `Fetched ${new Date(s.fetchedAt * 1000).toISOString().slice(11, 16)} UTC. Verify spots before logging.`;
+  const spots = s.items.filter((spot) => S.now < spot.expires);
+  fill($("potaSpots"), JSON.stringify([spots, Math.floor(S.now / 60), potaOnline(), s.fetchedAt]), () => {
+    if (!spots.length) return s.fetchedAt ? h("div", { class: "empty", text: "No current POTA spots." }) : [];
+    return h("div", { class: "pota-list" }, spots.map((spot) => h("div", { class: "pota-list-row" },
+      h("div", null, h("strong", { class: "mono", text: spot.call }), " · ", potaParkLink(spot.park),
+        h("div", { class: "hint", text: join(spot.name, spot.mode, `${spot.khz} kHz`,
+          `${Math.max(0, Math.floor((S.now - spot.at) / 60))} min ago`, spot.source ? `POTA / ${spot.source}` : "POTA") })),
+      h("div", { class: "pota-actions" },
+        h("button", { class: "btn small", type: "button", disabled: !potaOnline(), onclick: () => showPotaRoster(spot) }, "Roster"),
+        spot.parkAt && h("button", { class: "btn small", type: "button", disabled: !potaOnline(), onclick: () => showPotaMap(spot) }, "Map"),
+        h("button", { class: "btn small", type: "button", disabled: !potaOnline(), onclick: () => reviewPotaSpot(spot) }, "Review park")))));
+  });
+}
+
+function showPotaRoster(spot) {
+  if (!potaFreshSpot(spot)) return;
+  potaRosterSpot = spot;
+  setPage("roster");
+  updateCallFilter(spot.call);
+}
+
+function showPotaMap(spot) {
+  if (!potaFreshSpot(spot) || !spot.parkAt) return;
+  setPage("map");
+  potaMapMarker?.remove();
+  potaMapSpot = spot;
+  fullMap._framed = true;
+  fullMap.setView(spot.parkAt, 7);
+  const popup = h("div", null, h("strong", { text: spot.name || spot.park }), " ", potaParkLink(spot.park),
+    h("div", { text: `Approximate park location · public POTA spot for ${spot.call}` }));
+  potaMapMarker = L.circleMarker(spot.parkAt, { radius: 8, color: "#d0a335", fillOpacity: 0.65 })
+    .addTo(fullMap).bindPopup(popup).openPopup();
+}
+
+function openPotaPartner(call, park = "") {
+  if (page !== "pota") setPage("pota");
+  $("potaPartnerCall").value = call;
+  $("potaPartnerPark").value = park;
+  $("potaPartnerPark").focus();
+}
+
+function reviewPotaSpot(spot) {
+  if (!potaFreshSpot(spot)) return;
+  openPotaPartner(spot.call, spot.park);
+  toast("Verify the callsign and park, then confirm if correct");
+}
+
+async function potaAction(action, data = null) {
+  if (!potaOnline()) return false;
+  const ran = await act(action, data == null ? null : JSON.stringify(data));
+  if (ran) await loadPota();
+  return ran;
+}
+
+$("potaDash").addEventListener("click", () => setPage("pota"));
+$("potaActivationForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  if (potaOnline() && await potaAction("potaStart", { station: S.station, date: S.pota.date,
+    park: $("potaPark").value, location: $("potaLocation").value })) form.reset();
+});
+$("potaPartnerForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  if (potaOnline() && await potaAction("potaConfirmPartner", { station: S.station,
+    park: $("potaPartnerPark").value, call: $("potaPartnerCall").value, band: S.band, mode: S.mode.name })) form.reset();
+});
+$("potaEnd").addEventListener("click", () => potaAction("potaEnd"));
+$("potaClearPartner").addEventListener("click", () => potaAction("potaClearPartner"));
+$("potaRefresh").addEventListener("click", () => potaAction("potaRefreshSpots"));
+
 
 // ---------------------------------------------------------------- Log
 
