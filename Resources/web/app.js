@@ -2561,7 +2561,7 @@ async function loadAwardReview(event) {
   try {
     const data = await getJSON("/api/awards?review=1");
     if (!box.isConnected || S?.privacy || key !== awardScopeKey() || data.hidden) return;
-    list.replaceChildren(h("p", { text: data.count ? `${data.count} items across all bands and modes${data.truncated ? " · First 250 shown" : ""}` : "No unresolved evidence." }),
+    list.replaceChildren(h("p", { text: data.count ? `${plural(data.count, "item")} across all bands and modes${data.truncated ? " · First 250 shown" : ""}` : "No unresolved evidence." }),
       ...data.entries.map((r) => h("p", { text: join(r.call, r.band, r.mode, awardTimestamp(r.utc), r.reason) })));
   } catch {
     list.textContent = "Couldn’t load evidence. Reopen to retry.";
@@ -2589,11 +2589,12 @@ async function showAwardCell(program, row, band) {
   const content = h("div", { class: "award-evidence", "aria-live": "polite", text: "Loading contact evidence…" });
   const action = $("sheet").querySelector('[data-choice="goal"]');
   $("sheet").querySelector(".s-actions").before(content);
-  const valid = () => content.isConnected && seq === awardDetailSeq && key === awardScopeKey() && !$("offline").hidden;
+  const valid = () => content.isConnected && seq === awardDetailSeq && key === awardScopeKey()
+    && $("offline").hidden && !document.body.classList.contains("stale") && !S.privacy && !S.swrAlert;
   sheetUpdate = () => {
     if (valid()) return;
     content.textContent = "The award scope or contact evidence changed. Reopen this cell for the current result.";
-    if (action) action.disabled = true;
+    for (const button of $("sheet").querySelectorAll("[data-choice]")) button.disabled = true;
   };
   getJSON("/api/awards?" + query).then((data) => {
     if (!valid()) return;
