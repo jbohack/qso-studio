@@ -234,7 +234,8 @@ impl Inner {
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
                 "log": format!("{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0)),
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
-                "settings": self.settings_version, "psk": psk_version,
+                "settings": if local { self.settings_version.wrapping_add(self.lotw.version()) } else { self.settings_version },
+                "psk": psk_version,
             },
             "radio": {"state": radio_state, "text": radio_text, "port": self.s.rig_config().place()},
             "decodeMs": self.last_decode_ms,
@@ -549,7 +550,8 @@ impl Inner {
                           "depth": self.s.depth, "decoder": decoder},
             "log": {"path": if local { files::log_path().display().to_string() } else { String::new() }, "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
             "lotw": local.then(|| json!({"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
-                     "busy": self.lotw.busy(), "tqsl": !simulated && qso_data::LoTW::find_tqsl().is_some(),
+                     "busy": self.lotw.busy(), "storageFailed": self.lotw.storage_failed(),
+                     "tqsl": !simulated && qso_data::LoTW::find_tqsl().is_some(),
                      "locations": locations.into_iter()
                         .map(|l| json!({"id": l.name, "label": if l.call.is_empty() { l.name.clone() } else { format!("{} · {}", l.name, l.call) }}))
                         .collect::<Vec<_>>()})),
@@ -561,6 +563,9 @@ impl Inner {
     // MARK: Controls
 
     pub fn web_perform(&mut self, action: &str, value: Option<&str>) -> ActionResult {
+        if self.shutting_down {
+            return ActionResult::fail("QSO Studio is shutting down");
+        }
         if files::simulate() {
             match action {
                 "lotwRetry" | "lotwUploadLog" => return ActionResult::fail("LoTW uploads are disabled in a dry run"),

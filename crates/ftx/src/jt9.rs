@@ -115,10 +115,22 @@ impl JT9Decoder {
         depth: i32,
         ctx: &JT9Context,
     ) -> (Vec<Raw>, bool) {
+        self.decode_period_with_depths(own, samples, depth, depth.min(2), ctx)
+    }
+
+    /// Use the same timing and merge path for offline comparisons of independent depths.
+    pub fn decode_period_with_depths(
+        &self,
+        own: &mut FtxDecoder,
+        samples: &[f32],
+        depth: i32,
+        local_depth: i32,
+        ctx: &JT9Context,
+    ) -> (Vec<Raw>, bool) {
         let mode = own.mode();
         thread::scope(|scope| {
             let jt9 = scope.spawn(|| self.decode(samples, mode, depth, ctx, Self::period_timeout(mode)));
-            let local = own.decode(samples, depth.min(2));
+            let local = own.decode(samples, local_depth.clamp(1, 3));
             match jt9.join().ok().flatten() {
                 Some(rows) => (Self::merge(&rows, &local), true),
                 None => (local, false),
@@ -188,6 +200,14 @@ impl JT9Decoder {
         #[cfg(windows)]
         if timeout <= Self::period_timeout(mode) {
             args.extend(["-w".into(), "0".into()]);
+        }
+        // Opt in only with a jt9 build that supports the multithreaded FT8
+        // decoder. The simulated peer and offline history use standard decoding.
+        if mode == FtxMode::Ft8 && depth >= 2 && earlier.is_none()
+            && timeout == Self::period_timeout(mode)
+            && std::env::var("QSO_STUDIO_JT9_MT").as_deref() == Ok("1")
+        {
+            args.extend(["-M", "-C", "1", "-N", "4", "-U", "-E", "2"].map(String::from));
         }
         if Calls::is_callsign(&c.my_call) {
             args.extend(["-c".into(), c.my_call.to_uppercase()]);
@@ -332,26 +352,17 @@ impl JT9Decoder {
         true
     }
 
-    /// jt9 shows hashed calls it hasn't heard in full as <...>; QSO Studio's own decoder (run on
-    /// the same audio, remembering calls across periods) often knows them. Same message, same
-    /// frequency: take its text.
     /// One period's decodes: everything WSJT-X (jt9) decoded, hashed calls named from QSO Studio's
     /// own decoder, plus what only QSO Studio's found (some weak FT4 signals). Calls jt9 heard in
     /// full are remembered, so later hashed references to them resolve.
     pub fn merge(jt9: &[Raw], own: &[Raw]) -> Vec<Raw> {
         let named = Self::resolve_hashes(jt9, own);
-        let key = |r: &Raw| -> Vec<String> {
-            Calls::tokens(&r.text)
-                .into_iter()
-                .filter(|t| !t.starts_with('<'))
-                .collect()
-        };
         let extra: Vec<Raw> = own
             .iter()
             .filter(|o| {
                 !named
                     .iter()
-                    .any(|n| (n.freq - o.freq).abs() <= 20 && key(n) == key(o))
+                    .any(|n| n.freq.abs_diff(o.freq) <= 20 && compatible(&n.text, &o.text))
             })
             .cloned()
             .collect();
@@ -368,35 +379,47 @@ impl JT9Decoder {
     }
 
     pub fn resolve_hashes(jt9: &[Raw], own: &[Raw]) -> Vec<Raw> {
-        let rest_of = |text: &str| -> Vec<String> {
-            Calls::tokens(text)
-                .into_iter()
-                .filter(|t| !t.starts_with('<'))
-                .collect()
-        };
         jt9.iter()
             .map(|r| {
                 if !r.text.contains("<...>") {
                     return r.clone();
                 }
-                let rest = rest_of(&r.text);
-                match own.iter().find(|o| {
-                    (o.freq - r.freq).abs() <= 10
+                let mut candidates = own.iter().filter(|o| {
+                    o.freq.abs_diff(r.freq) <= 10
                         && !o.text.contains("<...>")
-                        && rest_of(&o.text) == rest
-                }) {
-                    Some(m) => Raw {
+                        && compatible(&o.text, &r.text)
+                });
+                // The order of two nearby decodes cannot tell us which call was hashed.
+                match candidates.next() {
+                    Some(m) if candidates.all(|o| compatible(&m.text, &o.text)) => Raw {
                         text: m.text.clone(),
                         freq: r.freq,
                         dt: r.dt,
                         snr: r.snr,
                         ap: r.ap,
                     },
-                    None => r.clone(),
+                    _ => r.clone(),
                 }
             })
             .collect()
     }
+}
+
+// A hash can stand for a named call in the same position only. Removing all
+// bracketed tokens would also erase known callers and even reverse a reply.
+fn compatible(a: &str, b: &str) -> bool {
+    let named = |t: &str| t.starts_with('<') && t.ends_with('>') && t.len() > 2;
+    let mut words = b.split_ascii_whitespace();
+    for left in a.split_ascii_whitespace() {
+        let Some(right) = words.next() else { return false };
+        if !(left.eq_ignore_ascii_case(right)
+            || (left == "<...>" && named(right))
+            || (right == "<...>" && named(left)))
+        {
+            return false;
+        }
+    }
+    words.next().is_none()
 }
 
 fn prefix4(s: &str) -> String {

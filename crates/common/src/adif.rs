@@ -61,28 +61,35 @@ pub fn parse(b: &[u8]) -> Vec<HashMap<String, String>> {
             i += 1;
             continue;
         }
-        let Some(rel) = b[i..].iter().position(|&c| c == b'>') else {
-            i += 1;
-            continue;
+        let Some(rel) = b[i + 1..].iter().position(|&c| c == b'>' || c == b'<') else {
+            break;
         };
-        let close = i + rel;
+        let close = i + 1 + rel;
+        if b[close] == b'<' {
+            i = close;
+            continue;
+        }
         let tag = &b[i + 1..close];
         let mut parts = tag.split(|&c| c == b':');
-        let name = String::from_utf8_lossy(parts.next().unwrap_or(&[])).to_lowercase();
-        let len = parts.next().and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.trim().parse::<usize>().ok());
-        let mut next = close + 1;
-        if let Some(len) = len {
-            let end = (next + len).min(b.len());
-            rec.insert(name, String::from_utf8_lossy(&b[next..end]).into_owned());
-            next = end;
-        } else if name == "eor" {
+        let name = parts.next().unwrap_or_default();
+        i = close + 1;
+        if let Some(length) = parts.next() {
+            let Some(len) = std::str::from_utf8(length).ok().and_then(|s| s.trim().parse::<usize>().ok()) else {
+                continue;
+            };
+            let Some(value) = b[i..].get(..len) else {
+                // Keep complete records before a truncated field.
+                break;
+            };
+            rec.insert(String::from_utf8_lossy(name).to_lowercase(), String::from_utf8_lossy(value).into_owned());
+            i += len;
+        } else if name.eq_ignore_ascii_case(b"eor") {
             if !rec.is_empty() {
                 out.push(std::mem::take(&mut rec));
             }
-        } else if name == "eoh" {
+        } else if name.eq_ignore_ascii_case(b"eoh") {
             rec.clear();
         }
-        i = next;
     }
     out
 }
@@ -90,6 +97,39 @@ pub fn parse(b: &[u8]) -> Vec<HashMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_field_keeps_complete_records() {
+        let log = format!("<call:5>K1ABC<eor><comment:{}>partial", usize::MAX);
+        let records = parse(log.as_bytes());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["call"], "K1ABC");
+    }
+
+    #[test]
+    fn unfinished_tag_does_not_consume_next_valid_tag() {
+        let records = parse(b"<unfinished <CALL:5>K1ABC<EOR><");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["call"], "K1ABC");
+    }
+
+    #[test]
+    fn malformed_control_tags_do_not_change_record_boundaries() {
+        let records = parse(b"<call:5>K1ABC<eor:invalid><eoh:invalid><band:3>20m<eor>");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["call"], "K1ABC");
+        assert_eq!(records[0]["band"], "20m");
+    }
+
+    #[test]
+    fn utf8_and_literal_tags_round_trip() {
+        let comment = "S\u{00e3}o Paulo <eor>";
+        let log = record(&[("comment", comment.into()), ("call", "K1ABC".into())]);
+        let records = parse(log.as_bytes());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["comment"], comment);
+        assert_eq!(records[0]["call"], "K1ABC");
+    }
+
     #[test]
     fn round_trip() {
         let dir = std::env::temp_dir().join(format!("qso-adif-{}", std::process::id()));
