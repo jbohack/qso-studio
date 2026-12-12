@@ -508,7 +508,10 @@ fn watch(shared: &Shared) {
 
 fn open_output(shared: &Arc<Shared>, device: &str) -> Result<cpal::Stream, String> {
     let gen = shared.gen.load(Ordering::SeqCst);
-    let Some((dev, info)) = AudioDevices::find(device, false).into_iter().next() else {
+    let candidates = AudioDevices::find(device, false).map_err(|_| {
+        format!("More than one audio output matches “{device}”. Pick a specific output in Settings › Audio.")
+    })?;
+    let Some((dev, info)) = candidates.into_iter().next() else {
         return Err(format!("Audio output “{device}” isn't connected"));
     };
     let (cfg, fmt) = crate::rx::choose_config(&dev, false).map_err(|_| format!("“{device}” has no output format"))?;

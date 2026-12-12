@@ -112,7 +112,7 @@ impl Default for Settings {
             sound_on_log: true,
             log_sound: crate::sound::DEFAULT.into(),
             manual_band: "20m".into(),
-            web_enabled: true,
+            web_enabled: false,
             privacy_mode: false,
             roster_minutes: 3,
             lotw_upload: true,
@@ -265,6 +265,16 @@ pub const OPERATING_KEYS: [&str; 9] = ["txFreq", "rxFreq", "mode", "opMode", "ma
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn network_sharing_requires_opt_in() {
+        assert!(!Settings::default().web_enabled);
+        for (saved, enabled) in [(r#"{}"#, false), (r#"{"webEnabled":true}"#, true), (r#"{"webEnabled":false}"#, false)] {
+            let s: Settings = serde_json::from_str(saved).unwrap();
+            assert_eq!(s.web_enabled, enabled);
+            assert_eq!(serde_json::to_value(s).unwrap()["webEnabled"], enabled);
+        }
+    }
+
     #[test]
     fn json_keys() {
         let j = serde_json::to_value(Settings::default()).unwrap();

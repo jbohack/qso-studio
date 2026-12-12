@@ -34,9 +34,9 @@ impl ActionResult {
 /// What the server asks the station for.
 pub trait Handler: Send + Sync + 'static {
     /// JSON for GET /api/<name>; None: not found.
-    fn api(&self, name: &str, query: &HashMap<String, String>) -> Option<Vec<u8>>;
+    fn api(&self, name: &str, query: &HashMap<String, String>, local: bool) -> Option<Vec<u8>>;
     /// Runs a control action.
-    fn perform(&self, action: &str, value: Option<&str>) -> ActionResult;
+    fn perform(&self, action: &str, value: Option<&str>, local: bool) -> ActionResult;
 }
 
 struct File {
@@ -415,7 +415,7 @@ impl WebServer {
             self.send(s, "200 OK", f.kind, &f.data, m == "HEAD", cache, if html { Some(PAGE_POLICY) } else { None });
         } else if m == "GET" && r.path.starts_with("/api/") && r.path != "/api/action" {
             let name = &r.path[5..];
-            match self.handler.api(name, &r.query) {
+            match self.handler.api(name, &r.query, local) {
                 Some(body) => self.send(s, "200 OK", "application/json", &body, false, "no-store", None),
                 None => self.send(s, "404 Not Found", "text/plain", b"Not found\n", false, "no-store", None),
             }
@@ -428,7 +428,7 @@ impl WebServer {
             let json: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null);
             let action = json.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let value = json.get("value").and_then(|v| v.as_str());
-            let res = self.handler.perform(action, value);
+            let res = self.handler.perform(action, value, local);
             let out = serde_json::json!({"ok": res.ok, "message": res.message}).to_string();
             self.send(s, if res.ok { "200 OK" } else { "403 Forbidden" }, "application/json", out.as_bytes(), false, "no-store", None);
         } else if r.path == "/" || r.path == "/api/action" {
@@ -675,11 +675,11 @@ mod tests {
         struct NoApi;
 
         impl Handler for NoApi {
-            fn api(&self, _name: &str, _query: &HashMap<String, String>) -> Option<Vec<u8>> {
+            fn api(&self, _name: &str, _query: &HashMap<String, String>, _: bool) -> Option<Vec<u8>> {
                 None
             }
 
-            fn perform(&self, _action: &str, _value: Option<&str>) -> ActionResult {
+            fn perform(&self, _action: &str, _value: Option<&str>, _: bool) -> ActionResult {
                 panic!("startup probe must never perform an action")
             }
         }

@@ -18,10 +18,13 @@ pub struct Api {
 }
 
 impl Handler for Api {
-    fn api(&self, name: &str, q: &HashMap<String, String>) -> Option<Vec<u8>> {
+    fn api(&self, name: &str, q: &HashMap<String, String>, local: bool) -> Option<Vec<u8>> {
         let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !local && !me.s.web_enabled {
+            return None;
+        }
         let v = match name {
-            "state" => me.web_state(),
+            "state" => me.web_state(local),
             "decodes" => me.web_decodes(),
             "roster" => me.web_roster(),
             "map" => me.web_map(q.get("all").map(String::as_str) == Some("1")),
@@ -34,7 +37,7 @@ impl Handler for Api {
             "stats" => me.web_stats(),
             "propagation" => me.web_propagation(),
             "psk" => me.web_psk(q.get("window").and_then(|s| s.parse().ok()).unwrap_or(3600.0), q.get("all").map(String::as_str) == Some("1")),
-            "settings" => me.web_settings(),
+            "settings" => me.web_settings(local),
             "events" => me.web_events(),
             _ => return None,
         };
@@ -42,9 +45,41 @@ impl Handler for Api {
         serde_json::to_vec(&v).ok()
     }
 
-    fn perform(&self, action: &str, value: Option<&str>) -> ActionResult {
+    fn perform(&self, action: &str, value: Option<&str>, local: bool) -> ActionResult {
         let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !local && (!me.s.web_enabled || !remote_control(action, value)) {
+            return ActionResult::fail("Use QSO Studio on the station computer to change this");
+        }
         me.web_perform(action, value)
+    }
+}
+
+/// The phone can operate a configured station. New actions and settings stay local
+/// until explicitly reviewed for use from the network.
+fn remote_control(action: &str, value: Option<&str>) -> bool {
+    match action {
+        "set" => matches!(value.and_then(|s| s.split_once('=')).map(|(key, _)| key),
+            Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "watchdogMinutes" | "rosterMinutes"
+                | "txMaxHz" | "depth" | "attenuation" | "txDelay" | "skipWorked" | "dxOnly" | "autoClearFreq"
+                | "splitFakeIt" | "alertNewCountry" | "soundOnLog" | "logSound")),
+        "start" | "callCQ" | "stop" | "halt" | "skip" | "manual" | "strategy" | "mode" | "band"
+        | "txFreq" | "rxFreq" | "clearSpot" | "call" | "callStation" | "tune" | "autotune"
+        | "dismissNotice" | "dismissSwr" | "refreshPropagation" | "testSound" => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn remote_controls_preserve_operating_access_and_protect_setup() {
+    for action in ["start", "stop", "halt", "call", "tune", "band"] {
+        assert!(remote_control(action, None), "{action}");
+    }
+    assert!(remote_control("set", Some("depth=2")));
+    for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
+        assert!(!remote_control("set", Some(&format!("{key}=1"))), "{key}");
+    }
+    for action in ["connect", "importWSJTX", "openLogFolder", "reloadLog", "lotwUploadLog", "future"] {
+        assert!(!remote_control(action, None), "{action}");
     }
 }
 
@@ -60,7 +95,7 @@ fn host_name() -> &'static str {
 impl Inner {
     // MARK: State (the Dashboard, every second)
 
-    fn web_state(&self) -> Value {
+    fn web_state(&self, local: bool) -> Value {
         let now = qso_common::now();
         let m = self.mode();
         let slot = m.slot(now);
@@ -188,7 +223,7 @@ impl Inner {
         let clock = self.clock_dt().map(|(dt, count)| json!({"dt": dt, "count": count})).unwrap_or(Value::Null);
         let psk_version = self.psk.last_fetch().unwrap_or(0.0);
         json!({
-            "now": now, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
+            "now": now, "local": local, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "versions": {
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
@@ -467,7 +502,7 @@ impl Inner {
         }
     }
 
-    fn web_settings(&self) -> Value {
+    fn web_settings(&self, local: bool) -> Value {
         let radio_text = match self.radio.state() {
             RadioState::Connected(rig) => format!("{rig} connected · {:.3} MHz", self.radio.dial_hz() as f64 / 1e6),
             RadioState::Failed(why) => why,
@@ -480,7 +515,7 @@ impl Inner {
             }
         };
         let simulated = files::simulate();
-        let (ports, inputs, outputs): (Vec<Value>, Vec<Value>, Vec<Value>) = if simulated {
+        let (ports, inputs, outputs): (Vec<Value>, Vec<Value>, Vec<Value>) = if simulated || !local {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
             (
@@ -489,30 +524,30 @@ impl Inner {
                 qso_audio::AudioDevices::outputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
             )
         };
-        let locations = if simulated { Vec::new() } else { qso_data::LoTW::station_locations() };
+        let locations = if simulated || !local { Vec::new() } else { qso_data::LoTW::station_locations() };
         let decoder = if self.decoder_in_use.is_empty() {
             if qso_ftx::JT9Decoder::executable().is_some() { "WSJT-X (jt9)".to_string() } else { "QSO Studio".into() }
         } else {
             self.decoder_in_use.clone()
         };
         json!({
-            "hostName": host_name(),
-            "wsjtxFound": !simulated && qso_common::paths::wsjtx_ini().exists(),
+            "hostName": host_name(), "local": local,
+            "wsjtxFound": local && !simulated && qso_common::paths::wsjtx_ini().exists(),
             "station": {"call": if self.s.privacy_mode { self.shown_call() } else { self.s.my_call.clone() },
                         "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
-            "radio": self.web_radio(radio_text, ports),
-            "audio": {"in": self.s.audio_in, "right": self.s.in_right, "out": self.s.audio_out, "attenuation": self.s.attenuation,
+            "radio": if local { self.web_radio(radio_text, ports) } else { json!({"text": radio_text}) },
+            "audio": {"in": local.then_some(&self.s.audio_in), "right": self.s.in_right, "out": local.then_some(&self.s.audio_out), "attenuation": self.s.attenuation,
                       "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs},
             "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4,
                           "skipWorked": self.s.skip_worked, "dxOnly": self.s.dx_only, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
                           "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
                           "depth": self.s.depth, "decoder": decoder},
-            "log": {"path": files::log_path().display().to_string(), "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
-            "lotw": {"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
+            "log": {"path": if local { files::log_path().display().to_string() } else { String::new() }, "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
+            "lotw": local.then(|| json!({"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
                      "busy": self.lotw.busy(), "tqsl": !simulated && qso_data::LoTW::find_tqsl().is_some(),
                      "locations": locations.into_iter()
                         .map(|l| json!({"id": l.name, "label": if l.call.is_empty() { l.name.clone() } else { format!("{} · {}", l.name, l.call) }}))
-                        .collect::<Vec<_>>()},
+                        .collect::<Vec<_>>()})),
             "alerts": {"alertNewCountry": self.s.alert_new_country, "privacyMode": self.s.privacy_mode},
             "web": {"urls": self.web_urls, "enabled": self.s.web_enabled},
         })

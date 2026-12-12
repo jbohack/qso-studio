@@ -1,6 +1,6 @@
 //! QSO Studio for Windows, macOS and Linux.
 //!
-//!   qso-studio              the app in its own window (and on the network for a phone)
+//!   qso-studio              the app in its own window (optional network access for a phone)
 //!   qso-studio --browser    the app in the default web browser instead of a window
 //!   qso-studio --headless   no window (a shack PC or Raspberry Pi): use it from a phone or browser
 //!   qso-studio --port N     listen on port N (default 8075, or QSOSTUDIO_WEB_PORT)
@@ -96,7 +96,7 @@ fn show(ui: Ui, url: String, _on_close: impl FnOnce() + Send + 'static) {
     if ui == Ui::Browser {
         open_browser(&url);
     } else {
-        eprintln!("Running without a window: open {url} (or this computer's address) in a browser");
+        eprintln!("Running without a window: open {url} in a browser on this computer");
     }
     park();
 }

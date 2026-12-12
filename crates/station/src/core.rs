@@ -2881,6 +2881,24 @@ mod tests {
             assert!(!result.ok, "{action}");
             assert!(result.message.contains("dry run"), "{action}: {}", result.message);
         }
+        // Exercise the actual client permissions without opening a LAN listener.
+        use crate::web::Handler;
+        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)) };
+        assert!(!api.perform("set", Some("webEnabled=1"), false).ok);
+        assert!(!api.perform("set", Some("depth=2"), false).ok);
+        assert!(api.perform("set", Some("webEnabled=1"), true).ok);
+        assert!(api.perform("set", Some("depth=2"), false).ok);
+        assert!(!api.perform("set", Some("rigType=auto"), false).ok);
+        assert!(api.perform("halt", None, false).ok);
+        let phone: serde_json::Value = serde_json::from_slice(&api.api("settings", &HashMap::new(), false).unwrap()).unwrap();
+        assert_eq!(phone["local"], false);
+        assert!(phone["lotw"].is_null());
+        assert!(phone["audio"]["in"].is_null() && phone["audio"]["out"].is_null());
+        assert_eq!(phone["log"]["path"], "");
+        assert!(api.perform("set", Some("webEnabled=0"), true).ok);
+        assert!(!api.perform("set", Some("depth=1"), false).ok);
+        assert!(api.api("settings", &HashMap::new(), false).is_none());
+        drop(api); // Join the radio worker before checking the listener.
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
