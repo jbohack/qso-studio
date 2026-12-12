@@ -286,6 +286,7 @@ pub struct Inner {
     pub space: Arc<SpaceWeather>,
     pub psk: Arc<PskReporter>,
     pub cty: Arc<CountryFile>,
+    pub(crate) goals: crate::goals::Goals,
     psk_ctx: Arc<Mutex<PskContext>>,
     jobs: Sender<Job>,
     decode_tx: Sender<DecodeJob>,
@@ -398,6 +399,7 @@ impl Inner {
             regions: Arc::new(RegionLookup::open_default()),
             space: Arc::new(SpaceWeather::new()),
             psk: Arc::new(PskReporter::new(cty.clone())),
+            goals: crate::goals::Goals::open(&data, &s, &cty),
             cty,
             psk_ctx,
             jobs,
@@ -691,6 +693,9 @@ impl Inner {
     }
 
     pub fn sync_engine(&mut self) {
+        if self.goals.change_station(&self.s) {
+            self.reload_log();
+        }
         // A manual Call CQ runs the engine in Run whatever the operating mode: a settings change
         // mustn't switch it to Hunt (and end it) halfway.
         let op = self.op_mode();
@@ -768,6 +773,7 @@ impl Inner {
             return;
         }
         let was = std::mem::replace(&mut self.band_seen, b.clone());
+        self.goals.reset_preference();
         if b.is_empty() || was.is_empty() || !(self.running || self.tx_queued()) {
             return;
         }
@@ -781,6 +787,9 @@ impl Inner {
     fn watch_radio(&mut self) {
         let connected = self.radio_connected();
         let was = self.radio_was_connected;
+        if !connected {
+            self.goals.reset_preference();
+        }
         self.radio_was_connected = connected;
         let now = uptime();
         if connected {
@@ -1130,6 +1139,10 @@ impl Inner {
 
     pub fn tick(&mut self) {
         let now = qso_common::now();
+        self.goals.expire(now as i64);
+        if self.woke_from_sleep || self.wsjtx_running {
+            self.goals.reset_preference();
+        }
         // The computer slept (the clock jumped): what was scheduled is stale; never key late.
         if std::mem::take(&mut self.woke_from_sleep) && (self.running || self.tuning || self.radio.transmitting() || self.tx_queued()) {
             self.halt_tx();
@@ -1171,6 +1184,7 @@ impl Inner {
         self.watch_band();
         // Keep "running" in step with the sequencer (it can stop by itself).
         if self.running && !self.engine.running() && !self.tuning {
+            self.goals.reset_preference();
             self.running = false;
             let op = self.op_mode();
             self.engine.set_mode(op); // after a one-shot CQ
@@ -1441,6 +1455,9 @@ impl Inner {
                 }
             }
             dict.insert(r.call.clone(), entry);
+            if r.kind == Kind::Cq && !self.s.privacy_mode && d.band() == r.band && d.mode == self.mode() {
+                self.goals.observe(&d, &r.call, &r.country, now);
+            }
 
             if r.kind == Kind::Cq && r.new_country && self.s.alert_new_country && now - self.last_alert.get(&r.country).copied().unwrap_or(0.0) > 600.0 {
                 self.last_alert.insert(r.country.clone(), now);
@@ -1655,6 +1672,9 @@ impl Inner {
         let cty2 = self.cty.clone();
         let (b1, b2) = (b.clone(), b.clone());
         let mut c = EngineContext::new(&b, self.dial_hz(), self.mode(), self.s.tx_freq);
+        if self.op_mode() == OpMode::Hunt && !self.s.manual_control && !self.s.privacy_mode && !self.wsjtx_running && self.radio_connected() {
+            c.goal_match = self.goals.hunt(self.cty.clone(), b, self.mode(), qso_common::now());
+        }
         c.worked_on_band = Arc::new(move |call: &str| cb.contains(&format!("{call}|{b1}|{today}")));
         c.tier = Arc::new(move |call: &str, grid: Option<&str>| {
             if let Some(e) = cty.entity(call) {
@@ -1766,6 +1786,7 @@ impl Inner {
     /// Stops the automation. A transmission already on the air finishes (as in WSJT-X); one that
     /// hasn't started yet is cancelled. Halt Tx stops the current one too.
     pub fn stop(&mut self) {
+        self.goals.reset_preference();
         self.engine.stop("Stopped");
         let op = self.op_mode();
         self.engine.set_mode(op);
@@ -1776,7 +1797,7 @@ impl Inner {
     }
 
     /// A transmission is on the air or still to come.
-    fn tx_queued(&self) -> bool {
+    pub(crate) fn tx_queued(&self) -> bool {
         let now = qso_common::now();
         self.pending.iter().any(|p| !p.off.is_cancelled() && p.off_at > now)
     }
@@ -1813,6 +1834,7 @@ impl Inner {
 
     /// Stops transmitting now (and the automation).
     pub fn halt_tx(&mut self) {
+        self.goals.reset_preference();
         self.cancel_pending_tx(true);
         self.pending.clear();
         if self.tuning {
@@ -1945,6 +1967,7 @@ impl Inner {
             return;
         }
         self.s.mode = m.name().into();
+        self.goals.reset_preference();
         self.save("mode");
         self.processed.clear();
         if self.running || self.tuning || self.radio.transmitting() || self.tx_queued() {
@@ -1958,6 +1981,9 @@ impl Inner {
     }
 
     pub fn set_op_mode(&mut self, m: OpMode) {
+        if self.op_mode() != m {
+            self.goals.reset_preference();
+        }
         self.s.op_mode = m.id().into();
         self.save("opMode");
         self.engine.set_mode(m);
@@ -1967,6 +1993,9 @@ impl Inner {
     /// Manual: nothing is called by itself; you pick a station (or Call CQ) and that one QSO is
     /// worked, then it waits for you again. Automatic: Start runs the strategy.
     pub fn set_manual_control(&mut self, on: bool) {
+        if self.s.manual_control != on {
+            self.goals.reset_preference();
+        }
         self.s.manual_control = on;
         self.save("manualControl");
         if on && self.running && !self.engine.is_one_shot() {
@@ -2381,6 +2410,7 @@ impl Inner {
             return false;
         };
         let before = self.s.rig_config();
+        self.goals.reset_preference();
         self.s.apply_wsjtx(&w);
         self.save("import");
         self.sync_engine();
@@ -2403,6 +2433,7 @@ impl Inner {
     // MARK: Radio
 
     pub fn connect_radio(&mut self) {
+        self.goals.reset_preference();
         self.disconnected_by_hand = false;
         self.radio.connect(&self.s.rig_config());
         if simulate() {
@@ -2540,7 +2571,9 @@ impl Inner {
             fields.push(("tx_pwr", format!("{}", p as i64)));
         }
         let record = adif::record(&fields);
-        if !self.local_log.as_ref().is_some_and(|log| log.append(record.clone())) {
+        if self.local_log.as_ref().is_some_and(|log| log.append(record.clone())) {
+            self.goals.pending(&q, &self.cty);
+        } else {
             let text = format!("Couldn't queue {} for the local log. Copy the contact from this session before closing QSO Studio.", q.call);
             self.log(text.clone());
             self.notice = Some(text);
@@ -2598,12 +2631,14 @@ impl Inner {
     /// Reads the logs again (in the background). Bumped per reload: an older one finishing last
     /// would put back worked-before sets without the QSO just logged.
     pub fn reload_log(&mut self) {
+        let load_goals = self.goals.log_loader();
         self.log_generation += 1;
         let gen = self.log_generation;
         let jobs = self.jobs.clone();
         let cty = self.cty.clone();
         std::thread::spawn(move || {
             let st = LogStats::load(&files::logs_read(), &cty);
+            let progress = load_goals(&cty);
             let mut cb = HashSet::new();
             let mut calls = HashSet::new();
             let mut ents = HashSet::new();
@@ -2627,6 +2662,9 @@ impl Inner {
                     return;
                 }
                 me.stats = Arc::new(st);
+                if !me.goals.install_log(progress) {
+                    me.reload_log();
+                }
                 me.worked_call_band = cb;
                 me.worked_calls = calls;
                 me.worked_entities = ents;
@@ -2911,11 +2949,11 @@ mod tests {
                 .output()
                 .unwrap();
             std::fs::remove_dir_all(dir).unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return;
         }
 
-        let (jobs, _jobs_rx) = mpsc::channel();
+        let (jobs, jobs_rx) = mpsc::channel();
         let (decode_tx, _decode_rx) = mpsc::channel();
         let (settings, origin) = Settings::load();
         let mut station = Inner::new(settings, origin, jobs, decode_tx);
@@ -2978,11 +3016,119 @@ mod tests {
         assert!(phone["lotw"].is_null());
         assert!(phone["audio"]["in"].is_null() && phone["audio"]["out"].is_null());
         assert_eq!(phone["log"]["path"], "");
+        exercise_goals(&api, jobs_rx);
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
+        assert!(api.api("goals", &HashMap::new(), false).is_none());
         assert!(!api.perform("set", Some("depth=1"), false).ok);
         assert!(api.api("settings", &HashMap::new(), false).is_none());
         drop(api); // Join the radio worker before checking the listener.
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    // Run inside the existing isolated child, using its real logger, simulated rig and API.
+    fn exercise_goals(api: &crate::api::Api, jobs: Receiver<Job>) {
+        use crate::web::Handler;
+        use serde_json::{json, Value};
+        let get = |name: &str| -> Value {
+            serde_json::from_slice(&api.api(name, &HashMap::new(), true).unwrap()).unwrap()
+        };
+        let post = |name: &str, payload: &Value, local| api.perform(name, Some(&payload.to_string()), local);
+        for setting in ["privacyMode=0", "myCall=K1ABC", "myGrid=FN42"] {
+            assert!(api.perform("set", Some(setting), true).ok);
+        }
+        assert!(api.perform("connect", None, true).ok);
+        let d = {
+            let mut me = api.inner.lock().unwrap();
+            me.set_manual_control(false);
+            me.set_op_mode(OpMode::Hunt);
+            let mode = me.mode();
+            let d = Decode::new(mode.slot(qso_common::now()), mode, -17, 0., 1234, "CQ JA1ABC PM95", me.dial_hz());
+            me.ingest(std::slice::from_ref(&d));
+            d
+        };
+        let mut draft = json!({
+            "expectedRevision": get("goals")["revision"], "id": null, "label":"Tokyo test", "kind":"grid",
+            "targets":["pm95aa"], "count":1, "bands":[d.band()], "modes":[d.mode.name()],
+            "completion":"watch", "notify":true, "expiresUtc": null
+        });
+        let preview = post("goalPreview", &draft, true);
+        assert!(preview.ok && preview.message.contains("1 matching"), "{}", preview.message);
+        assert!(get("goals")["items"].as_array().unwrap().is_empty());
+        assert!(!post("goalSave", &draft, false).ok);
+        assert!(post("goalSave", &draft, true).ok);
+        assert!(!post("goalSave", &draft, true).ok);
+        assert_eq!(get("state")["cqs"][0]["goalReason"], "Watching · PM95");
+        assert_eq!(get("roster")["entries"][0]["goalGrid"], "PM95");
+        assert_eq!(get("map")["heard"][0]["goalReason"], "Watching · PM95");
+        let choice = || json!({"id": "g1", "expectedRevision": get("goals")["revision"]});
+        let prefer = || {
+            let mut p = choice();
+            p["enabled"] = true.into();
+            assert!(!post("goalPreference", &p, false).ok);
+            let result = post("goalPreference", &p, true);
+            assert!(result.ok, "{}", result.message);
+        };
+        assert!(api.inner.lock().unwrap().context().goal_match.is_none());
+        prefer();
+        {
+            let mut me = api.inner.lock().unwrap();
+            assert!(!me.running && !me.tx_queued() && !me.radio.transmitting());
+            let matches = me.context().goal_match.unwrap();
+            assert!(matches(&d, "JA1ABC", Some("PM95")));
+            assert!(!matches(&Decode { ap: 1, ..d.clone() }, "JA1ABC", Some("PM95")));
+            me.stop();
+            assert!(me.context().goal_match.is_none());
+        }
+        prefer();
+        assert!(post("goalPause", &choice(), false).ok);
+        assert!(get("state")["goal"].is_null());
+        assert!(post("goalActivate", &choice(), false).ok);
+        assert_eq!(get("goals")["prefer"], false);
+        prefer();
+        {
+            let mut me = api.inner.lock().unwrap();
+            me.goals = crate::goals::Goals::open(&files::support_dir(), &me.s, &me.cty);
+        }
+        assert_eq!(get("goals")["prefer"], false);
+        assert_eq!(get("goals")["selectedId"], "g1");
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(get("goals")["items"].as_array().unwrap().is_empty());
+        assert!(get("state")["goal"].is_null());
+        assert_eq!(get("roster")["entries"][0]["goalReason"], "");
+        assert!(!post("goalDelete", &choice(), true).ok);
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        let stale = choice();
+        assert!(api.perform("set", Some("myGrid=FN43"), true).ok);
+        assert!(!post("goalActivate", &stale, true).ok);
+        assert_eq!(get("state")["goal"]["available"], false);
+        assert!(api.perform("set", Some("myGrid=FN42"), true).ok);
+        draft["expectedRevision"] = get("goals")["revision"].clone();
+        draft["id"] = "g1".into();
+        draft["completion"] = "worked".into();
+        assert!(post("goalSave", &draft, true).ok);
+        let wait_for = |key: &str| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while get("state")["goal"][key] != true {
+                let job = jobs.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap();
+                job(&mut api.inner.lock().unwrap());
+            }
+        };
+        wait_for("available");
+        prefer();
+        let now = qso_common::now();
+        api.inner.lock().unwrap().log_qso(QsoRecord {
+            call: "JA1ABC".into(), grid: "PM95".into(), sent: "-17".into(), rcvd: "-10".into(),
+            start: now - 60., end: now, band: d.band(), mode: d.mode, dial_hz: d.dial_hz,
+            tx_freq: 1000, manual: true, answered_cq: false,
+        });
+        assert_eq!(get("state")["goal"]["status"], "Logged · Saving");
+        wait_for("complete");
+        assert_eq!(get("goals")["prefer"], false);
+        assert_eq!(get("state")["goal"]["notice"], "Goal complete");
+        assert_eq!(get("roster")["entries"][0]["goalReason"], "");
+        assert!(!post("goalDelete", &choice(), false).ok);
+        assert!(post("goalDelete", &choice(), true).ok);
+        assert!(get("goals")["items"].as_array().unwrap().is_empty());
     }
 
     #[test]

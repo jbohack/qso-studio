@@ -132,6 +132,35 @@ Pick a strategy and press **Start**. Stay with the station while it operates.
 
 </details>
 
+### Goals
+
+Open **Goals** from the Dashboard, the sidebar or **More** on a phone. On the station
+computer, choose **New goal** or open a station's details to watch its call or received grid.
+Choose the bands and modes, then **Preview matches** to count recent CQs. **Save & watch**
+highlights matches and explains them on the Dashboard and in the Call Roster. Only one goal
+can be active. **Matches goal** filters the roster on this screen only.
+
+- Watch exact calls (including portable suffixes), countries or four-character grid squares.
+  Keep watching, set an expiry, or finish when all targets are worked or confirmed.
+  Optional in-app notices repeat at most once per target and band in ten minutes.
+- For **New grid squares** and **New entity**, the starting point is what you've already
+  worked in those bands and modes. Only later contacts count. **Pause** keeps that starting
+  point. **Start over** replaces it with the current log.
+- Progress uses the station and WSJT-X logs. A contact needs the same station call and
+  station grid, including grid precision. Changing either suspends the goal. Countries use
+  the current `cty.dat`. Confirmation requires `LOTW_QSL_RCVD=Y` in the local ADIF data.
+  The LoTW user badge and an upload alone don't count. Goals doesn't download confirmations.
+- Watch leaves normal selection in place. To **Prefer in Hunt**, select Automatic and Hunt
+  on the station computer while connected and idle on a matching band and mode. Press
+  **Start** separately. Callers still come first. Among eligible CQs, Hunt considers new
+  countries first, then goal matches, then its usual priorities. A match never bypasses
+  exclusions or interrupts a contact. Manual, Auto and Run keep their usual behavior.
+- Completion or pausing returns Hunt to normal priority. Use **Stop** or **Halt Tx** to stop
+  operating. Preference clears on stop, disconnect, sleep, restart, a band or mode change,
+  a change of station or goal, or enabling privacy mode. A saved Watch survives restart.
+  A phone on the trusted network can view, pause and activate saved goals in Watch.
+  Privacy mode hides goal details on all screens.
+
 ### Keyboard shortcuts
 
 | Action | Windows and Linux | macOS |
@@ -150,6 +179,7 @@ Pick a strategy and press **Start**. Stay with the station while it operates.
 | **Dashboard** | Map, current contact, waterfall, CQs from the latest period and clock check |
 | **Band Activity** | Full decode lists (as in WSJT-X), Rx frequency, Tune |
 | **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
+| **[Goals](#goals)** | Watch a call, country or grid, follow progress and optionally prefer matching CQs in Hunt |
 | **Map** | Stations on the air and the grids you've worked |
 | **Propagation** | Band conditions |
 | **PSK Reporter** | Reception map, signal reports, distances and receivers by band and continent |
@@ -398,6 +428,8 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | File | Contents |
 |---|---|
 | `settings.json` | Settings |
+| `goals-v1.json` | Saved goals, station call and grid, starting points and active selection. If unreadable, back it up and repair it or move it aside before restarting. |
+| `goals-v1.lock` | Coordinates goal updates across instances |
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
 | `ALL.TXT` | Every decode and transmission |
 | `lotw_queue.json` | Contacts waiting to upload |

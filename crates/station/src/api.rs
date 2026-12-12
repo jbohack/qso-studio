@@ -30,6 +30,7 @@ impl Handler for Api {
         }
         let v = match name {
             "state" => me.web_state(local),
+            "goals" => me.web_goals(local),
             "decodes" => me.web_decodes(),
             "roster" => me.web_roster(),
             "map" => me.web_map(q.get("all").map(String::as_str) == Some("1")),
@@ -55,6 +56,9 @@ impl Handler for Api {
         if !local && (!me.s.web_enabled || !remote_control(action, value)) {
             return ActionResult::fail("Use QSO Studio on the station computer to change this");
         }
+        if action.starts_with("goal") {
+            return crate::goals::perform(&self.inner, me, action, value);
+        }
         me.web_perform(action, value)
     }
 }
@@ -63,6 +67,7 @@ impl Handler for Api {
 /// until explicitly reviewed for use from the network.
 fn remote_control(action: &str, value: Option<&str>) -> bool {
     match action {
+        "goalActivate" | "goalPause" => true,
         "set" => matches!(value.and_then(|s| s.split_once('=')).map(|(key, _)| key),
             Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "watchdogMinutes" | "rosterMinutes"
                 | "txMaxHz" | "depth" | "attenuation" | "txDelay" | "skipWorked" | "dxOnly" | "autoClearFreq"
@@ -76,10 +81,13 @@ fn remote_control(action: &str, value: Option<&str>) -> bool {
 
 #[test]
 fn remote_controls_preserve_operating_access_and_protect_setup() {
-    for action in ["start", "stop", "halt", "call", "tune", "band"] {
+    for action in ["start", "stop", "halt", "call", "tune", "band", "goalActivate", "goalPause"] {
         assert!(remote_control(action, None), "{action}");
     }
     assert!(remote_control("set", Some("depth=2")));
+    for action in ["goalSave", "goalPreview", "goalDelete", "goalRestart", "goalPreference"] {
+        assert!(!remote_control(action, None), "{action}");
+    }
     for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
         assert!(!remote_control("set", Some(&format!("{key}=1"))), "{key}");
     }
@@ -230,7 +238,9 @@ impl Inner {
         json!({
             "now": now, "local": local, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
+            "goal": self.web_goal(),
             "versions": {
+                "goals": self.goal_version(),
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
                 "log": format!("{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0)),
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
@@ -284,7 +294,9 @@ impl Inner {
 
     /// A line in Calling You / CQs Now.
     fn web_row(&self, r: &DecodeRow) -> Value {
+        let (reason, grid) = self.goal_row(r.decode.as_ref(), &r.call, &r.country);
         json!({
+            "goalReason": reason, "goalGrid": grid,
             "id": r.id.to_string(), "call": r.call, "snr": opt(r.snr), "country": r.country, "dx": self.is_dx(&r.call),
             "region": self.region(&r.call, false).unwrap_or_default(), "workedBand": r.worked_band,
             "badge": if r.new_country { "NEW" } else if r.new_country_band { "BAND" } else if r.new_grid { "GRID" } else { "" },
@@ -324,7 +336,10 @@ impl Inner {
     fn web_roster(&self) -> Value {
         json!({
             "minutes": self.s.roster_minutes, "band": self.band(), "mode": self.mode().name(),
-            "entries": self.roster.iter().map(|e| json!({
+            "entries": self.roster.iter().map(|e| {
+                let (reason, grid) = self.goal_row(Some(&e.decode), &e.call, &e.country);
+                json!({
+                "goalReason": reason, "goalGrid": grid,
                 "call": e.call, "kind": e.kind.name(), "tag": e.tag().unwrap_or(""), "newCountry": e.new_country,
                 "newCountryBand": e.new_country_band, "newGrid": e.new_grid, "country": e.country, "dx": self.is_dx(&e.call),
                 "region": self.region(&e.call, false).unwrap_or_default(),
@@ -332,7 +347,7 @@ impl Inner {
                 "heading": e.bearing.map(|b| format!("{}° {}", b.round() as i64, Geo::compass(b))).unwrap_or_default(),
                 "snr": e.snr, "freq": e.freq, "lotw": e.lotw, "message": self.redact(&e.message), "workedBand": e.worked_band,
                 "workedAny": e.worked_any, "heard": fmt::local(e.last_heard, "%H:%M:%S"),
-            })).collect::<Vec<_>>(),
+            })}).collect::<Vec<_>>(),
         })
     }
 
@@ -357,6 +372,7 @@ impl Inner {
             .iter()
             .filter_map(|s| {
                 let p = Geo::place(&s.call, &s.grid)?;
+                let (reason, grid) = self.goal_row(Some(&s.decode), &s.call, &s.country);
                 let is_target = Calls::same(&s.call, &target);
                 let mut info = format!("{}{} · {} dB", s.call, if s.country.is_empty() { String::new() } else { format!(" · {}", s.country) }, s.snr);
                 if let Some(km) = s.km {
@@ -370,6 +386,7 @@ impl Inner {
                 }
                 Some(json!({
                     "call": s.call, "at": ll(p), "kind": s.kind.name(), "workedBand": s.worked_band,
+                    "goalReason": reason, "goalGrid": grid,
                     "ringed": s.tag().is_some(), "isTarget": is_target, "dx": self.is_dx(&s.call),
                     "labelled": is_target || s.kind == Kind::ToMe || s.new_country || s.new_country_band,
                     "info": info, "message": self.redact(&s.message),
@@ -833,7 +850,10 @@ impl Inner {
             }
             "lotwUpload" => self.s.lotw_upload = on,
             "alertNewCountry" => self.s.alert_new_country = on,
-            "privacyMode" => self.s.privacy_mode = on,
+            "privacyMode" => {
+                self.s.privacy_mode = on;
+                self.goals.reset_preference();
+            }
             "connectAtLaunch" => self.s.connect_at_launch = on,
             "webEnabled" => {
                 self.s.web_enabled = on;

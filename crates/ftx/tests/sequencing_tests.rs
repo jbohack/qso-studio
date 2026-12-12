@@ -468,3 +468,62 @@ fn t9_busy_fox() {
         "stopped after 5 minutes"
     );
 }
+
+#[test]
+fn hunt_goal_changes_leave_active_exchange_alone() {
+    for mode in FtxMode::ALL {
+        let mut e = engine(OpMode::Hunt);
+        let mut c = EngineContext::new("40m", 7_074_000, mode, 1500);
+        c.goal_match = Some(Arc::new(|_, call, _| call == "K1ABC"));
+        let period = |e: &mut QSOEngine, slot, msgs: &[&str], c: &EngineContext| {
+            let heard = e.plan().map(|p| p.slot) != Some(slot);
+            let decodes: Vec<_> = msgs
+                .iter()
+                .map(|m| Decode::new(slot, mode, -10, 0.1, 1200, *m, c.dial_hz))
+                .collect();
+            e.process(slot, &decodes, heard, c, T0 + mode.start_of_slot(slot))
+        };
+
+        period(&mut e, 100, &["CQ K1ABC FN42"], &c);
+        assert_eq!(msg(&e), "K1ABC KD0TST DM79");
+        period(&mut e, 101, &[], &c);
+        c.goal_match = Some(Arc::new(|_, call, _| call == "W9XYZ"));
+        let ev = period(&mut e, 102, &["CQ W9XYZ EN52", "CQ K1ABC FN42"], &c);
+        assert_eq!(msg(&e), "K1ABC KD0TST DM79");
+        assert!(!ev.iter().any(|ev| matches!(ev, Event::Started(_))));
+        period(&mut e, 103, &[], &c);
+        let ev = period(&mut e, 104, &["CQ W9XYZ EN52", "KD0TST K1ABC -08"], &c);
+        assert_eq!(msg(&e), "K1ABC KD0TST R-10");
+        assert!(logs(&ev).is_empty());
+
+        c.goal_match = None;
+        period(&mut e, 105, &[], &c);
+        let ev = period(&mut e, 106, &["KD0TST K1ABC RR73"], &c);
+        assert_eq!(msg(&e), "K1ABC KD0TST 73");
+        let records = logs(&ev);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].call, "K1ABC");
+        period(&mut e, 107, &[], &c);
+        let ev = period(&mut e, 108, &["CQ W9XYZ EN52"], &c);
+        assert!(logs(&ev).is_empty());
+        assert_eq!(msg(&e), "W9XYZ KD0TST DM79");
+        assert!(e.running());
+    }
+}
+
+#[test]
+fn hunt_goal_does_not_extend_pileup_patience_or_override_cooldown_and_ignore() {
+    let mut e = engine(OpMode::Hunt);
+    let mut c = ctx();
+    c.goal_match = Some(Arc::new(|_, call, _| call == "K1ABC"));
+    pc(&mut e, 100, &["CQ K1ABC FN42"], &c);
+    assert_eq!(msg(&e), "K1ABC KD0TST DM79");
+    pc(&mut e, 101, &[], &c);
+    let ev = pc(&mut e, 102, &["N0ABC K1ABC -10", "CQ W9XYZ EN52"], &c);
+    assert!(ev.contains(&Event::GaveUp("K1ABC".into())));
+    assert_eq!(msg(&e), "W9XYZ KD0TST DM79");
+    assert_eq!(e.skip(at(103)), Some(Event::GaveUp("W9XYZ".into())));
+    c.goal_match = Some(Arc::new(|_, call, _| panic!("{call} is in cooldown or ignored")));
+    pc(&mut e, 104, &["CQ K1ABC FN42", "CQ W9XYZ EN52"], &c);
+    assert!(e.plan().is_none());
+}

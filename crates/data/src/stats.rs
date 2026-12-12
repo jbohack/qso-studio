@@ -78,7 +78,7 @@ impl LogEntry {
             _ => None,
         };
         // FT4, not MFSK
-        let mode = r.get("submode").filter(|s| !s.is_empty()).or_else(|| r.get("mode")).cloned().unwrap_or_default().to_uppercase();
+        let mode = adif::mode(r).to_uppercase();
         Some(LogEntry {
             entity: cty.entity(&call),
             call,

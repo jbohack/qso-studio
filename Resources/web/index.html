@@ -72,6 +72,7 @@
             </div>
             <button class="btn small" id="clearSpot">Clear Spot</button>
             <button class="btn small toggle dx-toggle">DX only</button>
+            <button class="btn small" id="dashGoal" data-compact="Goals">Goals</button>
             <button class="btn small" id="dashTune">Tune</button>
             <button class="btn small" id="dashAtu">Antenna Tuner</button>
             <div class="meta">
@@ -176,9 +177,18 @@
         <div class="filter-row">
           <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
           <button class="btn small toggle dx-toggle">DX only</button>
+          <button class="btn small toggle" id="rGoalFilter" aria-pressed="false" hidden>Matches goal</button>
         </div>
         <div class="caption" id="rCaption"></div>
         <div class="list cards" id="rList"></div>
+      </section>
+
+      <section class="page" id="p-goals">
+        <div class="goals-content">
+          <div id="goalCurrent"></div>
+          <div id="goalEditor" hidden></div>
+          <div id="goalSaved"></div>
+        </div>
       </section>
 
       <!-- Map -->
@@ -231,7 +241,7 @@
 </div>
 
 <div id="sheetBack" class="sheet-back" hidden></div>
-<div id="sheet" class="sheet" hidden></div>
+<div id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden></div>
 <div id="swrAlert" class="alarm-back" hidden role="alertdialog" aria-modal="true" aria-labelledby="swrTitle"></div>
 <div id="toast" class="toast" hidden></div>
 

@@ -4,6 +4,7 @@
 //! - [`region`]: the state / province a grid square is in,
 //! - [`lotw`]: uploads to LoTW through TQSL,
 //! - [`stats`]: the log, its statistics, and the web page's log and statistics JSON,
+//! - [`goal_log`]: local log evidence for Goals,
 //! - [`psk`]: who hears you, from PSK Reporter,
 //! - [`propagation`]: space weather from N0NBH and NOAA SWPC.
 //!
@@ -12,6 +13,8 @@
 //! `version()` that changes whenever their data does.
 
 pub mod country;
+pub mod goal_log;
+pub mod goals;
 pub mod lotw;
 pub mod propagation;
 pub mod psk;

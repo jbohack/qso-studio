@@ -56,6 +56,7 @@ const ICON = {
   dash: svg('<rect x="3" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6"/>'),
   band: svg('<path d="M3 12h2l2-6 3 12 3-9 2 5 2-2h4"/>'),
   roster: svg('<circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><circle cx="17" cy="9" r="2.6"/><path d="M16 14.2c2.9.2 5 2.6 5 5.8"/>'),
+  goals: svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>'),
   map: svg('<path d="M9 4 3 6.5v13.5l6-2.5 6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>'),
   psk: svg('<circle cx="12" cy="12" r="1.6"/><path d="M12 13.6V21M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>'),
   prop: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/>'),
@@ -105,7 +106,7 @@ function toast(msg) {
 }
 
 /** Runs a control on the Mac. `confirm`: ask first (a sheet). */
-async function act(action, value = null, confirm = null) {
+async function act(action, value = null, confirm = null, report = toast) {
   if (confirm) {
     const ok = await ask(confirm);
     if (!ok) return false;
@@ -119,10 +120,10 @@ async function act(action, value = null, confirm = null) {
       body: JSON.stringify({ action, value: value == null ? null : String(value) }),
     });
     const j = await r.json().catch(() => ({}));
-    if (!j.ok) { toast(j.message || "Didn't work"); return false; }
-    if (j.message) toast(j.message);
+    if (!j.ok) { report(j.message || "Didn't work", false); return false; }
+    if (j.message) report(j.message, true);
   } catch (e) {
-    toast(e && e.name === "AbortError" ? "No answer from QSO Studio" : "Can't reach QSO Studio");
+    report(e && e.name === "AbortError" ? "No answer from QSO Studio" : "Can't reach QSO Studio", false);
     return false;
   } finally { clearTimeout(timer); }
   refreshState();
@@ -131,44 +132,85 @@ async function act(action, value = null, confirm = null) {
 
 // ---------------------------------------------------------------- sheet
 
-let sheetDone = null;
+let sheetDone = null, sheetFocus = null, sheetUpdate = null;
 function closeSheet(result) {
   $("sheet").hidden = true; $("sheetBack").hidden = true;
+  $("sheet").replaceChildren();
   const f = sheetDone; sheetDone = null;
+  sheetUpdate = null;
+  const focus = sheetFocus; sheetFocus = null;
+  if (focus && focus.isConnected) focus.focus({ preventScroll: true });
   if (f) f(result);
 }
 $("sheetBack").addEventListener("click", () => closeSheet(false));
+document.addEventListener("keydown", (e) => {
+  if (!sheetDone || S?.swrAlert) return;
+  if (e.key === "Escape") { e.preventDefault(); closeSheet(false); }
+  if (e.key !== "Tab") return;
+  const buttons = [...$("sheet").querySelectorAll("button:not(:disabled)")];
+  const first = buttons[0], last = buttons.at(-1);
+  if (e.shiftKey ? document.activeElement === first : document.activeElement === last) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  }
+});
 /** A bottom sheet: title, text, an optional message (mono), and buttons. Resolves with the value
  *  of the button pressed (false for Cancel). */
 function sheet({ title, text, msg, actions = [], list = null }) {
   return new Promise((resolve) => {
     if (sheetDone) closeSheet(false);
     sheetDone = resolve;
+    sheetFocus = document.activeElement;
     const s = $("sheet");
     const kids = [];
-    if (title) kids.push(h("div", { class: "s-title", text: title }));
+    if (title) kids.push(h("div", { id: "sheetTitle", class: "s-title", text: title }));
     if (text) kids.push(h("div", { class: "s-text", text }));
     if (msg) kids.push(h("div", { class: "s-msg", text: msg }));
     if (list) kids.push(h("div", { class: "s-list" }, list.map((it) =>
       h("button", { onclick: () => closeSheet(it.value) }, h("span", { html: it.icon || "" }), it.label))));
     kids.push(h("div", { class: "s-actions" },
-      actions.map((a) => h("button", { class: "btn " + (a.cls || ""), disabled: a.disabled, onclick: () => closeSheet(a.value ?? true) }, a.label)),
+      actions.map((a) => h("button", { class: "btn " + (a.cls || ""), "data-choice": a.value, disabled: a.disabled, onclick: () => closeSheet(a.value ?? true) }, a.label)),
       h("button", { class: "btn", onclick: () => closeSheet(false) }, "Cancel")));
     s.replaceChildren(...kids);
     s.hidden = false; $("sheetBack").hidden = false;
+    s.querySelector("button:not(:disabled)").focus({ preventScroll: true });
   });
 }
 const ask = (q) => sheet({ title: q.title || q, text: q.text, actions: [{ label: q.ok || "OK", cls: q.cls || "primary" }] });
 
 /** Tap on a station anywhere: what it sent, and Call. */
-async function stationSheet({ call, info, message, id, freq }) {
+async function stationSheet({ call, info, message, id, freq, goalReason, goalGrid, fresh }) {
   const can = S && S.canStart;
   const actions = [];
   if (id || call) actions.push({ label: "Call " + call, cls: "primary", value: "call", disabled: !can });
   if (freq != null) actions.push({ label: `Set Rx to ${freq} Hz`, value: "rx", disabled: !S });
-  const r = await sheet({ title: call, text: info, msg: message, actions });
+  const band = S?.band, mode = S?.mode.name;
+  const valid = () => !!S && $("offline").hidden && !S.swrAlert && S.band === band && S.mode.name === mode && (!fresh || fresh());
+  const canDraft = !!call && S && !S.privacy;
+  if (canDraft) actions.push({ label: "Watch call", value: "watchCall", disabled: !valid() });
+  if (canDraft && goalGrid) actions.push({ label: "Create goal for this grid", value: "watchGrid", disabled: !valid() });
+  const response = sheet({ title: call, text: join(info, goalReason ? `Goal match — ${goalReason}` : ""), msg: message, actions });
+  sheetUpdate = () => {
+    const validRow = valid();
+    for (const button of $("sheet").querySelectorAll("[data-choice]")) {
+      button.disabled = !validRow || (button.dataset.choice === "call" && !S.canStart);
+    }
+    let note = $("stationSheetStale");
+    if (!validRow && !note) {
+      note = h("div", { id: "stationSheetStale", class: "s-text", role: "status", text: "This selection is out of date. Close it and select the station again." });
+      $("sheet").querySelector(".s-actions").before(note);
+    }
+    if (note) note.hidden = validRow;
+  };
+  const r = await response;
+  if (!r || !valid()) return;
   if (r === "call") act(id ? "call" : "callStation", id || call);
   if (r === "rx") act("rxFreq", freq);
+  if (canDraft && !S.privacy && (r === "watchCall" || r === "watchGrid")) {
+    const grid = r === "watchGrid";
+    setPage("goals");
+    openGoalEditor(null, { kind: grid ? "grid" : "call", target: grid ? goalGrid : call });
+  }
 }
 
 // ---------------------------------------------------------------- pages and navigation
@@ -177,6 +219,7 @@ const PAGES = [
   { id: "dash", title: "Dashboard", icon: "dash", tab: "Dashboard" },
   { id: "band", title: "Band Activity", icon: "band", tab: "Band" },
   { id: "roster", title: "Call Roster", icon: "roster", tab: "Roster" },
+  { id: "goals", title: "Goals", icon: "goals" },
   { id: "map", title: "Map", icon: "map" },
   { id: "prop", title: "Propagation", icon: "prop" },
   { id: "psk", title: "PSK Reporter", icon: "psk" },
@@ -201,6 +244,7 @@ async function moreSheet() {
   if (r) setPage(r);
 }
 function setPage(id) {
+  if (page === "goals" && id !== page) goalsLoadSeq++;
   page = id; setPref("page", id);
   for (const p of PAGES) $("p-" + p.id).classList.toggle("on", p.id === id);
   const inMore = !PAGES.find((p) => p.id === id).tab;
@@ -229,7 +273,11 @@ async function refreshState() {
     // shouldn't make the bar jump, so it's smoothed (unless it moved a lot: a new clock).
     const off = s.now * 1000 - (t0 + t1) / 2;
     if (t1 - t0 < 400 || !lastOK) clockOffset = !lastOK || Math.abs(off - clockOffset) > 1000 ? off : clockOffset * 0.75 + off * 0.25;
+    const privacyChanged = S && S.privacy !== s.privacy;
+    const newGoalNotice = s.goal?.notice && s.goal.notice !== S?.goal?.notice;
     S = s; lastOK = t1;
+    if (privacyChanged) clearPrivateGoalState();
+    if (newGoalNotice && !s.privacy && !s.swrAlert && !s.notice && $("toast").hidden) toast(s.goal.notice);
     setOffline(false);
   } catch {
     checkOffline();
@@ -254,6 +302,8 @@ function setOffline(off) {
   if ($("offline").hidden === !off) return;
   $("offline").hidden = !off;
   document.body.classList.toggle("stale", off);
+  sheetUpdate?.();
+  if (page === "goals") renderGoals();
 }
 
 // ---------------------------------------------------------------- high-SWR alert
@@ -267,6 +317,8 @@ function renderSwrAlert() {
   if (!a) { if (swrShown) { el.hidden = true; el.replaceChildren(); swrShown = ""; } return; }
   if (swrShown === a.id) return;
   swrShown = a.id;
+  if (sheetDone) closeSheet(false);
+  if (page === "goals") renderGoals();
   const mhz = a.dialHz ? ` (${(a.dialHz / 1e6).toFixed(3)} MHz)` : "";
   const at = new Date(a.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   el.replaceChildren(h("div", { class: "alarm" },
@@ -304,6 +356,9 @@ function beepAlarm() {
 function render() {
   renderShell();
   renderSwrAlert();
+  sheetUpdate?.();
+  if (page === "goals") renderGoals();
+  if (page === "roster") renderRoster();
   if (page === "dash") renderDash();
   if (page === "band") renderBand();
   fetchForPage();
@@ -315,8 +370,9 @@ function fetchForPage(force = false) {
   const v = S.versions;
   const changed = (k, ver) => { if (force || seen[k] !== ver) { seen[k] = ver; return true; } return false; };
   if (page === "band" && changed("decodes", v.rows)) loadDecodes();
-  if (page === "roster" && changed("roster", v.rows)) loadRoster();
-  if ((page === "dash" || page === "map") && changed("map", v.rows + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000))) loadMap();
+  if (page === "roster" && changed("roster", goalRowsKey())) loadRoster();
+  if (page === "goals" && changed("goals", goalsKey())) loadGoals();
+  if ((page === "dash" || page === "map") && changed("map", goalRowsKey() + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000))) loadMap();
   if (page === "log" && changed("log", v.log)) loadLog();
   if (page === "stats" && changed("stats", v.log)) loadStats();
   if (page === "activity" && changed("events", v.events)) loadEvents();
@@ -330,7 +386,7 @@ function fetchForPage(force = false) {
 }
 
 function onPageShown() {
-  for (const k of ["decodes", "roster", "map", "log", "stats", "events", "prop", "settings"]) delete seen[k];
+  for (const k of ["decodes", "roster", "map", "goals", "log", "stats", "events", "prop", "settings"]) delete seen[k];
   if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
   if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
   if (S) render();
@@ -484,6 +540,14 @@ function renderDash() {
   bandSelect($("bandSel"), lockBand);
   stepper($("txStep"), "Tx", s.txFreq, "txFreq", !can);
   $("clearSpot").disabled = !can;
+  const goal = !s.privacy && s.goal;
+  const goalButton = $("dashGoal");
+  const goalName = goal ? `Goal · ${goal.label}` : "Goals";
+  setText(goalButton, goalName);
+  goalButton.dataset.compact = goal ? `Goal${goal.matches ? " · " + goal.matches : ""}` : "Goals";
+  goalButton.classList.toggle("goal-active", !!goal);
+  goalButton.title = goal ? join(goalName, goal.status, goal.prefer ? "Prefer in Hunt" : "Watch") : "Open Goals";
+  goalButton.setAttribute("aria-label", goalButton.title);
   tuneButtons($("dashTune"), $("dashAtu"), can);
   $("metaMeters").textContent = s.meters;
   const cd = s.clockDT, dtBad = cd && Math.abs(cd.dt) > 1 ? " bad" : cd && Math.abs(cd.dt) > 0.5 ? " warn" : "";
@@ -500,6 +564,7 @@ function renderDash() {
   drawWF();
   $("autoZoom").classList.toggle("on", pref("autoZoom", true));
 }
+$("dashGoal").addEventListener("click", () => setPage("goals"));
 
 function bandSelect(sel, disabled) {
   const s = S;
@@ -553,7 +618,11 @@ function renderContact() {
     h("span", { text: `${c.tries} ${c.tries === 1 ? "try" : "tries"}` }),
     h("button", { class: "btn small", onclick: () => act("skip", who) }, "Skip"),
   ] : []);
-  fill($("cBody"), JSON.stringify([c, s.manual]), () => {
+  const goal = !s.privacy && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
+  fill($("cBody"), JSON.stringify([c, s.manual, goal]), () => {
+    if (goal) return h("div", { class: "contact-goal" },
+      h("div", null, h("b", { text: goal.label }), h("div", { class: "hint", text: join(goal.status, matchingCQs(goal.matches)) })),
+      goalButton("View goal", () => setPage("goals")));
     if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station."
       : s.running ? "No contact yet: the station that answers shows here." : "Press Start: the contact in progress shows here." });
     const kids = [h("div", { class: "c-call" }, h("b", null, qrzLink(c.call)), h("span", { class: "where", text: join(c.country, c.region) }))];
@@ -592,15 +661,14 @@ function callMatch(call, message) {
   return (message || "").toUpperCase().split(/\s+/).some((t) => t.length >= 3 && t.includes(callQ) && /\d/.test(t) && /[A-Z]/.test(t)
     && !GRID4.test(t) && !/^(R?[+-]|RR73$)/.test(t));
 }
-for (const el of document.querySelectorAll(".callq")) {
-  el.addEventListener("input", () => {
-    callQ = el.value.toUpperCase().replace(/[^A-Z0-9/]/g, "");
-    for (const o of document.querySelectorAll(".callq")) if (o !== el) o.value = el.value;
-    if (S) renderCQs();
-    renderDecodes();
-    renderRoster();
-  });
+function updateCallFilter(value) {
+  callQ = value.toUpperCase().replace(/[^A-Z0-9/]/g, "");
+  for (const o of document.querySelectorAll(".callq")) if (o.value !== value) o.value = value;
+  if (S) renderCQs();
+  renderDecodes();
+  renderRoster();
 }
+for (const el of document.querySelectorAll(".callq")) el.addEventListener("input", () => updateCallFilter(el.value));
 
 // DX only (one setting, in the app: it also tells Hunt and Auto to answer only DX). The lists and
 // maps then show only stations from other countries, but never hide a station calling you, the one
@@ -631,6 +699,19 @@ function heardCell(r) {
     h("span", { text: r.heard }), dt ? h("span", { class: "hdt" + (Math.abs(r.dt) > 1 ? " warn" : ""), text: dt }) : null);
 }
 
+const goalBadge = (reason) => reason ? h("span", { class: "badge goal-badge", title: reason, text: "Goal" }) : null;
+const stationLink = (call, onclick, worked = false) => h("button", {
+  type: "button", class: "call station-link" + (worked ? " worked" : ""), onclick,
+  "aria-label": `Details for ${call}`,
+}, call);
+function showCQ(r, working = false) {
+  const fresh = () => [...S.cqs, ...S.callers].some((current) => current.id === r.id &&
+    current.call === r.call && current.goalReason === r.goalReason && current.goalGrid === r.goalGrid);
+  stationSheet({ call: r.call, id: working ? null : r.id, message: r.message,
+    info: join(dB(r.snr), r.country, r.region, r.workedBand ? "worked today" : ""),
+    fresh, goalReason: S.privacy ? "" : r.goalReason, goalGrid: S.privacy ? "" : r.goalGrid });
+}
+
 function renderCQs() {
   const s = S, can = s.canStart;
   const filtered = !!callQ || dxOn();
@@ -640,25 +721,28 @@ function renderCQs() {
   const qc = $("qCount");
   qc.textContent = filtered ? `${cqs.length} of ${s.cqs.length}` + (dxOn() && !callQ ? " · DX" : "") : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length);
   qc.style.color = fresh ? "var(--new)" : "";
-  fill($("qList"), JSON.stringify([s.callers, cqs, can, callQ]), () => {
+  fill($("qList"), JSON.stringify([s.callers, cqs, can, callQ, s.privacy]), () => {
     if (!s.callers.length && !cqs.length) return h("div", { class: "empty", text: callQ
       ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : dxOn() ? `No DX calling CQ in the latest period (DX only: outside ${s.myCountry || "your country"}).` : "Stations calling CQ appear here after each period." });
     const rows = [];
-    for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.id, message: r.message, info: join(dB(r.snr), r.country, r.region) }) },
+    for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => !e.target.closest("button") && showCQ(r) },
       h("span", { class: "arrow-in", text: "↙" }),
       h("div", { class: "mid" },
-        h("div", { class: "l1" }, h("span", { class: "call", text: r.call }), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
+        h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r)), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
+          goalBadge(!s.privacy && r.goalReason),
           h("span", { class: "hint", text: join(r.snr != null ? signed(r.snr) + " dB" : "", r.country, r.region) })),
-        h("div", { class: "l2 mono", text: r.message })),
+        h("div", { class: "l2 mono", text: r.message }),
+        !s.privacy && r.goalReason ? h("div", { class: "l2 goal-reason", text: r.goalReason }) : null),
       heardCell(r),
       h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
-    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.working ? null : r.id, message: r.message, info: join(dB(r.snr), r.country, r.region, r.workedBand ? "worked today" : "") }) },
+    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r, r.working) },
       h("span", { class: "snr", text: signed(r.snr) }),
       h("div", { class: "mid" },
-        h("div", { class: "l1" }, h("span", { class: "call" + (r.workedBand ? " worked" : ""), text: r.call }),
+        h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r, r.working), r.workedBand),
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
+          goalBadge(!s.privacy && r.goalReason),
           r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
-        h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "") })),
+        h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "", !s.privacy ? r.goalReason : "") })),
       heardCell(r),
       r.working ? h("span", { class: "working-label", text: "Working" })
         : h("button", { class: "btn small", disabled: !can, onclick: () => act("call", r.id) }, "Call")));
@@ -942,9 +1026,12 @@ function myLine(layer, path) {
   L.polyline(path, { color: "#fff", weight: 1.6, opacity: 0.9, dashArray: "4 12", lineCap: "round", className: "my-flow", interactive: false }).addTo(layer);
 }
 let MAPDATA = null, mapSig = "";
+let mapSeq = 0;
 async function loadMap() {
+  const seq = ++mapSeq, privacy = S?.privacy, mapPage = page;
   let d;
-  try { d = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { delete seen.map; return; }
+  try { d = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { if (seq === mapSeq) delete seen.map; return; }
+  if (seq !== mapSeq || S?.privacy !== privacy || page !== mapPage) return;
   // The same stations as last time: leave the markers be (no flicker, no work).
   const sig = JSON.stringify(d) + "|" + page;
   if (sig === mapSig) return;
@@ -1031,7 +1118,10 @@ function heardMarker(layer, s, at, big) {
   const rad = s.isTarget ? 6.5 : big ? 6 : 4.8;
   if (s.ringed) L.circleMarker(at, { radius: rad + 3, color: "#fff", weight: 1.2, opacity: 0.9, fill: false, interactive: false }).addTo(layer);
   const dot = L.circleMarker(at, { radius: rad, color, weight: 2, fillColor: color, fillOpacity: s.workedBand ? 0 : 1 }).addTo(layer);
-  dot.on("click", () => stationSheet({ call: s.call, info: s.info, message: s.message }));
+  dot.on("click", () => stationSheet({ call: s.call, info: s.info, message: s.message,
+    goalReason: S?.privacy ? "" : s.goalReason, goalGrid: S?.privacy ? "" : s.goalGrid,
+    fresh: () => !!MAPDATA?.heard.some((row) => row.call === s.call && row.message === s.message &&
+      row.goalReason === s.goalReason && row.goalGrid === s.goalGrid) }));
   if (s.labelled) L.marker(at, { icon: labelIcon(s.call, color, s.isTarget), interactive: false, keyboard: false }).addTo(layer);
 }
 
@@ -1253,6 +1343,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   let done = true;
   if (k === "." && !e.shiftKey) act("halt");
+  else if (sheetDone || S.swrAlert || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
   else if (k === "enter" && !e.shiftKey) {
     if (S.running) act("stop"); else if (S.canStart) act(S.manual ? "callCQ" : "start"); else toast(S.startWhy || "Can't start yet");
   } else if (e.shiftKey && k === "m") act("manual", S.manual ? "0" : "1");
@@ -1308,52 +1399,418 @@ function decodeList(el, rows, emptyText) {
   if (atBottom || !el._scrolled) { el.scrollTop = el.scrollHeight; el._scrolled = true; }
 }
 
+// ---------------------------------------------------------------- Goals
+
+const GOAL_TYPES = { call: "Call watch", entity: "Entity", grid: "Grid square", newGrid: "New grid squares", newEntity: "New entity" };
+const newGoalType = (kind) => kind === "newGrid" || kind === "newEntity";
+const matchingCQs = (count) => `${count} matching CQ${count === 1 ? "" : "s"}`;
+const goalRowsKey = () => JSON.stringify([S.versions.rows, S.versions.goals, S.privacy, S.goal?.id]);
+const goalsKey = () => JSON.stringify([goalRowsKey(), S.versions.log, S.versions.settings, S.goal, S.running, S.band, S.mode.name]);
+let GOALS = null, goalsLoadSeq = 0, goalLoadError = false;
+let goalDraft = null, goalMutation = false, goalNeedsReload = false;
+
+function clearPrivateGoalState() {
+  if (sheetDone) closeSheet(false);
+  goalsLoadSeq++;
+  GOALS = null;
+  ROSTER = null;
+  MAPDATA = null;
+  mapSig = "";
+  delete seen.goals;
+  delete seen.roster;
+  delete seen.map;
+  $("rList").replaceChildren();
+  $("rList")._sig = null;
+  $("rCaption").textContent = "";
+  ["qList", "cBody", "qCount", "goalCurrent", "goalSaved"].forEach((id) => {
+    $(id).replaceChildren();
+    $(id)._sig = null;
+  });
+  $("dashGoal").textContent = "Goals";
+  $("dashGoal").dataset.compact = "Goals";
+  $("dashGoal").title = "Open Goals";
+  $("dashGoal").setAttribute("aria-label", "Open Goals");
+  dashMap?._layer.clearLayers();
+  fullMap?._layer.clearLayers();
+  fullMap?._grids.clearLayers();
+  closeGoalEditor();
+  if (S.privacy) $("toast").hidden = true;
+}
+
+async function loadGoals() {
+  const seq = ++goalsLoadSeq;
+  const key = goalsKey();
+  try {
+    const data = await getJSON("/api/goals");
+    if (seq !== goalsLoadSeq || page !== "goals" || key !== goalsKey() || data.privacy !== S.privacy) return;
+    GOALS = data;
+    goalNeedsReload = false;
+    goalLoadError = false;
+    if (goalDraft && !goalDraft.revision) goalDraft.revision = data.revision;
+  } catch {
+    if (seq !== goalsLoadSeq || page !== "goals") return;
+    delete seen.goals;
+    goalLoadError = true;
+  }
+  renderGoals();
+}
+
+const goalButton = (label, onclick, disabled = false, style = "") =>
+  h("button", { type: "button", class: `btn small ${style}`, disabled, onclick }, label);
+const goalBusy = () => !GOALS || GOALS.busy || GOALS.readOnly || goalLoadError || goalMutation ||
+  goalNeedsReload || S.privacy || S.swrAlert || !$("offline").hidden;
+const goalsPart = (label) => h("h2", { class: "goal-section-label", text: label });
+
+function goalActions(item, busy) {
+  return [
+    goalButton("Edit", () => openGoalEditor(item), busy || !!goalDraft),
+    GOALS.local && newGoalType(item.kind) ? goalButton("Start over", () => confirmGoal(
+      "Start over?", "This uses the current log to set a new baseline.", "Start over", "goalRestart", item.id), busy || !item.available) : null,
+    GOALS.local ? goalButton("Delete", () => confirmGoal(
+      "Delete goal?", "This removes the saved goal.", "Delete goal", "goalDelete", item.id), busy) : null,
+  ];
+}
+
+function renderGoals() {
+  if (!S) return;
+  const data = GOALS;
+  const busy = goalBusy();
+  const ready = !S.privacy && !!data;
+  const active = ready ? data.items.find((item) => item.id === data.selectedId) : null;
+  const live = active && S.goal?.id === active.id ? S.goal : null;
+  fill($("goalCurrent"), JSON.stringify([data, busy, live, S.privacy, goalLoadError, !!goalDraft]), () => {
+    if (S.privacy) return goalNotice("Goals are hidden while Privacy mode is on.");
+    if (!data) return goalNotice(goalLoadError ? "Can't load goals. Retrying…" : "Loading goals…");
+    const cards = [];
+    if (data.error) cards.push(goalNotice(data.error));
+    if (!data.stationReady) cards.push(goalNotice("Set your station call and grid in Settings to save goals."));
+    if (goalLoadError) cards.push(goalNotice("Can't refresh goals. Retrying…"));
+    else if (data.busy || goalMutation) cards.push(goalNotice("Updating goals…"));
+    if (!active) {
+      cards.push(h("div", { class: "panel goal-card goal-current" },
+        goalsPart("Active goal"),
+        h("h3", { text: "No active goal" }),
+        h("div", { class: "goal-meta", text: "Watch for a call, entity or grid as stations come in." }),
+        h("div", { class: "goal-actions" }, goalButton("New goal", () => openGoalEditor(), !data.stationReady || busy || !!goalDraft, "primary"))));
+    } else {
+      cards.push(h("div", { class: "panel goal-card goal-current" },
+        goalsPart("Active goal"),
+        h("div", { class: "goal-card-head" }, h("h3", { text: active.label }),
+          h("span", { class: "badge goal-badge", text: data.prefer ? "Prefer in Hunt" : "Watch" })),
+        goalScope(active),
+        h("div", { class: "goal-meta", text: join(live?.status || active.status, live?.progress || active.progress, matchingCQs(live?.matches ?? active.matches)) }),
+        live?.notice ? h("div", { class: "goal-notice", text: live.notice }) : null,
+        h("div", { class: "goal-actions" },
+          goalButton("Pause", () => changeGoal("goalPause", active.id), busy),
+          data.local ? goalButton(data.prefer ? "Return to Watch" : "Prefer in Hunt",
+            () => changeGoal("goalPreference", active.id, { enabled: !data.prefer }), busy || (!data.prefer && !data.canPrefer)) : null,
+          ...goalActions(active, busy),
+          goalButton("New goal", () => openGoalEditor(), !data.stationReady || busy || !!goalDraft, "primary")),
+        h("div", { class: "goal-meta", text: !data.local
+          ? "Use the station computer to enable Hunt preference."
+          : !data.prefer && !data.canPrefer
+            ? "To prefer a goal, connect the radio and select Automatic Hunt while idle on a matching band and mode. The goal must be available and incomplete."
+            : "Hunt ranks eligible CQs by new country, then goal match, then the usual score. Completion restores normal priority. Pause keeps the session running." })));
+    }
+    return cards;
+  });
+  fill($("goalSaved"), JSON.stringify([data?.items, data?.selectedId, data?.local, busy, ready, !!goalDraft]), () => {
+    const saved = ready ? data.items.filter((item) => item.id !== data.selectedId) : [];
+    if (!saved.length) return [];
+    return [goalsPart("Saved goals"), h("div", { class: "goal-list" }, saved.map((item) => {
+      return h("article", { class: "panel goal-card goal-saved" },
+        h("div", { class: "goal-card-head" }, h("h3", { text: item.label }),
+          h("span", { class: "goal-meta", text: item.status })),
+        goalScope(item),
+        item.progress ? h("div", { class: "goal-meta", text: item.progress }) : null,
+        h("div", { class: "goal-actions" },
+          goalButton("Watch", () => changeGoal("goalActivate", item.id), busy || !item.available),
+          ...goalActions(item, busy)));
+    }))];
+  });
+  updateGoalEditor();
+}
+
+const goalNotice = (text) => h("div", { class: "goal-notice", role: "status", text });
+function goalScope(item) {
+  const expiry = item.expiresUtc ? `Expires ${new Date(item.expiresUtc * 1000).toLocaleString()}` : "";
+  const target = item.targets.join(", ");
+  const completion = { watch: "Ongoing watch", worked: "Until worked", confirmed: "Until confirmed" }[item.completion];
+  return h("div", { class: "goal-meta", text: join(GOAL_TYPES[item.kind], target, item.bands.join(", "), item.modes.join(" / "), completion, expiry) });
+}
+
+async function confirmGoal(title, text, ok, action, id) {
+  if (goalBusy()) return;
+  const revision = GOALS.revision;
+  if (await ask({ title, text, ok })) changeGoal(action, id, {}, revision);
+}
+
+async function changeGoal(action, id, extra = {}, revision = GOALS?.revision) {
+  if (goalBusy()) return;
+  await submitGoal(action, { id, expectedRevision: revision, ...extra });
+}
+
+async function submitGoal(action, payload, draft = null) {
+  if (goalBusy()) return;
+  const preview = action === "goalPreview";
+  let result = "";
+  goalMutation = true;
+  renderGoals();
+  const ok = await act(action, JSON.stringify(payload), null, (message) => { result = message; });
+  goalMutation = false;
+  if (ok && action === "goalSave" && goalDraft === draft) closeGoalEditor(true);
+  if (!S.privacy && page === "goals" && (!draft || goalDraft === draft || action === "goalSave")) {
+    if (draft && goalDraft === draft && (preview || !ok)) {
+      draft.result.textContent = result || (ok ? "Preview ready." : "Goal action failed.");
+    }
+    if (result && !preview) toast(result);
+  }
+  if (!preview || !ok) {
+    goalNeedsReload = true;
+    if (page === "goals") {
+      seen.goals = goalsKey();
+      await loadGoals();
+    }
+  }
+  if (page === "goals") renderGoals();
+}
+
+function closeGoalEditor(restoreFocus = false) {
+  const focus = goalDraft?.focus;
+  goalDraft = null;
+  $("goalEditor").hidden = true;
+  $("goalEditor").replaceChildren();
+  if (restoreFocus) {
+    renderGoals();
+    if (focus && focus.isConnected && !focus.disabled) focus.focus();
+    else $("goalCurrent").querySelector("button:not(:disabled)")?.focus();
+  }
+}
+
+const goalField = (label, input) => h("label", null, h("span", { text: label }), input);
+const goalOptions = (choices, current) =>
+  choices.map(([value, text]) => h("option", { value, selected: current === value, text }));
+const goalChecks = (name, choices, selected) =>
+  choices.map((value) => h("label", { class: "goal-check" },
+    h("input", { type: "checkbox", name, value, checked: selected.includes(value) }), value));
+const checkedGoals = (group) => [...group.querySelectorAll(":checked")].map((input) => input.value);
+
+function openGoalEditor(item = null, shortcut = null) {
+  if (S?.privacy || S?.swrAlert || goalDraft) {
+    if (goalDraft) $("goalEditorTitle").focus();
+    return;
+  }
+  const initialKind = shortcut?.kind || item?.kind || "call";
+  const label = h("input", { type: "text", maxlength: "64", required: true,
+    value: item?.label || (shortcut ? `Watch ${shortcut.target}` : "") });
+  const kind = h("select", null, goalOptions(Object.entries(GOAL_TYPES), initialKind));
+  const target = h("input", { type: "text", autocomplete: "off", autocapitalize: "characters", spellcheck: "false",
+    value: initialKind === "entity" ? "" : shortcut?.target || item?.targets.join(", ") || "" });
+  const targetLabel = h("span", { text: "Targets" });
+  const targetField = h("label", null, targetLabel, target);
+  const entity = h("select", { required: true });
+  const entityField = goalField("Entity", entity);
+  const count = h("input", { type: "number", min: "1", max: "100", required: true, value: item?.count || 1 });
+  const countField = goalField("Distinct squares", count);
+  const completion = h("select");
+  const modes = h("div", { class: "goal-checks" }, goalChecks("modes", ["FT8", "FT4"], item?.modes || [S.mode.name]));
+  const bands = h("div", { class: "goal-checks" });
+  const expiry = h("input", { type: "datetime-local", step: "1" });
+  if (item?.expiresUtc) {
+    const date = new Date(item.expiresUtc * 1000);
+    expiry.value = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  }
+  const notify = h("input", { type: "checkbox", checked: item?.notify });
+  const summary = h("div", { class: "goal-notice goal-summary" });
+  const result = h("div", { class: "goal-meta", role: "status" });
+  const notice = goalNotice("");
+  const reload = goalButton("Reload current", () => {
+    if (goalBusy() || !goalDraft || (goalDraft.id && !GOALS.items.some(({ id }) => id === goalDraft.id))) return;
+    goalDraft.revision = GOALS.revision;
+    result.textContent = "Current revision loaded. Review your draft before saving.";
+    updateGoalEditor();
+  });
+  const preview = goalButton("Preview matches", () => sendDraft("goalPreview"));
+  const save = h("button", { type: "submit", class: "btn small primary", text: "Save & watch" });
+  const form = h("form", { onsubmit: (e) => { e.preventDefault(); sendDraft("goalSave"); } },
+    h("div", { class: "goal-fields" },
+      goalField("Goal type", kind), goalField("Name", label), targetField, entityField, countField,
+      goalField("Completion", completion), goalField("Expires (optional, local time)", expiry)),
+    h("fieldset", null, h("legend", { text: "Modes" }), modes),
+    h("fieldset", null, h("legend", { text: "Bands" }), bands),
+    h("label", { class: "goal-check" }, notify, "Notify when a station matches"),
+    summary, notice, result,
+    h("div", { class: "goal-actions" }, preview, save, reload,
+      goalButton("Cancel", () => closeGoalEditor(true))));
+  const title = h("h2", { id: "goalEditorTitle", tabindex: "-1", text: item ? `Edit ${item.label}` : "New goal" });
+  goalDraft = {
+    id: item?.id || null, revision: GOALS?.revision, focus: document.activeElement,
+    form, label, kind, target, targetLabel, targetField, entity, entityField, count, countField,
+    completion, modes, bands, expiry, notify, summary, result, notice, reload, preview, save,
+    initialCompletion: item?.completion || "watch", initialEntity: initialKind === "entity" ? item?.targets[0] : "",
+    selectedBands: new Set(item?.bands || [S.band]),
+  };
+  form.addEventListener("input", () => {
+    for (const checkbox of bands.querySelectorAll("input")) {
+      if (checkbox.checked) goalDraft.selectedBands.add(checkbox.value);
+      else goalDraft.selectedBands.delete(checkbox.value);
+    }
+    result.textContent = "";
+    updateGoalEditor();
+  });
+  $("goalEditor").replaceChildren(h("div", { class: "panel goal-card goal-editor" }, title, form));
+  $("goalEditor").hidden = false;
+  renderGoals();
+  title.focus();
+  title.scrollIntoView({ block: "nearest" });
+}
+
+function updateGoalEditor() {
+  const d = goalDraft, data = GOALS;
+  if (!d) return;
+  const kind = d.kind.value;
+  const isNew = newGoalType(kind);
+  d.targetField.hidden = isNew || kind === "entity";
+  d.target.required = !d.targetField.hidden;
+  d.target.placeholder = kind === "grid" ? "FN42, EM12" : "JA1ABC, K1ABC/P";
+  d.targetLabel.textContent = kind === "grid" ? "Grids (comma separated)" : "Calls (comma separated)";
+  d.entityField.hidden = kind !== "entity";
+  d.entity.required = kind === "entity";
+  d.countField.hidden = kind !== "newGrid";
+  d.count.required = !d.countField.hidden;
+  d.count.disabled = d.countField.hidden;
+  const choices = [["watch", "Keep watching"], ["worked", "When worked"], ["confirmed", "When confirmed"]];
+  const choice = d.completion.value || d.initialCompletion;
+  fill(d.completion, String(isNew), () => goalOptions(isNew ? [choices[1]] : choices, isNew ? "worked" : choice));
+  fill(d.entity, JSON.stringify(data?.entities || []), () => goalOptions(
+    [["", "Choose an entity"], ...(data?.entities || []).map((name) => [name, name])], d.entity.value || d.initialEntity));
+  const modes = checkedGoals(d.modes);
+  const bands = modes.length ? (data?.bands[modes[0]] || []).filter((band) =>
+    modes.every((mode) => data.bands[mode]?.includes(band))) : [];
+  fill(d.bands, JSON.stringify(bands), () => goalChecks("bands", bands, [...d.selectedBands]));
+  const scope = checkedGoals(d.bands);
+  const stale = !!data && d.revision !== data.revision;
+  const deleted = stale && d.id && !data.items.some(({ id }) => id === d.id);
+  const busy = goalBusy();
+  const blocked = busy || stale || !data.stationReady || !scope.length;
+  d.reload.hidden = !stale || deleted;
+  d.reload.disabled = busy;
+  d.save.textContent = data && !data.local ? "Save on station computer" : "Save & watch";
+  d.save.disabled = blocked || !data.local;
+  d.preview.disabled = blocked || !data.local;
+  d.notice.textContent = deleted ? "This goal was deleted on another screen. Cancel and create a new goal."
+    : stale ? "Goals changed on another screen. Reload the current revision and review your draft."
+    : data && !data.local ? "Preview and save goals on the station computer."
+    : data && !data.stationReady ? "Set the station call and grid in Settings to save goals."
+    : !scope.length ? "Choose a mode and at least one band." : "";
+  d.notice.hidden = !d.notice.textContent;
+  const target = isNew ? (kind === "newGrid" ? `${d.count.value || 1} new grid squares` : "a new entity")
+    : (kind === "entity" ? d.entity.value : d.target.value.trim()) || (kind === "entity" ? "an entity" : kind === "call" ? "a call" : "a grid square");
+  const match = { watch: "", worked: " until worked", confirmed: " until confirmed" }[d.completion.value];
+  const evidence = d.completion.value === "confirmed" ? " Confirmation uses LoTW receipts already in the local logs." : "";
+  d.summary.textContent = `Watch for ${target}${scope.length ? " on " + scope.join(", ") : ""}${modes.length ? " in " + modes.join(" or ") : ""}${match}.${evidence}`;
+}
+
+function sendDraft(action) {
+  const d = goalDraft;
+  const button = action === "goalSave" ? d.save : d.preview;
+  if (button.disabled || !d.form.reportValidity()) return;
+  const kind = d.kind.value;
+  const targets = newGoalType(kind) ? [] : kind === "entity" ? [d.entity.value] : d.target.value.trim().split(/[\s,;]+/).filter(Boolean);
+  if (!newGoalType(kind) && !targets.length) {
+    d.result.textContent = "Enter at least one target.";
+    return;
+  }
+  submitGoal(action, { expectedRevision: d.revision, id: d.id, label: d.label.value.trim(), kind, targets,
+    bands: checkedGoals(d.bands), modes: checkedGoals(d.modes), completion: d.completion.value,
+    count: kind === "newGrid" ? Number(d.count.value) : 1, notify: d.notify.checked,
+    expiresUtc: d.expiry.value ? Math.floor(new Date(d.expiry.value).getTime() / 1000) : null }, d);
+}
+
 // ---------------------------------------------------------------- Call Roster
 
-let ROSTER = null;
+let ROSTER = null, rosterSeq = 0, rosterGoalId = null;
 async function loadRoster() {
-  try { ROSTER = await getJSON("/api/roster"); } catch { delete seen.roster; return; }
+  const seq = ++rosterSeq, key = goalRowsKey();
+  try {
+    const rows = await getJSON("/api/roster");
+    if (seq !== rosterSeq || page !== "roster" || key !== goalRowsKey()) return;
+    ROSTER = rows;
+  } catch { if (seq === rosterSeq) delete seen.roster; return; }
   renderRoster();
+  sheetUpdate?.();
 }
+$("rGoalFilter").addEventListener("click", () => {
+  rosterGoalId = rosterGoalId ? null : S?.goal?.id || null;
+  renderRoster();
+});
+
 function renderRoster() {
+  const goal = !S?.privacy && S?.goal;
+  if (rosterGoalId !== goal?.id) rosterGoalId = null;
+  const matches = !!rosterGoalId;
+  const toggle = $("rGoalFilter");
+  toggle.hidden = !goal;
+  toggle.classList.toggle("on", matches);
+  toggle.setAttribute("aria-pressed", String(matches));
   if (!ROSTER) return;
   const f = pref("rFilter", "all");
   segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ Only"], ["new", "Needed"]], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
   const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : true)
-    && dxKeep(e) && callMatch(e.call, e.message));
-  $("rCaption").textContent = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
-  const sheet = (e) => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist) });
+    && (!matches || e.goalReason) && dxKeep(e) && callMatch(e.call, e.message));
+  const caption = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
+  $("rCaption").textContent = matches ? caption + " · Matches goal only on this screen" : caption;
+  const show = (e) => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist),
+    goalReason: goal ? e.goalReason : "", goalGrid: S.privacy ? "" : e.goalGrid,
+    fresh: () => !!ROSTER?.entries.some((row) => row.call === e.call && row.message === e.message &&
+      row.freq === e.freq && row.goalGrid === e.goalGrid && row.goalReason === e.goalReason) });
+  const empty = () => {
+    if (!matches) return h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." });
+    const hidden = ROSTER.entries.filter((e) => !!e.goalReason);
+    const hiddenByDx = hidden.length && hidden.every((e) => !dxKeep(e));
+    return h("div", { class: "empty goal-filter-empty" },
+      h("div", { text: hiddenByDx ? "DX only hides these matches and also applies to Hunt."
+        : hidden.length ? "Roster or search filters hide the matching stations."
+        : "No matching stations in the current roster." }),
+      hidden.length && (f !== "all" || callQ) ? goalButton("Clear screen filters", () => {
+        setPref("rFilter", "all");
+        updateCallFilter("");
+      }) : null);
+  };
   if (desk()) {
     // On a computer, a table with the Mac roster's columns.
-    fill($("rList"), JSON.stringify([list, f, "t"]), () => list.length ? table(
+    fill($("rList"), JSON.stringify([list, f, "t", matches, !!goal, dxOn(), callQ]), () => list.length ? table(
       ["Call", "Needed", "Country", "Grid", "Distance", "Heading", ["dB", "num"], ["Hz", "num"], "LoTW", "Last message"],
-      list.map((e) => ({ onclick: () => sheet(e), cells: [
-        h("span", { class: "tcall" + (e.workedBand ? " worked" : "") }, h("i", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }), e.call),
+      list.map((e) => ({ onclick: (event) => !event.target.closest("button") && show(e), cells: [
+        h("span", { class: "tcall" + (e.workedBand ? " worked" : "") }, h("i", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }), stationLink(e.call, () => show(e), e.workedBand)),
         e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag })
           : h("span", { class: "muted", text: e.workedBand ? "Worked today" : e.workedAny === false ? "New Call" : "" }),
-        join(e.country, e.region) || "—", e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
+        h("div", { class: "roster-country" }, join(e.country, e.region) || "—", goalBadge(goal && e.goalReason),
+          goal && e.goalReason ? h("div", { class: "goal-reason", text: e.goalReason }) : null),
+        e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
         [h("span", { text: String(e.freq), title: e.heard ? `Last heard ${e.heard}` : "" }), "num muted"],
         e.lotw ? h("span", { class: "seal", text: "✓", title: "Uploads to LoTW" }) : "",
         [e.message, "mono"],
       ] })))
-      : h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." }));
+      : empty());
     return;
   }
-  fill($("rList"), JSON.stringify([list, f]), () => list.length ? list.map((e) => h("div", {
-    class: "r-item tappable", onclick: () => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist) }),
+  fill($("rList"), JSON.stringify([list, f, matches, !!goal, dxOn(), callQ]), () => list.length ? list.map((e) => h("div", {
+    class: "r-item tappable", onclick: (event) => !event.target.closest("button") && show(e),
   },
     h("span", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }),
     h("div", { class: "mid" },
-      h("div", { class: "top" }, h("span", { class: "call", text: e.call }),
+      h("div", { class: "top" }, stationLink(e.call, () => show(e), e.workedBand),
+        goalBadge(goal && e.goalReason),
         e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag }) : null,
         e.lotw ? h("span", { class: "seal", text: "LoTW ✓" }) : null),
-      h("div", { class: "sub", text: join(e.country, e.region) }),
+      h("div", { class: "sub", text: join(e.country, e.region, goal ? e.goalReason : "") }),
       h("div", { class: "sub", text: join(e.grid, e.dist, e.heading) }),
       h("div", { class: "msg", text: e.message })),
     h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: e.heard ? `Last heard ${e.heard}` : "" }),
       // As on the Mac: worked today on this band, or a call never worked anywhere.
       e.tag ? null : e.workedBand ? h("div", { text: "Worked today" }) : e.workedAny === false ? h("div", { class: "newcall", text: "New Call" }) : null)))
-    : h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." }));
+    : empty());
 }
 
 // ---------------------------------------------------------------- Log
