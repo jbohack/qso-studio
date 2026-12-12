@@ -230,7 +230,7 @@ struct Inner {
     version: AtomicU64,
     change_pending: AtomicBool,
     io: Mutex<Io>,
-    simulated: AtomicBool,
+    simulated: bool,
     cmd: Sender<Msg>,
     events: Sender<Event>,
     on_split_problem: Mutex<Option<TextCallback>>,
@@ -442,11 +442,28 @@ impl Radio {
         Self::with_options(RadioOptions::default())
     }
 
+    /// A virtual radio whose transport cannot be replaced by a real one.
+    pub fn new_simulated(dial_hz: u64) -> Radio {
+        let opts = RadioOptions { restore_file: None, safety_handlers: false };
+        Self::create(opts, Some(dial_hz))
+    }
+
     pub fn with_options(opts: RadioOptions) -> Radio {
+        Self::create(opts, None)
+    }
+
+    fn create(opts: RadioOptions, simulated_dial: Option<u64>) -> Radio {
+        let mut published = Published { status: RadioStatus::default(), generation: 0 };
+        if let Some(dial_hz) = simulated_dial {
+            published.status.simulated = true;
+            published.status.dial_hz = dial_hz;
+            published.status.rig_id = "Simulated radio".into();
+            published.set_state(State::Connected(published.status.rig_id.clone()));
+        }
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let inner = Arc::new(Inner {
-            published: Mutex::new(Published { status: RadioStatus::default(), generation: 0 }),
+            published: Mutex::new(published),
             version: AtomicU64::new(1),
             change_pending: AtomicBool::new(false),
             io: Mutex::new(Io {
@@ -468,7 +485,7 @@ impl Radio {
                 restore_pending: false,
                 split_failed: false,
             }),
-            simulated: AtomicBool::new(false),
+            simulated: simulated_dial.is_some(),
             cmd: cmd_tx,
             events: ev_tx,
             on_split_problem: Mutex::new(None),
@@ -552,7 +569,7 @@ impl Radio {
         self.inner.published().status.rig_id.clone()
     }
     pub fn simulated(&self) -> bool {
-        self.inner.simulated.load(Ordering::SeqCst)
+        self.inner.simulated
     }
 
     /// The receive dial is known and the radio follows split moves, so a transmission can use split.
@@ -599,20 +616,14 @@ impl Radio {
 
     // MARK: Connect
 
-    /// For dry runs (QSOSTUDIO_SIMULATE=1): behaves as connected, never touches a port.
-    pub fn simulate(&self, dial_hz: u64) {
-        self.inner.simulated.store(true, Ordering::SeqCst);
-        self.inner.update(|p| {
-            p.status.simulated = true;
-            p.status.dial_hz = dial_hz;
-            p.status.rig_id = "Simulated radio".into();
-            let id = p.status.rig_id.clone();
-            p.set_state(State::Connected(id));
-            true
-        });
-    }
-
     pub fn connect(&self, cfg: &RigConfig) {
+        if self.simulated() {
+            self.inner.update(|p| {
+                p.set_state(State::Connected(p.status.rig_id.clone()));
+                true
+            });
+            return;
+        }
         if Self::wsjtx_running() {
             self.inner.update(|p| {
                 p.set_state(State::Failed("WSJT-X is running and owns the radio. Quit WSJT-X first.".into()));
@@ -651,6 +662,9 @@ impl Radio {
     }
 
     fn start_connect(&self, spec: RigSpec, silent: String, open: Opener) {
+        if self.simulated() {
+            return;
+        }
         let gen = {
             let mut p = self.inner.published();
             p.generation += 1;
@@ -660,12 +674,13 @@ impl Radio {
     }
 
     pub fn disconnect(&self) {
-        if self.inner.simulated.swap(false, Ordering::SeqCst) {
+        if self.simulated() {
             self.inner.update(|p| {
-                p.status.simulated = false;
                 p.set_state(State::Disconnected);
+                p.status.transmitting = false;
                 true
             });
+            self.key_line(false, 0.0, 0);
             return;
         }
         self.inner.update(|p| {
@@ -725,6 +740,9 @@ impl Radio {
         // can't leave the radio keyed with no watchdog deadline.
         {
             let mut io = self.inner.io();
+            if on && simulated && !self.inner.is_connected() {
+                return;
+            }
             if on && !simulated && shift != 0 && (io.rx_dial == 0 || io.split_failed) {
                 // The audio was made for a moved dial that can't be moved now: sending it unmoved
                 // would put the signal up to 1.5 kHz off. Don't key.
@@ -773,6 +791,9 @@ impl Radio {
             }
         }
         self.inner.update(|p| {
+            if on && simulated && !p.status.connected {
+                return false;
+            }
             let mut ch = false;
             if on && !p.status.transmitting {
                 p.status.tx_peaks = TxPeaks::default();

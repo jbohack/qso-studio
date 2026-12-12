@@ -2,7 +2,7 @@
 //! meters, watchdog, lost contact. Never touches a real port.
 
 use crate::mock::MockRadio;
-use crate::{PttMethod, Radio, RadioOptions, State};
+use crate::{PttMethod, Radio, RadioOptions, RigConfig, RigKind, State};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -346,8 +346,7 @@ fn restores_dial_left_moved_by_a_kill() {
 
 #[test]
 fn simulated_radio() {
-    let radio = Radio::with_options(RadioOptions { restore_file: None, safety_handlers: false });
-    radio.simulate(7_074_000);
+    let radio = Radio::new_simulated(7_074_000);
     assert_eq!(radio.state(), State::Connected("Simulated radio".into()));
     assert!(radio.simulated());
     assert!(!radio.split_ready());
@@ -355,11 +354,29 @@ fn simulated_radio() {
     assert_eq!(radio.dial_hz(), 14_074_000);
     radio.ptt(true, 16.0, 1000);
     assert!(radio.transmitting());
-    radio.key_line(false, 16.0, 0);
-    assert!(!radio.transmitting());
     radio.disconnect();
+    assert!(!radio.transmitting());
     assert_eq!(radio.state(), State::Disconnected);
-    assert!(!radio.simulated());
+    assert!(radio.simulated());
+    radio.key_line(true, 16.0, 0);
+    assert!(!radio.transmitting());
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let cfg = RigConfig {
+        kind: RigKind::Rigctld,
+        address: listener.local_addr().unwrap().to_string(),
+        ..RigConfig::default()
+    };
+    radio.connect(&cfg);
+    assert_eq!(radio.state(), State::Connected("Simulated radio".into()));
+    assert_eq!(radio.dial_hz(), 14_074_000);
+    radio.ptt(true, 16.0, 0);
+    assert!(radio.transmitting());
+    radio.key_line(false, 0.0, 0);
+    assert!(!radio.transmitting());
+    drop(radio); // Join the worker before checking for any attempted transport connection.
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }
 
 #[test]

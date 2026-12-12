@@ -171,6 +171,9 @@ impl Settings {
                 }
             }
         }
+        if paths::simulate() {
+            return (Settings::default(), Origin::Defaults);
+        }
         if let Some(w) = WsjtxSettings::load() {
             let mut s = Settings::default();
             s.apply_wsjtx(&w);

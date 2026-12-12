@@ -280,8 +280,7 @@ impl TxAudio {
         }
     }
 
-    /// The gain for an attenuation setting in dB below full scale (Station's `gain`, without
-    /// the dry run's 0): 10^(-dB/20) * 0.98.
+    /// The gain for an attenuation setting in dB below full scale: 10^(-dB/20) * 0.98.
     pub fn gain_for_attenuation(db: f64) -> f32 {
         (10f64.powf(-db.max(0.0) / 20.0) * 0.98) as f32
     }

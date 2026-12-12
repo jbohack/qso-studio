@@ -1,5 +1,6 @@
 // Decodes WAV files (16-bit mono PCM, any rate: resampled to 12 kHz by simple linear
 // interpolation) with the QSO Studio engine, and round-trips encode -> synth -> decode.
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,14 +16,16 @@ static float* load_wav(const char* path, int* n_out)
     fseek(f, 0, SEEK_END); long size = ftell(f) - 44; fseek(f, 44, SEEK_SET);
     int n = (int)(size / (bits / 8) / ch);
     short* raw = malloc(size); fread(raw, 1, size, f); fclose(f);
-    int m = (int)((long)n * 12000 / rate);
+    // Widen before multiplying because Windows long is only 32 bits.
+    int64_t resampled = (int64_t)n * 12000 / rate;
+    int m = resampled < 15 * 12000 ? (int)resampled : 15 * 12000;
     float* out = calloc(15 * 12000, sizeof(float));
-    for (int i = 0; i < m && i < 15 * 12000; ++i) {
+    for (int i = 0; i < m; ++i) {
         double x = (double)i * rate / 12000; int k = (int)x; double fr = x - k;
         float a = raw[k * ch] / 32768.0f, b = (k + 1 < n) ? raw[(k + 1) * ch] / 32768.0f : a;
         out[i] = a + (b - a) * fr;
     }
-    free(raw); *n_out = m < 15 * 12000 ? m : 15 * 12000; return out;
+    free(raw); *n_out = m; return out;
 }
 
 int main(int argc, char** argv)

@@ -96,6 +96,9 @@ impl Inner {
                 audio["ok"] = true.into();
                 audio["name"] = name.into();
             }
+            RxState::Off if files::simulate() => {
+                audio["title"] = "Audio disabled for dry run".into();
+            }
             RxState::Off => {
                 audio["title"] = "Audio is off".into();
                 audio["detail"] = "Pick the radio's audio input in Settings › Audio.".into();
@@ -387,7 +390,11 @@ impl Inner {
     }
 
     fn web_propagation(&self) -> Value {
-        qso_data::propagation_json(&self.space, self.home(), &self.band())
+        if files::simulate() {
+            qso_data::propagation_json_from(&self.space.snapshot(), self.home(), &self.band(), qso_common::now())
+        } else {
+            qso_data::propagation_json(&self.space, self.home(), &self.band())
+        }
     }
 
     fn web_psk(&self, window: f64, all_bands: bool) -> Value {
@@ -399,7 +406,11 @@ impl Inner {
             .collect();
         let band = self.band();
         let st = qso_data::PskStation { my_call: &self.s.my_call, band: &band, rows: &rows, last_tx_at: self.last_tx_at };
-        qso_data::psk_json(&self.psk, &st, window, all_bands, self.home(), &self.shown_call())
+        if files::simulate() {
+            qso_data::psk_json_from(&self.psk.snapshot(), &st, window, all_bands, self.home(), &self.shown_call(), qso_common::now())
+        } else {
+            qso_data::psk_json(&self.psk, &st, window, all_bands, self.home(), &self.shown_call())
+        }
     }
 
     // MARK: Activity
@@ -414,11 +425,11 @@ impl Inner {
     fn web_radio(&self, text: String, ports: Vec<Value>) -> Value {
         use qso_radio::rig::hamlib::{self, PortType};
         let kind = self.s.rig_type;
-        let hamlib_found = kind.is_hamlib() && hamlib::find_rigctld().is_some();
+        let hamlib_found = !files::simulate() && kind.is_hamlib() && hamlib::find_rigctld().is_some();
         // Only what this type needs is offered: the serial port, rigctld's address, or both.
         let (serial, address) = match kind {
             RigKind::Rigctld => (false, true),
-            RigKind::Hamlib if self.s.hamlib_model == 0 => (true, false),
+            RigKind::Hamlib if files::simulate() || self.s.hamlib_model == 0 => (true, false),
             RigKind::Hamlib => match hamlib::port_type(self.s.hamlib_model) {
                 PortType::Serial => (true, false),
                 PortType::Network => (false, true),
@@ -426,7 +437,7 @@ impl Inner {
             },
             _ => (true, false),
         };
-        let models: Vec<Value> = if kind == RigKind::Hamlib {
+        let models: Vec<Value> = if !files::simulate() && kind == RigKind::Hamlib {
             hamlib::models().into_iter().map(|m| json!({"id": m.id.to_string(), "label": m.display()})).collect()
         } else {
             Vec::new()
@@ -468,9 +479,17 @@ impl Inner {
                 }
             }
         };
-        let ports: Vec<Value> = qso_radio::ports::port_infos().into_iter().map(|p| json!({"id": p.name, "label": p.label})).collect();
-        let inputs: Vec<Value> = qso_audio::AudioDevices::inputs().into_iter().map(|n| json!({"id": n, "label": n})).collect();
-        let outputs: Vec<Value> = qso_audio::AudioDevices::outputs().into_iter().map(|n| json!({"id": n, "label": n})).collect();
+        let simulated = files::simulate();
+        let (ports, inputs, outputs): (Vec<Value>, Vec<Value>, Vec<Value>) = if simulated {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (
+                qso_radio::ports::port_infos().into_iter().map(|p| json!({"id": p.name, "label": p.label})).collect(),
+                qso_audio::AudioDevices::inputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
+                qso_audio::AudioDevices::outputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
+            )
+        };
+        let locations = if simulated { Vec::new() } else { qso_data::LoTW::station_locations() };
         let decoder = if self.decoder_in_use.is_empty() {
             if qso_ftx::JT9Decoder::executable().is_some() { "WSJT-X (jt9)".to_string() } else { "QSO Studio".into() }
         } else {
@@ -478,7 +497,7 @@ impl Inner {
         };
         json!({
             "hostName": host_name(),
-            "wsjtxFound": qso_common::paths::wsjtx_ini().exists(),
+            "wsjtxFound": !simulated && qso_common::paths::wsjtx_ini().exists(),
             "station": {"call": if self.s.privacy_mode { self.shown_call() } else { self.s.my_call.clone() },
                         "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
             "radio": self.web_radio(radio_text, ports),
@@ -490,8 +509,8 @@ impl Inner {
                           "depth": self.s.depth, "decoder": decoder},
             "log": {"path": files::log_path().display().to_string(), "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
             "lotw": {"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
-                     "busy": self.lotw.busy(), "tqsl": qso_data::LoTW::find_tqsl().is_some(),
-                     "locations": qso_data::LoTW::station_locations().into_iter()
+                     "busy": self.lotw.busy(), "tqsl": !simulated && qso_data::LoTW::find_tqsl().is_some(),
+                     "locations": locations.into_iter()
                         .map(|l| json!({"id": l.name, "label": if l.call.is_empty() { l.name.clone() } else { format!("{} · {}", l.name, l.call) }}))
                         .collect::<Vec<_>>()},
             "alerts": {"alertNewCountry": self.s.alert_new_country, "privacyMode": self.s.privacy_mode},
@@ -502,6 +521,14 @@ impl Inner {
     // MARK: Controls
 
     pub fn web_perform(&mut self, action: &str, value: Option<&str>) -> ActionResult {
+        if files::simulate() {
+            match action {
+                "lotwRetry" | "lotwUploadLog" => return ActionResult::fail("LoTW uploads are disabled in a dry run"),
+                "importWSJTX" => return ActionResult::fail("WSJT-X import is disabled in a dry run"),
+                "refreshPropagation" => return ActionResult::fail("Space weather refresh is disabled in a dry run"),
+                _ => {}
+            }
+        }
         let not_connected = "The radio isn't connected";
         let cant_start = if !self.radio_connected() {
             not_connected
@@ -822,7 +849,7 @@ impl Inner {
                         self.s.civ_address = crate::settings::parse_civ(v).map(|a| format!("{a:02X}")).unwrap_or_default();
                     }
                     "hamlibModel" => {
-                        let Some(m) = v.parse::<u32>().ok().filter(|m| qso_radio::rig::hamlib::model(*m).is_some()) else { return bad() };
+                        let Some(m) = v.parse::<u32>().ok().filter(|m| files::simulate() || qso_radio::rig::hamlib::model(*m).is_some()) else { return bad() };
                         self.s.hamlib_model = m;
                     }
                     "rigAddress" => {

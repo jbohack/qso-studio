@@ -12,22 +12,29 @@ fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Whether this process is an isolated dry run.
+pub fn simulate() -> bool {
+    static SIMULATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SIMULATE.get_or_init(|| std::env::var("QSOSTUDIO_SIMULATE").as_deref() == Ok("1"))
+}
+
 /// QSO Studio's own data folder (log, settings, caches). Overridable with QSO_STUDIO_DATA.
 pub fn data_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("QSO_STUDIO_DATA") {
         return PathBuf::from(p);
     }
-    if cfg!(target_os = "linux") {
+    let live = if cfg!(target_os = "linux") {
         dirs::data_dir().unwrap_or_else(|| home().join(".local/share")).join("qso-studio")
     } else {
         // macOS: ~/Library/Application Support; Windows: %APPDATA% (roaming).
         dirs::data_dir().unwrap_or_else(home).join("QSO Studio")
-    }
+    };
+    if simulate() { live.join("simulation") } else { live }
 }
 
 /// Files that can be thrown away (downloaded lists, the jt9 scratch folder).
 pub fn cache_dir() -> PathBuf {
-    if std::env::var_os("QSO_STUDIO_DATA").is_some() {
+    if simulate() || std::env::var_os("QSO_STUDIO_DATA").is_some() {
         return data_dir().join("cache");
     }
     let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);

@@ -362,8 +362,14 @@ impl Inner {
         let cty = Arc::new(CountryFile::open_default(Some(&resources)));
         let psk_ctx = Arc::new(Mutex::new(PskContext::default()));
         let data = files::support_dir();
+        let radio = if simulate() {
+            let mode = s.mode.parse().unwrap_or(FtxMode::Ft8);
+            Radio::new_simulated(Bands::dial(&s.manual_band, mode).unwrap_or(7_074_000))
+        } else {
+            Radio::new()
+        };
         let mut me = Inner {
-            radio: Arc::new(Radio::new()),
+            radio: Arc::new(radio),
             rx: Arc::new(RxAudio::new()),
             tx: Arc::new(TxAudio::new()),
             engine: QsoEngine::new(qso_common::now()),
@@ -442,7 +448,7 @@ impl Inner {
             auto_connect_at: None,
             s,
         };
-        if me.s.lotw_location.is_empty() {
+        if !simulate() && me.s.lotw_location.is_empty() {
             let locations = LoTW::station_locations();
             let call = me.s.my_call.to_uppercase();
             me.s.lotw_location = locations
@@ -486,7 +492,6 @@ impl Inner {
         }
         me.log("QSO Studio started");
         if simulate() {
-            me.radio.simulate(Bands::dial(&me.s.manual_band, me.mode()).unwrap_or(7_074_000));
             me.log("DRY RUN: simulated radio, silent audio");
         }
         me.import_log_once();
@@ -494,16 +499,16 @@ impl Inner {
         me.load_grid_history();
         me.load_lotw();
         me.psk_context();
-        {
+        if !simulate() {
             let ctx = me.psk_ctx.clone();
             me.psk.set_context(Arc::new(move || ctx.lock().unwrap().clone()));
+            me.psk.start();
+            // Standalone: take the radio straight away (never while WSJT-X has it). Operating still
+            // waits for Start.
+            me.auto_connect_at = Some(uptime() + 1.5);
         }
-        me.psk.start();
         // Space weather starts when Propagation is first opened.
-        me.rx.start(&me.s.audio_in, me.s.in_right);
-        // Standalone: take the radio straight away (never while WSJT-X has it). Operating still
-        // waits for Start.
-        me.auto_connect_at = Some(uptime() + 1.5);
+        me.restart_audio();
         me
     }
 
@@ -616,10 +621,9 @@ impl Inner {
     fn trip_swr(&mut self, swr: f64, limit: f64) {
         self.halt_tx();
         let band = self.band();
-        // Dry runs say where it would sound, without a sound.
-        let sounded_on = if simulate() { sound::alarm_output(&self.s.audio_out).map(|o| o.1) } else { sound::alarm(&self.s.audio_out) };
+        let sounded_on = if simulate() { None } else { sound::alarm(&self.s.audio_out) };
         self.log(format!("High SWR ({swr:.1}, the limit is {limit:.1}) on {band}: stopped transmitting"));
-        if sounded_on.is_none() {
+        if sounded_on.is_none() && !simulate() {
             self.log("SWR alarm not sounded: no speaker here besides the radio");
         }
         self.swr_alert = Some(SwrAlert {
@@ -653,7 +657,9 @@ impl Inner {
     }
 
     pub fn restart_audio(&mut self) {
-        self.rx.start(&self.s.audio_in, self.s.in_right);
+        if !simulate() {
+            self.rx.start(&self.s.audio_in, self.s.in_right);
+        }
     }
 
     /// Reopens the input when it has stopped delivering audio (the radio was power-cycled, USB
@@ -760,6 +766,9 @@ impl Inner {
     /// Everything needed to try connecting is set, and the radio's serial port (if it has one)
     /// is plugged in.
     pub fn radio_reachable(&self) -> bool {
+        if simulate() {
+            return true;
+        }
         let serial = |p: &str| !p.is_empty() && ports::port_exists(p);
         match self.s.rig_type {
             RigKind::Rigctld => true,
@@ -961,6 +970,9 @@ impl Inner {
 
     /// The state, province or region a station is in, from its grid. None until looked up.
     pub fn region(&self, call: &str, urgent: bool) -> Option<String> {
+        if simulate() {
+            return None;
+        }
         let from_target = self.engine.target().filter(|t| Calls::same(&t.call, call) && !t.grid.is_empty()).map(|t| t.grid.clone());
         let from_roster = self.roster.iter().find(|e| e.call == call).filter(|e| !e.grid.is_empty()).map(|e| e.grid.clone());
         let grid = from_target.or(from_roster).or_else(|| self.grid_cache.get(&Calls::clean(call)).cloned())?;
@@ -1370,7 +1382,9 @@ impl Inner {
             if r.kind == Kind::Cq && r.new_country && self.s.alert_new_country && now - self.last_alert.get(&r.country).copied().unwrap_or(0.0) > 600.0 {
                 self.last_alert.insert(r.country.clone(), now);
                 self.log(format!("New country on {}: {} ({}) calling CQ at {} dB", r.band, r.call, r.country, d.snr));
-                sound::play(sound::ALERT, &self.s.audio_out);
+                if !simulate() {
+                    sound::play(sound::ALERT, &self.s.audio_out);
+                }
             }
         }
         let keep = self.s.roster_minutes.max(1) as f64 * 60.0;
@@ -1913,10 +1927,7 @@ impl Inner {
 
     fn open_tx_audio(&mut self) -> Option<String> {
         if simulate() {
-            // Never the radio's audio in a dry run.
-            let dev = std::env::var("QSOSTUDIO_SIM_OUT").ok().filter(|d| *d != self.s.audio_out);
-            let Some(dev) = dev else { return Some("Dry run: set QSOSTUDIO_SIM_OUT to an output that isn't the radio".into()) };
-            return if self.tx.is_open() && self.tx.device_name() == dev { None } else { self.tx.open(&dev).err() };
+            return None;
         }
         let out = self.s.audio_out.clone();
         // No output chosen: never fall back to the computer's default (its speakers) with the
@@ -1938,11 +1949,7 @@ impl Inner {
     }
 
     fn gain(&self) -> f32 {
-        if simulate() {
-            0.0
-        } else {
-            (10f64.powf(-self.s.attenuation.max(0.0) / 20.0) * 0.98) as f32
-        }
+        TxAudio::gain_for_attenuation(self.s.attenuation)
     }
 
     fn schedule(&mut self, plan: TxPlan) {
@@ -2131,7 +2138,7 @@ impl Inner {
         }
         timer::run_at(ptt_at, on.clone());
         timer::run_at(off_at, off.clone());
-        if !self.tx.play(&samples, play_at, self.gain()) {
+        if !simulate() && !self.tx.play(&samples, play_at, self.gain()) {
             on.cancel();
             off.cancel();
             self.tx_slots.remove(&slot);
@@ -2255,7 +2262,9 @@ impl Inner {
         self.tune_started = Some(qso_common::now());
         self.radio.poll_faster(TUNE_LIMIT + 2.0); // live SWR and power while tuning
         self.radio.ptt(true, TUNE_LIMIT + 2.0, shift as i64);
-        let _ = self.tx.play(&tone, qso_common::now() + self.s.tx_delay.max(0.05), self.gain());
+        if !simulate() {
+            let _ = self.tx.play(&tone, qso_common::now() + self.s.tx_delay.max(0.05), self.gain());
+        }
         let f = self.s.tx_freq;
         self.log(format!("Tune: steady tone at {f} Hz"));
     }
@@ -2304,6 +2313,9 @@ impl Inner {
 
     /// Copies station, radio and audio settings from WSJT-X again.
     pub fn import_wsjtx(&mut self) -> bool {
+        if simulate() {
+            return false;
+        }
         let Some(w) = qso_common::WsjtxSettings::load() else {
             self.notice = Some("Couldn't read WSJT-X's settings.".into());
             return false;
@@ -2333,6 +2345,11 @@ impl Inner {
     pub fn connect_radio(&mut self) {
         self.disconnected_by_hand = false;
         self.radio.connect(&self.s.rig_config());
+        if simulate() {
+            if let Some(dial) = Bands::dial(&self.s.manual_band, self.mode()) {
+                self.radio.set_dial(dial);
+            }
+        }
     }
 
     pub fn disconnect_radio(&mut self) {
@@ -2345,6 +2362,9 @@ impl Inner {
 
     /// WSJT-X (listen-only: follow its band and mode).
     fn follow_wsjtx(&mut self) {
+        if simulate() {
+            return;
+        }
         let was = self.wsjtx_running;
         let now = Radio::wsjtx_running();
         self.wsjtx_running = now;
@@ -2373,6 +2393,9 @@ impl Inner {
 
     /// The logged-QSO sound (also Settings' preview). Never into the radio.
     pub fn play_log_sound(&mut self) {
+        if simulate() {
+            return;
+        }
         if !sound::play(&self.s.log_sound, &self.s.audio_out) {
             let out = self.s.audio_out.clone();
             self.log(format!("Logged-QSO sound not played: the computer's sound output is the radio ({out})"));
@@ -2792,6 +2815,77 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dry_run_isolates_station_controls() {
+        // Run in a child so simulation and data overrides never affect concurrent tests.
+        const CHILD: &str = "QSOSTUDIO_DRY_RUN_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("qso-dry-test-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "core::tests::dry_run_isolates_station_controls", "--nocapture"])
+                .env(CHILD, "1")
+                .env("QSOSTUDIO_SIMULATE", "1")
+                .env("QSO_STUDIO_DATA", &dir)
+                .env_remove("QSOSTUDIO_SIM_LOG")
+                .env_remove("QSOSTUDIO_SIM_ALL")
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+
+        let (jobs, _jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::channel();
+        let mut station = Inner::new(jobs, decode_tx);
+        assert!(station.radio_connected());
+        assert!(station.radio.simulated());
+        assert!(matches!(station.rx.state(), RxState::Off));
+        assert_eq!(files::logs_read(), vec![files::log_path()]);
+        assert!(station.web_perform("disconnect", None).ok);
+        assert!(!station.radio_connected());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = format!("rigAddress={}", listener.local_addr().unwrap());
+        assert!(station.web_perform("set", Some("rigType=rigctld")).ok);
+        assert!(station.web_perform("set", Some(&address)).ok);
+        assert!(station.web_perform("connect", None).ok);
+        assert!(station.radio_connected());
+        assert!(station.radio.simulated());
+
+        assert!(station.web_perform("set", Some("audioIn=A simulated input")).ok);
+        assert!(matches!(station.rx.state(), RxState::Off));
+        assert!(station.web_perform("tune", Some("1")).ok);
+        assert!(station.radio.transmitting());
+        assert!(!station.tx.is_open());
+        assert!(station.web_perform("tune", Some("0")).ok);
+        assert!(!station.radio.transmitting());
+
+        let mode = station.mode();
+        let slot = mode.slot(qso_common::now()) + 2;
+        station.schedule(TxPlan {
+            slot,
+            message: "CQ K1ABC FN42".into(),
+            kind: TxKind::Cq,
+            call: None,
+        });
+        assert!(station.tx_slots.contains(&slot));
+        assert!(station.tx_queued());
+        assert!(!station.tx.is_open());
+        assert!(station.web_perform("disconnect", None).ok);
+        assert!(!station.tx_queued());
+        assert!(!station.radio.transmitting());
+        assert!(!station.import_wsjtx());
+        for action in ["importWSJTX", "lotwRetry", "lotwUploadLog", "refreshPropagation"] {
+            let result = station.web_perform(action, None);
+            assert!(!result.ok, "{action}");
+            assert!(result.message.contains("dry run"), "{action}: {}", result.message);
+        }
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
     #[test]
     fn split_and_clear_spot() {
         assert_eq!(split_shift(1500), 0);

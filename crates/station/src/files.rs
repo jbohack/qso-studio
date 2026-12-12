@@ -11,10 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 
-/// Dry-run mode (QSOSTUDIO_SIMULATE=1): simulated radio, silent audio, logs elsewhere.
-pub fn simulate() -> bool {
-    std::env::var("QSOSTUDIO_SIMULATE").as_deref() == Ok("1")
-}
+pub use paths::simulate;
 
 pub fn support_dir() -> PathBuf {
     let d = paths::data_dir();
@@ -32,10 +29,9 @@ pub fn log_path() -> PathBuf {
     support_dir().join("qsostudio_log.adi")
 }
 
-/// The logs read for what's been worked: ours and WSJT-X's. A dry run given its own log
-/// (QSOSTUDIO_SIM_LOG) reads only that, so it shows none of the real station's QSOs.
+/// The logs read for what's been worked: ours and, outside a dry run, WSJT-X's.
 pub fn logs_read() -> Vec<PathBuf> {
-    if simulate() && std::env::var_os("QSOSTUDIO_SIM_LOG").is_some() {
+    if simulate() {
         vec![log_path()]
     } else {
         vec![log_path(), paths::wsjtx_log()]
@@ -103,7 +99,11 @@ fn tail(path: &Path, keep: u64) -> Option<String> {
 /// carrying a grid), so stations heard now without one can still be placed on the map. Only the
 /// last 16 MB of each file is read (WSJT-X never trims its ALL.TXT).
 pub fn grid_history() -> HashMap<String, String> {
-    let files = [support_dir().join("ALL.TXT"), paths::wsjtx_data().join("ALL.TXT")];
+    let files = if simulate() {
+        std::env::var_os("QSOSTUDIO_SIM_ALL").map(PathBuf::from).into_iter().collect()
+    } else {
+        vec![support_dir().join("ALL.TXT"), paths::wsjtx_data().join("ALL.TXT")]
+    };
     let mut grids = HashMap::new();
     for path in files.iter().rev() {
         // WSJT-X's (older) first: QSO Studio's wins
@@ -183,7 +183,7 @@ pub fn refresh_lotw_users() -> bool {
 /// The LoTW users (active in the last year), from the copy here (or WSJT-X's).
 pub fn lotw_users() -> HashSet<String> {
     let own = support_dir().join("lotw-user-activity.csv");
-    let path = if own.exists() { own } else { paths::wsjtx_data().join("lotw-user-activity.csv") };
+    let path = if simulate() || own.exists() { own } else { paths::wsjtx_data().join("lotw-user-activity.csv") };
     let Ok(text) = fs::read_to_string(path) else { return HashSet::new() };
     let cutoff = Utc
         .timestamp_opt(qso_common::now() as i64 - 365 * 86_400, 0)
