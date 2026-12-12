@@ -3,12 +3,14 @@
 //! page's API and server.
 
 pub mod api;
+mod awards;
 pub mod core;
 mod diagnostics;
 pub mod files;
 pub mod fmt;
 mod goals;
 mod local_log;
+mod lotw_download;
 pub mod platform;
 pub mod settings;
 pub mod sound;

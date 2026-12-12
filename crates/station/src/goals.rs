@@ -42,6 +42,12 @@ impl Station {
 struct Saved {
     station: Station,
     goal: Goal,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
+}
+
+fn is_list(spec: &Spec) -> bool {
+    spec.kind == Kind::Call && spec.completion == Completion::Watch
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -83,6 +89,7 @@ impl Book {
             if !saved.station.ready()
                 || id.is_none_or(|n| n == 0 || n > book.revision)
                 || !ids.insert(g.id.clone())
+                || (saved.pinned && (!is_list(&g.spec) || book.selected_id.as_ref() == Some(&g.id)))
                 || g.created_utc < 0
                 || g.spec.expires_utc.is_some_and(|end| !(1..=253402300799).contains(&end))
                 || (g.spec.kind == Kind::NewGrid && g.baseline.iter().any(|s| s.len() != 4 || !Locator::is_grid(s)))
@@ -141,6 +148,17 @@ impl Snapshot {
         Some((&self.book.find(id)?.goal, self.progress.get(id)?))
     }
 
+    fn watchlists(&self, call: &str, band: &str, mode: FtxMode, now: i64) -> Vec<&str> {
+        self.book.items.iter().filter_map(|item| {
+            if !item.pinned {
+                return None;
+            }
+            let p = self.progress.get(&item.goal.id)?;
+            let c = Candidate { call, grid: None, entity: None, band, mode, reliable: true };
+            matches!(item.goal.evaluate(c, p, now), Evaluation::Match(_)).then_some(item.goal.spec.label.as_str())
+        }).collect()
+    }
+
     fn matches(&self, c: Candidate<'_>, now: i64) -> bool {
         self.active().is_some_and(|(g, p)| matches!(g.evaluate(c, p, now), Evaluation::Match(_)))
     }
@@ -185,6 +203,11 @@ impl Goals {
         }
     }
 
+    pub(crate) fn privacy_changed(&mut self) {
+        self.reset_preference();
+        self.log_version += 1;
+    }
+
     pub fn reset_preference(&mut self) {
         if self.prefer {
             self.prefer = false;
@@ -211,12 +234,24 @@ impl Goals {
         self.saving_contact = false;
     }
 
-    /// Capture the immutable inputs now. The existing log worker runs this closure.
-    pub fn log_loader(&self) -> impl FnOnce(&CountryFile) -> Snapshot + Send + 'static {
+    pub(crate) fn evidence(&self) -> (Option<Arc<GoalLog>>, bool) {
+        (self.current.log.clone(), self.loading)
+    }
+
+    pub(crate) fn evidence_version(&self) -> u64 {
+        self.log_version
+    }
+
+    pub(crate) fn award_entities(&self) -> Arc<BTreeSet<String>> {
+        self.entities.clone()
+    }
+
+    /// Capture the immutable inputs for the existing log worker.
+    pub fn log_loader(&self, ledger: Arc<crate::awards::Ledger>) -> impl FnOnce(&CountryFile) -> Snapshot + Send + 'static {
         let station = self.current.station.clone();
         let book = self.current.book.clone();
         move |cty| {
-            let log = GoalLog::load(&files::logs_read(), cty, &station.call, &station.grid).ok().map(Arc::new);
+            let log = GoalLog::load(&files::logs_read(), cty, &station.call, &station.grid).ok().map(|log| Arc::new(ledger.apply(log)));
             Snapshot::build(book, station, log)
         }
     }
@@ -370,7 +405,7 @@ impl Inner {
             && (0.0..self.s.roster_minutes.max(1) as f64 * 60.0).contains(&(now - d.time()))
     }
 
-    pub(crate) fn goal_row(&self, d: Option<&Decode>, call: &str, entity: &str) -> (String, String) {
+    pub(crate) fn goal_row(&self, d: Option<&Decode>, call: &str, entity: &str) -> (String, String, Vec<&str>) {
         let now = qso_common::now();
         let Some(d) = d.filter(|d| !self.s.privacy_mode && self.fresh(d, now)) else { return Default::default() };
         let grid = direct_grid(d);
@@ -381,7 +416,7 @@ impl Inner {
                 text = reason(g, key);
             }
         }
-        (text, grid.unwrap_or_default())
+        (text, grid.unwrap_or_default(), self.goals.current.watchlists(call, &d.band(), d.mode, now as i64))
     }
 
     fn goal_matches(&self, g: &Goal, p: &Progress) -> usize {
@@ -422,6 +457,8 @@ impl Inner {
             "Confirmations unavailable".into()
         } else if complete {
             "Complete".into()
+        } else if saved.pinned {
+            "Pinned watchlist".into()
         } else if !selected {
             "Paused".into()
         } else if store.saving_contact {
@@ -451,7 +488,7 @@ impl Inner {
             }
         }
         let matches = progress.filter(|_| selected).map_or(0, |p| self.goal_matches(g, p));
-        json!({"id": g.id, "label": g.spec.label, "status": status, "progress": detail, "complete": complete, "available": ready, "matches": matches})
+        json!({"id": g.id, "pinned": saved.pinned, "label": g.spec.label, "status": status, "progress": detail, "complete": complete, "available": ready, "matches": matches})
     }
 
     pub(crate) fn web_goal(&self) -> Value {
@@ -503,6 +540,7 @@ const INVALID: &str = "Invalid goal request";
 
 enum Change {
     Save(Spec),
+    Pin(bool),
     Restart,
     Pause,
     Activate,
@@ -514,6 +552,7 @@ struct Request {
     revision: String,
     id: Option<String>,
     change: Change,
+    as_list: bool,
 }
 
 impl Request {
@@ -522,9 +561,10 @@ impl Request {
         let revision = fields.remove("expectedRevision").and_then(|v| v.as_str().map(str::to_owned)).ok_or(INVALID)?;
         let id: Option<String> = serde_json::from_value(fields.remove("id").ok_or(INVALID)?).map_err(|_| INVALID)?;
         let change = match action {
-            "goalSave" | "goalPreview" => {
+            "goalSave" | "goalSaveList" | "goalPreview" => {
                 Change::Save(serde_json::from_value(Value::Object(std::mem::take(&mut fields))).map_err(|_| INVALID)?)
             }
+            "goalPin" => Change::Pin(fields.remove("enabled").and_then(|v| v.as_bool()).ok_or(INVALID)?),
             "goalRestart" => Change::Restart,
             "goalPause" => Change::Pause,
             "goalActivate" => Change::Activate,
@@ -535,7 +575,7 @@ impl Request {
         if !fields.is_empty() || (id.is_none() && !matches!(change, Change::Save(_))) {
             return Err(INVALID);
         }
-        Ok(Self { revision, id, change })
+        Ok(Self { revision, id, change, as_list: action == "goalSaveList" })
     }
 
     // Called without the station lock, including the potentially large baseline and progress scans.
@@ -565,7 +605,17 @@ impl Request {
                 if !old.progress.get(&id).is_some_and(|p| available(g, p, now)) {
                     return Err("Goal unavailable. Check the station, log, confirmations and expiry.");
                 }
+                book.items.iter_mut().find(|s| s.goal.id == id).ok_or(INVALID)?.pinned = false;
                 book.selected_id = Some(id);
+            }
+            Change::Pin(on) => {
+                let saved = book.items.iter_mut().find(|s| s.goal.id == id).ok_or(INVALID)?;
+                if !is_list(&saved.goal.spec) || book.selected_id.as_ref() == Some(&id)
+                    || saved.station != old.station || (on && saved.goal.spec.expired(now))
+                {
+                    return Err("Choose an available saved call watchlist from this station.");
+                }
+                saved.pinned = on;
             }
             change => {
                 if !old.station.ready() || previous.is_some_and(|s| s.station != old.station) {
@@ -599,15 +649,21 @@ impl Request {
                     }
                     _ => return Err(INVALID),
                 };
+                if self.as_list && (!is_list(&goal.spec) || book.selected_id.as_ref() == Some(&id)) {
+                    return Err("Use an ongoing call watchlist separate from the active goal.");
+                }
                 if let Some(saved) = book.items.iter_mut().find(|s| s.goal.id == id) {
                     saved.goal = goal;
+                    saved.pinned = self.as_list;
                 } else {
                     if book.items.len() >= MAX_GOALS {
                         return Err("Delete a saved goal before adding more than 32.");
                     }
-                    book.items.push(Saved { goal, station: old.station.clone() });
+                    book.items.push(Saved { goal, station: old.station.clone(), pinned: self.as_list });
                 }
-                book.selected_id = Some(id);
+                if !self.as_list {
+                    book.selected_id = Some(id);
+                }
             }
         }
         Ok(Snapshot::build(Arc::new(book), old.station.clone(), old.log.clone()))
@@ -677,7 +733,11 @@ fn change(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, action: &str, val
     }
 
     // A concurrent station or log change must never install the old station's progress.
-    me.goals.changed();
+    if current && matches!(action, "goalSaveList" | "goalPin") {
+        me.goals.revision += 1;
+    } else {
+        me.goals.changed();
+    }
     if current {
         me.goals.current = Arc::new(next);
     } else {
@@ -686,6 +746,7 @@ fn change(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, action: &str, val
         me.reload_log();
     }
     Ok(match action {
+        "goalPin" | "goalSaveList" => "Watchlist updated",
         "goalDelete" => "Goal deleted",
         "goalPause" => "Goal paused",
         "goalRestart" => "Goal restarted",
@@ -715,7 +776,33 @@ mod tests {
             notify: true,
             expires_utc: None,
         };
-        Request { revision: "0".into(), id: None, change: Change::Save(spec) }
+        Request { revision: "0".into(), id: None, change: Change::Save(spec), as_list: false }
+    }
+
+    #[test]
+    fn watchlists_survive_reload_respect_scope_and_leave_hunt_alone() {
+        let entities = BTreeSet::new();
+        let initial = Snapshot::build(Arc::new(Book::empty()), station(), None);
+        let active = save().apply(&initial, &entities, 5).unwrap();
+        let mut req = save();
+        req.as_list = true;
+        let Change::Save(spec) = &mut req.change else { unreachable!() };
+        spec.targets = vec!["VE7ABC".into()];
+        spec.label = "Club".into();
+        spec.expires_utc = Some(15);
+        let next = req.apply(&active, &entities, 6).unwrap();
+        let book = Arc::new(serde_json::from_slice(&serde_json::to_vec(&*next.book).unwrap()).unwrap());
+        let other = Station { grid: "FN43".into(), ..station() };
+        let reloaded = Snapshot::build(Arc::clone(&book), station(), None);
+        let lists = |s: &Snapshot, b: &str, t| s.watchlists("VE7ABC", b, FtxMode::Ft8, t).join(",");
+        assert_eq!(lists(&reloaded, "15m", 10), "Club");
+        assert_eq!(lists(&reloaded, "20m", 10), "");
+        assert_eq!(lists(&reloaded, "15m", 15), "");
+        assert_eq!(lists(&Snapshot::build(book, other, None), "15m", 10), "");
+        assert_eq!(reloaded.active().unwrap().0.id, "g1");
+        assert!(!reloaded.matches(Candidate { call: "VE7ABC", grid: None, entity: None, band: "15m", mode: FtxMode::Ft8, reliable: true }, 10));
+        let pause = Request::parse("goalPin", r#"{"expectedRevision":"2","id":"g2","enabled":false}"#).unwrap();
+        assert_eq!(lists(&pause.apply(&reloaded, &entities, 11).unwrap(), "15m", 11), "");
     }
 
     #[test]

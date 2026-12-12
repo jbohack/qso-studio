@@ -1,25 +1,39 @@
 //! Read-only ADIF evidence for the station identity and location selected in Goals.
 
+use crate::confirmations::{us_state, Qsl};
 use crate::CountryFile;
 use chrono::{NaiveDate, NaiveTime, Timelike};
 use qso_common::{adif, Bands, Calls, FtxMode, Locator};
-use std::collections::{HashMap, HashSet};
+use serde::Serialize;
+use std::collections::{BTreeSet, HashMap};
 use std::{fs, io, path::PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fact {
     pub call: String,
     /// A valid four-character square, or empty when absent or disputed.
     pub grid: String,
+    pub boundary_grids: BTreeSet<String>,
     /// CountryFile entity name, or empty when unresolved.
     pub entity: String,
+    pub state: String,
+    pub dxcc: Option<u16>,
     pub band: String,
     pub mode: FtxMode,
     /// UTC start in seconds. For a minute-precision source, the earliest possible start.
     pub utc: i64,
     pub minute_precision: bool,
-    /// An affirmative local LOTW_QSL_RCVD field.
     pub confirmed: bool,
+    /// Evidence from distinct copies of this exact contact.
+    pub sources: Vec<String>,
+    pub confirmation_sources: BTreeSet<&'static str>,
+    pub(crate) location: String,
+    pub(crate) grid_conflict: bool,
+    pub(crate) boundary_conflict: bool,
+    pub(crate) entity_conflict: bool,
+    pub(crate) state_conflict: bool,
+    pub(crate) qsl_yes: bool,
+    pub(crate) qsl_no: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,21 +41,65 @@ pub struct GoalLog {
     pub entries: Vec<Fact>,
     /// At least one in-scope contact has a recognized LoTW receipt status.
     pub has_confirmations: bool,
+    pub excluded: usize,
+    pub review: usize,
+    pub earliest: Option<i64>,
+    pub latest: Option<i64>,
+    pub station_call: String,
+    pub station_grid: String,
+    // Same station, outside the chosen location. Used to reject scope ambiguity.
+    pub(crate) other_locations: Vec<Fact>,
+    pub(crate) dxcc_names: HashMap<u16, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Match {
+    Matched(usize),
+    Ambiguous,
+    Unmatched,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchCounts {
+    pub matched: usize,
+    pub unchanged: usize,
+    pub updated: usize,
+    pub unmatched: usize,
+    pub ambiguous: usize,
+    pub invalid: usize,
+}
+
+fn merge_text(target: &mut String, added: &str, conflict: &mut bool) {
+    if *conflict || added.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        *target = added.into();
+    } else if target != added {
+        target.clear();
+        *conflict = true;
+    }
 }
 
 impl GoalLog {
+    pub fn valid_scope(call: &str, grid: &str) -> bool {
+        valid_call(call) && Locator::is_grid(grid)
+    }
+
     pub fn load(paths: &[PathBuf], cty: &CountryFile, my_call: &str, my_grid: &str) -> io::Result<Self> {
-        let mut log = Self::default();
-        let my_call = my_call.trim().to_ascii_uppercase();
-        let my_grid = my_grid.trim().to_ascii_uppercase();
-        if !valid_call(&my_call) || !Locator::is_grid(&my_grid) {
+        let mut log = Self {
+            station_call: my_call.trim().to_ascii_uppercase(),
+            station_grid: my_grid.trim().to_ascii_uppercase(),
+            dxcc_names: cty.dxcc_names.clone(),
+            ..Self::default()
+        };
+        if !Self::valid_scope(&log.station_call, &log.station_grid) {
             return Ok(log);
         }
-
-        let mut seen = HashMap::<_, usize>::new();
-        let mut conflicting_grids = HashSet::new();
-        let mut explicitly_unconfirmed = HashSet::new();
-        for path in paths {
+        let mut indexed = HashMap::<_, Fact>::new();
+        let mut insertion_order = Vec::new();
+        for (source, path) in paths.iter().enumerate() {
             let bytes = match fs::read(path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -49,77 +107,268 @@ impl GoalLog {
             };
             for record in adif::parse_strict(&bytes) {
                 let get = |key| record.get(key).map_or("", |value| value.trim());
-                if !get("station_callsign").eq_ignore_ascii_case(&my_call) || !get("my_gridsquare").eq_ignore_ascii_case(&my_grid) {
-                    continue;
-                }
+                let location = get("my_gridsquare").to_ascii_uppercase();
                 let call = get("call").to_ascii_uppercase();
-                if !valid_call(&call) || call == my_call {
-                    continue;
-                }
-                let Ok(mode) = adif::mode(&record).trim().parse::<FtxMode>() else { continue };
-                let parent = get("mode");
-                let submode = get("submode");
-                if !(parent.eq_ignore_ascii_case(mode.name())
-                    || (mode == FtxMode::Ft4 && parent.eq_ignore_ascii_case("MFSK") && submode.eq_ignore_ascii_case("FT4")))
-                {
-                    continue;
-                }
                 let band = get("band").to_ascii_lowercase();
-                if Bands::dial(&band, mode).is_none() {
+                let identity = get("station_callsign");
+                let mode = contact_mode(get("mode"), get("submode")).filter(|mode| Bands::dial(&band, *mode).is_some());
+                let utc = utc_start(get("qso_date"), get("time_on"));
+                let (Some(mode), Some((utc, minute_precision))) = (mode, utc) else {
+                    log.excluded += 1;
+                    continue;
+                };
+                if (!identity.eq_ignore_ascii_case(&log.station_call) && !identity.is_empty())
+                    || !valid_call(&call)
+                    || call == log.station_call
+                {
+                    log.excluded += 1;
                     continue;
                 }
-                let Some((utc, minute_precision)) = utc_start(get("qso_date"), get("time_on")) else { continue };
-
-                let grid = get("gridsquare");
-                let grid = if Locator::is_grid(grid) && Locator::is_grid(&grid[..4]) {
-                    grid[..4].to_ascii_uppercase()
-                } else {
-                    String::new()
-                };
-                let status = get("lotw_qsl_rcvd");
-                let confirmed = status.eq_ignore_ascii_case("Y");
-                let unconfirmed = status.eq_ignore_ascii_case("N");
-                log.has_confirmations |= confirmed || unconfirmed;
-
-                let key = (call.clone(), band.clone(), mode, utc, minute_precision);
-                if let Some(&index) = seen.get(&key) {
-                    let fact = &mut log.entries[index];
-                    if unconfirmed {
-                        explicitly_unconfirmed.insert(index);
+                // Preserve an unassigned station or invalid locator as a possible ambiguity.
+                let location = if !identity.is_empty() && Locator::is_grid(&location) { location } else { String::new() };
+                let key = (call.clone(), band.clone(), mode, utc, minute_precision, location.clone());
+                let grid = grid_square(get("gridsquare"));
+                let boundary = boundary_grids(get("vucc_grids"), &grid);
+                let dxcc = (!get("dxcc").is_empty()).then(|| get("dxcc").parse::<u16>().unwrap_or(0));
+                let entity = cty.entity(&call).map_or_else(String::new, |entity| entity.name);
+                let state = state_evidence(get("state"), dxcc, &entity);
+                let yes = get("lotw_qsl_rcvd").eq_ignore_ascii_case("Y");
+                let no = get("lotw_qsl_rcvd").eq_ignore_ascii_case("N");
+                let fact = indexed.entry(key.clone()).or_insert_with(|| {
+                    insertion_order.push(key);
+                    Fact { call, band, mode, utc, minute_precision, location, entity, ..Fact::default() }
+                });
+                if let Some(dxcc) = dxcc {
+                    if fact.dxcc.is_some_and(|old| old != dxcc) {
+                        fact.entity_conflict = true;
                     }
-                    fact.confirmed = (fact.confirmed || confirmed) && !explicitly_unconfirmed.contains(&index);
-                    if !grid.is_empty() && !conflicting_grids.contains(&index) {
-                        if fact.grid.is_empty() {
-                            fact.grid = grid;
-                        } else if fact.grid != grid {
-                            fact.grid.clear();
-                            conflicting_grids.insert(index);
-                        }
-                    }
-                } else {
-                    let index = log.entries.len();
-                    seen.insert(key, index);
-                    if unconfirmed {
-                        explicitly_unconfirmed.insert(index);
-                    }
-                    let entity = cty.entity(&call).map_or_else(String::new, |entity| entity.name);
-                    log.entries.push(Fact { call, grid, entity, band, mode, utc, minute_precision, confirmed });
+                    fact.dxcc = Some(dxcc);
+                }
+                fact.qsl_yes |= yes;
+                fact.qsl_no |= no;
+                fact.merge_grids(&grid, boundary.as_ref());
+                merge_text(&mut fact.state, &state, &mut fact.state_conflict);
+                let source = if source == 0 { "QSO Studio log" } else { "WSJT-X log" };
+                if !fact.sources.iter().any(|name| name == source) {
+                    fact.sources.push(source.into());
                 }
             }
         }
+        for key in insertion_order {
+            let mut fact = indexed.remove(&key).unwrap();
+            if fact.location != log.station_grid {
+                log.excluded += 1;
+                log.other_locations.push(fact);
+                continue;
+            }
+            fact.resolve_entity(&log.dxcc_names);
+            fact.confirmed = fact.qsl_yes && !fact.qsl_no;
+            if fact.confirmed {
+                fact.confirmation_sources.insert("Local LoTW receipt field");
+            }
+            if fact.review() {
+                log.review += 1;
+            }
+            log.has_confirmations |= fact.qsl_yes || fact.qsl_no;
+            log.earliest = Some(log.earliest.map_or(fact.utc, |prev| prev.min(fact.utc)));
+            log.latest = Some(log.latest.map_or(fact.utc, |prev| prev.max(fact.utc)));
+            log.entries.push(fact);
+        }
         Ok(log)
+    }
+
+    pub fn with_confirmations(mut self, qsls: &BTreeSet<Qsl>, loaded: bool) -> Self {
+        let matcher = Matcher::new(&self);
+        let updates: Vec<_> = qsls
+            .iter()
+            .filter_map(|qsl| match matcher.find(qsl) {
+                Match::Matched(index) => Some((index, qsl)),
+                Match::Ambiguous | Match::Unmatched => None,
+            })
+            .collect();
+        for (index, qsl) in updates {
+            let fact = &mut self.entries[index];
+            // A conflicting pair of local copies remains in review. A single older
+            // negative status can be updated by a later affirmative receipt.
+            if fact.confirmation_conflict() {
+                continue;
+            }
+            fact.confirmed = true;
+            fact.confirmation_sources.insert(match qsl.source {
+                crate::confirmations::Source::LotwReport => "LoTW report",
+                crate::confirmations::Source::LotwReceipt => "Imported LoTW receipt field",
+            });
+            if let Some(dxcc) = qsl.dxcc {
+                if fact.dxcc.is_some_and(|old| old != dxcc) {
+                    fact.entity_conflict = true;
+                    fact.entity.clear();
+                }
+                fact.dxcc = Some(dxcc);
+            }
+            fact.merge_grids(&qsl.grid, Some(&qsl.boundary_grids));
+            merge_text(&mut fact.state, &qsl.state, &mut fact.state_conflict);
+            fact.resolve_entity(&self.dxcc_names);
+        }
+        self.has_confirmations |= loaded;
+        self.review = self.entries.iter().filter(|fact| fact.review()).count();
+        self
     }
 }
 
-fn valid_call(call: &str) -> bool {
+impl Fact {
+    fn resolve_entity(&mut self, names: &HashMap<u16, String>) {
+        let Some(code) = self.dxcc else { return };
+        if let Some(name) = names.get(&code).filter(|_| !self.entity_conflict) {
+            self.entity.clone_from(name);
+        } else {
+            self.entity_conflict = true;
+            self.entity.clear();
+        }
+        if !self.state.is_empty() && (self.entity_conflict || !matches!(code, 6 | 110 | 291)) {
+            self.state_conflict = true;
+            self.state.clear();
+        }
+    }
+
+    pub fn review(&self) -> bool {
+        self.entity_conflict || self.grid_conflict || self.boundary_conflict || self.state_conflict || self.confirmation_conflict()
+    }
+
+    pub fn confirmation_conflict(&self) -> bool {
+        self.qsl_yes && self.qsl_no
+    }
+
+    fn merge_grids(&mut self, grid: &str, boundary: Option<&BTreeSet<String>>) {
+        if let Some(boundary) = boundary {
+            if !boundary.is_empty() && !self.boundary_conflict {
+                if self.boundary_grids.is_empty() {
+                    self.boundary_grids.clone_from(boundary);
+                } else if self.boundary_grids != *boundary {
+                    self.boundary_conflict = true;
+                    self.boundary_grids.clear();
+                }
+            }
+        } else {
+            self.boundary_conflict = true;
+            self.boundary_grids.clear();
+        }
+        if self.boundary_grids.contains(grid) && self.boundary_grids.contains(&self.grid) {
+            return;
+        }
+        merge_text(&mut self.grid, grid, &mut self.grid_conflict);
+        if !self.grid.is_empty() && !self.boundary_grids.is_empty() && !self.boundary_grids.contains(&self.grid) {
+            self.boundary_conflict = true;
+            self.boundary_grids.clear();
+        }
+    }
+
+    pub fn grids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.grid.as_str())
+            .filter(|grid| !grid.is_empty() && !self.boundary_grids.contains(*grid))
+            .chain(self.boundary_grids.iter().map(String::as_str))
+    }
+}
+
+type MinuteKey<'a> = (&'a str, &'a str, &'a str, i64);
+
+pub struct Matcher<'a> {
+    log: &'a GoalLog,
+    minutes: HashMap<MinuteKey<'a>, Vec<(Option<usize>, &'a Fact)>>,
+}
+
+impl<'a> Matcher<'a> {
+    pub fn new(log: &'a GoalLog) -> Self {
+        let mut minutes = HashMap::<_, Vec<_>>::new();
+        let scoped = log.entries.iter().enumerate().map(|(index, fact)| (Some(index), fact));
+        let other = log.other_locations.iter().map(|fact| (None, fact));
+        for (index, fact) in scoped.chain(other) {
+            minutes
+                .entry((fact.call.as_str(), fact.band.as_str(), fact.mode.name(), fact.utc.div_euclid(60)))
+                .or_default()
+                .push((index, fact));
+        }
+        Self { log, minutes }
+    }
+
+    pub fn find(&self, qsl: &Qsl) -> Match {
+        if qsl.station_call != self.log.station_call {
+            return Match::Unmatched;
+        }
+        let Some(group) = self.minutes.get(&(qsl.call.as_str(), qsl.band.as_str(), qsl.mode.as_str(), qsl.utc.div_euclid(60))) else {
+            return Match::Unmatched;
+        };
+        let fits_grid = |fact: &Fact| {
+            qsl.station_grid.is_empty()
+                || fact.location.is_empty()
+                || qsl.station_grid.starts_with(&fact.location)
+                || fact.location.starts_with(&qsl.station_grid)
+        };
+        let exact: Vec<_> = group
+            .iter()
+            .filter(|(_, fact)| fits_grid(fact) && !qsl.minute_precision && !fact.minute_precision && fact.utc == qsl.utc)
+            .collect();
+        let fallback;
+        let candidates = if exact.is_empty() {
+            fallback =
+                group.iter().filter(|(_, fact)| fits_grid(fact) && (qsl.minute_precision || fact.minute_precision)).collect::<Vec<_>>();
+            &fallback
+        } else {
+            &exact
+        };
+        match candidates.as_slice() {
+            [(Some(index), _)] => Match::Matched(*index),
+            [] | [(None, _)] => Match::Unmatched,
+            _ if candidates.iter().any(|(index, _)| index.is_some()) => Match::Ambiguous,
+            _ => Match::Unmatched,
+        }
+    }
+}
+
+pub(crate) fn contact_mode(parent: &str, submode: &str) -> Option<FtxMode> {
+    let mode = if submode.is_empty() { parent } else { submode }.parse::<FtxMode>().ok()?;
+    (parent.eq_ignore_ascii_case(mode.name())
+        || (mode == FtxMode::Ft4 && parent.eq_ignore_ascii_case("MFSK") && submode.eq_ignore_ascii_case("FT4")))
+    .then_some(mode)
+}
+
+pub(crate) fn valid_call(call: &str) -> bool {
     Calls::is_callsign(call) && call.split('/').all(|part| !part.is_empty())
 }
 
-fn utc_start(date: &str, time: &str) -> Option<(i64, bool)> {
-    if date.len() != 8
-        || !matches!(time.len(), 4 | 6)
-        || !date.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit())
-    {
+pub(crate) fn grid_square(grid: &str) -> String {
+    if Locator::is_grid(grid) && Locator::is_grid(&grid[..4]) {
+        grid[..4].to_ascii_uppercase()
+    } else {
+        String::new()
+    }
+}
+
+pub(crate) fn boundary_grids(raw: &str, primary: &str) -> Option<BTreeSet<String>> {
+    if raw.is_empty() {
+        return Some(BTreeSet::new());
+    }
+    let raw_grids: Vec<_> = raw.split(',').take(5).collect();
+    if !matches!(raw_grids.len(), 2 | 4) || raw_grids.iter().any(|grid| grid.trim().len() != 4) {
+        return None;
+    }
+    let grids: BTreeSet<_> = raw_grids.into_iter().map(|raw| grid_square(raw.trim())).collect();
+    (matches!(grids.len(), 2 | 4) && !grids.contains("") && (primary.is_empty() || grids.contains(primary))).then_some(grids)
+}
+
+fn state_evidence(state: &str, dxcc: Option<u16>, entity: &str) -> String {
+    let state = state.to_ascii_uppercase();
+    let domestic = match dxcc {
+        Some(code) => matches!(code, 6 | 110 | 291),
+        None => matches!(entity, "United States" | "Alaska" | "Hawaii"),
+    };
+    if domestic && us_state(&state) {
+        state
+    } else {
+        String::new()
+    }
+}
+pub(crate) fn utc_start(date: &str, time: &str) -> Option<(i64, bool)> {
+    if date.len() != 8 || !matches!(time.len(), 4 | 6) || !date.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit()) {
         return None;
     }
     let minute_precision = time.len() == 4;
@@ -191,6 +440,20 @@ mod tests {
     }
 
     #[test]
+    fn explicit_dxcc_takes_priority_and_invalid_or_conflicting_codes_stay_in_review() {
+        let tmp = Fixture::new();
+        let log = tmp.log("q.adi", &[
+            row(&[("dxcc", "281")]), row(&[("time_on", "234520"), ("dxcc", "2")]),
+            row(&[("time_on", "234530"), ("dxcc", "291")]), row(&[("time_on", "234530"), ("dxcc", "339")]),
+        ]);
+        let cty = CountryFile::from_bytes(include_bytes!("../../../Resources/cty.dat"));
+        let facts = GoalLog::load(&[log], &cty, "K1ABC/P", "FN31AA").unwrap();
+        assert_eq!(facts.entries.len(), 3);
+        assert_eq!(facts.entries[0].entity, "Spain");
+        assert!(facts.entries[1..].iter().all(|f| f.entity.is_empty() && f.review()));
+    }
+
+    #[test]
     fn exact_scope_and_source_specific_confirmations() {
         let files = Fixture::new();
         let log = files.log(
@@ -257,6 +520,42 @@ mod tests {
         assert!(load(std::slice::from_ref(&files.0)).is_err());
     }
 
+    #[test]
+    fn confirmations_match_exact_seconds_then_a_unique_minute() {
+        use crate::confirmations::Report;
+        let files = Fixture::new();
+        let log = files.log(
+            "studio.adi",
+            &[
+                row(&[("time_on", "000000"), ("lotw_qsl_rcvd", "N")]),
+                row(&[("time_on", "000007")]),
+                row(&[("time_on", "0001")]),
+                row(&[("time_on", "000200")]),
+                row(&[("time_on", "000200"), ("my_gridsquare", "FN31AB")]),
+            ],
+        );
+        let log = load(&[log]).unwrap();
+        let receipt = |mut fields: Vec<_>| {
+            fields.push(("qsl_rcvd", "Y"));
+            let data = format!("<programid:4>LoTW <eoh> {}", row(&fields));
+            Report::parse(data.as_bytes(), true).unwrap().facts.pop_first().unwrap()
+        };
+        let exact = receipt(vec![("time_on", "000000")]);
+        let minute = receipt(vec![("time_on", "0000")]);
+        let reverse_precision = receipt(vec![("time_on", "000159")]);
+        let wrong_suffix = receipt(vec![("time_on", "000000"), ("call", "JA1ABC")]);
+        let unknown_location = receipt(vec![("time_on", "000200"), ("my_gridsquare", "")]);
+        let explicit_location = receipt(vec![("time_on", "000200")]);
+        let matcher = Matcher::new(&log);
+        assert_eq!(matcher.find(&exact), Match::Matched(0));
+        assert_eq!(matcher.find(&minute), Match::Ambiguous);
+        assert_eq!(matcher.find(&reverse_precision), Match::Matched(2));
+        assert_eq!(matcher.find(&wrong_suffix), Match::Unmatched);
+        assert_eq!(matcher.find(&unknown_location), Match::Ambiguous);
+        assert_eq!(matcher.find(&explicit_location), Match::Matched(3));
+        let log = log.with_confirmations(&[exact, minute, reverse_precision, wrong_suffix, unknown_location].into(), true);
+        assert_eq!(log.entries.iter().map(|fact| fact.confirmed).collect::<Vec<_>>(), [true, false, true, false]);
+    }
     #[test]
     fn conflicting_confirmation_flags_do_not_confirm_an_exact_duplicate() {
         let files = Fixture::new();

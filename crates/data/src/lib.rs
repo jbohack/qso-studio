@@ -13,6 +13,8 @@
 //! `version()` that changes whenever their data does.
 
 pub mod country;
+mod dxcc;
+pub mod confirmations;
 pub mod goal_log;
 pub mod goals;
 pub mod lotw;

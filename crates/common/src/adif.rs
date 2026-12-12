@@ -125,6 +125,83 @@ fn parse_records(b: &[u8], strict: bool) -> Vec<HashMap<String, String>> {
     out
 }
 
+
+/// Parses a complete, headered ADIF report without attempting to recover truncated
+/// or malformed records. The visitor receives one record at a time.
+pub fn strict_report(
+    bytes: &[u8],
+    max_records: usize,
+    mut visit: impl FnMut(&HashMap<String, String>, HashMap<String, String>),
+) -> Result<HashMap<String, String>, &'static str> {
+    let mut pos = 0;
+    while pos < bytes.len() && bytes[pos] != b'<' {
+        pos += 1;
+    }
+    let mut fields = HashMap::new();
+    let mut header = None;
+    let mut count = 0;
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos == bytes.len() {
+            break;
+        }
+        if bytes[pos] != b'<' {
+            return Err("Unexpected text between ADIF fields.");
+        }
+        let tag_start = pos + 1;
+        let tag_end = tag_start + bytes[tag_start..].iter().take(128).position(|&b| b == b'>').ok_or("Invalid ADIF tag.")?;
+        let tag = std::str::from_utf8(&bytes[tag_start..tag_end]).map_err(|_| "Invalid ADIF tag.")?;
+        pos = tag_end + 1;
+        if tag.eq_ignore_ascii_case("eoh") && header.is_none() && !fields.is_empty() {
+            header = Some(std::mem::take(&mut fields));
+            continue;
+        }
+        if tag.eq_ignore_ascii_case("eor") {
+            let h = header.as_ref().ok_or("ADIF header is missing.")?;
+            if fields.is_empty() {
+                return Err("Empty ADIF record.");
+            }
+            count += 1;
+            if count > max_records {
+                return Err("ADIF record limit exceeded. Split this report into smaller imports.");
+            }
+            visit(h, std::mem::take(&mut fields));
+            continue;
+        }
+        let mut parts = tag.split(':');
+        let name = parts.next().unwrap_or_default().to_ascii_lowercase();
+        let length = parts.next().ok_or("ADIF field length is missing.")?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || matches!(name.as_str(), "eor" | "eoh")
+            || length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit())
+            || parts.next().is_some_and(|p| p.len() != 1 || !p.as_bytes()[0].is_ascii_alphabetic())
+            || parts.next().is_some() || fields.len() >= 256
+        {
+            return Err("Invalid ADIF field.");
+        }
+        let len = length.parse::<usize>().map_err(|_| "Invalid ADIF field length.")?;
+        if len > 65_536 || len > bytes.len() - pos {
+            return Err("ADIF field is too large or incomplete.");
+        }
+        let value = std::str::from_utf8(&bytes[pos..pos + len]).map_err(|_| "ADIF field is not valid UTF-8.")?;
+        if fields.insert(name, value.to_owned()).is_some() {
+            return Err("Duplicate ADIF field.");
+        }
+        pos += len;
+    }
+    if !fields.is_empty() {
+        return Err("ADIF record is missing its closing tag.");
+    }
+    let header = header.ok_or("ADIF header is missing.")?;
+    if let Some(declared) = header.get("app_lotw_numrec") {
+        if declared.trim().parse::<usize>().ok() != Some(count) {
+            return Err("LoTW record count does not match the report.");
+        }
+    }
+    Ok(header)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

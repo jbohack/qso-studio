@@ -134,18 +134,18 @@ impl Spec {
         self.bands.iter().any(|b| b == band) && self.modes.iter().any(|m| m == mode.name())
     }
 
-    fn fact_key<'a>(&self, fact: &'a Fact) -> Option<&'a str> {
-        if !self.in_scope(&fact.band, fact.mode) {
-            return None;
-        }
-        let key = match self.kind {
-            Kind::Call => &fact.call,
-            Kind::Entity | Kind::NewEntity => &fact.entity,
-            Kind::Grid | Kind::NewGrid => &fact.grid,
+    fn fact_keys<'a>(&'a self, fact: &'a Fact) -> impl Iterator<Item = &'a str> {
+        let keys = match self.kind {
+            Kind::Call => Some(fact.call.as_str()),
+            Kind::Entity | Kind::NewEntity => Some(fact.entity.as_str()),
+            Kind::Grid | Kind::NewGrid => None,
         };
-        (!key.is_empty() && (self.incremental() || self.targets.contains(key))).then_some(key)
+        keys.into_iter().chain(fact.grids().filter(move |_| keys.is_none())).filter(move |key| {
+            self.in_scope(&fact.band, fact.mode)
+                && !key.is_empty()
+                && (self.incremental() || self.targets.iter().any(|target| target == key))
+        })
     }
-
     pub fn expired(&self, now: i64) -> bool {
         self.expires_utc.is_some_and(|at| at <= now)
     }
@@ -159,7 +159,7 @@ impl Goal {
     /// Pausing or renaming a goal must not move its starting line.
     pub fn new(id: String, spec: Spec, now: i64, log: &GoalLog) -> Self {
         let baseline = if spec.incremental() {
-            log.entries.iter().filter_map(|f| spec.fact_key(f).map(str::to_owned)).collect()
+            log.entries.iter().flat_map(|f| spec.fact_keys(f).map(str::to_owned)).collect()
         } else {
             BTreeSet::new()
         };
@@ -175,7 +175,7 @@ impl Goal {
             if self.spec.incremental() && f.utc < self.created_utc {
                 continue;
             }
-            if let Some(key) = self.spec.fact_key(f).filter(|key| !self.baseline.contains(*key)) {
+            for key in self.spec.fact_keys(f).filter(|key| !self.baseline.contains(*key)) {
                 p.worked.insert(key.into());
                 if f.confirmed {
                     p.confirmed.insert(key.into());
@@ -273,6 +273,7 @@ mod tests {
             utc,
             minute_precision: false,
             confirmed: false,
+            ..Fact::default()
         }
     }
 

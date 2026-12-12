@@ -287,6 +287,7 @@ pub struct Inner {
     pub psk: Arc<PskReporter>,
     pub cty: Arc<CountryFile>,
     pub(crate) goals: crate::goals::Goals,
+    pub(crate) awards: crate::awards::Awards,
     psk_ctx: Arc<Mutex<PskContext>>,
     jobs: Sender<Job>,
     decode_tx: Sender<DecodeJob>,
@@ -365,7 +366,7 @@ pub struct Inner {
     radio_was_connected: bool,
     radio_lost_at: Option<f64>,
     radio_retry_at: f64,
-    log_generation: u64,
+    pub(crate) log_generation: u64,
     local_log: Option<LocalLog>,
     local_log_warning: Option<String>,
     settings_warning: Option<String>,
@@ -400,6 +401,7 @@ impl Inner {
             space: Arc::new(SpaceWeather::new()),
             psk: Arc::new(PskReporter::new(cty.clone())),
             goals: crate::goals::Goals::open(&data, &s, &cty),
+            awards: crate::awards::Awards::open(&data),
             cty,
             psk_ctx,
             jobs,
@@ -2631,14 +2633,18 @@ impl Inner {
     /// Reads the logs again (in the background). Bumped per reload: an older one finishing last
     /// would put back worked-before sets without the QSO just logged.
     pub fn reload_log(&mut self) {
-        let load_goals = self.goals.log_loader();
+        self.awards.invalidate();
+        self.awards.stamp = None;
+        let load_goals = self.goals.log_loader(self.awards.ledger.clone());
         self.log_generation += 1;
         let gen = self.log_generation;
         let jobs = self.jobs.clone();
         let cty = self.cty.clone();
         std::thread::spawn(move || {
+            let stamp = crate::awards::LogStamp::read().ok();
             let st = LogStats::load(&files::logs_read(), &cty);
             let progress = load_goals(&cty);
+            let stamp = stamp.filter(|expected| crate::awards::LogStamp::read().is_ok_and(|after| after == *expected));
             let mut cb = HashSet::new();
             let mut calls = HashSet::new();
             let mut ents = HashSet::new();
@@ -2662,7 +2668,10 @@ impl Inner {
                     return;
                 }
                 me.stats = Arc::new(st);
-                if !me.goals.install_log(progress) {
+                if me.goals.install_log(progress) {
+                    me.awards.stamp = stamp.map(Arc::new);
+                    me.awards.invalidate();
+                } else {
                     me.reload_log();
                 }
                 me.worked_call_band = cb;
@@ -3016,7 +3025,8 @@ mod tests {
         assert!(phone["lotw"].is_null());
         assert!(phone["audio"]["in"].is_null() && phone["audio"]["out"].is_null());
         assert_eq!(phone["log"]["path"], "");
-        exercise_goals(&api, jobs_rx);
+        exercise_goals(&api, &jobs_rx);
+        exercise_awards(&api, &jobs_rx);
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
         assert!(api.api("goals", &HashMap::new(), false).is_none());
         assert!(!api.perform("set", Some("depth=1"), false).ok);
@@ -3026,7 +3036,7 @@ mod tests {
     }
 
     // Run inside the existing isolated child, using its real logger, simulated rig and API.
-    fn exercise_goals(api: &crate::api::Api, jobs: Receiver<Job>) {
+    fn exercise_goals(api: &crate::api::Api, jobs: &Receiver<Job>) {
         use crate::web::Handler;
         use serde_json::{json, Value};
         let get = |name: &str| -> Value {
@@ -3131,6 +3141,92 @@ mod tests {
         assert!(get("goals")["items"].as_array().unwrap().is_empty());
     }
 
+    fn exercise_awards(api: &crate::api::Api, jobs: &Receiver<Job>) {
+        use crate::web::Handler;
+        use qso_common::adif;
+        use serde_json::{json, Value};
+        let get = |name: &str, pairs: &[(&str, &str)], local| -> Value {
+            let q = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            serde_json::from_slice(&api.api(name, &q, local).unwrap()).unwrap()
+        };
+        let awards = || get("awards", &[], true);
+        let wait = |check: &dyn Fn() -> bool| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !check() {
+                let job = jobs.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap();
+                job(&mut api.inner.lock().unwrap());
+            }
+        };
+
+        let local_log = files::log_path();
+        let bits = std::fs::read(&local_log).unwrap();
+        let upload_queue = files::support_dir().join("lotw_queue.json");
+        std::fs::write(&upload_queue, b"[]").unwrap();
+        let upload_bits = std::fs::read(&upload_queue).unwrap();
+        let imports = files::support_dir().join("imports");
+        std::fs::create_dir_all(&imports).unwrap();
+        let path = imports.join("lotw.adi");
+        let qso = adif::parse_strict(&bits).pop().unwrap();
+        let mut fields: Vec<_> = qso.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
+        fields.retain(|(key, _)| *key != "lotw_qsl_rcvd" && *key != "qsl_rcvd");
+        fields.push(("qsl_rcvd", "Y".into()));
+        let report = format!("<programid:4>LoTW <app_lotw_numrec:1>1 <eoh>\n{}", adif::record(&fields));
+        std::fs::write(&path, &report).unwrap();
+        assert!(!api.perform("awardPreviewImport", None, false).ok);
+        assert!(!api.perform("awardDownload", Some("{}"), true).ok);
+        assert_eq!(awards()["downloadEnabled"], false);
+
+        let preview = || {
+            let result = api.perform("awardPreviewImport", None, true);
+            assert!(result.ok, "{}", result.message);
+            let p = awards()["preview"].clone();
+            assert!(p["id"].is_string());
+            assert!(get("awards", &[], false)["preview"].is_null());
+            p
+        };
+        let apply = |p: &Value, local| {
+            api.perform("awardApplyImport", Some(&json!({"id": p["id"], "revision": p["revision"]}).to_string()), local)
+        };
+        let stale = preview();
+        assert_eq!(stale["matched"], 1);
+        assert!(!apply(&stale, false).ok);
+        std::fs::write(&path, format!("{report}\n")).unwrap();
+        assert!(!apply(&stale, true).ok, "a changed import file invalidates the preview");
+        assert!(!files::support_dir().join("confirmations-v1.json").exists());
+
+        let current = preview();
+        let draft = json!({
+            "expectedRevision":get("goals", &[], true)["revision"], "id":null, "label":"Tokyo confirmations",
+            "kind":"grid", "targets":["PM95"], "count":1, "bands":[qso["band"]], "modes":[qso["mode"]],
+            "completion":"confirmed", "notify":true, "expiresUtc":null,
+        });
+        let saved = api.perform("goalSave", Some(&draft.to_string()), true);
+        assert!(saved.ok, "{}", saved.message);
+        let applied = apply(&current, true);
+        assert!(applied.ok, "{}", applied.message);
+        assert!(!apply(&current, true).ok);
+        wait(&|| awards()["hasConfirmations"] == true && get("state", &[], true)["goal"]["complete"] == true);
+        let details = get("awards", &[("program", "grid"), ("unit", "PM95")], true);
+        assert_eq!(details["contacts"][0]["confirmed"], true);
+        assert_eq!(details["contacts"][0]["confirmationSources"], json!(["LoTW report"]));
+        assert_eq!(get("log", &[("scope", "all")], true)["entries"][0]["confirmed"], true);
+        assert_eq!(preview()["unchanged"], 1);
+        assert_eq!(std::fs::read(&local_log).unwrap(), bits);
+        assert_eq!(std::fs::read(&upload_queue).unwrap(), upload_bits);
+
+        {
+            let mut me = api.inner.lock().unwrap();
+            me.awards = crate::awards::Awards::open(&files::support_dir());
+            me.reload_log();
+        }
+        wait(&|| api.inner.lock().unwrap().awards.stamp.is_some());
+        assert_eq!(get("awards", &[("program", "grid"), ("unit", "PM95")], true)["contacts"][0]["confirmed"], true);
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert_eq!(awards()["hidden"], true);
+        assert!(get("awards", &[("program", "grid"), ("unit", "PM95")], false)["contacts"].as_array().unwrap().is_empty());
+        assert!(get("log", &[("scope", "all")], true)["entries"][0]["confirmed"].is_null());
+        assert!(!api.perform("awardPreviewImport", None, true).ok);
+    }
     #[test]
     fn halt_cancels_both_timer_jobs_even_near_the_ptt_deadline() {
         let now = 100.0;

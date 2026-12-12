@@ -147,9 +147,13 @@ can be active. **Matches goal** filters the roster on this screen only.
   worked in those bands and modes. Only later contacts count. **Pause** keeps that starting
   point. **Start over** replaces it with the current log.
 - Progress uses the station and WSJT-X logs. A contact needs the same station call and
-  station grid, including grid precision. Changing either suspends the goal. Countries use
-  the current `cty.dat`. Confirmation requires `LOTW_QSL_RCVD=Y` in the local ADIF data.
-  The LoTW user badge and an upload alone don't count. Goals doesn't download confirmations.
+  station grid, including grid precision. Changing either suspends the goal. Confirmation
+  uses `LOTW_QSL_RCVD=Y` or [matched LoTW receipts](#confirmations-and-awards).
+  The LoTW user badge and an upload alone don't count.
+- To highlight several groups alongside the active goal, paste up to 64 exact calls per
+  group, choose **Keep watching**, then **Save as watchlist**. Pinned lists add badges and a
+  **Watchlists** filter to the roster. They follow their own bands, modes and expiry. Only
+  the active goal can notify or affect Hunt. **Watch** promotes a list to the active goal.
 - Watch leaves normal selection in place. To **Prefer in Hunt**, select Automatic and Hunt
   on the station computer while connected and idle on a matching band and mode. Press
   **Start** separately. Callers still come first. Among eligible CQs, Hunt considers new
@@ -160,6 +164,25 @@ can be active. **Matches goal** filters the roster on this screen only.
   a change of station or goal, or enabling privacy mode. A saved Watch survives restart.
   A phone on the trusted network can view, pause and activate saved goals in Watch.
   Privacy mode hides goal details on all screens.
+
+### Confirmations and awards
+
+In **Settings › LoTW** on the station computer, open the imports folder, save a LoTW
+ADIF report as `lotw.adi` there and choose **Preview import**. Alternatively, enter a login,
+password and date to download one [LoTW confirmation report](https://lotw.arrl.org/lotw-help/developer-query-qsos-qsls/)
+over HTTPS. Credentials are used once. Downloads are manual and unavailable in simulation.
+Reports are limited to 32 MiB. Review the counts, then **Apply confirmations** or discard.
+If the log, file or station changes, preview again. Applying saves evidence separately in
+`confirmations-v1.json`. It never rewrites ADIF or uploads contacts. Repeating an import
+doesn't duplicate contacts. A partial report doesn't revoke previously matched receipts.
+
+Open **Statistics › Awards** to explore entity, US state and grid progress by band and mode,
+inspect the contacts behind a cell or create a goal for a country or grid. Estimates cover
+FT8 and FT4 from this station call and grid. Matching uses call, band, mode and UTC start,
+allowing a minute-only timestamp when unambiguous. Review conflicting evidence and unmatched
+receipts in the scope panel. Explicit [ADIF DXCC codes](https://www.adif.org/316/ADIF_316_annotated.htm#DXCC_Entity_Code_Enumeration)
+take precedence over current prefix estimates. Deleted or conflicting codes stay unresolved.
+Historical eligibility, applications and official credit remain with the award issuer.
 
 ### Keyboard shortcuts
 

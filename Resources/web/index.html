@@ -221,7 +221,30 @@
 
       <!-- Statistics -->
       <section class="page" id="p-stats">
+        <div class="seg seg-full award-tabs" id="awardTabs" role="group" aria-label="Statistics view">
+          <button type="button" data-v="overview">Overview</button>
+          <button type="button" data-v="awards">Awards</button>
+        </div>
         <div id="statsBody"></div>
+        <div id="awardBody" hidden>
+          <div id="awardContext" aria-live="polite"></div>
+          <div class="card award-filters">
+            <label>Program <select id="awardProgram">
+              <option value="entity">DXCC entities</option>
+              <option value="state">US states</option>
+              <option value="grid">Grid squares</option>
+            </select></label>
+            <label>Band <select id="awardBand"><option value="all">All bands</option></select></label>
+            <label>Mode <select id="awardMode">
+              <option value="all">FT8 + FT4</option>
+              <option value="FT8">FT8</option>
+              <option value="FT4">FT4</option>
+            </select></label>
+            <label>Target <input id="awardSearch" type="search" placeholder="Search targets" autocomplete="off" spellcheck="false"></label>
+          </div>
+          <div id="awardSummary"></div>
+          <div id="awardMatrix"></div>
+        </div>
       </section>
 
       <!-- Activity -->
@@ -233,6 +256,7 @@
       <!-- Settings -->
       <section class="page" id="p-settings">
         <div id="setBody"></div>
+        <div id="awardSettings" class="set-section"></div>
       </section>
     </main>
 

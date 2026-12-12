@@ -28,6 +28,36 @@ impl Handler for Api {
         if !local && !me.s.web_enabled {
             return None;
         }
+        // Recheck access after building a potentially large report off the station lock.
+        let private = me.s.privacy_mode;
+        let generation = me.log_generation;
+        let report = |bytes: Vec<u8>| {
+            let current = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            ((local || current.s.web_enabled) && private == current.s.privacy_mode && generation == current.log_generation)
+                .then_some(bytes)
+        };
+        if name == "awards" {
+            let view = crate::awards::View::capture(&me, local);
+            drop(me);
+            return report(serde_json::to_vec(&view.json(q)).ok()?);
+        }
+        if name == "log" {
+            let stats = me.stats.clone();
+            let session = me.session_info();
+            let (evidence, _) = me.goals.evidence();
+            let evidence = if me.s.privacy_mode { None } else { evidence };
+            drop(me);
+            let value = qso_data::stats::log_json_with_evidence(
+                &stats,
+                q.get("scope").map(String::as_str).unwrap_or("today"),
+                q.get("q").map(String::as_str).unwrap_or(""),
+                q.get("sort").map(String::as_str).unwrap_or(""),
+                &session,
+                qso_common::now(),
+                evidence.as_deref(),
+            );
+            return report(serde_json::to_vec(&value).ok()?);
+        }
         let v = match name {
             "state" => me.web_state(local),
             "goals" => me.web_goals(local),
@@ -35,11 +65,6 @@ impl Handler for Api {
             "roster" => me.web_roster(),
             "map" => me.web_map(q.get("all").map(String::as_str) == Some("1")),
             "waterfall" => me.rx.web_waterfall(q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0)),
-            "log" => me.web_log(
-                q.get("scope").map(String::as_str).unwrap_or("today"),
-                q.get("q").map(String::as_str).unwrap_or(""),
-                q.get("sort").map(String::as_str).unwrap_or(""),
-            ),
             "stats" => me.web_stats(),
             "propagation" => me.web_propagation(),
             "psk" => me.web_psk(q.get("window").and_then(|s| s.parse().ok()).unwrap_or(3600.0), q.get("all").map(String::as_str) == Some("1")),
@@ -55,6 +80,9 @@ impl Handler for Api {
         let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !local && (!me.s.web_enabled || !remote_control(action, value)) {
             return ActionResult::fail("Use QSO Studio on the station computer to change this");
+        }
+        if action.starts_with("award") {
+            return crate::awards::perform(&self.inner, me, action, value);
         }
         if action.starts_with("goal") {
             return crate::goals::perform(&self.inner, me, action, value);
@@ -85,7 +113,7 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
         assert!(remote_control(action, None), "{action}");
     }
     assert!(remote_control("set", Some("depth=2")));
-    for action in ["goalSave", "goalPreview", "goalDelete", "goalRestart", "goalPreference"] {
+    for action in ["goalSave", "goalSaveList", "goalPin", "goalPreview", "goalDelete", "goalRestart", "goalPreference"] {
         assert!(!remote_control(action, None), "{action}");
     }
     for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
@@ -240,9 +268,9 @@ impl Inner {
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "goal": self.web_goal(),
             "versions": {
-                "goals": self.goal_version(),
+                "goals": self.goal_version(), "awards": self.awards.revision(),
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
-                "log": format!("{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0)),
+                "log": format!("{}|{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0), self.goals.evidence_version()),
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
                 "settings": self.settings_version, "psk": psk_version,
             },
@@ -294,9 +322,9 @@ impl Inner {
 
     /// A line in Calling You / CQs Now.
     fn web_row(&self, r: &DecodeRow) -> Value {
-        let (reason, grid) = self.goal_row(r.decode.as_ref(), &r.call, &r.country);
+        let (reason, grid, lists) = self.goal_row(r.decode.as_ref(), &r.call, &r.country);
         json!({
-            "goalReason": reason, "goalGrid": grid,
+            "goalReason": reason, "goalGrid": grid, "watchlists": lists,
             "id": r.id.to_string(), "call": r.call, "snr": opt(r.snr), "country": r.country, "dx": self.is_dx(&r.call),
             "region": self.region(&r.call, false).unwrap_or_default(), "workedBand": r.worked_band,
             "badge": if r.new_country { "NEW" } else if r.new_country_band { "BAND" } else if r.new_grid { "GRID" } else { "" },
@@ -337,9 +365,9 @@ impl Inner {
         json!({
             "minutes": self.s.roster_minutes, "band": self.band(), "mode": self.mode().name(),
             "entries": self.roster.iter().map(|e| {
-                let (reason, grid) = self.goal_row(Some(&e.decode), &e.call, &e.country);
+                let (reason, grid, lists) = self.goal_row(Some(&e.decode), &e.call, &e.country);
                 json!({
-                "goalReason": reason, "goalGrid": grid,
+                "goalReason": reason, "goalGrid": grid, "watchlists": lists,
                 "call": e.call, "kind": e.kind.name(), "tag": e.tag().unwrap_or(""), "newCountry": e.new_country,
                 "newCountryBand": e.new_country_band, "newGrid": e.new_grid, "country": e.country, "dx": self.is_dx(&e.call),
                 "region": self.region(&e.call, false).unwrap_or_default(),
@@ -372,7 +400,7 @@ impl Inner {
             .iter()
             .filter_map(|s| {
                 let p = Geo::place(&s.call, &s.grid)?;
-                let (reason, grid) = self.goal_row(Some(&s.decode), &s.call, &s.country);
+                let (reason, grid, lists) = self.goal_row(Some(&s.decode), &s.call, &s.country);
                 let is_target = Calls::same(&s.call, &target);
                 let mut info = format!("{}{} · {} dB", s.call, if s.country.is_empty() { String::new() } else { format!(" · {}", s.country) }, s.snr);
                 if let Some(km) = s.km {
@@ -386,7 +414,7 @@ impl Inner {
                 }
                 Some(json!({
                     "call": s.call, "at": ll(p), "kind": s.kind.name(), "workedBand": s.worked_band,
-                    "goalReason": reason, "goalGrid": grid,
+                    "goalReason": reason, "goalGrid": grid, "watchlists": lists,
                     "ringed": s.tag().is_some(), "isTarget": is_target, "dx": self.is_dx(&s.call),
                     "labelled": is_target || s.kind == Kind::ToMe || s.new_country || s.new_country_band,
                     "info": info, "message": self.redact(&s.message),
@@ -425,10 +453,6 @@ impl Inner {
     }
 
     // MARK: Log, statistics, propagation, PSK Reporter
-
-    fn web_log(&self, scope: &str, search: &str, sort: &str) -> Value {
-        qso_data::log_json(&self.stats, scope, search, sort, &self.session_info(), qso_common::now())
-    }
 
     fn web_stats(&self) -> Value {
         qso_data::stats_json(&self.stats, &self.session_info(), qso_common::now())
@@ -852,7 +876,8 @@ impl Inner {
             "alertNewCountry" => self.s.alert_new_country = on,
             "privacyMode" => {
                 self.s.privacy_mode = on;
-                self.goals.reset_preference();
+                self.goals.privacy_changed();
+                self.awards.invalidate();
             }
             "connectAtLaunch" => self.s.connect_at_launch = on,
             "webEnabled" => {
@@ -960,7 +985,7 @@ impl Inner {
 }
 
 /// Shows `file` in the system's file manager, on this computer (selected, where the system can).
-fn open_folder(file: &std::path::Path) -> bool {
+pub(crate) fn open_folder(file: &std::path::Path) -> bool {
     let dir = file.parent().unwrap_or(file);
     let mut c = if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("/usr/bin/open");

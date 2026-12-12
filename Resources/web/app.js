@@ -112,7 +112,7 @@ async function act(action, value = null, confirm = null, report = toast) {
     if (!ok) return false;
   }
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 8000);
+  const timer = setTimeout(() => ctl.abort(), action === "awardDownload" ? 35000 : 8000);
   try {
     const r = await fetch("/api/action", {
       method: "POST", cache: "no-store", signal: ctl.signal,
@@ -179,7 +179,7 @@ function sheet({ title, text, msg, actions = [], list = null }) {
 const ask = (q) => sheet({ title: q.title || q, text: q.text, actions: [{ label: q.ok || "OK", cls: q.cls || "primary" }] });
 
 /** Tap on a station anywhere: what it sent, and Call. */
-async function stationSheet({ call, info, message, id, freq, goalReason, goalGrid, fresh }) {
+async function stationSheet({ call, info, message, id, freq, goalReason, goalGrid, fresh, listInfo }) {
   const can = S && S.canStart;
   const actions = [];
   if (id || call) actions.push({ label: "Call " + call, cls: "primary", value: "call", disabled: !can });
@@ -189,7 +189,7 @@ async function stationSheet({ call, info, message, id, freq, goalReason, goalGri
   const canDraft = !!call && S && !S.privacy;
   if (canDraft) actions.push({ label: "Watch call", value: "watchCall", disabled: !valid() });
   if (canDraft && goalGrid) actions.push({ label: "Create goal for this grid", value: "watchGrid", disabled: !valid() });
-  const response = sheet({ title: call, text: join(info, goalReason ? `Goal match — ${goalReason}` : ""), msg: message, actions });
+  const response = sheet({ title: call, text: join(info, listInfo, goalReason ? `Goal match — ${goalReason}` : ""), msg: message, actions });
   sheetUpdate = () => {
     const validRow = valid();
     for (const button of $("sheet").querySelectorAll("[data-choice]")) {
@@ -245,6 +245,11 @@ async function moreSheet() {
 }
 function setPage(id) {
   if (page === "goals" && id !== page) goalsLoadSeq++;
+  if (page === "settings" && id !== page) {
+    awardWriteKey = "";
+    awardMessage = "";
+  }
+  if (page !== id) invalidateAwardView();
   page = id; setPref("page", id);
   for (const p of PAGES) $("p-" + p.id).classList.toggle("on", p.id === id);
   const inMore = !PAGES.find((p) => p.id === id).tab;
@@ -276,7 +281,10 @@ async function refreshState() {
     const privacyChanged = S && S.privacy !== s.privacy;
     const newGoalNotice = s.goal?.notice && s.goal.notice !== S?.goal?.notice;
     S = s; lastOK = t1;
-    if (privacyChanged) clearPrivateGoalState();
+    if (privacyChanged) {
+      clearPrivateGoalState();
+      clearPrivateAwardState();
+    }
     if (newGoalNotice && !s.privacy && !s.swrAlert && !s.notice && $("toast").hidden) toast(s.goal.notice);
     setOffline(false);
   } catch {
@@ -373,8 +381,11 @@ function fetchForPage(force = false) {
   if (page === "roster" && changed("roster", goalRowsKey())) loadRoster();
   if (page === "goals" && changed("goals", goalsKey())) loadGoals();
   if ((page === "dash" || page === "map") && changed("map", goalRowsKey() + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000))) loadMap();
-  if (page === "log" && changed("log", v.log)) loadLog();
-  if (page === "stats" && changed("stats", v.log)) loadStats();
+  if (page === "log" && changed("log", awardKey())) loadLog();
+  if (page === "stats") {
+    if (awardSubview === "overview" && changed("stats", JSON.stringify([v.log, S.privacy]))) loadStats();
+    if (awardSubview === "awards" && changed("awards", awardKey())) loadAwards();
+  }
   if (page === "activity" && changed("events", v.events)) loadEvents();
   if (page === "prop" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
   // New reports, or a minute on (the "ago" times, and it keeps the Mac asking while the page is open).
@@ -383,10 +394,12 @@ function fetchForPage(force = false) {
   // the radio and LoTW lines stay current. Not while a control here is in use.
   const idle = !$("setBody").contains(document.activeElement);
   if (page === "settings" && (changed("settings", v.settings) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
+  if (page === "settings" && changed("awards", awardKey())) loadAwards();
+  if (page === "settings") renderAwardSettings();
 }
 
 function onPageShown() {
-  for (const k of ["decodes", "roster", "map", "goals", "log", "stats", "events", "prop", "settings"]) delete seen[k];
+  for (const k of ["decodes", "roster", "map", "goals", "log", "stats", "awards", "events", "prop", "settings"]) delete seen[k];
   if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
   if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
   if (S) render();
@@ -699,6 +712,9 @@ function heardCell(r) {
     h("span", { text: r.heard }), dt ? h("span", { class: "hdt" + (Math.abs(r.dt) > 1 ? " warn" : ""), text: dt }) : null);
 }
 
+const watchBadge = (row) => !S?.privacy && row.watchlists?.length
+  ? h("span", { class: "badge goal-badge", title: row.watchlists.join(", "), text: row.watchlists.length > 1 ? `List ×${row.watchlists.length}` : "List" }) : null;
+const watchInfo = (row) => !S?.privacy && row.watchlists?.length ? "Watchlist · " + row.watchlists.join(", ") : "";
 const goalBadge = (reason) => reason ? h("span", { class: "badge goal-badge", title: reason, text: "Goal" }) : null;
 const stationLink = (call, onclick, worked = false) => h("button", {
   type: "button", class: "call station-link" + (worked ? " worked" : ""), onclick,
@@ -709,7 +725,7 @@ function showCQ(r, working = false) {
     current.call === r.call && current.goalReason === r.goalReason && current.goalGrid === r.goalGrid);
   stationSheet({ call: r.call, id: working ? null : r.id, message: r.message,
     info: join(dB(r.snr), r.country, r.region, r.workedBand ? "worked today" : ""),
-    fresh, goalReason: S.privacy ? "" : r.goalReason, goalGrid: S.privacy ? "" : r.goalGrid });
+    fresh, listInfo: watchInfo(r), goalReason: S.privacy ? "" : r.goalReason, goalGrid: S.privacy ? "" : r.goalGrid });
 }
 
 function renderCQs() {
@@ -729,7 +745,7 @@ function renderCQs() {
       h("span", { class: "arrow-in", text: "↙" }),
       h("div", { class: "mid" },
         h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r)), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
-          goalBadge(!s.privacy && r.goalReason),
+          goalBadge(!s.privacy && r.goalReason), watchBadge(r),
           h("span", { class: "hint", text: join(r.snr != null ? signed(r.snr) + " dB" : "", r.country, r.region) })),
         h("div", { class: "l2 mono", text: r.message }),
         !s.privacy && r.goalReason ? h("div", { class: "l2 goal-reason", text: r.goalReason }) : null),
@@ -740,7 +756,7 @@ function renderCQs() {
       h("div", { class: "mid" },
         h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r, r.working), r.workedBand),
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
-          goalBadge(!s.privacy && r.goalReason),
+          goalBadge(!s.privacy && r.goalReason), watchBadge(r),
           r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
         h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "", !s.privacy ? r.goalReason : "") })),
       heardCell(r),
@@ -1119,7 +1135,7 @@ function heardMarker(layer, s, at, big) {
   if (s.ringed) L.circleMarker(at, { radius: rad + 3, color: "#fff", weight: 1.2, opacity: 0.9, fill: false, interactive: false }).addTo(layer);
   const dot = L.circleMarker(at, { radius: rad, color, weight: 2, fillColor: color, fillOpacity: s.workedBand ? 0 : 1 }).addTo(layer);
   dot.on("click", () => stationSheet({ call: s.call, info: s.info, message: s.message,
-    goalReason: S?.privacy ? "" : s.goalReason, goalGrid: S?.privacy ? "" : s.goalGrid,
+    listInfo: watchInfo(s), goalReason: S?.privacy ? "" : s.goalReason, goalGrid: S?.privacy ? "" : s.goalGrid,
     fresh: () => !!MAPDATA?.heard.some((row) => row.call === s.call && row.message === s.message &&
       row.goalReason === s.goalReason && row.goalGrid === s.goalGrid) }));
   if (s.labelled) L.marker(at, { icon: labelIcon(s.call, color, s.isTarget), interactive: false, keyboard: false }).addTo(layer);
@@ -1464,6 +1480,8 @@ const goalsPart = (label) => h("h2", { class: "goal-section-label", text: label 
 function goalActions(item, busy) {
   return [
     goalButton("Edit", () => openGoalEditor(item), busy || !!goalDraft),
+    GOALS.local && item.id !== GOALS.selectedId && item.kind === "call" && item.completion === "watch"
+      ? goalButton(item.pinned ? "Unpin" : "Pin watchlist", () => changeGoal("goalPin", item.id, { enabled: !item.pinned }), busy || (!item.available && !item.pinned)) : null,
     GOALS.local && newGoalType(item.kind) ? goalButton("Start over", () => confirmGoal(
       "Start over?", "This uses the current log to set a new baseline.", "Start over", "goalRestart", item.id), busy || !item.available) : null,
     GOALS.local ? goalButton("Delete", () => confirmGoal(
@@ -1512,12 +1530,13 @@ function renderGoals() {
             ? "To prefer a goal, connect the radio and select Automatic Hunt while idle on a matching band and mode. The goal must be available and incomplete."
             : "Hunt ranks eligible CQs by new country, then goal match, then the usual score. Completion restores normal priority. Pause keeps the session running." })));
     }
+    if (data.local) cards.push(h("div", { class: "goal-meta", text: "To follow several groups, create an ongoing call goal and choose Save as watchlist. Pinned lists highlight calls independently. Only the active goal can notify or affect Hunt." }));
     return cards;
   });
   fill($("goalSaved"), JSON.stringify([data?.items, data?.selectedId, data?.local, busy, ready, !!goalDraft]), () => {
     const saved = ready ? data.items.filter((item) => item.id !== data.selectedId) : [];
     if (!saved.length) return [];
-    return [goalsPart("Saved goals"), h("div", { class: "goal-list" }, saved.map((item) => {
+    return [goalsPart("Watchlists & saved goals"), h("div", { class: "goal-list" }, saved.map((item) => {
       return h("article", { class: "panel goal-card goal-saved" },
         h("div", { class: "goal-card-head" }, h("h3", { text: item.label }),
           h("span", { class: "goal-meta", text: item.status })),
@@ -1558,8 +1577,8 @@ async function submitGoal(action, payload, draft = null) {
   renderGoals();
   const ok = await act(action, JSON.stringify(payload), null, (message) => { result = message; });
   goalMutation = false;
-  if (ok && action === "goalSave" && goalDraft === draft) closeGoalEditor(true);
-  if (!S.privacy && page === "goals" && (!draft || goalDraft === draft || action === "goalSave")) {
+  if (ok && !preview && goalDraft && goalDraft === draft) closeGoalEditor(true);
+  if (!S.privacy && page === "goals" && (!draft || goalDraft === draft || !preview)) {
     if (draft && goalDraft === draft && (preview || !ok)) {
       draft.result.textContent = result || (ok ? "Preview ready." : "Goal action failed.");
     }
@@ -1602,10 +1621,10 @@ function openGoalEditor(item = null, shortcut = null) {
   }
   const initialKind = shortcut?.kind || item?.kind || "call";
   const label = h("input", { type: "text", maxlength: "64", required: true,
-    value: item?.label || (shortcut ? `Watch ${shortcut.target}` : "") });
+    value: item?.label || (shortcut ? `Watch ${shortcut.targetLabel || shortcut.target}`.slice(0, 64) : "") });
   const kind = h("select", null, goalOptions(Object.entries(GOAL_TYPES), initialKind));
-  const target = h("input", { type: "text", autocomplete: "off", autocapitalize: "characters", spellcheck: "false",
-    value: initialKind === "entity" ? "" : shortcut?.target || item?.targets.join(", ") || "" });
+  const target = h("textarea", { rows: "2", autocomplete: "off", autocapitalize: "characters", spellcheck: "false" });
+  target.value = initialKind === "entity" ? "" : shortcut?.target || item?.targets.join(", ") || "";
   const targetLabel = h("span", { text: "Targets" });
   const targetField = h("label", null, targetLabel, target);
   const entity = h("select", { required: true });
@@ -1613,7 +1632,7 @@ function openGoalEditor(item = null, shortcut = null) {
   const count = h("input", { type: "number", min: "1", max: "100", required: true, value: item?.count || 1 });
   const countField = goalField("Distinct squares", count);
   const completion = h("select");
-  const modes = h("div", { class: "goal-checks" }, goalChecks("modes", ["FT8", "FT4"], item?.modes || [S.mode.name]));
+  const modes = h("div", { class: "goal-checks" }, goalChecks("modes", ["FT8", "FT4"], shortcut?.modes || item?.modes || [S.mode.name]));
   const bands = h("div", { class: "goal-checks" });
   const expiry = h("input", { type: "datetime-local", step: "1" });
   if (item?.expiresUtc) {
@@ -1632,6 +1651,7 @@ function openGoalEditor(item = null, shortcut = null) {
   });
   const preview = goalButton("Preview matches", () => sendDraft("goalPreview"));
   const save = h("button", { type: "submit", class: "btn small primary", text: "Save & watch" });
+  const pin = goalButton("Save as watchlist", () => sendDraft("goalSaveList"));
   const form = h("form", { onsubmit: (e) => { e.preventDefault(); sendDraft("goalSave"); } },
     h("div", { class: "goal-fields" },
       goalField("Goal type", kind), goalField("Name", label), targetField, entityField, countField,
@@ -1640,15 +1660,16 @@ function openGoalEditor(item = null, shortcut = null) {
     h("fieldset", null, h("legend", { text: "Bands" }), bands),
     h("label", { class: "goal-check" }, notify, "Notify when a station matches"),
     summary, notice, result,
-    h("div", { class: "goal-actions" }, preview, save, reload,
+    h("div", { class: "goal-actions" }, preview, save, pin, reload,
       goalButton("Cancel", () => closeGoalEditor(true))));
   const title = h("h2", { id: "goalEditorTitle", tabindex: "-1", text: item ? `Edit ${item.label}` : "New goal" });
   goalDraft = {
     id: item?.id || null, revision: GOALS?.revision, focus: document.activeElement,
     form, label, kind, target, targetLabel, targetField, entity, entityField, count, countField,
-    completion, modes, bands, expiry, notify, summary, result, notice, reload, preview, save,
-    initialCompletion: item?.completion || "watch", initialEntity: initialKind === "entity" ? item?.targets[0] : "",
-    selectedBands: new Set(item?.bands || [S.band]),
+    completion, modes, bands, expiry, notify, summary, result, notice, reload, preview, save, pin,
+    initialCompletion: shortcut?.completion || item?.completion || "watch",
+    initialEntity: initialKind === "entity" ? shortcut?.target || item?.targets[0] : "",
+    selectedBands: new Set(shortcut?.bands || item?.bands || [S.band]),
   };
   form.addEventListener("input", () => {
     for (const checkbox of bands.querySelectorAll("input")) {
@@ -1673,7 +1694,7 @@ function updateGoalEditor() {
   d.targetField.hidden = isNew || kind === "entity";
   d.target.required = !d.targetField.hidden;
   d.target.placeholder = kind === "grid" ? "FN42, EM12" : "JA1ABC, K1ABC/P";
-  d.targetLabel.textContent = kind === "grid" ? "Grids (comma separated)" : "Calls (comma separated)";
+  d.targetLabel.textContent = kind === "grid" ? "Grids (comma separated)" : "Calls (commas or new lines)";
   d.entityField.hidden = kind !== "entity";
   d.entity.required = kind === "entity";
   d.countField.hidden = kind !== "newGrid";
@@ -1697,6 +1718,8 @@ function updateGoalEditor() {
   d.reload.disabled = busy;
   d.save.textContent = data && !data.local ? "Save on station computer" : "Save & watch";
   d.save.disabled = blocked || !data.local;
+  d.pin.hidden = kind !== "call" || d.completion.value !== "watch" || !!(d.id && d.id === data?.selectedId);
+  d.pin.disabled = d.pin.hidden || d.save.disabled;
   d.preview.disabled = blocked || !data.local;
   d.notice.textContent = deleted ? "This goal was deleted on another screen. Cancel and create a new goal."
     : stale ? "Goals changed on another screen. Reload the current revision and review your draft."
@@ -1707,13 +1730,13 @@ function updateGoalEditor() {
   const target = isNew ? (kind === "newGrid" ? `${d.count.value || 1} new grid squares` : "a new entity")
     : (kind === "entity" ? d.entity.value : d.target.value.trim()) || (kind === "entity" ? "an entity" : kind === "call" ? "a call" : "a grid square");
   const match = { watch: "", worked: " until worked", confirmed: " until confirmed" }[d.completion.value];
-  const evidence = d.completion.value === "confirmed" ? " Confirmation uses LoTW receipts already in the local logs." : "";
+  const evidence = d.completion.value === "confirmed" ? " Confirmation uses LoTW evidence matched to the local log." : "";
   d.summary.textContent = `Watch for ${target}${scope.length ? " on " + scope.join(", ") : ""}${modes.length ? " in " + modes.join(" or ") : ""}${match}.${evidence}`;
 }
 
 function sendDraft(action) {
   const d = goalDraft;
-  const button = action === "goalSave" ? d.save : d.preview;
+  const button = action === "goalSave" ? d.save : action === "goalSaveList" ? d.pin : d.preview;
   if (button.disabled || !d.form.reportValidity()) return;
   const kind = d.kind.value;
   const targets = newGoalType(kind) ? [] : kind === "entity" ? [d.entity.value] : d.target.value.trim().split(/[\s,;]+/).filter(Boolean);
@@ -1754,14 +1777,14 @@ function renderRoster() {
   toggle.classList.toggle("on", matches);
   toggle.setAttribute("aria-pressed", String(matches));
   if (!ROSTER) return;
-  const f = pref("rFilter", "all");
-  segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ Only"], ["new", "Needed"]], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
-  const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : true)
+  const f = S.privacy && pref("rFilter", "all") === "list" ? "all" : pref("rFilter", "all");
+  segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ Only"], ["new", "Needed"], ...(!S.privacy ? [["list", "Watchlists"]] : [])], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
+  const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : f === "list" ? !!e.watchlists?.length : true)
     && (!matches || e.goalReason) && dxKeep(e) && callMatch(e.call, e.message));
   const caption = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
   $("rCaption").textContent = matches ? caption + " · Matches goal only on this screen" : caption;
   const show = (e) => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist),
-    goalReason: goal ? e.goalReason : "", goalGrid: S.privacy ? "" : e.goalGrid,
+    listInfo: watchInfo(e), goalReason: goal ? e.goalReason : "", goalGrid: S.privacy ? "" : e.goalGrid,
     fresh: () => !!ROSTER?.entries.some((row) => row.call === e.call && row.message === e.message &&
       row.freq === e.freq && row.goalGrid === e.goalGrid && row.goalReason === e.goalReason) });
   const empty = () => {
@@ -1785,11 +1808,11 @@ function renderRoster() {
         h("span", { class: "tcall" + (e.workedBand ? " worked" : "") }, h("i", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }), stationLink(e.call, () => show(e), e.workedBand)),
         e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag })
           : h("span", { class: "muted", text: e.workedBand ? "Worked today" : e.workedAny === false ? "New Call" : "" }),
-        h("div", { class: "roster-country" }, join(e.country, e.region) || "—", goalBadge(goal && e.goalReason),
-          goal && e.goalReason ? h("div", { class: "goal-reason", text: e.goalReason }) : null),
+        h("div", { class: "roster-country" }, join(e.country, e.region) || "—", goalBadge(goal && e.goalReason), watchBadge(e),
+          watchInfo(e) || (goal && e.goalReason) ? h("div", { class: "goal-reason", text: join(goal ? e.goalReason : "", watchInfo(e)) }) : null),
         e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
         [h("span", { text: String(e.freq), title: e.heard ? `Last heard ${e.heard}` : "" }), "num muted"],
-        e.lotw ? h("span", { class: "seal", text: "✓", title: "Uploads to LoTW" }) : "",
+        e.lotw ? h("span", { class: "seal", text: "✓", title: "Uses LoTW", "aria-label": "Uses LoTW" }) : "",
         [e.message, "mono"],
       ] })))
       : empty());
@@ -1801,10 +1824,10 @@ function renderRoster() {
     h("span", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }),
     h("div", { class: "mid" },
       h("div", { class: "top" }, stationLink(e.call, () => show(e), e.workedBand),
-        goalBadge(goal && e.goalReason),
+        goalBadge(goal && e.goalReason), watchBadge(e),
         e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag }) : null,
-        e.lotw ? h("span", { class: "seal", text: "LoTW ✓" }) : null),
-      h("div", { class: "sub", text: join(e.country, e.region, goal ? e.goalReason : "") }),
+        e.lotw ? h("span", { class: "seal", text: "Uses LoTW" }) : null),
+      h("div", { class: "sub", text: join(e.country, e.region, goal ? e.goalReason : "", watchInfo(e)) }),
       h("div", { class: "sub", text: join(e.grid, e.dist, e.heading) }),
       h("div", { class: "msg", text: e.message })),
     h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: e.heard ? `Last heard ${e.heard}` : "" }),
@@ -1818,13 +1841,13 @@ function renderRoster() {
 let logTimer = 0, logSeq = 0;
 async function loadLog() {
   const scope = pref("logScope", "today"), q = $("logSearch").value.trim();
-  const mine = ++logSeq;
+  const mine = ++logSeq, key = awardKey();
   let d;
   // On a computer, sorted by the column picked (by the app, so it's the whole log, not just the
   // part sent); the phone's list stays newest first.
   const sort = desk() ? pref("logSort", "-time") : "";
   try { d = await getJSON(`/api/log?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`); } catch { delete seen.log; return; }
-  if (mine !== logSeq) return;                    // a newer search (or scope) is on its way
+  if (mine !== logSeq || page !== "log" || key !== awardKey()) return;
   segment($("logScope"), [["today", "Today"], ["session", "This Session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false);
   $("logCaption").textContent = `${d.count} QSO${d.count === 1 ? "" : "s"}` + (d.count > d.entries.length ? ` · showing the latest ${d.entries.length}` : "");
   if (desk()) {
@@ -1837,16 +1860,17 @@ async function loadLog() {
     } };
     fill($("logList"), JSON.stringify([d.entries, "t", sort]), () => d.entries.length ? table(
       [["Time (UTC)", "", "time"], ["Call", "", "call"], ["Country", "", "country"], ["Grid", "", "grid"], ["Band", "", "band"],
-        ["Mode", "", "mode"], ["Sent", "num", "sent"], ["Rcvd", "num", "rcvd"], ["Distance", "num", "dist"]],
+        ["Mode", "", "mode"], ["Sent", "num", "sent"], ["Rcvd", "num", "rcvd"], ["Distance", "num", "dist"], "LoTW QSL"],
       d.entries.map((e) => ({ cells: [[e.time, "muted mono-digits"], h("b", null, qrzLink(e.call)), e.country || "—", e.grid, e.band, e.mode,
-        [e.sent, "num"], [e.rcvd, "num"], [e.dist || "—", "num"]] })), sorting)
+        [e.sent, "num"], [e.rcvd, "num"], [e.dist || "—", "num"], awardLogState(e)] })), sorting)
       : h("div", { class: "empty", text: "No QSOs" }));
     return;
   }
   fill($("logList"), JSON.stringify(d.entries), () => d.entries.length ? d.entries.map((e) => h("div", { class: "r-item" },
     h("div", { class: "mid" },
       h("div", { class: "top" }, h("span", { class: "call" }, qrzLink(e.call)), h("span", { class: "sub", text: join(e.band, e.mode) })),
-      h("div", { class: "sub", text: join(e.country, e.grid, e.dist) })),
+      h("div", { class: "sub", text: join(e.country, e.grid, e.dist) }),
+      e.confirmed != null ? awardLogState(e) : null),
     h("div", { class: "right" }, h("div", { text: e.time.slice(5) + " UTC" }), h("div", { text: `↗ ${e.sent}  ↙ ${e.rcvd}`, title: "Sent / received" }))))
     : h("div", { class: "empty", text: "No QSOs" }));
 }
@@ -1950,9 +1974,406 @@ const tilesEl = (tiles) => h("div", { class: "tiles" }, tiles.map((t) => h("div"
 
 // ---------------------------------------------------------------- Statistics
 
+const awardViewLink = new URLSearchParams(location.hash.slice(1)).get("view");
+let awardSubview = (awardViewLink || pref("statsView", "overview")) === "awards" ? "awards" : "overview";
+let awardData = null, awardDataKey = "", awardLoadSeq = 0, awardDetailSeq = 0;
+let awardMessage = "", awardMessageError = false, awardBusy = false;
+let awardDetailSheet = false, awardLoadFailed = false, awardWriteKey = "";
+const awardStates = { unworked: "Unworked", worked: "Worked", confirmed: "Confirmed", review: "Review" };
+const awardEvidenceNote = {
+  entity: "Award eligibility depends on the entity and contact date.",
+  state: "Official Worked All States review includes operating-location eligibility.",
+  grid: "Counts valid four-character grid squares in the selected scope.",
+};
+const awardKey = () => JSON.stringify([S?.versions.awards, S?.versions.log, S?.versions.settings, S?.privacy, S?.local]);
+const awardMode = () => $("awardMode").value;
+const awardScopeKey = () => JSON.stringify([awardKey(), page, page === "stats" ? awardMode() : "all"]);
+const awardButton = (label, onclick, disabled = false, primary = false) => h("button", {
+  type: "button", class: primary ? "btn primary" : "btn", onclick, disabled,
+}, label);
+const awardTimestamp = (seconds) => Number.isFinite(seconds) && seconds > 0
+  ? new Date(seconds * 1000).toISOString().replace("T", " ").slice(0, 16) + " UTC" : "";
+const awardNotice = (message) => h("div", { class: "award-notice", text: message });
+
+function invalidateAwardView() {
+  awardLoadSeq++;
+  awardDetailSeq++;
+  awardDataKey = "";
+  delete seen.awards;
+  if (awardDetailSheet && sheetDone) closeSheet(false);
+  const credentials = $("awardSettings").querySelector("form");
+  if (credentials) credentials.reset();
+}
+
+function clearPrivateAwardState() {
+  invalidateAwardView();
+  awardData = null;
+  awardMessage = "";
+  awardWriteKey = "";
+  for (const id of ["awardContext", "awardSummary", "awardMatrix", "awardSettings", "statsBody", "logList"]) {
+    const el = $(id);
+    el.replaceChildren();
+    delete el._sig;
+  }
+  $("logCaption").textContent = "";
+  $("awardSearch").value = "";
+  delete seen.log;
+  delete seen.stats;
+}
+
+function showAwardSubview(view) {
+  if (awardSubview !== view) invalidateAwardView();
+  awardSubview = view;
+  $("statsBody").hidden = view !== "overview";
+  $("awardBody").hidden = view !== "awards";
+  for (const button of $("awardTabs").querySelectorAll("button")) {
+    const selected = button.dataset.v === view;
+    button.classList.toggle("on", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+}
+
+showAwardSubview(awardSubview);
+$("awardTabs").addEventListener("click", ({ target }) => {
+  const view = target.closest("button")?.dataset.v;
+  if (!view || view === awardSubview) return;
+  showAwardSubview(view);
+  setPref("statsView", view);
+  fetchForPage(true);
+});
+for (const id of ["awardProgram", "awardBand"]) $(id).addEventListener("change", () => {
+  awardDetailSeq++;
+  renderAwards();
+});
+$("awardMode").addEventListener("change", () => {
+  invalidateAwardView();
+  renderAwards();
+  fetchForPage();
+});
+$("awardSearch").addEventListener("input", renderAwards);
+
+async function loadAwards() {
+  const seq = ++awardLoadSeq, key = awardScopeKey();
+  const mode = page === "stats" ? awardMode() : "all";
+  try {
+    const data = await getJSON(mode === "all" ? "/api/awards" : "/api/awards?" + new URLSearchParams({ mode }));
+    if (seq !== awardLoadSeq || key !== awardScopeKey()) return false;
+    awardData = data;
+    awardDataKey = key;
+    awardLoadFailed = false;
+    if (page === "stats") renderAwards();
+    if (page === "settings") renderAwardSettings();
+    return true;
+  } catch {
+    if (seq !== awardLoadSeq || key !== awardScopeKey()) return false;
+    delete seen.awards;
+    awardLoadFailed = true;
+    if (page === "stats") renderAwards();
+    if (page === "settings") renderAwardSettings();
+    return false;
+  }
+}
+
+function awardLogState(entry) {
+  const confirmed = entry.confirmed;
+  return h("span", { class: "award-qsl" + (confirmed === true ? " confirmed" : ""),
+    title: confirmed == null ? "LoTW confirmation status unavailable" : confirmed === true
+      ? "Matched LoTW confirmation" : "No matched LoTW confirmation",
+    text: confirmed == null ? "—" : confirmed === true ? "Confirmed" : "Unmatched" });
+}
+
+function renderAwards() {
+  const current = awardDataKey === awardScopeKey() ? awardData : null;
+  const { scope, programs = [], bands = [], hasConfirmations, issues = [], lastUpdateUtc, earliestUtc, latestUtc, error } = current || {};
+  const scopeLabel = join(scope?.call, scope?.grid) || "Unavailable";
+  const coverage = earliestUtc && latestUtc
+    ? `${awardTimestamp(earliestUtc).slice(0, 10)} to ${awardTimestamp(latestUtc).slice(0, 10)} UTC` : "";
+  const bandPicker = $("awardBand");
+  const band = bands.includes(bandPicker.value) ? bandPicker.value : "all";
+  fill(bandPicker, JSON.stringify(bands), () =>
+    [["all", "All bands"], ...bands.map((b) => [b, b])].map(([value, label]) => new Option(label, value, false, band === value)));
+  const program = programs.find(({ id }) => id === $("awardProgram").value);
+  const mode = awardMode(), filter = $("awardSearch").value.trim().toLowerCase();
+  const notice = current?.hidden || S?.privacy ? "Awards details are hidden in Privacy mode."
+    : current?.loading ? "Building the award index…"
+    : current?.available ? "" : awardLoadFailed ? "Couldn't load Awards. Retrying…"
+    : current ? error || "Award progress is unavailable for this station." : "Loading award progress…";
+  fill($("awardContext"), JSON.stringify([notice, scopeLabel, mode, lastUpdateUtc, coverage, hasConfirmations, issues, error]), () => {
+    if (notice) return awardNotice(notice);
+    return h("section", { class: "card award-context", "aria-label": "Award scope" },
+      h("div", null, h("span", { class: "award-kicker", text: "Station" }), h("strong", { text: scopeLabel }),
+        h("span", { class: "award-meta", text: mode === "all" ? "FT8 + FT4" : mode })),
+      h("div", null, h("span", { class: "award-kicker", text: "Last confirmation update" }),
+        h("strong", { text: awardTimestamp(lastUpdateUtc) || "Unavailable" }),
+        coverage ? h("span", { class: "award-meta", text: coverage }) : null),
+      h("p", { text: "Progress estimate for scoped contacts in the local logs. Award credit is decided by the issuing organization." }),
+      !hasConfirmations ? h("p", { text: "Confirmation data is unavailable. A dash indicates unknown confirmation status." }) : null,
+      error ? awardNotice(error) : null,
+      h("details", { ontoggle: loadAwardReview }, h("summary", { text: "Review unmatched receipts and conflicts" }), h("div", { class: "award-evidence" })),
+      issues.length ? h("details", null, h("summary", { text: "Scope and evidence exclusions" }), h("ul", null,
+        issues.map((issue) => h("li", { text: issue })))) : null);
+  });
+  const rows = !notice && program ? program.rows : [];
+  const shown = rows.filter((row) => String(row.label).toLowerCase().includes(filter) || String(row.id).toLowerCase().includes(filter));
+  const columns = band === "all" ? ["all", ...bands] : [band];
+  const cells = rows.map((row) => row.cells[band]).filter(Boolean);
+  const counts = {
+    worked: cells.filter((cell) => cell.worked > 0).length,
+    confirmed: hasConfirmations ? cells.filter((cell) => cell.confirmed > 0).length : null,
+    review: cells.filter((cell) => cell.status === "review").length,
+  };
+  const bandResult = band === "all" ? program : program?.byBand?.[band];
+  const total = { worked: bandResult?.worked ?? counts.worked,
+    confirmed: bandResult?.confirmed ?? counts.confirmed, review: bandResult?.review ?? counts.review };
+  const toTarget = program?.target == null ? "—" : total.confirmed == null ? "Unknown" : Math.max(0, program.target - total.confirmed);
+  fill($("awardSummary"), JSON.stringify([!!rows.length, program?.id, total, toTarget, program?.target, current?.available]), () =>
+    notice || !program ? [] : tilesEl([
+      { title: "Worked", value: total.worked, detail: "Distinct targets in scope" },
+      { title: "Confirmed", value: total.confirmed ?? "Unknown", detail: "Targets with matched LoTW evidence" },
+      { title: "To target", value: toTarget, detail: program.target ? `Towards ${program.target} confirmed` : "Tracking distinct squares" },
+      { title: "Needs review", value: total.review, detail: "Targets with unresolved evidence" },
+    ]));
+  const matrix = $("awardMatrix"), previousScroll = matrix.querySelector(".award-table-wrap");
+  const active = matrix.contains(document.activeElement) ? document.activeElement : null;
+  const changed = fill(matrix, JSON.stringify([notice, program?.id, band, mode, bands, shown]), () => {
+    if (notice || !program) return [];
+    if (!shown.length) return awardNotice(filter ? "No matching award targets." : "No targets in the scoped log.");
+    const title = (b) => b === "all" ? "All bands" : b;
+    const cellButton = (row, b) => {
+      const state = row.cells[b]?.status || "unworked";
+      const label = awardStates[state] || "Review";
+      return h("button", { type: "button", class: `award-cell ${state}`,
+        "data-unit": row.id, "data-band": b,
+        "aria-label": join(row.label, title(b), label),
+        onclick: () => showAwardCell(program, row, b) }, label);
+    };
+    return [
+      h("div", { class: "award-table-wrap", tabindex: "0", "aria-label": `${program.label} matrix` },
+        h("table", { class: "award-table" },
+          h("thead", null, h("tr", null, h("th", { scope: "col", text: "Target" }),
+            columns.map((b) => h("th", { scope: "col", text: title(b) })))),
+          h("tbody", null, shown.map((row) => h("tr", null, h("th", { scope: "row", text: row.label }),
+            columns.map((b) => h("td", null, cellButton(row, b)))))))),
+      h("ul", { class: "award-cards", "aria-label": program.label }, shown.map((row) =>
+        h("li", null, h("strong", { text: row.label }), cellButton(row, band)))),
+    ];
+  });
+  if (changed && previousScroll) {
+    const tableScroll = matrix.querySelector(".award-table-wrap");
+    if (tableScroll) {
+      tableScroll.scrollTop = previousScroll.scrollTop;
+      tableScroll.scrollLeft = previousScroll.scrollLeft;
+    }
+  }
+  if (changed && active?.dataset.unit) {
+    for (const button of matrix.querySelectorAll(".award-cell")) {
+      if (button.dataset.unit === active.dataset.unit && button.dataset.band === active.dataset.band && button.offsetParent) {
+        button.focus({ preventScroll: true });
+        break;
+      }
+    }
+  }
+}
+
+async function loadAwardReview(event) {
+  const box = event.currentTarget, list = box.lastElementChild, key = awardScopeKey();
+  if (!box.open || S?.privacy || awardDataKey !== key) return;
+  list.textContent = "Checking all bands and modes…";
+  try {
+    const data = await getJSON("/api/awards?review=1");
+    if (!box.isConnected || S?.privacy || key !== awardScopeKey() || data.hidden) return;
+    list.replaceChildren(h("p", { text: data.count ? `${data.count} items across all bands and modes${data.truncated ? " · First 250 shown" : ""}` : "No unresolved evidence." }),
+      ...data.entries.map((r) => h("p", { text: join(r.call, r.band, r.mode, awardTimestamp(r.utc), r.reason) })));
+  } catch {
+    list.textContent = "Couldn’t load evidence. Reopen to retry.";
+  }
+}
+
+async function showAwardCell(program, row, band) {
+  if (awardDataKey !== awardScopeKey() || S?.swrAlert || !$("offline").hidden) return;
+  const seq = ++awardDetailSeq, key = awardScopeKey();
+  const cell = row.cells[band] || { worked: 0, confirmed: awardData.hasConfirmations ? 0 : null };
+  const query = new URLSearchParams({ program: program.id, unit: row.id, band });
+  if (awardMode() !== "all") query.set("mode", awardMode());
+  const view = band === "all" ? "All bands" : band;
+  const status = awardStates[cell?.status] || "Unworked";
+  const supported = program.id === "entity" || program.id === "grid";
+  const reply = sheet({
+    title: row.label,
+    text: join(program.label, view, status),
+    actions: supported ? [{ value: "goal", label: "Create goal", cls: "primary", disabled: true }] : [],
+  });
+  awardDetailSheet = true;
+  const content = h("div", { class: "award-evidence", "aria-live": "polite", text: "Loading contact evidence…" });
+  const action = $("sheet").querySelector('[data-choice="goal"]');
+  $("sheet").querySelector(".s-actions").before(content);
+  const valid = () => content.isConnected && seq === awardDetailSeq && key === awardScopeKey() && !$("offline").hidden;
+  sheetUpdate = () => {
+    if (valid()) return;
+    content.textContent = "The award scope or contact evidence changed. Reopen this cell for the current result.";
+    if (action) action.disabled = true;
+  };
+  getJSON("/api/awards?" + query).then((data) => {
+    if (!valid()) return;
+    if (data.hidden) {
+      content.textContent = "Contact evidence is hidden in Privacy mode.";
+      return;
+    }
+    if (!Array.isArray(data.contacts)) {
+      content.textContent = "Contact evidence unavailable.";
+      return;
+    }
+    const contacts = data.contacts.slice().sort((a, b) => b.utc - a.utc);
+    const props = [
+      cell?.worked != null ? `${cell.worked} worked` : "",
+      cell?.confirmed != null ? `${cell.confirmed} confirmed` : "Confirmations unknown",
+    ];
+    content.replaceChildren(h("div", null,
+      h("p", { text: join(...props) }),
+      h("p", { class: "award-meta", text: awardEvidenceNote[program.id] }),
+      data.reason ? awardNotice(data.reason) : null,
+      status === "review" || data.review ? awardNotice("Check the recorded station scope and evidence before relying on this cell.") : null,
+      contacts.length ? h("ul", { class: "award-contacts" }, contacts.map((c) =>
+        h("li", null,
+          h("strong", { text: c.call }), awardLogState(c),
+          h("span", { text: join(awardTimestamp(c.utc), c.band, c.mode, c.grid, c.state, c.minutePrecision ? "Minute precision" : "") }),
+          Array.isArray(c.sources) && c.sources.length ? h("span", { text: c.sources.join(" · ") }) : null,
+          Array.isArray(c.confirmationSources) && c.confirmationSources.length
+            ? h("span", { text: join("Confirmation", c.confirmationSources.join(", ")) }) : null,
+          c.review ? h("span", { text: "Conflicting evidence needs review." }) : null,
+          c.reason ? h("span", { text: c.reason }) : null))) : awardNotice("No matched contacts for this cell."),
+      data.truncated ? awardNotice("Showing the latest contacts in this cell.") : null,
+    ));
+    if (action && !S.privacy) action.disabled = false;
+  }).catch(() => {
+    if (valid()) content.textContent = "Couldn't load contact evidence. Reopen the cell to retry.";
+  });
+  const result = await reply;
+  awardDetailSheet = false;
+  if (result !== "goal" || key !== awardScopeKey() || seq !== awardDetailSeq || S.privacy || S.swrAlert || !$("offline").hidden) return;
+  const modes = awardMode() === "all" ? ["FT8", "FT4"] : [awardMode()];
+  const bands = band === "all" ? awardData.bands : [band];
+  setPage("goals");
+  openGoalEditor(null, {
+    kind: program.id, target: program.id === "entity" ? row.label : row.id, targetLabel: row.label,
+    bands, modes, completion: status === "worked" ? "confirmed" : status === "unworked" ? "worked" : "watch",
+  });
+}
+
+function canWriteAwards(data) {
+  return S?.local && loopbackPage && !S.privacy && !S.swrAlert && $("offline").hidden && !document.body.classList.contains("stale")
+    && data?.local && !data.hidden && !data.loading && !data.readOnly && !data.busy && typeof data.revision === "string"
+    && awardDataKey === awardScopeKey();
+}
+
+async function writeAwards(action, payload, pending, done) {
+  if (awardBusy || !canWriteAwards(awardData)) return;
+  const key = awardWriteKey = awardScopeKey();
+  awardBusy = true;
+  awardMessage = pending;
+  awardMessageError = false;
+  renderAwardSettings();
+  let message = done;
+  const succeeded = await act(action, payload == null ? null : JSON.stringify(payload), null, (msg, ok) => {
+    // Download diagnostics come from the server only after sanitization. Keep provider and
+    // transport errors generic in the UI as well.
+    message = action === "awardDownload" && !ok ? "LoTW could not stage a preview. Check the credentials and date, then retry." : msg;
+  });
+  awardBusy = false;
+  if (awardWriteKey !== key || page !== "settings" || S.privacy) return;
+  awardMessage = message;
+  awardMessageError = !succeeded;
+  // An action may have succeeded even if the browser timed out. Refresh before another write.
+  awardDataKey = "";
+  renderAwardSettings();
+  delete seen.awards;
+  await loadAwards();
+}
+
+function renderAwardSettings() {
+  const root = $("awardSettings");
+  const data = awardDataKey === awardScopeKey() ? awardData : null;
+  const ready = canWriteAwards(data);
+  const stage = data?.preview;
+  const staleStage = stage && stage.revision !== data.revision;
+  const usableStage = stage && !staleStage && stage.canApply !== false;
+  const pending = awardBusy || data?.busy || data?.previewLoading;
+  const offline = !$("offline").hidden || document.body.classList.contains("stale");
+  const restricted = !S?.local || !loopbackPage ? "Preview and apply confirmations on the station computer."
+    : S.privacy || data?.hidden ? "Confirmation import is hidden in Privacy mode."
+    : offline ? "Waiting for the station to reconnect…"
+    : awardLoadFailed ? "Couldn't load LoTW confirmations. Retrying…" : "";
+  const signature = JSON.stringify([restricted, stage, usableStage, data?.previewLoading, data?.simulated, data?.downloadEnabled,
+    data?.error, data?.lastUpdateUtc, data?.issues || [], data?.loading, data?.revision != null, data?.readOnly]);
+  fill(root, signature, () => {
+    const title = h("h4", { text: "LoTW confirmations", tabindex: "-1" });
+    if (restricted) return [title, h("div", { class: "card", text: restricted })];
+    const last = awardTimestamp(data?.lastUpdateUtc);
+    const stats = stage ? [
+      ["Matched", stage.matched], ["Unchanged", stage.unchanged], ["Updated", stage.updated],
+      ["Unmatched", stage.unmatched], ["Ambiguous", stage.ambiguous], ["Invalid", stage.invalid],
+    ] : [];
+    const run = (action, payload, pending, done) => () => writeAwards(action, payload, pending, done);
+    const login = h("input", { type: "text", maxlength: "64", required: true, autocomplete: "off",
+      autocapitalize: "characters", spellcheck: "false" });
+    const password = h("input", { type: "password", maxlength: "128", required: true, autocomplete: "off" });
+    const since = h("input", { type: "date", required: true, max: new Date().toISOString().slice(0, 10) });
+    const download = data?.downloadEnabled === true && !data.simulated ? h("form", {
+      class: "award-download", autocomplete: "off", onsubmit: (event) => {
+        event.preventDefault();
+        if (!canWriteAwards(awardData) || awardBusy || awardData.downloadEnabled !== true || awardData.simulated) return;
+        const values = { login: login.value.trim(), password: password.value, since: since.value, expectedRevision: awardData.revision };
+        password.value = "";
+        if (!values.login || !values.password || !values.since) return;
+        writeAwards("awardDownload", values, "Downloading and checking the LoTW report…", "LoTW report requested.");
+      },
+    }, h("fieldset", null,
+      h("legend", { text: "Download from LoTW" }),
+      h("p", { text: "Enter the earliest confirmation date to include. Your password is used for this request." }),
+      h("div", { class: "award-credential-grid" },
+        h("label", null, "LoTW username", login), h("label", null, "Password", password),
+        h("label", null, "Confirmed since (UTC)", since)),
+      h("button", { type: "submit", class: "btn", "data-award-write": true }, "Download preview"))) : null;
+    return [title, h("div", { class: "card award-settings" },
+      h("p", { text: last ? "Last successful update · " + last : "No confirmation report has been applied." }),
+      h("p", { text: "Place a downloaded LoTW confirmation report named lotw.adi in the imports folder, then preview its matches." }),
+      h("div", { class: "award-actions", "data-award-controls": true },
+        awardButton("Open imports folder", run("awardOpenImports", null, "Opening imports…", "Imports folder opened.")),
+        awardButton("Preview import", run("awardPreviewImport", null, "Checking the report…", "Import preview ready."))),
+      download,
+      data?.simulated ? h("p", { class: "award-meta", text: "LoTW download is unavailable in a dry run. You can preview a local report." }) : null,
+      data?.readOnly ? awardNotice("Confirmation evidence is read-only. Restore the evidence file before importing reports.") : null,
+      h("div", { "data-award-message": true, role: "status", class: "award-meta" }),
+      data?.error ? awardNotice(data.error) : null,
+      stage ? h("section", { class: "award-preview", "aria-label": "LoTW import preview" },
+        h("h5", { text: "Review matches" }), h("dl", null, stats.flatMap(([label, value]) =>
+          [h("dt", { text: label }), h("dd", { text: value ?? "—" })])),
+        h("p", { text: "Unmatched and ambiguous reports can be checked again when the station log changes." }),
+        staleStage ? awardNotice("The log or scope changed. Preview the report again before applying.")
+          : !usableStage ? awardNotice("This report has no eligible confirmation evidence to apply.") : null,
+        h("div", { class: "award-actions", "data-award-controls": true },
+          awardButton("Apply confirmations", run("awardApplyImport", { id: stage.id, revision: stage.revision },
+            "Saving confirmations…", "Confirmations applied."), !usableStage, true),
+          awardButton("Discard preview", run("awardCancelImport", null, "Discarding preview…", "Preview discarded.")))) : null,
+      data?.issues?.length ? h("details", null, h("summary", { text: "Review exclusions" }), h("ul", null,
+        data.issues.map((issue) => h("li", { text: issue })))) : null)];
+  });
+  const status = root.querySelector("[data-award-message]");
+  if (status) {
+    const message = data?.previewLoading ? "Preparing a confirmation preview…" : awardMessage || (data?.loading ? "Loading station evidence…" : "");
+    if (status.textContent !== message) status.textContent = message;
+    status.classList.toggle("warn", awardMessageError);
+  }
+  for (const button of root.querySelectorAll("[data-award-controls] button, [data-award-write]")) {
+    button.disabled = !ready || pending || (button.textContent === "Apply confirmations" && !usableStage);
+  }
+}
+
 async function loadStats() {
+  const key = seen.stats;
   let d;
   try { d = await getJSON("/api/stats"); } catch { delete seen.stats; return; }
+  if (page !== "stats" || awardSubview !== "overview" || key !== seen.stats) return;
   const el = $("statsBody");
   if (!d.total) { el.replaceChildren(h("div", { class: "empty", text: "No QSOs logged yet. Statistics come from your log." })); return; }
   const perDay = h("div", { class: "card" }, h("h3", null, "QSOs per day", h("small", { text: `Last ${d.perDay.length} days, UTC` })));
@@ -2287,6 +2708,10 @@ async function loadSettings() {
         d.lotw.queued > 0 ? h("button", { class: "btn small", disabled: !can || d.lotw.busy, onclick: () => act("lotwRetry") }, "Retry Now") : null,
         h("button", { class: "btn small", disabled: !can || d.lotw.busy || d.lotw.tqsl === false,
           onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO in QSO Studio's log goes through TQSL. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload Whole Log"))),
+      row("Matched confirmations", h("button", { class: "btn small", onclick: () => {
+        $("awardSettings").scrollIntoView({ block: "start" });
+        $("awardSettings").querySelector("h4")?.focus({ preventScroll: true });
+      } }, "Manage confirmations")),
     ], "Signed and uploaded with ARRL's TQSL, like GridTracker does. If TQSL or the internet isn't available, QSOs wait (even across restarts) and are retried every 5 minutes. TQSL skips anything already uploaded, so nothing is sent twice."),
     ...(d.local && d.web ? [section("Web page", [
       row("Web page on the local network", h("label", { class: "switch" },
@@ -2329,7 +2754,7 @@ document.addEventListener("visibilitychange", () => {
   // Back from the background (or the lock screen): what's shown is old until the Mac answers.
   markStale();
   if (Date.now() - reqStart > 4000) inflight = false;      // frozen while suspended: its answer is old anyway
-  for (const k of ["settings", "stats", "log", "events", "prop"]) delete seen[k];
+  for (const k of ["settings", "stats", "awards", "log", "events", "prop"]) delete seen[k];
   refreshState(); if (page === "dash") loadWaterfall();
 });
 // iOS can restore the page from its back/forward cache, timers and all, long after it was left.

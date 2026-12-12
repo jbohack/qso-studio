@@ -3,6 +3,7 @@
 //! `stats_json`).
 
 use crate::country::{CountryFile, Entity};
+use crate::goal_log::{contact_mode, utc_start, GoalLog};
 use crate::util::{self, distance_text, start_of_utc_day};
 use chrono::{NaiveDate, Timelike};
 use qso_common::{adif, Bands, Maidenhead};
@@ -25,6 +26,15 @@ pub struct LogEntry {
     pub rcvd: String,
     pub entity: Option<Entity>,
     pub km: Option<f64>,
+    evidence: Option<LogEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LogEvidence {
+    station_call: String,
+    station_grid: String,
+    utc: i64,
+    minute_precision: bool,
 }
 
 impl LogEntry {
@@ -79,6 +89,15 @@ impl LogEntry {
         };
         // FT4, not MFSK
         let mode = adif::mode(r).to_uppercase();
+        let evidence = match (contact_mode(&get("mode"), &get("submode")), utc_start(d, &get("time_on"))) {
+            (Some(_), Some((utc, minute_precision))) => Some(LogEvidence {
+                station_call: get("station_callsign").trim().to_ascii_uppercase(),
+                station_grid: get("my_gridsquare").trim().to_ascii_uppercase(),
+                utc,
+                minute_precision,
+            }),
+            _ => None,
+        };
         Some(LogEntry {
             entity: cty.entity(&call),
             call,
@@ -89,6 +108,7 @@ impl LogEntry {
             sent: get("rst_sent"),
             rcvd: get("rst_rcvd"),
             km,
+            evidence,
         })
     }
 
@@ -426,6 +446,24 @@ fn sort_entries(list: &mut [&LogEntry], sort: &str) {
 /// `/api/log?scope=&q=&sort=`: `scope` as the page sent it ("today" if missing or unknown),
 /// `sort` as for `sort_entries`.
 pub fn log_json(stats: &LogStats, scope: &str, search: &str, sort: &str, session: &SessionInfo, now: f64) -> Value {
+    log_json_with_evidence(stats, scope, search, sort, session, now, None)
+}
+
+pub fn log_json_with_evidence(
+    stats: &LogStats,
+    scope: &str,
+    search: &str,
+    sort: &str,
+    session: &SessionInfo,
+    now: f64,
+    evidence: Option<&GoalLog>,
+) -> Value {
+    let confirmations: HashMap<_, _> = evidence.filter(|log| log.has_confirmations).into_iter()
+        .flat_map(|log| &log.entries)
+        .map(|fact| {
+            ((fact.call.as_str(), fact.band.as_str(), fact.mode.name(), fact.utc, fact.minute_precision), fact.confirmed)
+        })
+        .collect();
     let s = LogScope::parse(scope).unwrap_or_default();
     let mut list = log_entries(stats, s, search, session, now);
     sort_entries(&mut list, sort);
@@ -433,8 +471,14 @@ pub fn log_json(stats: &LogStats, scope: &str, search: &str, sort: &str, session
         .iter()
         .take(2000)
         .map(|e| {
+            let confirmed = evidence.zip(e.evidence.as_ref()).and_then(|(log, key)| {
+                if key.station_call != log.station_call || key.station_grid != log.station_grid {
+                    return None;
+                }
+                confirmations.get(&(e.call.as_str(), e.band.as_str(), e.mode.as_str(), key.utc, key.minute_precision)).copied()
+            });
             json!({
-                "time": util::utc_date_time(e.date), "call": e.call,
+                "time": util::utc_date_time(e.date), "call": e.call, "confirmed": confirmed,
                 "country": e.entity.as_ref().map(|x| x.name.as_str()).unwrap_or(""), "grid": e.grid,
                 "band": e.band, "mode": e.mode, "sent": e.sent, "rcvd": e.rcvd,
                 "dist": e.km.map(distance_text).unwrap_or_default(),
