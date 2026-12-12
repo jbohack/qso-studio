@@ -358,9 +358,15 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 
 ## Development
 
+[GitHub Actions](.github/workflows/ci.yml) runs these checks on Linux, macOS and Windows
+for pull requests and pushes to `main`. Use stable Rust with Clippy and a C compiler.
+
 ```sh
-cargo test --workspace --release           # all tests (under a minute)
-cargo clippy --workspace --release -- -D warnings
+cargo test --locked --workspace --release
+cargo clippy --locked --workspace --release --all-targets -- -D warnings
+cargo build --locked --release -p qso-studio --no-default-features
+
+# Optional
 cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
                                            # over-the-air loopback (needs jt9)
 ```
