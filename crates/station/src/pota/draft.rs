@@ -166,7 +166,6 @@ pub(super) fn start(me: &mut Inner, action: &str, value: Option<&str>, jobs: &Se
                 me.sync_portable_grid();
                 me.pota.partner = None;
                 me.pota.last_issue = None;
-                me.pota.last_issue = None;
                 me.log("Portable logging active");
             } else {
                 me.notice = Some("Portable draft saved. Stop operating and confirm your station and UTC date".into());
@@ -205,7 +204,6 @@ pub(super) fn end(me: &mut Inner, jobs: &Sender<Job>) -> ActionResult {
         return ActionResult::fail("Could not start the activation draft writer");
     }
     me.pota.active = None;
-    me.pota.last_issue = None;
     me.sync_portable_grid();
     me.pota.partner = None;
     me.pota.last_issue = None;
