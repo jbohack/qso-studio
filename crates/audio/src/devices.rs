@@ -277,6 +277,28 @@ impl AudioDevices {
         enumerate(false).into_iter().map(|(_, i)| i).collect()
     }
 
+    /// Keep each handle paired with the identity we checked, even if the default changes.
+    pub fn output_endpoints() -> Vec<(cpal::Device, DeviceInfo)> {
+        enumerate(false)
+    }
+
+    /// Conservative check for notification audio. Include portable radio settings, Windows
+    /// endpoint aliases and different ALSA PCMs referring to the same physical card.
+    pub fn could_be_radio(output: &DeviceInfo, radio: &str) -> bool {
+        if radio.trim().is_empty() {
+            return output.is_default;
+        }
+        let radio_name = normalize(radio);
+        let overlaps = |name: &str| {
+            let n = normalize(name);
+            !n.is_empty() && (n.contains(&radio_name) || radio_name.contains(&n))
+        };
+        same_alsa_card(&output.name, radio)
+            || match_score(radio, output) > 0
+            || overlaps(&output.name)
+            || output.aliases.iter().any(|a| overlaps(a))
+    }
+
     /// The name of the system's default output (where system sounds play).
     pub fn default_output_name() -> Option<String> {
         let host = cpal::default_host();
@@ -295,10 +317,6 @@ impl AudioDevices {
     /// (`radio_out`, as saved): somewhere an alarm can sound without going on the air. Never a
     /// virtual device (a recorder, a meeting app) or anything that might be the radio.
     pub fn own_speakers(radio_out: &str) -> Option<(cpal::Device, String)> {
-        let radio = |name: &str| {
-            let (a, b) = (name.trim().to_lowercase(), radio_out.trim().to_lowercase());
-            Self::same_device(name, radio_out) || (!b.is_empty() && (a == b || a.contains(&b) || b.contains(&a)))
-        };
         // Speakers first (heard across the shack), then headphones (the AirPods may be off).
         let own = ["macbook", "imac", "built-in", "speaker", "realtek", "analog", "hda intel", "display audio", "headphone"];
         let rank = |i: &DeviceInfo| {
@@ -313,7 +331,7 @@ impl AudioDevices {
         };
         let mut found: Vec<(usize, cpal::Device, DeviceInfo)> = enumerate(false)
             .into_iter()
-            .filter(|(_, i)| !i.is_default && !radio(&i.name) && !i.aliases.iter().any(|a| radio(a)))
+            .filter(|(_, i)| !i.is_default && !Self::could_be_radio(i, radio_out))
             .filter_map(|(d, i)| rank(&i).map(|r| (r, d, i)))
             .collect();
         found.sort_by_key(|f| f.0);

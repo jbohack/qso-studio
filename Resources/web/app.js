@@ -1213,7 +1213,7 @@ function renderBand() {
   tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
   $("tuneHint").textContent = s.tuning
     ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
-    : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most. Antenna Tuner: the radio's automatic tuner.";
+    : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most." + (s.tuner.supported ? " Antenna Tuner: the radio's automatic tuner." : " Monitor SWR on the radio.");
   const pane = pref("pane", "all");
   segment($("paneSeg"), [["all", "Band Activity"], ["rx", "Rx Frequency"]], pane, (v) => { setPref("pane", v); renderBand(); }, false);
   $("p-band").querySelector(".panes").className = "panes show-" + pane;
@@ -1225,7 +1225,8 @@ function tuneButtons(tb, ab, can) {
   tb.textContent = s.tuning ? "Stop Tuning" : "Tune";
   tb.classList.toggle("danger", s.tuning);
   tb.disabled = !can || !s.connected || (!s.tuning && (s.transmitting || s.tuner.busy || s.tuner.starting));
-  ab.disabled = !can || !s.connected || s.transmitting || s.tuning || s.tuner.busy || s.tuner.starting;
+  ab.hidden = !s.tuner.supported;
+  ab.disabled = !s.tuner.supported || !can || !s.connected || s.transmitting || s.tuning || s.tuner.busy || s.tuner.starting;
   ab.textContent = s.tuner.busy ? "Tuning…" : s.tuner.starting ? "Starting…" : "Antenna Tuner";
 }
 const tuneClick = () => S && (S.tuning ? act("tune", "0")
@@ -1735,6 +1736,8 @@ async function loadSettings() {
   };
   const host = d.hostName || "this computer";
   const o = d.operating, a = d.audio;
+  const sounds = a.sounds;
+  const fx4cr = d.radio.fx4cr;
   $("setBody").replaceChildren(...[
     d.local ? section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
@@ -1757,18 +1760,22 @@ async function loadSettings() {
           : h("div", { class: "set-note", text: "Hamlib isn't installed on this computer. Install WSJT-X (it includes Hamlib) or Hamlib itself, then open Settings again." })] : []),
         ...(r.kind === "rigctld" ? [h("div", { class: "set-note", text: "For a rigctld you run yourself (on this computer or another), or one shared with other programs. QSO Studio doesn't start or stop it." })] : []),
         ...(r.serial ? [
-          row("Serial port", pick("serialPort", r.port, ports, "Choose the radio's port"), r.kind === "auto" || r.kind === "yaesu" ? r.portHint : null),
+          row("Serial port", pick("serialPort", r.port, ports, "Choose the radio's port"), fx4cr
+            ? "Choose the CH340 USB serial port for CAT. The radio’s USB audio device is selected under Audio."
+            : r.kind === "auto" || r.kind === "yaesu" ? r.portHint : null),
           row("Baud rate", pick("baud", String(r.baud), r.bauds.map((b) => ({ id: String(b), label: String(b) })))),
         ] : []),
         ...(r.address ? [row(r.kind === "rigctld" ? "rigctld address" : "Address", text("rigAddress", r.rigAddress, r.addressHint, 64), "host:port")] : []),
         ...(r.kind === "icom" ? [row("CI-V address", text("civAddress", r.civ, "auto", 4), "hex, as set on the radio (the IC-7300's is 94); blank finds it")] : []),
-        seg("PTT", "pttMethod", r.ptt, [["cat", "CAT"], ["rts", "RTS"], ["dtr", "DTR"], ["vox", "VOX"]]),
+        seg("PTT", "pttMethod", r.ptt, fx4cr ? [["cat", "CAT"], ["rts", "RTS"]] : [["cat", "CAT"], ["rts", "RTS"], ["dtr", "DTR"], ["vox", "VOX"]]),
         ...(r.ptt === "rts" || r.ptt === "dtr" ? [row("PTT port", pick("pttPort", r.pttPort, (r.pttPort ? [{ id: "", label: "The CAT port" }] : []).concat(ports), "The CAT port"))] : []),
         toggle("Connect at launch, and when WSJT-X quits", "connectAtLaunch", r.connectAtLaunch),
-        row("Stop transmitting at high SWR", h("div", { class: "seg seg-small" }, [[0, "Off"], [2, "2.0"], [2.5, "2.5"], [3, "3.0"]].map(([ov, ol]) =>
+        fx4cr ? h("div", { class: "set-note", text: "Monitor SWR on the radio. Automatic high-SWR shutdown is unavailable with this profile." }) : row("Stop transmitting at high SWR", h("div", { class: "seg seg-small" }, [[0, "Off"], [2, "2.0"], [2.5, "2.5"], [3, "3.0"]].map(([ov, ol]) =>
           h("button", { class: ov === r.swrLimit ? "on" : "", disabled: !can, onclick: () => ov !== r.swrLimit && set("swrLimit", ov) }, ol))),
           "stops, sounds an alarm and shows an alert when the radio reads this SWR twice in a row"),
-      ], "Connecting only reads the radio; nothing is sent on the air until you press Start. The radio is put in its data mode (DATA-USB, USB-D…), and unkeyed if anything goes wrong (a transmission over its time, Halt Tx, quitting, or a crash). With VOX, the radio keys itself on the audio.");
+      ], fx4cr
+        ? "Use DATA-U and VFO A with split and RIT/XIT off. For CAT PTT, turn off RTS as PTT on the radio."
+        : "Connecting only reads the radio; nothing is sent on the air until you press Start. The radio is put in its data mode (DATA-USB, USB-D…), and unkeyed if anything goes wrong (a transmission over its time, Halt Tx, quitting, or a crash). With VOX, the radio keys itself on the audio.");
     })(),
     section("Audio", [
       d.local ? row("Input (from radio)", pick("audioIn", a.in, a.inputs, "Choose the radio's audio input")) : null,
@@ -1783,6 +1790,15 @@ async function loadSettings() {
         return h("div", { class: "slider-row" }, r, lab);
       })()),
       step("PTT to audio delay", "txDelay", a.txDelay, 0, 0.5, 0.1, (v) => `${v.toFixed(1)} s`),
+      d.local && fx4cr ? h("div", { class: "set-note", text: "Select the FX-4CR’s USB audio device for radio input and output." }) : null,
+      sounds ? row("Application sounds", h("div", { class: "sound-output" },
+        h("select", { class: "select", "aria-label": "Application sound output", onchange: (e) => set("soundOutput", e.target.value) },
+          new Option(join("System default", sounds.default), "", false, !sounds.output),
+          sounds.output && sounds.problem ? h("option", { value: sounds.output, selected: true, disabled: true, text: sounds.output }) : null,
+          sounds.options.map((x) => new Option(x.label, x.id, false, x.id === sounds.output))),
+        h("button", { class: "btn small", disabled: !!sounds.problem, title: "Play the log sound", onclick: () => act("testSound") }, "Test")),
+        "Log chime, new country alerts and high SWR alarm") : null,
+      sounds && sounds.problem ? h("div", { class: "set-note sound-warning", text: sounds.problem }) : null,
     ]),
     section("Operating", [
       seg("Call CQ on", "txFirst", o.txFirst ? 1 : 0, [[1, "Even (first)"], [0, "Odd (second)"]]),
@@ -1814,7 +1830,7 @@ async function loadSettings() {
       row("Sound", h("div", { class: "btn-row" },
         h("select", { class: "select", disabled: !can || !d.log.soundOnLog,
           // Picked: heard at once.
-          onchange: (e) => set("logSound", e.target.value).then(() => act("testSound")) },
+          onchange: (e) => set("logSound", e.target.value).then((ok) => ok && act("testSound")) },
           d.log.sounds.map((x) => new Option(x, x, false, x === d.log.logSound))),
         h("button", { class: "btn small", title: "Play it", disabled: !can || !d.log.soundOnLog, onclick: () => act("testSound") }, "▶"))),
     ], "Every QSO goes into QSO Studio's own log. Worked-before (new country, band, grid) also counts anything in WSJT-X's log."),

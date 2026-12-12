@@ -5,10 +5,10 @@
 use crate::core::{tuner_text, DecodeRow, Inner, Kind, TUNE_LIMIT};
 use crate::web::{ActionResult, Handler};
 use crate::{files, fmt, sound};
-use qso_audio::RxState;
+use qso_audio::{AudioDevices, DeviceInfo, RxState};
 use qso_common::{Bands, Calls, CqInfo, FtxMode, Geo};
 use qso_ftx::OpMode;
-use qso_radio::{RigKind, State as RadioState};
+use qso_radio::{PttMethod, RigKind, State as RadioState};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -18,12 +18,23 @@ pub struct Api {
     pub(crate) diagnostics: crate::diagnostics::Diagnostics,
 }
 
+fn outputs_for_settings() -> Vec<DeviceInfo> {
+    if files::simulate() {
+        let mut speakers = DeviceInfo::new("Simulated speakers");
+        speakers.is_default = true;
+        vec![speakers, DeviceInfo::new("Simulated headphones")]
+    } else {
+        AudioDevices::output_devices()
+    }
+}
+
 impl Handler for Api {
     fn support_report(&self) -> Option<Vec<u8>> {
         self.diagnostics.export()
     }
 
     fn api(&self, name: &str, q: &HashMap<String, String>, local: bool) -> Option<Vec<u8>> {
+        let outputs = if local && name == "settings" { outputs_for_settings() } else { Vec::new() };
         let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !local && !me.s.web_enabled {
             return None;
@@ -42,7 +53,7 @@ impl Handler for Api {
             "stats" => me.web_stats(),
             "propagation" => me.web_propagation(),
             "psk" => me.web_psk(q.get("window").and_then(|s| s.parse().ok()).unwrap_or(3600.0), q.get("all").map(String::as_str) == Some("1")),
-            "settings" => me.web_settings(local),
+            "settings" => me.web_settings(local, &outputs),
             "events" => me.web_events(),
             _ => return None,
         };
@@ -51,9 +62,30 @@ impl Handler for Api {
     }
 
     fn perform(&self, action: &str, value: Option<&str>, local: bool) -> ActionResult {
+        let selection = value.and_then(|v| v.strip_prefix("soundOutput=")).filter(|_| local && action == "set");
+        let outputs = selection.map(|_| outputs_for_settings());
         let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !local && (!me.s.web_enabled || !remote_control(action, value)) {
             return ActionResult::fail("Use QSO Studio on the station computer to change this");
+        }
+        // Apply the same shutdown guard to requests that release the lock for audio I/O.
+        if me.shutting_down {
+            return me.web_perform(action, value);
+        }
+        if let (Some(output), Some(devices)) = (selection, outputs) {
+            return me.set_sound_output(output, &devices);
+        }
+        if action == "testSound" {
+            if files::simulate() {
+                return ActionResult::ok_with("Audio is silent in a dry run");
+            }
+            let (name, output, radio) = (me.s.log_sound.clone(), me.s.sound_output.clone(), me.s.audio_out.clone());
+            drop(me);
+            return match sound::play(&name, &output, &radio) {
+                Ok(_) => ActionResult::ok(),
+                Err(reason) if local => ActionResult::fail(reason),
+                Err(_) => ActionResult::fail("Check the application sound output on the station computer"),
+            };
         }
         me.web_perform(action, value)
     }
@@ -80,7 +112,7 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
         assert!(remote_control(action, None), "{action}");
     }
     assert!(remote_control("set", Some("depth=2")));
-    for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
+    for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "soundOutput", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
         assert!(!remote_control("set", Some(&format!("{key}=1"))), "{key}");
     }
     for action in ["connect", "importWSJTX", "openLogFolder", "reloadLog", "lotwUploadLog", "future"] {
@@ -100,6 +132,10 @@ fn host_name() -> &'static str {
 impl Inner {
     // MARK: State (the Dashboard, every second)
 
+    fn fx4cr_profile(&self) -> bool {
+        self.s.rig_type == RigKind::Fx4cr || self.radio.is_fx4cr()
+    }
+
     fn web_state(&self, local: bool) -> Value {
         let now = qso_common::now();
         let m = self.mode();
@@ -108,6 +144,10 @@ impl Inner {
         let contact_call = t.as_ref().map(|t| t.call.clone()).or_else(|| self.qsos.first().map(|q| q.call.clone())).unwrap_or_default();
         let band = self.band();
         let dial = self.dial_hz();
+        let fx4cr = self.fx4cr_profile();
+        let bands: Vec<_> = Bands::all().iter()
+            .filter(|b| !fx4cr || qso_radio::rig::fx4cr::supports_tx(b.ft8))
+            .map(|b| b.name).collect();
 
         let (radio_state, radio_text) = match self.radio.state() {
             RadioState::Connected(rig) => ("connected", rig),
@@ -248,7 +288,7 @@ impl Inner {
             "headline": headline, "subline": sub.join(" · "),
             "txText": self.redact(&self.tx_text), "transmitting": self.transmitting, "tuning": self.tuning, "tuneLeft": tune_left,
             "tuner": {
-                "busy": tb, "atu": self.radio.tuner_tuning(), "starting": self.tuner_requested_at.is_some() && !tb,
+                "supported": !fx4cr, "busy": tb, "atu": self.radio.tuner_tuning(), "starting": self.tuner_requested_at.is_some() && !tb,
                 "seconds": self.tuner_started.map(|s| (now - s).max(0.0) as i64).unwrap_or(0),
                 "swr": if tb || self.tuning { self.radio.swr().unwrap_or(-1.0) } else { -1.0 },
                 "po": if tb || self.tuning { self.radio.po_meter().map(|p| p as i64).unwrap_or(-1) } else { -1 },
@@ -260,7 +300,7 @@ impl Inner {
                      "decodeAt": m.decode_at(), "bandwidth": m.bandwidth()},
             "modes": FtxMode::ALL.iter().map(|m| m.name()).collect::<Vec<_>>(),
             "slot": slot, "txSlots": (-1..=2).map(|d| self.is_tx_slot(slot + d)).collect::<Vec<_>>(),
-            "band": band, "bands": Bands::all().iter().map(|b| b.name).collect::<Vec<_>>(), "bandKnown": Bands::band(dial).is_some(),
+            "band": band, "bands": bands, "bandKnown": bands.contains(&band.as_str()),
             "txFreq": self.s.tx_freq, "rxFreq": self.s.rx_freq,
             "meters": meters,
             "clockDT": clock,
@@ -269,7 +309,7 @@ impl Inner {
             "notice": self.notice.clone().unwrap_or_default(),
             "swrAlert": self.swr_alert.as_ref().map(|a| json!({
                 "id": a.id.to_string(), "at": a.at, "swr": a.swr, "limit": a.limit, "band": a.band,
-                "dialHz": a.dial_hz, "soundedOn": a.sounded_on,
+                "dialHz": a.dial_hz, "soundedOn": local.then_some(&a.sounded_on),
             })),
             "audio": audio,
             "qsoCall": self.qso_call(),
@@ -485,7 +525,7 @@ impl Inner {
         };
         json!({
             "connected": self.radio_connected(), "text": text,
-            "kind": kind.name(), "kinds": RIG_TYPES.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(),
+            "kind": kind.name(), "fx4cr": self.fx4cr_profile(), "kinds": RIG_TYPES.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(),
             "serial": serial, "port": self.s.serial_port, "baud": self.s.baud, "bauds": BAUDS, "ports": ports, "portHint": port_hint(),
             "civ": self.s.civ_address,
             "hamlibFound": hamlib_found, "hamlibModel": if self.s.hamlib_model == 0 { String::new() } else { self.s.hamlib_model.to_string() }, "hamlibModels": models,
@@ -508,7 +548,22 @@ impl Inner {
         }
     }
 
-    fn web_settings(&self, local: bool) -> Value {
+    fn set_sound_output(&mut self, output: &str, devices: &[DeviceInfo]) -> ActionResult {
+        // Allow returning to the system default even if it is currently unsafe or missing.
+        if !output.is_empty() {
+            if let Err(reason) = sound::resolve(devices, output, &self.s.audio_out) {
+                return ActionResult::fail(reason);
+            }
+        }
+        self.s.sound_output = output.into();
+        if !sound::names(output).contains(&self.s.log_sound.as_str()) {
+            self.s.log_sound = sound::default_name(output).into();
+        }
+        self.save("soundOutput");
+        ActionResult::ok()
+    }
+
+    fn web_settings(&self, local: bool, devices: &[DeviceInfo]) -> Value {
         let radio_text = match self.radio.state() {
             RadioState::Connected(rig) => format!("{rig} connected · {:.3} MHz", self.radio.dial_hz() as f64 / 1e6),
             RadioState::Failed(why) => why,
@@ -527,7 +582,7 @@ impl Inner {
             (
                 qso_radio::ports::port_infos().into_iter().map(|p| json!({"id": p.name, "label": p.label})).collect(),
                 qso_audio::AudioDevices::inputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
-                qso_audio::AudioDevices::outputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
+                devices.iter().map(|d| json!({"id": d.name, "label": d.name})).collect(),
             )
         };
         let locations = if simulated || !local { Vec::new() } else { qso_data::LoTW::station_locations() };
@@ -543,12 +598,13 @@ impl Inner {
                         "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
             "radio": if local { self.web_radio(radio_text, ports) } else { json!({"text": radio_text}) },
             "audio": {"in": local.then_some(&self.s.audio_in), "right": self.s.in_right, "out": local.then_some(&self.s.audio_out), "attenuation": self.s.attenuation,
-                      "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs},
+                      "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs,
+                      "sounds": local.then(|| sound_settings(devices, &self.s.sound_output, &self.s.audio_out))},
             "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4,
                           "skipWorked": self.s.skip_worked, "dxOnly": self.s.dx_only, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
                           "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
                           "depth": self.s.depth, "decoder": decoder},
-            "log": {"path": if local { files::log_path().display().to_string() } else { String::new() }, "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
+            "log": {"path": if local { files::log_path().display().to_string() } else { String::new() }, "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::names(&self.s.sound_output)},
             "lotw": local.then(|| json!({"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
                      "busy": self.lotw.busy(), "storageFailed": self.lotw.storage_failed(),
                      "tqsl": !simulated && qso_data::LoTW::find_tqsl().is_some(),
@@ -636,8 +692,10 @@ impl Inner {
             }
             "band" => {
                 let Some(v) = value.filter(|v| Bands::dial(v, self.mode()).is_some()) else { return ActionResult::fail("Unknown band") };
-                let v = v.to_string();
-                self.set_band(&v);
+                if self.fx4cr_profile() && !Bands::dial(v, self.mode()).is_some_and(qso_radio::rig::fx4cr::supports_tx) {
+                    return ActionResult::fail("Choose an FX-4CR band from 80 m through 6 m");
+                }
+                self.set_band(v);
             }
             "txFreq" | "rxFreq" => {
                 let Some(f) = value.and_then(|v| v.parse::<i32>().ok()).filter(|f| (200..=2900).contains(f)) else {
@@ -694,6 +752,9 @@ impl Inner {
                 if !self.radio_connected() {
                     return ActionResult::fail(not_connected);
                 }
+                if self.fx4cr_profile() {
+                    return ActionResult::fail("The FX-4CR has no CAT antenna tuner");
+                }
                 self.auto_tune();
             }
             "dismissNotice" => self.clear_notice(),
@@ -722,7 +783,6 @@ impl Inner {
                     return ActionResult::fail("Couldn't read WSJT-X's settings");
                 }
             }
-            "testSound" => self.play_log_sound(),
             "reloadLog" => {
                 self.reload_log();
                 return ActionResult::ok_with("Reloading the log");
@@ -831,7 +891,7 @@ impl Inner {
             "writeWSJTXLog" => self.s.write_wsjtx_log = on,
             "soundOnLog" => self.s.sound_on_log = on,
             "logSound" => {
-                if !sound::NAMES.contains(&v) {
+                if !sound::names(&self.s.sound_output).contains(&v) {
                     return bad();
                 }
                 self.s.log_sound = v.to_string();
@@ -885,7 +945,7 @@ impl Inner {
                     }
                     "rigType" => {
                         let Some(kind) = RigKind::from_name(v) else { return bad() };
-                        self.s.rig_type = kind;
+                        self.s.select_rig(kind);
                     }
                     "civAddress" => {
                         if !v.trim().is_empty() && crate::settings::parse_civ(v).is_none() {
@@ -905,7 +965,10 @@ impl Inner {
                         self.s.rig_address = a.to_string();
                     }
                     "pttMethod" => {
-                        let Some(m) = qso_radio::PttMethod::from_name(v) else { return bad() };
+                        let Some(m) = PttMethod::from_name(v) else { return bad() };
+                        if self.s.rig_type == RigKind::Fx4cr && !matches!(m, PttMethod::Cat | PttMethod::Rts) {
+                            return ActionResult::fail("Choose CAT or RTS for the FX-4CR");
+                        }
                         self.s.ptt_method = m;
                     }
                     "pttPort" => self.s.ptt_port = v.to_string(),
@@ -942,6 +1005,18 @@ impl Inner {
         }
         ActionResult::ok()
     }
+}
+
+fn sound_settings(devices: &[DeviceInfo], selected: &str, radio: &str) -> Value {
+    let default = devices.iter().find(|d| d.is_default).map(|d| &d.label);
+    let options: Vec<_> = devices.iter()
+        .filter(|d| sound::resolve(devices, &d.name, radio).is_ok())
+        .map(|d| json!({"id": d.name, "label": d.label}))
+        .collect();
+    json!({
+        "output": selected, "default": default, "options": options,
+        "problem": sound::resolve(devices, selected, radio).err(),
+    })
 }
 
 /// Shows `file` in the system's file manager, on this computer (selected, where the system can).
@@ -989,12 +1064,13 @@ fn port_hint() -> &'static str {
 const BAUDS: [u32; 8] = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
 
 /// The radio types the Settings page offers, with what each covers.
-const RIG_TYPES: [(&str, &str); 7] = [
-    ("auto", "Find out (Yaesu, Kenwood, Icom)"),
+const RIG_TYPES: [(&str, &str); 8] = [
+    ("auto", "Find out (Yaesu, Kenwood, FX-4CR, Icom)"),
     ("yaesu", "Yaesu: FT-991, FT-891, FT-710, FTdx10, FTdx101, FT-450/950…"),
     ("kenwood", "Kenwood, Elecraft, FlexRadio"),
     ("icom", "Icom (CI-V): IC-7300, IC-705, IC-7610, IC-9700…"),
     ("ft817", "Yaesu FT-817, FT-818, FT-857, FT-897"),
+    ("fx4cr", "FX-4CR (F5BUD)"),
     ("hamlib", "Another radio (Hamlib, as WSJT-X)"),
     ("rigctld", "Hamlib rigctld already running"),
 ];
