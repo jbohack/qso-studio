@@ -3273,13 +3273,14 @@ async function loadAwardExclusions(event) {
     if (!current() || result.hidden) return;
     list.replaceChildren(
       h("p", { class: "award-meta", text: join(result.count ? plural(result.count, "excluded record") : "No excluded contacts",
-        result.truncated ? `First ${result.entries.length} shown` : "") }),
-      result.entries.length ? h("ul", { class: "award-exclusions" }, result.entries.map((row) =>
-        h("li", null,
-          h("strong", { text: row.call || "Unknown contact" }),
-          h("span", { text: join(row.band, row.mode, awardTimestamp(row.utc)) }),
-          h("span", { text: join(row.source, row.stationCall, row.stationGrid) }),
-          h("p", { text: row.reason })))) : null);
+        result.truncated ? `First ${result.entries.length} shown` : "") }));
+    if (!result.entries.length) return;
+    list.append(h("ul", { class: "award-exclusions" }, result.entries.map((row) =>
+      h("li", null,
+        h("strong", { text: row.call || "Unknown contact" }),
+        h("span", { text: join(row.band, row.mode, awardTimestamp(row.utc)) }),
+        h("span", { text: join(row.source, row.stationCall, row.stationGrid) }),
+        h("p", { text: row.reason })))));
   } catch {
     if (current()) list.textContent = "Couldn’t load excluded contacts. Reopen to retry.";
   }
