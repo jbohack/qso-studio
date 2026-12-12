@@ -6,8 +6,9 @@ use chrono::{TimeZone, Utc};
 use qso_common::{paths, Calls, Locator};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 
@@ -27,6 +28,24 @@ pub fn log_path() -> PathBuf {
         }
     }
     support_dir().join("qsostudio_log.adi")
+}
+
+/// Replace a station file only after all new contents have been written.
+pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// The logs read for what's been worked: ours and, outside a dry run, WSJT-X's.
@@ -204,7 +223,7 @@ pub fn lotw_users() -> HashSet<String> {
 /// all work without WSJT-X. Returns the number of QSOs copied.
 pub fn import_wsjtx_log() -> Option<usize> {
     let own = log_path();
-    if !qso_common::adif::records(&own).is_empty() {
+    if !own.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return None;
     }
     let data = fs::read(paths::wsjtx_log()).ok()?;
@@ -216,8 +235,10 @@ pub fn import_wsjtx_log() -> Option<usize> {
         None => &text[..],
     };
     let n = qso_common::adif::parse(body.as_bytes()).len();
-    let header = "QSO Studio log\n<adif_ver:5>3.1.4 <programid:10>QSO Studio <eoh>\n";
-    fs::write(&own, format!("{header}{}", body.trim_start_matches(['\r', '\n']))).ok()?;
+    // Never replace an existing, empty or unreadable station log.
+    let mut out = OpenOptions::new().write(true).create_new(true).open(&own).ok()?;
+    out.write_all(qso_common::adif::HEADER.as_bytes()).ok()?;
+    out.write_all(body.trim_start_matches(['\r', '\n']).as_bytes()).ok()?;
     Some(n)
 }
 

@@ -4,6 +4,7 @@
 //! never waits for that lock: it runs on the timing thread (timer.rs).
 
 use crate::files::{self, simulate};
+use crate::local_log::{LocalLog, Update as LogUpdate};
 use crate::settings::{Origin, Settings, OPERATING_KEYS};
 use crate::timer::{self, WorkItem};
 use crate::{fmt, sound};
@@ -350,6 +351,10 @@ pub struct Inner {
     radio_lost_at: Option<f64>,
     radio_retry_at: f64,
     log_generation: u64,
+    local_log: Option<LocalLog>,
+    local_log_warning: Option<String>,
+    settings_warning: Option<String>,
+    settings_recovery: bool,
     auto_connect_at: Option<f64>,
 }
 
@@ -444,6 +449,10 @@ impl Inner {
             radio_lost_at: None,
             radio_retry_at: 0.0,
             log_generation: 0,
+            local_log: None,
+            local_log_warning: None,
+            settings_warning: None,
+            settings_recovery: matches!(origin, Origin::Unreadable(_)),
             auto_connect_at: None,
             s,
         };
@@ -457,8 +466,8 @@ impl Inner {
                 .map(|l| l.name.clone())
                 .unwrap_or_default();
         }
-        if origin != Origin::Saved {
-            let _ = me.s.save();
+        if matches!(origin, Origin::Defaults | Origin::Wsjtx) {
+            me.save_station_settings();
         }
         me.engine.set_mode(me.op_mode());
         me.sync_engine();
@@ -478,13 +487,14 @@ impl Inner {
                 let _ = jobs.send(Box::new(move |me: &mut Inner| me.log(text)));
             }));
         }
-        if let Some(why) = crate::settings::damaged() {
+        if let Origin::Unreadable(why) = &origin {
             let text = format!(
-                "The saved settings couldn't be read ({why}), so they were set up again. The old file is kept as {} in the data folder.",
-                crate::settings::UNREADABLE
+                "Couldn't read {} ({why}). Running with temporary settings. Repair it and restart to load it, or move it aside before saving new settings.",
+                Settings::path().display()
             );
             me.log(text.clone());
-            me.notice = Some(text);
+            me.notice = Some(text.clone());
+            me.settings_warning = Some(text);
         }
         if origin == Origin::Wsjtx {
             me.log("Imported station, radio and audio settings from WSJT-X");
@@ -493,7 +503,10 @@ impl Inner {
         if simulate() {
             me.log("DRY RUN: simulated radio, silent audio");
         }
-        me.import_log_once();
+        if !matches!(origin, Origin::Unreadable(_)) {
+            me.import_log_once();
+        }
+        me.start_local_log();
         me.reload_log();
         me.load_grid_history();
         me.load_lotw();
@@ -563,14 +576,37 @@ impl Inner {
             return;
         }
         self.s.imported_wsjtx_log = true;
-        let _ = self.s.save();
+        self.save_station_settings();
         if let Some(n) = files::import_wsjtx_log() {
             self.log(format!("Copied WSJT-X's log ({n} QSOs) into QSO Studio's log"));
         }
     }
 
+    fn save_station_settings(&mut self) {
+        // A file repaired in place belongs to the next startup, not these temporary settings.
+        if self.settings_recovery && !Settings::path().symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return;
+        }
+        let result = self.s.save().err().map(|e| format!(
+            "Couldn't save settings to {}. Check the file and folder permissions and try saving again ({e}).",
+            Settings::path().display()
+        ));
+        if result.is_none() {
+            self.settings_recovery = false;
+        }
+        if result != self.settings_warning {
+            if let Some(text) = &result {
+                self.log(text.clone());
+                self.notice = Some(text.clone());
+            } else if self.notice == self.settings_warning {
+                self.notice = None;
+            }
+            self.settings_warning = result;
+        }
+    }
+
     pub fn save(&mut self, key: &str) {
-        let _ = self.s.save();
+        self.save_station_settings();
         if !OPERATING_KEYS.contains(&key) {
             self.settings_version += 1;
         }
@@ -2401,6 +2437,38 @@ impl Inner {
         }
     }
 
+    fn start_local_log(&mut self) {
+        let jobs = self.jobs.clone();
+        match LocalLog::start(files::log_path(), move |update| {
+            let _ = jobs.send(Box::new(move |me: &mut Inner| match update {
+                LogUpdate::Saved { count, recovered } => {
+                    if recovered && count > 0 {
+                        me.log(format!("Recovered and saved {count} pending QSO(s) to the local log"));
+                    }
+                    if me.notice == me.local_log_warning {
+                        me.notice = None;
+                    }
+                    me.local_log_warning = None;
+                    if count > 0 {
+                        me.reload_log();
+                    }
+                }
+                LogUpdate::Warning(text) => {
+                    me.log(text.clone());
+                    me.notice = Some(text.clone());
+                    me.local_log_warning = Some(text);
+                }
+            }));
+        }) {
+            Ok(log) => self.local_log = Some(log),
+            Err(e) => {
+                let text = format!("Couldn't start local QSO logging ({e}). Restart QSO Studio before operating.");
+                self.log(text.clone());
+                self.notice = Some(text);
+            }
+        }
+    }
+
     fn log_qso(&mut self, rec: QsoRecord) {
         // No grid in the QSO itself (they answered with a report): the one they sent earlier, if heard.
         let known = if rec.grid.is_empty() {
@@ -2446,23 +2514,27 @@ impl Inner {
         if let Some(p) = self.radio.power_w() {
             fields.push(("tx_pwr", format!("{}", p as i64)));
         }
-        let ok = adif::append(&fields, &files::log_path());
+        let record = adif::record(&fields);
+        if !self.local_log.as_ref().is_some_and(|log| log.append(record.clone())) {
+            let text = format!("Couldn't queue {} for the local log. Copy the contact from this session before closing QSO Studio.", q.call);
+            self.log(text.clone());
+            self.notice = Some(text);
+        }
         let wsjtx_log = paths::wsjtx_log();
         if self.s.write_wsjtx_log && !simulate() && wsjtx_log.parent().is_some_and(|d| d.exists()) {
             adif::append(&fields, &wsjtx_log);
         }
         if self.s.lotw_upload && !simulate() {
-            self.lotw.add(&q.call, &adif::record(&fields));
+            self.lotw.add(&q.call, &record);
         }
         let country = self.cty.entity(&q.call).map(|e| e.name.clone());
         self.log(format!(
-            "Logged {}{} on {} · sent {}, rcvd {}{}",
+            "Completed {}{} on {} · sent {}, rcvd {}",
             q.call,
             country.as_ref().map(|c| format!(" ({c})")).unwrap_or_default(),
             q.band,
             q.sent,
             q.rcvd,
-            if ok { "" } else { " · couldn't write the log file!" }
         ));
         self.worked_call_band.insert(format!("{}|{}|{}", q.call, q.band, files::utc_day(q.start)));
         self.worked_calls.insert(q.call.clone());
@@ -2483,7 +2555,6 @@ impl Inner {
                 e.kind = Kind::Other;
             }
         }
-        self.reload_log();
     }
 
     /// Grids of every station heard before (in the background).
@@ -2701,10 +2772,10 @@ impl Station {
 
     /// Stops transmitting and lets go of the radio (closing the window, Ctrl-C, shutdown).
     pub fn shutdown(&self) {
-        let radio = {
+        let (radio, local_log) = {
             let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             me.shutdown();
-            me.radio.clone()
+            (me.radio.clone(), me.local_log.clone())
         };
         // Give the radio's thread a moment to send TX0 and close the port.
         let t0 = Instant::now();
@@ -2712,6 +2783,9 @@ impl Station {
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(Duration::from_millis(150));
+        if let Some(log) = local_log {
+            log.flush();
+        }
     }
 }
 

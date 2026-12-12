@@ -4,7 +4,8 @@
 use qso_common::{paths, Bands, WsjtxSettings};
 use qso_radio::{PttMethod, RigConfig, RigKind};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -134,21 +135,13 @@ pub fn parse_civ(s: &str) -> Option<u8> {
     u8::from_str_radix(t, 16).ok()
 }
 
-/// The copy of a settings file that couldn't be read, beside it.
-pub const UNREADABLE: &str = "settings.unreadable.json";
-static DAMAGED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// Why the saved settings couldn't be read on this run, if they couldn't.
-pub fn damaged() -> Option<&'static str> {
-    DAMAGED.get().map(String::as_str)
-}
-
 /// Where the settings came from on this run (logged once at start).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
     Saved,
     Wsjtx,
     Defaults,
+    Unreadable(String),
 }
 
 impl Settings {
@@ -156,19 +149,14 @@ impl Settings {
         paths::data_dir().join("settings.json")
     }
 
-    /// The saved settings, else WSJT-X's, else the defaults.
+    /// Use WSJT-X or first-run defaults only when there is no saved file.
     pub fn load() -> (Settings, Origin) {
-        let path = Self::path();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            match serde_json::from_str::<Settings>(&text) {
-                Ok(s) => return (s.clamped(), Origin::Saved),
-                // Damaged (a hand edit gone wrong): a copy is kept before it's written over.
-                Err(e) => {
-                    let copy = path.with_file_name(UNREADABLE);
-                    let _ = std::fs::copy(&path, &copy);
-                    eprintln!("QSO Studio: {} can't be read ({e}); copied to {}", path.display(), copy.display());
-                    let _ = DAMAGED.set(e.to_string());
-                }
+        match Self::read_saved(&Self::path()) {
+            Ok(Some(s)) => return (s.clamped(), Origin::Saved),
+            Ok(None) => {}
+            Err(e) => {
+                let safe = Settings { connect_at_launch: false, web_enabled: false, lotw_upload: false, ..Settings::default() };
+                return (safe, Origin::Unreadable(e.to_string()));
             }
         }
         if paths::simulate() {
@@ -246,15 +234,28 @@ impl Settings {
         self
     }
 
-    /// Writes the file (to a temporary one first, so a crash never leaves half a file).
-    pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::path();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+    fn read_saved(path: &Path) -> io::Result<Option<Self>> {
+        match path.metadata() {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "settings path is not a file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+                && path.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
-        std::fs::rename(&tmp, &path)
+        let bytes = std::fs::read(path)?;
+        serde_json::from_slice(&bytes).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Preserve unreadable originals and replace valid settings only after the new file is complete.
+    pub fn save(&self) -> io::Result<()> {
+        self.save_at(&Self::path())
+    }
+
+    fn save_at(&self, path: &Path) -> io::Result<()> {
+        Self::read_saved(path).map_err(|e| {
+            io::Error::new(e.kind(), format!("couldn't read {}; move it aside or repair it before saving ({e})", path.display()))
+        })?;
+        crate::files::replace_file(path, &serde_json::to_vec_pretty(self)?)
     }
 }
 
@@ -291,6 +292,27 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"rigType":"icom","civAddress":"94","pttMethod":"rts","pttPort":"COM4"}"#).unwrap();
         let c = s.rig_config();
         assert_eq!((c.kind, c.civ_address, c.ptt, c.ptt_port.as_deref()), (RigKind::Icom, Some(0x94), PttMethod::Rts, Some("COM4")));
+    }
+
+    #[test]
+    fn preserves_unreadable_settings_until_moved_aside() {
+        let dir = std::env::temp_dir().join(format!("qso-unreadable-settings-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let settings = Settings { my_call: "K1ABC".into(), ..Settings::default() };
+        assert!(Settings::read_saved(&path).unwrap().is_none());
+        for unreadable in [&b"{invalid"[..], &b"\xff\xfe"[..]] {
+            std::fs::write(&path, unreadable).unwrap();
+            assert!(Settings::read_saved(&path).is_err());
+            assert!(settings.save_at(&path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), unreadable);
+        }
+        let backup = dir.join("settings.original.json");
+        std::fs::rename(&path, &backup).unwrap();
+        settings.save_at(&path).unwrap();
+        assert_eq!(Settings::read_saved(&path).unwrap().unwrap(), settings);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"\xff\xfe");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

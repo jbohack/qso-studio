@@ -5,6 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+pub const HEADER: &str = "QSO Studio log\n<adif_ver:5>3.1.4 <programid:10>QSO Studio <eoh>\n";
+
 pub fn record(fields: &[(&str, String)]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for (k, v) in fields {
@@ -22,7 +24,7 @@ pub fn append(fields: &[(&str, String)], path: &Path) -> bool {
             if let Some(dir) = path.parent() {
                 fs::create_dir_all(dir)?;
             }
-            fs::write(path, "QSO Studio log\n<adif_ver:5>3.1.4 <programid:10>QSO Studio <eoh>\n")?;
+            fs::write(path, HEADER)?;
         }
         let mut f = OpenOptions::new().read(true).write(true).open(path)?;
         let end = f.seek(SeekFrom::End(0))?;

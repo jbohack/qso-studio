@@ -6,6 +6,7 @@ pub mod api;
 pub mod core;
 pub mod files;
 pub mod fmt;
+mod local_log;
 pub mod platform;
 pub mod settings;
 pub mod sound;
