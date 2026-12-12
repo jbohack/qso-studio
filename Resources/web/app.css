@@ -1042,3 +1042,11 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
   #top.wspr-active .top-right .btn { min-height: 44px; }
 }
 .desk .wspr-dash { min-height: 0; }
+
+.hunt-ref, .hunt-heard { margin-inline-start: 6px; color: var(--accent); }
+.hunt-heard { font-size: 12px; font-weight: 600; }
+#spotDraft { padding: 8px 0; }
+#spotDraft summary { cursor: pointer; }
+#spotDraftText { user-select: text; overflow-wrap: anywhere; }
+#spotDraft .pota-actions { margin-top: 8px; }
+#huntProgram, #huntScope { width: auto; max-width: 100%; }

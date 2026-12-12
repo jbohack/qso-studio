@@ -348,6 +348,7 @@ impl Pota {
             "target": TARGET_QSOS,
             "validCall": Calls::is_callsign(&station.call),
             "spots": self.spots.view(now),
+            "sotaSpots": self.spots.view_sota(now),
             "simulate": files::simulate(),
         })
     }
@@ -383,11 +384,8 @@ pub(crate) fn perform(me: &mut Inner, action: &str, value: Option<&str>, jobs: &
             me.pota.revision += 1;
             ActionResult::ok()
         }
-        "potaRefreshSpots" => {
-            let result = crate::pota_spots::refresh(&mut me.pota.spots, jobs, now);
-            me.pota.revision += 1;
-            result
-        }
+        "potaRefreshSpots" => refresh_spots(me, crate::pota_spots::Program::Pota, jobs, now),
+        "potaRefreshSummitSpots" => refresh_spots(me, crate::pota_spots::Program::Sota, jobs, now),
         _ => ActionResult::fail("Unknown portable logging action"),
     }
 }
@@ -452,9 +450,21 @@ fn confirm_partner(me: &mut Inner, value: Option<&str>, now: f64) -> ActionResul
     ActionResult::ok_with("Confirmed partner details for the next matching QSO")
 }
 
-pub(crate) fn install_spots(me: &mut Inner, generation: u64, result: Result<Vec<crate::pota_spots::Spot>, ()>) {
-    me.pota.spots.install(generation, result, qso_common::now());
+fn refresh_spots(me: &mut Inner, program: crate::pota_spots::Program, jobs: &Sender<Job>, now: f64) -> ActionResult {
+    if me.shutting_down {
+        return ActionResult::fail("The station is shutting down");
+    }
+    let result = crate::pota_spots::refresh(&mut me.pota.spots, program, jobs, now);
     me.pota.revision += 1;
+    result
+}
+
+pub(crate) fn install_spots(
+    me: &mut Inner, program: crate::pota_spots::Program, generation: u64, result: Result<crate::pota_spots::Update, ()>,
+) {
+    if !me.s.privacy_mode && !me.shutting_down && me.pota.spots.install(program, generation, result, qso_common::now()) {
+        me.pota.revision += 1;
+    }
 }
 
 pub(crate) fn reference(value: &str) -> Option<String> {

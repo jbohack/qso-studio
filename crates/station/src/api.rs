@@ -253,7 +253,8 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
     for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "soundOutput", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
         assert!(!remote_control("set", Some(&format!("{key}=1"))), "{key}");
     }
-    for action in ["potaStart", "potaEnd", "potaConfirmPartner", "potaClearPartner", "potaRefreshSpots"] {
+    for action in ["potaStart", "potaEnd", "potaConfirmPartner", "potaClearPartner", "potaRefreshSpots", "potaRefreshSummitSpots",
+        "potaResume", "potaClearDraft"] {
         assert!(!remote_control(action, None), "{action}");
     }
     for action in ["verifyFox", "superHoundEnable", "superHoundCall", "superHoundDisable",
@@ -588,7 +589,7 @@ impl Inner {
                 "grid": e.grid, "dist": e.km.map(fmt::distance).unwrap_or_default(),
                 "heading": e.bearing.map(|b| format!("{}° {}", b.round() as i64, Geo::compass(b))).unwrap_or_default(),
                 "snr": e.snr, "freq": e.freq, "lotw": e.lotw, "message": self.redact(&e.message), "workedBand": e.worked_band,
-                "workedAny": e.worked_any, "heard": fmt::local(e.last_heard, "%H:%M:%S"),
+                "workedAny": e.worked_any, "heardAt": e.last_heard, "heard": fmt::local(e.last_heard, "%H:%M:%S"),
             })}).collect::<Vec<_>>(),
         })
     }

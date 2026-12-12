@@ -1976,6 +1976,7 @@ $("rGoalFilter").addEventListener("click", () => {
 });
 
 function renderRoster() {
+  const spots = rosterSpots(), spotKey = [...spots];
   const goal = !S?.privacy && S?.goal;
   if (rosterGoalId !== goal?.id) rosterGoalId = null;
   const matches = !!rosterGoalId;
@@ -2017,13 +2018,13 @@ function renderRoster() {
   };
   if (desk()) {
     // On a computer, a table with the Mac roster's columns.
-    fill($("rList"), JSON.stringify([list, f, "t", matches, !!goal, dxOn(), callQ, rosterPath]), () => list.length ? table(
+    fill($("rList"), JSON.stringify([list, f, "t", matches, !!goal, dxOn(), callQ, rosterPath, spotKey]), () => list.length ? table(
       ["Call", "Needed", "Country", "Grid", "Distance", "Heading", ["dB", "num"], ["Hz", "num"], "LoTW", "Last message"],
       list.map((e) => ({ onclick: (event) => !event.target.closest("button") && show(e), cells: [
         h("span", { class: "tcall" + (e.workedBand ? " worked" : "") }, h("i", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }), stationLink(e.call, () => show(e), e.workedBand)),
         e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag })
           : h("span", { class: "muted", text: e.workedBand ? "Worked today" : e.workedAny === false ? "New Call" : "" }),
-        h("div", { class: "roster-country" }, join(e.country, e.region) || "—", goalBadge(goal && e.goalReason), watchBadge(e),
+        h("div", { class: "roster-country" }, join(e.country, e.region) || "—", goalBadge(goal && e.goalReason), watchBadge(e), huntBadge(spots, e.call),
           watchInfo(e) || (goal && e.goalReason) ? h("div", { class: "goal-reason", text: join(goal ? e.goalReason : "", watchInfo(e)) }) : null),
         e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
         [h("span", { text: String(e.freq), title: e.heard ? `Last heard ${e.heard}` : "" }), "num muted"],
@@ -2033,13 +2034,13 @@ function renderRoster() {
       : empty());
     return;
   }
-  fill($("rList"), JSON.stringify([list, f, matches, !!goal, dxOn(), callQ, rosterPath]), () => list.length ? list.map((e) => h("div", {
+  fill($("rList"), JSON.stringify([list, f, matches, !!goal, dxOn(), callQ, rosterPath, spotKey]), () => list.length ? list.map((e) => h("div", {
     class: "r-item tappable", onclick: (event) => !event.target.closest("button") && show(e),
   },
     h("span", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }),
     h("div", { class: "mid" },
       h("div", { class: "top" }, stationLink(e.call, () => show(e), e.workedBand),
-        goalBadge(goal && e.goalReason), watchBadge(e),
+        goalBadge(goal && e.goalReason), watchBadge(e), huntBadge(spots, e.call),
         e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag }) : null,
         e.lotw ? h("span", { class: "seal", text: "Uses LoTW" }) : null),
       h("div", { class: "sub", text: join(e.country, e.region, goal ? e.goalReason : "", watchInfo(e)) }),
@@ -2100,6 +2101,12 @@ function renderPota() {
     potaPartnerFocus = null;
     potaIdentity = identity;
     potaLoad++;
+    huntRequest++;
+    huntStamp = "";
+    huntRoster = null;
+    $("spotDraftText").textContent = "";
+    $("spotDraft").hidden = true;
+    $("spotDraft").open = false;
     resetPortableActivationForm();
     $("potaPartnerForm").reset();
     for (const id of ["potaCurrent", "potaPartnerStatus", "potaDraftStatus", "potaHistory", "potaSpots"]) {
@@ -2119,7 +2126,7 @@ function renderPota() {
   notice.hidden = !potaRosterSpot || !usable;
   if (notice.hidden) fill(notice, null, () => []);
   else fill(notice, JSON.stringify(potaRosterSpot), () => [
-    h("span", { text: `POTA spot for ${potaRosterSpot.call} · ${potaRosterSpot.park}. The roster shows locally heard stations. ` }),
+    h("span", { text: `${potaRosterSpot.program} spot for ${potaRosterSpot.call} · ${potaRosterSpot.reference}. The roster shows locally heard stations. ` }),
     h("button", { class: "btn small", type: "button", onclick: () => { potaRosterSpot = null; updateCallFilter(""); renderPota(); } }, "Clear"),
   ]);
   if (page === "pota") renderPotaPage();
@@ -2316,28 +2323,140 @@ function downloadPotaExport() {
   setTimeout(() => URL.revokeObjectURL(uri), 30000);
 }
 
+// Public reports never make a station callable. Only an exact match to our own
+// recent decodes is marked heard, and even that requires manual confirmation.
+let huntRoster = null, huntRequest = 0, huntStamp = "";
+const huntKey = () => JSON.stringify([S.station, S.band, S.mode.name, S.versions.rows]);
+const spotStale = (feed) => feed.error || feed.stale || S.now - feed.fetchedAt >= 300;
+const spotFeeds = () => [POTA.spots, POTA.sotaSpots];
+const currentSpots = () => spotFeeds().flatMap(feed =>
+  feed.items.filter(spot => S.now < spot.expires).map(spot => ({ ...spot, stale: spotStale(feed) })));
+
+async function loadHuntRoster() {
+  const stamp = huntKey();
+  if (stamp === huntStamp) return;
+  const seq = ++huntRequest;
+  huntStamp = stamp;
+  huntRoster = null;
+  try {
+    const rows = await getJSON("/api/roster");
+    if (seq !== huntRequest || !potaOnline() || !POTA || stamp !== huntKey()) return;
+    huntRoster = rows;
+    if (page === "pota") renderPotaSpots();
+  } catch {
+    if (seq === huntRequest) huntStamp = "";
+  }
+}
+
+function heardSpot(spot, roster) {
+  if (!roster || roster.mode !== S.mode.name || roster.band !== S.band || spot.band !== roster.band ||
+      (spot.mode && spot.mode !== roster.mode)) return null;
+  return roster.entries.find(e => e.call === spot.call && e.heardAt <= S.now + 2 && S.now - e.heardAt <= 120);
+}
+
+function rosterSpots() {
+  const badges = new Map();
+  if (POTA && potaOnline()) {
+    for (const spot of currentSpots()) {
+      if (!spot.stale && heardSpot(spot, ROSTER)) {
+        if (!badges.has(spot.call)) badges.set(spot.call, []);
+        badges.get(spot.call).push(spot);
+      }
+    }
+  }
+  return badges;
+}
+
+function huntBadge(matches, call) {
+  return (matches.get(call) || []).map(spot => h("button", {
+    type: "button", class: "btn small hunt-ref", text: spot.reference,
+    title: "Review this " + spot.program + " reference before logging",
+    onclick: () => reviewPotaSpot(spot),
+  }));
+}
+
+function showSpotRefresh(id, feed, program) {
+  const refresh = $(id);
+  const seconds = Math.max(0, Math.ceil((feed.refreshAt || 0) - S.now));
+  refresh.disabled = !potaOnline() || POTA.simulate || feed.loading || seconds > 0;
+  refresh.textContent = feed.loading ? "Fetching " + program + "…" : "Refresh " + program + (seconds ? " · " + seconds + "s" : "");
+  if (feed.fetchedAt == null) return feed.error ? program + " unavailable" : "";
+  const time = new Date(feed.fetchedAt * 1000).toISOString().slice(11, 16);
+  return join(program + " " + time + " UTC", feed.error ? "refresh failed" : spotStale(feed) ? "cached" : "");
+}
+
 function renderPotaSpots() {
-  const s = POTA.spots, cooldown = (s.refreshAt || 0) > S.now;
-  const refresh = $("potaRefresh");
-  refresh.disabled = !potaOnline() || POTA.simulate || s.loading || cooldown;
-  refresh.title = cooldown ? "Refresh available one minute after the last request" : "";
+  const [parks, summits] = spotFeeds();
+  const pota = showSpotRefresh("potaRefresh", parks, "POTA");
+  const sota = showSpotRefresh("sotaRefresh", summits, "SOTA");
   $("potaSpotsStatus").textContent = POTA.simulate ? "Public spot requests are disabled in a dry run."
-    : s.loading ? "Fetching public spots…" : s.error ? "Couldn't refresh POTA spots. Showing any unexpired spots from the previous refresh."
-    : s.fetchedAt == null ? "Refresh to fetch public spots from POTA. Verify a callsign and reference before logging a park."
-    : `Fetched ${new Date(s.fetchedAt * 1000).toISOString().slice(11, 16)} UTC. Verify spots before logging.`;
-  const spots = s.items.filter((spot) => S.now < spot.expires);
-  fill($("potaSpots"), JSON.stringify([spots, Math.floor(S.now / 60), potaOnline(), s.fetchedAt]), () => {
-    if (!spots.length) return s.fetchedAt ? h("div", { class: "empty", text: "No current POTA spots." }) : [];
-    return h("div", { class: "pota-list" }, spots.map((spot) => h("div", { class: "pota-list-row" },
-      h("div", null, h("strong", { class: "mono", text: spot.call }), " · ", potaParkLink(spot.park),
-        h("div", { class: "hint", text: join(spot.name, spot.mode, `${spot.khz} kHz`,
-          `${Math.max(0, Math.floor((S.now - spot.at) / 60))} min ago`, spot.source ? `POTA / ${spot.source}` : "POTA") })),
-      h("div", { class: "pota-actions" },
-        h("button", { class: "btn small", type: "button", disabled: !potaOnline(), onclick: () => showPotaRoster(spot) }, "Roster"),
-        spot.parkAt && h("button", { class: "btn small", type: "button", disabled: !potaOnline(), onclick: () => showPotaMap(spot) }, "Map"),
-        h("button", { class: "btn small", type: "button", disabled: !potaOnline(), onclick: () => reviewPotaSpot(spot) }, "Review park")))));
+    : join(pota, sota) || "Refresh a feed to see public spots. SOTA reports come via Spothole.";
+  renderSpotDraft();
+  const filter = $("huntScope").value;
+  const program = $("huntProgram").value;
+  const ready = POTA.logStatus === "ready";
+  const worked = new Set([...(POTA.workedParks || []), ...(POTA.workedSummits || [])]);
+  const spots = currentSpots();
+  if (spots.length && potaOnline()) loadHuntRoster();
+  const roster = huntStamp === huntKey() && potaOnline() ? huntRoster : null;
+  const rows = [];
+  for (const spot of spots) {
+    if (program && program !== spot.program) continue;
+    const heard = !spot.stale && heardSpot(spot, roster);
+    const needed = ready && !worked.has(spot.reference);
+    if ((filter === "new" && !needed) || (filter === "heard" && !heard) ||
+        (filter === "band" && spot.band !== S.band)) continue;
+    rows.push({ spot, heard: heard ? dB(heard.snr) : "", needed });
+  }
+  rows.sort((a,b) => Number(b.heard !== "") - Number(a.heard !== "") ||
+    Number(a.spot.stale) - Number(b.spot.stale) || Number(b.needed) - Number(a.needed) || b.spot.at - a.spot.at);
+  fill($("potaSpots"), JSON.stringify([rows, Math.floor(S.now / 60), filter, program, ready, potaOnline()]), () => {
+    if (!rows.length) {
+      if (filter === "new" && !ready) return h("div", { class: "empty", text: "Waiting for the station log." });
+      return parks.fetchedAt || summits.fetchedAt ? h("div", { class: "empty", text: "No current spots match these filters." }) : [];
+    }
+    return h("div", { class: "pota-list" }, rows.map(({spot, heard, needed}) =>
+      h("div", { class: "pota-list-row" },
+        h("div", null, h("strong", { class: "mono", text: spot.call }), " · ",
+          spot.park ? potaParkLink(spot.park) : h("strong", { class: "mono", text: spot.reference }),
+          heard && h("span", { class: "hunt-heard", text: "Heard here " + heard }),
+          h("div", { class: "hint", text: join(spot.name, spot.band, spot.mode, spot.khz + " kHz",
+            Math.max(0, Math.floor((S.now - spot.at) / 60)) + " min ago", spot.source || spot.program,
+            spot.stale ? "Cached" : "", ready ? (needed ? "New reference" : "Worked") : "") })),
+        h("div", { class: "pota-actions" },
+          h("button", { class: "btn small", type: "button", disabled: !potaOnline(), onclick: () => showPotaRoster(spot) }, "Roster"),
+          spot.parkAt && h("button", { class: "btn small", type: "button", disabled: !potaOnline(), onclick: () => showPotaMap(spot) }, "Map"),
+          h("button", { class: "btn small", type: "button", disabled: !potaOnline() || spot.stale,
+            onclick: () => reviewPotaSpot(spot) }, "Review")))));
   });
 }
+
+function renderSpotDraft() {
+  const refs = [...(S.pota.activeParks || []).map(p => p.park), S.pota.activeSummit].filter(Boolean);
+  $("spotDraft").hidden = !refs.length;
+  if (!refs.length) $("spotDraft").open = false;
+  const dial = S.receiveDialHz > 0 ? (S.receiveDialHz / 1000).toFixed(3) + " kHz" : "";
+  $("spotDraftText").textContent = refs.length ? [S.station.call, dial, S.mode.name, ...refs].filter(Boolean).join(" ") : "";
+  $("spotCopy").disabled = !refs.length || !potaOnline();
+  $("spotPotaLink").hidden = !S.pota.activePark;
+  $("spotSotaLink").hidden = !S.pota.activeSummit;
+}
+
+$("spotCopy").addEventListener("click", async () => {
+  if (!potaOnline() || $("spotDraft").hidden) return;
+  const draft = $("spotDraftText").textContent;
+  if (!draft) return;
+  try {
+    await navigator.clipboard.writeText(draft);
+    toast("Copied. Check frequency, mode and references before posting.");
+  } catch {
+    toast("Select the draft text to copy it manually.");
+  }
+});
+for (const id of ["huntScope", "huntProgram"]) $(id).addEventListener("change", () => {
+  if (POTA && potaReady()) renderPotaSpots();
+});
+$("sotaRefresh").addEventListener("click", () => potaAction("potaRefreshSummitSpots"));
 
 function showPotaRoster(spot) {
   if (!potaFreshSpot(spot)) return;
@@ -2375,7 +2494,9 @@ function openPotaPartner(call, park = "") {
 
 function reviewPotaSpot(spot) {
   if (!potaFreshSpot(spot)) return;
-  openPotaPartner(spot);
+  const feed = spot.program === "SOTA" ? POTA?.sotaSpots : POTA?.spots;
+  if (!feed || spotStale(feed) || !feed.items.some(s => s.call === spot.call && s.reference === spot.reference && s.at === spot.at)) return;
+  openPotaPartner(spot.park ? spot : { call: spot.call, summit: spot.reference });
   toast("Verify the callsign and reference before confirming");
 }
 

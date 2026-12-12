@@ -250,6 +250,16 @@
                   <button class="btn primary" id="potaStart" type="submit">Confirm location and start logging</button>
                 </div>
               </form>
+              <details id="spotDraft" hidden>
+                <summary>Prepare a self-spot</summary>
+                <p id="spotDraftText" class="mono"></p>
+                <div class="hint">Verify the dial frequency, mode and references. Copy these details and post on the program site yourself.</div>
+                <div class="pota-actions">
+                  <button class="btn small" id="spotCopy" type="button">Copy details</button>
+                  <a id="spotPotaLink" class="pota-site" target="_blank" rel="noopener noreferrer" href="https://pota.app/#/">Open POTA</a>
+                  <a id="spotSotaLink" class="pota-site" target="_blank" rel="noopener noreferrer" href="https://sotawatch.sota.org.uk/en/">Open SOTAwatch</a>
+                </div>
+              </details>
               <button class="btn" type="button" id="potaEnd" hidden>End activation logging</button>
               <div class="hint" id="potaActivationHint" role="status" hidden></div>
               <div class="pota-message" id="potaActivationMessage" role="status" hidden></div>
@@ -300,10 +310,21 @@
           </div>
           <section class="card pota-card" aria-labelledby="potaSpotsTitle">
             <div class="pota-actions">
-              <h2 id="potaSpotsTitle">Public POTA spots</h2>
-              <button class="btn small" id="potaRefresh" type="button">Refresh spots</button>
+              <h2 id="potaSpotsTitle">Hunt parks and chase summits</h2>
+              <button class="btn small" id="potaRefresh" type="button">Refresh POTA</button>
+              <button class="btn small" id="sotaRefresh" type="button">Refresh SOTA</button>
             </div>
             <div class="hint" id="potaSpotsStatus" aria-live="polite"></div>
+            <div class="pota-actions">
+              <select class="search" id="huntProgram" aria-label="Spot program">
+                <option value="">Both programs</option><option>POTA</option><option>SOTA</option>
+              </select>
+              <select class="search" id="huntScope" aria-label="Spot filter">
+                <option value="">All spots</option><option value="heard">Heard here</option>
+                <option value="band">Current band</option><option value="new">New references</option>
+              </select>
+            </div>
+            <div class="hint">Heard here matches the last two minutes of local decodes. New references use this callsign’s local log. Check the call and reference before confirming.</div>
             <div id="potaSpots"></div>
           </section>
         </div>
