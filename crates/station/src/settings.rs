@@ -71,6 +71,7 @@ pub struct Settings {
     pub manual_band: String,
     pub web_enabled: bool,
     pub privacy_mode: bool,
+    pub field_battery_saver: bool,
     pub roster_minutes: i32,
     pub record_listening_history: bool,
     pub history_retention_days: u16,
@@ -130,6 +131,7 @@ impl Default for Settings {
             manual_band: "20m".into(),
             web_enabled: false,
             privacy_mode: false,
+            field_battery_saver: false,
             roster_minutes: 3,
             record_listening_history: false,
             history_retention_days: 90,
@@ -321,6 +323,15 @@ mod tests {
             assert_eq!(s.web_enabled, enabled);
             assert_eq!(serde_json::to_value(s).unwrap()["webEnabled"], enabled);
         }
+    }
+
+    #[test]
+    fn field_battery_saver_is_opt_in_and_round_trips() {
+        let missing: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!missing.field_battery_saver);
+        let enabled: Settings = serde_json::from_str(r#"{"fieldBatterySaver":true}"#).unwrap();
+        assert!(enabled.field_battery_saver);
+        assert_eq!(serde_json::to_value(enabled).unwrap()["fieldBatterySaver"], true);
     }
 
     #[test]

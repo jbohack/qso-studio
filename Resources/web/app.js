@@ -281,6 +281,7 @@ function setPage(id) {
 
 // ---------------------------------------------------------------- state
 
+const fieldBatterySaver = () => S?.fieldBatterySaver === true;
 let S = null;                 // the latest /api/state
 let clockOffset = 0;          // the Mac's clock minus this device's, ms
 let lastOK = 0, inflight = false, reqStart = 0, graceUntil = 0;
@@ -300,7 +301,13 @@ async function refreshState() {
     const privacyChanged = S && S.privacy !== s.privacy;
     const atlasAccessChanged = S && (privacyChanged || S.local !== s.local);
     const newGoalNotice = s.goal?.notice && s.goal.notice !== S?.goal?.notice;
+    const saverChanged = fieldBatterySaver() !== (s.fieldBatterySaver === true);
     S = s; lastOK = t1;
+    if (saverChanged) {
+      document.body.classList.toggle("field-battery-saver", fieldBatterySaver());
+      for (const k of ["map", "psk", "prop"]) delete seen[k];
+      syncPeriodAnimation();
+    }
     if (privacyChanged) {
       clearPrivateGoalState();
       clearPrivateAwardState();
@@ -416,7 +423,12 @@ function fetchForPage(force = false) {
   if (page === "band" && $("externalDecodes").open && changed("externalDecodes", v.externalDecodes + "|" + S.privacy)) loadExternalDecodes();
   if (page === "roster" && changed("roster", goalRowsKey())) loadRoster();
   if (page === "goals" && changed("goals", goalsKey())) loadGoals();
-  if ((page === "dash" || page === "map") && changed("map", goalRowsKey() + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000))) loadMap();
+  if (page === "dash" || page === "map") {
+    const mapKey = fieldBatterySaver() && page === "dash"
+      ? JSON.stringify([S.privacy, S.band, S.qsoCall, v.goals, Math.floor(Date.now() / 30000)])
+      : goalRowsKey() + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000);
+    if ((!fieldBatterySaver() || !document.hidden) && changed("map", mapKey)) loadMap();
+  }
   if (page === "pota" && potaReady() && changed("pota", JSON.stringify([potaKey(), Math.floor(S.now / 60)]))) loadPota();
   if (page === "log" && changed("log", awardKey())) loadLog();
   if (page === "stats") {
@@ -442,6 +454,7 @@ function fetchForPage(force = false) {
 }
 
 function onPageShown() {
+  syncPeriodAnimation();
   for (const k of ["decodes", "externalDecodes", "roster", "map", "goals", "pota", "log", "stats", "awards", "events", "prop", "paths", "scout", "settings"]) delete seen[k];
   if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
   if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
@@ -469,7 +482,7 @@ function renderShell() {
     renderShell._dx = dx;
     if (changed) setTimeout(rerenderDx, 0);
   }
-  $("topStation").textContent = join(s.station.call, s.station.grid, s.radio.state === "connected" ? s.radio.text : "Radio not connected");
+  $("topStation").textContent = join(s.station.call, s.station.grid, fieldBatterySaver() ? "Battery saver on" : "", s.radio.state === "connected" ? s.radio.text : "Radio not connected");
   const b = $("txBadge");
   let cls = "off", text = "Listening";
   if (s.tuner.busy) { cls = "atu"; text = s.tuner.atu ? "Tuner tuning" : "Radio transmitting"; }
@@ -644,11 +657,12 @@ function renderDash() {
       title: `Time offset: the median DT of the ${cd.count} stations heard in the latest period. Near 0 means the Mac's clock is right.` }) : null,
   ]);
 
-  drawPeriod();
+  if (!fieldBatterySaver()) drawPeriod();
+  if (periodAnimation === null && periodTimer === null) syncPeriodAnimation();
   renderContact();
   renderCQs();
   renderWFHeader();
-  drawWF();
+  drawWF(fieldBatterySaver());
   $("autoZoom").classList.toggle("on", pref("autoZoom", true));
 }
 $("dashGoal").addEventListener("click", () => setPage("goals"));
@@ -855,14 +869,31 @@ const themeColors = { warn: "", text: "" };
 function readTheme() { themeColors.warn = css("--warn"); themeColors.text = css("--text"); }
 /** Text or class of an element, set only when it changes (no style work 30 times a second). */
 function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
-function periodFrame(t) {
-  requestAnimationFrame(periodFrame);
-  if (t - lastPeriodFrame < 32) return;           // ~30 frames a second is smooth here, and half the battery
-  lastPeriodFrame = t;
-  drawPeriod();
+let periodAnimation = null, periodTimer = null;
+function syncPeriodAnimation() {
+  if (periodAnimation !== null) cancelAnimationFrame(periodAnimation);
+  if (periodTimer !== null) clearTimeout(periodTimer);
+  periodAnimation = periodTimer = null;
+  if (!S || page !== "dash" || document.hidden || wsprLocked()) return;
+  if (fieldBatterySaver()) {
+    periodTimer = setTimeout(() => {
+      periodTimer = null;
+      drawPeriod();
+      syncPeriodAnimation();
+    }, 250);
+  } else {
+    periodAnimation = requestAnimationFrame((t) => {
+      periodAnimation = null;
+      if (t - lastPeriodFrame >= 32) {
+        lastPeriodFrame = t;
+        drawPeriod();
+      }
+      syncPeriodAnimation();
+    });
+  }
 }
 function drawPeriod() {
-  if (!S || page !== "dash" || wsprLocked()) return;
+  if (!S || page !== "dash" || document.hidden || wsprLocked()) return;
   const m = S.mode;
   const now = (Date.now() + clockOffset) / 1000;
   const slot = Math.floor(now / m.period);
@@ -926,11 +957,19 @@ function wfReset(cols, rowsMax) {
 }
 function b64(s) { const bin = atob(s); const a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return a; }
 
-async function loadWaterfall() {
-  if (WF.busy) return;
+function waterfallVisible() {
+  return page === "dash" && !document.hidden && (!fieldBatterySaver() || WF.inView !== false);
+}
+
+async function loadWaterfall(force = false) {
+  if (!S || !waterfallVisible() || WF.busy) return;
+  const now = performance.now();
+  if (!force && fieldBatterySaver() && now - (WF.requestAt ?? -Infinity) < 2900) return;
+  WF.requestAt = now;
   WF.busy = true;
   let d;
   try { d = await getJSON("/api/waterfall?since=" + WF.seq, WF.seq ? 4000 : 12000); } catch { return; } finally { WF.busy = false; }
+  if (fieldBatterySaver() && !waterfallVisible()) return;
   if (!WF.img || d.columns !== WF.cols || d.seq < WF.seq) { wfReset(d.columns, d.rowsMax); if (d.seq < WF.seq) return; }
   WF.maxHz = d.maxHz;
   const rows = d.rows.filter((r) => r.seq == null || r.seq > WF.seq);
@@ -971,23 +1010,26 @@ function renderWFHeader() {
   if (!a.ok) fill(msg, a.title, () => h("div", null, h("b", { text: a.title }), h("span", { text: a.detail })));
 }
 
-function drawWF() {
-  if (!S || page !== "dash") return;
+function drawWF(onlyIfStateChanged = false) {
+  if (!S || !waterfallVisible()) return;
+  const s = S, m = s.mode, bw = m.bandwidth;
+  const rx = s.rxFreq, tx = s.txFreq;
+  const slot = Math.floor((Date.now() + clockOffset) / 1000 / m.period);
+  const txNow = s.transmitting || s.tuning || isTx(slot);
+  const c0 = s.contact;
+  const key = JSON.stringify([rx, tx, m.name, txNow, s.tuning, c0.working, c0.freq, c0.call]);
+  if (onlyIfStateChanged && key === WF.overlayKey) return;
   const c = $("wfCanvas"), dpr = window.devicePixelRatio || 1;
   const W = c.clientWidth, H = c.clientHeight;
   if (!W || !H) return;
   if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
   const g = c.getContext("2d");
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const s = S, m = s.mode, bw = m.bandwidth;
+  WF.overlayKey = key;
   const stripH = 22, scaleH = 20;
   const specH = Math.max(50, (H - stripH - scaleH) * 0.28), fallH = H - stripH - scaleH - specH;
   const y0 = stripH + scaleH;
   const x = (hz) => (hz / WF.maxHz) * W;
-  const rx = s.rxFreq, tx = s.txFreq;
-  const slot = Math.floor(((Date.now() + clockOffset) / 1000) / m.period);
-  const txNow = s.transmitting || s.tuning || isTx(slot);
-  const c0 = s.contact;
   const awaiting = !txNow && c0.working;
 
   // Label strip: what to watch this period (solid) and the other (faint).
@@ -1130,6 +1172,7 @@ async function loadMap() {
   let d;
   try { d = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { if (seq === mapSeq) delete seen.map; return; }
   if (seq !== mapSeq || S?.privacy !== privacy || page !== mapPage) return;
+  if (fieldBatterySaver() && document.hidden) { delete seen.map; return; }
   // The same stations as last time: leave the markers be (no flicker, no work).
   const sig = JSON.stringify(d) + "|" + page;
   if (sig === mapSig) return;
@@ -1325,7 +1368,7 @@ function autoFrame(d, target, N) {
       && Math.abs(f.dLat - dLat) < f.dLat * 0.25 && Math.abs(f.dLon - dLon) < f.dLon * 0.25) return;
   dashFramed = { key, lat, lon, dLat, dLon };
   programmatic = true;
-  dashMap.fitBounds([[lat - dLat / 2, lon - dLon / 2], [lat + dLat / 2, lon + dLon / 2]], { animate: !!f, padding: [6, 6] });
+  dashMap.fitBounds([[lat - dLat / 2, lon - dLon / 2], [lat + dLat / 2, lon + dLon / 2]], { animate: !!f && !fieldBatterySaver(), padding: [6, 6] });
   setTimeout(() => (programmatic = false), 900);
 }
 
@@ -1375,7 +1418,7 @@ function drawFullMap() {
     fullMap._framed = true;
     const pts = [d.home.at, ...d.heard.map((s) => N(s.at))];
     const b = L.latLngBounds(pts.map((p) => L.latLng(p[0], p[1])));
-    fullMap.fitBounds(b.pad(0.25), { maxZoom: 6 });
+    fullMap.fitBounds(b.pad(0.25), { maxZoom: 6, animate: !fieldBatterySaver() });
   }
   renderFullLegend();
 }
@@ -3227,7 +3270,7 @@ async function loadPSK() {
   const seq = ++pskSeq;
   let d;
   try { d = await getJSON(`/api/psk?window=${win}&all=${all ? 1 : 0}`); } catch { delete seen.psk; return; }
-  if (seq !== pskSeq) return;
+  if (seq !== pskSeq || page !== "psk" || (fieldBatterySaver() && document.hidden)) return;
   const redo = () => { delete seen.psk; loadPSK(); };
   segment($("pskWindow"), d.windows.map((w) => [w.s, w.label]), d.window, (v) => { setPref("pskWindow", +v); redo(); });
   segment($("pskScope"), [[false, d.band], [true, "All bands"]], d.allBands, (v) => { setPref("pskAll", v === true || v === "true"); redo(); });
@@ -3238,9 +3281,14 @@ async function loadPSK() {
         h("div", { class: "sun st-" + d.status, html: ICON.psk }),
         h("div", { class: "h", style: "flex:1;min-width:0", text: d.headline + (d.loading ? " …" : "") })),
       h("div", { class: "summary-body" },
-        d.detail ? h("div", { class: "d", text: d.detail }) : null,
+        fieldBatterySaver() ? h("div", { class: "d" },
+          "Automatic refresh paused. PSK Reporter allows one update every 5 minutes. ",
+          h("button", { class: "btn small", disabled: d.loading, onclick: async () => {
+            if (await act("refreshPSK") && page === "psk") loadPSK();
+          } }, "Refresh")) : null,
+        d.detail && (d.updated || (!fieldBatterySaver() && !d.error)) ? h("div", { class: "d", text: d.detail }) : null,
         d.error ? h("div", { class: "d", text: d.error }) : null,
-        d.updated ? h("div", { class: "hint", style: "margin-top:4px", text: "Updated " + d.updated + " · checked every 5 minutes" }) : null)),
+        d.updated ? h("div", { class: "hint", style: "margin-top:4px", text: "Updated " + d.updated + (fieldBatterySaver() ? "" : " · checked every 5 minutes") }) : null)),
     tilesEl(d.tiles));
 
   // The map: made once, its dots redrawn.
@@ -3259,7 +3307,7 @@ async function loadPSK() {
   const frameKey = `${d.window}|${d.allBands}|${d.band}|${pts.length > 1}`;
   if (pskFramed !== frameKey && pts.length) {
     pskFramed = frameKey;
-    if (pts.length > 1) pskMap.fitBounds(pts, { padding: [24, 24], maxZoom: 6 }); else pskMap.setView(pts[0], 4);
+    if (pts.length > 1) pskMap.fitBounds(pts, { padding: [24, 24], maxZoom: 6, animate: !fieldBatterySaver() }); else pskMap.setView(pts[0], 4, { animate: !fieldBatterySaver() });
   }
 
   const list = d.receivers.slice();
@@ -3758,7 +3806,9 @@ async function loadProp() {
   try { d = await getJSON("/api/propagation"); } catch { if (seq === weatherSeq) delete seen.prop; return; }
   if (seq !== weatherSeq || !isPropView("weather")) return;
   clearTimeout(propTimer);
-  if (d.loading || (!d.kp.length && !d.error)) propTimer = setTimeout(() => isPropView("weather") && loadProp(), 4000);
+  if (d.loading || (!fieldBatterySaver() && !d.kp.length && !d.error)) {
+    propTimer = setTimeout(() => !document.hidden && isPropView("weather") && loadProp(), 4000);
+  }
   const el = $("propBody");
   const chip = (st, text, now) => h("span", { class: "chipst", style: `background:${STATUS_COLOR[st]}` + (now ? ";outline:1px solid var(--text);outline-offset:1px" : ""), text });
   const kpCard = h("div", { class: "card" }, h("h3", null, "Planetary K index", h("small", { text: "last 7 days, every 3 hours" })));
@@ -3769,15 +3819,16 @@ async function loadProp() {
     h("div", { class: "card" },
       h("div", { class: "summary", style: "align-items:center" },
         h("div", { class: "sun st-" + d.status, html: ICON.sun }),
-        h("div", { class: "h", style: "flex:1;min-width:0", text: d.headline + (d.loading ? " …" : "") }),
+        h("div", { class: "h", style: "flex:1;min-width:0", text: fieldBatterySaver() && !d.updated && !d.loading ? "Space weather" : d.headline + (d.loading ? " …" : "") }),
         h("button", { class: "btn small", onclick: async () => {
-          await act("refreshPropagation");
+          if (!await act("refreshPropagation")) return;
           if (!isPropView("weather") || seq !== weatherSeq) return;
           clearTimeout(propTimer);
-          propTimer = setTimeout(loadProp, 4000);
+          if (!document.hidden) loadProp();
         } }, "Refresh")),
       h("div", { class: "summary-body" },
-        h("div", { class: "d", text: d.detail }),
+        fieldBatterySaver() ? h("div", { class: "d", text: "Automatic refresh paused." }) : null,
+        (!fieldBatterySaver() || d.updated || d.loading) ? h("div", { class: "d", text: d.detail }) : null,
         d.qth ? h("div", { class: "d", text: d.qth }) : null,
         d.updated ? h("div", { class: "hint", style: "margin-top:4px", text: "Updated " + d.updated }) : null)),
     tilesEl(d.tiles),
@@ -3999,6 +4050,14 @@ async function loadSettings() {
       ro("Decoder", o.decoder),
       h("div", { class: "set-note", text: "WSJT-X's own decoder (jt9) decodes each period when it's installed, so you see what WSJT-X would. QSO Studio's decoder runs alongside: it names hashed calls (<...>) and adds the few weak signals jt9 misses." }),
     ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
+    section("Power", [
+      row("Field battery saver", d.local ? h("label", { class: "switch" },
+        h("input", { type: "checkbox", "aria-label": "Field battery saver", checked: d.fieldBatterySaver === true, disabled: !can,
+          onchange: (e) => set("fieldBatterySaver", e.target.checked ? 1 : 0) }), h("span"))
+        : h("span", { class: "val", text: d.fieldBatterySaver ? "On" : "Off" }),
+        d.local ? "Slower waterfall and Dashboard map updates, reduced motion, and manual refresh for PSK Reporter and space weather."
+          : "Change this on the station computer."),
+    ]),
     d.local && history ? operatingHistory() : null,
     section("Log", [
       ...(d.log.path ? [row("QSO Studio's log", h("div", { class: "btn-row" },
@@ -4933,23 +4992,32 @@ activationOutlookForm.addEventListener("submit", async (event) => {
 
 // ---------------------------------------------------------------- start
 
+if ("IntersectionObserver" in window) {
+  new IntersectionObserver(([entry]) => {
+    const entered = entry.isIntersecting && WF.inView === false;
+    WF.inView = entry.isIntersecting;
+    if (entered && fieldBatterySaver()) loadWaterfall(true);
+  }).observe($("wfCanvas"));
+}
 buildNav();
 setPage(page);
-requestAnimationFrame(periodFrame);
-refreshState().then(() => page === "dash" && loadWaterfall());
+refreshState().then(() => loadWaterfall());
 setInterval(() => {
   if (document.hidden) return;
   checkStalled();
   refreshState();
-  if (page === "dash") loadWaterfall();
+  loadWaterfall();
 }, 1000);
 document.addEventListener("visibilitychange", () => {
+  syncPeriodAnimation();
   if (document.hidden) return;
+  delete seen.psk;
   // Back from the background (or the lock screen): what's shown is old until the Mac answers.
   markStale();
   if (Date.now() - reqStart > 4000) inflight = false;      // frozen while suspended: its answer is old anyway
   for (const k of ["settings", "stats", "awards", "log", "events", "prop", "paths", "scout", "wspr"]) delete seen[k];
-  refreshState(); if (page === "dash") loadWaterfall();
+  refreshState();
+  loadWaterfall(true);
 });
 // iOS can restore the page from its back/forward cache, timers and all, long after it was left.
 window.addEventListener("pageshow", (e) => { if (e.persisted) { markStale(); refreshState(); } });

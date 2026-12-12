@@ -610,7 +610,7 @@ impl Inner {
         me.reload_log();
         me.load_grid_history();
         me.load_lotw();
-        me.psk_context();
+        me.apply_field_battery_saver();
         if !simulate() {
             let ctx = me.psk_ctx.clone();
             me.psk.set_context(Arc::new(move || ctx.lock().unwrap().clone()));
@@ -624,12 +624,17 @@ impl Inner {
         me
     }
 
+    pub(crate) fn apply_field_battery_saver(&self) {
+        self.psk_context();
+        self.space.set_background_paused(self.s.field_battery_saver);
+    }
+
     fn psk_context(&self) {
         let call = Calls::clean(&self.s.my_call);
         let call = if call.len() >= 3 { call } else { String::new() };
         let grid = self.s.operating_grid().to_owned();
         let active = self.transmitted_lately();
-        *self.psk_ctx.lock().unwrap() = PskContext { call, grid, active };
+        *self.psk_ctx.lock().unwrap() = PskContext { call, grid, active, background_paused: self.s.field_battery_saver };
     }
 
     /// Transmitted in the last hour: PSK Reporter is asked about us only then (or while its page

@@ -411,6 +411,18 @@ CQs Now, Band Activity and the Call Roster share a call sign filter. Type part o
 (`K1ABC`, `VK` or `/P`) to see matches, including stations being called. The filter resets
 on restart. Each phone has its own filter.
 
+### Field battery saver
+
+Turn on **Settings › Power › Field battery saver** on the station computer. The setting
+is saved across restarts and applies to the app window and connected web pages. It is off
+by default.
+
+The waterfall updates about every three seconds while in view and stops requesting data
+when hidden. The period bar updates four times per second and the Dashboard map redraws
+less often. Use **Refresh** on PSK Reporter and Space Weather to request fresh online data
+when you need it. The profile keeps state and controls responsive and uses the same audio,
+decoder and PTT timing.
+
 ### Phone and tablet
 
 | Call Roster | Band Activity |

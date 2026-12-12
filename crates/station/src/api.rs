@@ -284,6 +284,7 @@ fn remote_control(action: &str, value: Option<&str>) -> bool {
         "start" | "callCQ" | "stop" | "halt" | "skip" | "manual" | "strategy" | "mode" | "band"
         | "txFreq" | "rxFreq" | "clearSpot" | "call" | "callStation" | "tune" | "autotune"
         | "dismissNotice" | "dismissSwr" | "refreshPropagation" | "testSound" => true,
+        "refreshPSK" => value.is_none(),
         _ => false,
     }
 }
@@ -294,10 +295,12 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
         assert!(remote_control(action, None), "{action}");
     }
     assert!(remote_control("set", Some("depth=2")));
+    assert!(remote_control("refreshPSK", None));
+    assert!(!remote_control("refreshPSK", Some("K1ABC")));
     for action in ["goalSave", "goalSaveList", "goalPin", "goalPreview", "goalDelete", "goalRestart", "goalPreference", "historySet", "historyClear"] {
         assert!(!remote_control(action, None), "{action}");
     }
-    for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "soundOutput", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
+    for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "soundOutput", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "fieldBatterySaver", "future"] {
         assert!(!remote_control("set", Some(&format!("{key}=1"))), "{key}");
     }
     for action in ["potaStart", "potaEnd", "potaConfirmPartner", "potaClearPartner", "potaRefreshSpots", "potaRefreshSummitSpots",
@@ -490,9 +493,14 @@ impl Inner {
         let tb = self.tuner_busy();
         let stats = &self.stats;
         let clock = self.clock_dt().map(|(dt, count)| json!({"dt": dt, "count": count})).unwrap_or(Value::Null);
-        let psk_version = self.psk.last_fetch().unwrap_or(0.0);
+        let psk_version = if self.s.field_battery_saver {
+            self.psk.version() as f64
+        } else {
+            self.psk.last_fetch().unwrap_or(0.0)
+        };
         json!({
             "now": now, "local": local, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
+            "fieldBatterySaver": self.s.field_battery_saver,
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "goal": self.web_goal(),
             "receiveDialHz": self.radio.dial_hz(),
@@ -733,7 +741,7 @@ impl Inner {
     }
 
     fn web_propagation(&self) -> Value {
-        if files::simulate() {
+        if files::simulate() || self.s.field_battery_saver {
             qso_data::propagation_json_from(&self.space.snapshot(), self.home(), &self.band(), qso_common::now())
         } else {
             qso_data::propagation_json(&self.space, self.home(), &self.band())
@@ -751,6 +759,8 @@ impl Inner {
         let st = qso_data::PskStation { my_call: &self.s.my_call, band: &band, rows: &rows, last_tx_at: self.last_tx_at };
         if files::simulate() {
             qso_data::psk_json_from(&self.psk.snapshot(), &st, window, all_bands, self.home(), &self.shown_call(), qso_common::now())
+        } else if self.s.field_battery_saver {
+            qso_data::psk_json_from(&self.psk.snapshot_for(&self.s.my_call), &st, window, all_bands, self.home(), &self.shown_call(), qso_common::now())
         } else {
             qso_data::psk_json(&self.psk, &st, window, all_bands, self.home(), &self.shown_call())
         }
@@ -876,6 +886,7 @@ impl Inner {
                         .collect::<Vec<_>>()})),
             "alerts": {"alertNewCountry": self.s.alert_new_country, "privacyMode": self.s.privacy_mode},
             "web": {"urls": self.web_urls, "enabled": self.s.web_enabled},
+            "fieldBatterySaver": self.s.field_battery_saver,
         })
     }
 
@@ -917,6 +928,7 @@ impl Inner {
                 "lotwRetry" | "lotwUploadLog" => return ActionResult::fail("LoTW uploads are disabled in a dry run"),
                 "importWSJTX" => return ActionResult::fail("WSJT-X import is disabled in a dry run"),
                 "refreshPropagation" => return ActionResult::fail("Space weather refresh is disabled in a dry run"),
+                "refreshPSK" => return ActionResult::fail("PSK Reporter refresh is disabled in a dry run"),
                 _ => {}
             }
         }
@@ -1078,6 +1090,7 @@ impl Inner {
                 self.disconnect_radio();
             }
             "refreshPropagation" => self.space.refresh(),
+            "refreshPSK" if value.is_none() => self.psk.refresh(),
             "importWSJTX" => {
                 if self.running || self.tuning || self.radio.transmitting() {
                     return ActionResult::fail("Stop operating first");
@@ -1224,6 +1237,13 @@ impl Inner {
                 if let Some(rx) = &self.superfox_rx {
                     rx.set_privacy(on);
                 }
+            }
+            "fieldBatterySaver" => {
+                if !matches!(v, "0" | "1" | "false" | "true") {
+                    return ActionResult::fail("Choose on or off");
+                }
+                self.s.field_battery_saver = on;
+                self.apply_field_battery_saver();
             }
             "connectAtLaunch" => self.s.connect_at_launch = on,
             "webEnabled" => {

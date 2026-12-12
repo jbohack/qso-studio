@@ -40,6 +40,7 @@ pub struct PskContext {
     pub call: String,
     pub grid: String,
     pub active: bool,
+    pub background_paused: bool,
 }
 
 /// What PskReporter knows, at one moment.
@@ -183,6 +184,15 @@ impl PskReporter {
 
     /// Asks PSK Reporter if it's time to (and someone will look): see `start`.
     pub fn tick(self: &Arc<Self>) {
+        self.check_for_refresh(false);
+    }
+
+    /// An operator-requested refresh uses the same service rate limit without extending the view lease.
+    pub fn refresh(self: &Arc<Self>) {
+        self.check_for_refresh(true);
+    }
+
+    fn check_for_refresh(self: &Arc<Self>, manual: bool) {
         let ctx = (self.context.lock().unwrap().clone())();
         let call = ctx.call.to_uppercase();
         let now = qso_common::now();
@@ -199,7 +209,8 @@ impl PskReporter {
                 st.for_call = call.clone();
                 reset = true;
             }
-            if now < st.last_attempt + INTERVAL || !(ctx.active || now - st.viewed_at < 600.0) {
+            let background_due = !ctx.background_paused && (ctx.active || now - st.viewed_at < 600.0);
+            if now < st.last_attempt + INTERVAL || !(manual || background_due) {
                 drop(st);
                 if reset {
                     self.changed();
@@ -244,10 +255,10 @@ impl PskReporter {
                     }
                 }
                 Err(HttpError::Status(429 | 503)) => {
-                    st.snap.error = Some("PSK Reporter is busy: trying again in 5 minutes".into());
+                    st.snap.error = Some("PSK Reporter is busy".into());
                 }
                 Err(_) => {
-                    st.snap.error = Some("Couldn't reach PSK Reporter: trying again in 5 minutes".into());
+                    st.snap.error = Some("Couldn't reach PSK Reporter".into());
                 }
             }
         }
@@ -611,7 +622,7 @@ pub fn psk_json_from(psk: &PskSnapshot, st: &PskStation, window: f64, all_bands:
     json!({
         "status": s.status.name(), "headline": s.headline, "detail": s.detail,
         "updated": psk.last_fetch.map(util::short_time).unwrap_or_default(),
-        "loading": psk.loading, "error": if psk.last_fetch.is_some() { psk.error.clone().unwrap_or_default() } else { String::new() },
+        "loading": psk.loading, "error": psk.error.clone().unwrap_or_default(),
         "band": st.band, "window": num(w), "allBands": all_bands,
         "windows": PSK_WINDOWS.iter().map(|(s, l)| json!({ "s": num(*s), "label": l })).collect::<Vec<_>>(),
         "tiles": tiles,
@@ -778,6 +789,27 @@ mod tests {
     }
 
     #[test]
+    fn paused_reporter_only_refreshes_on_request() {
+        let body = fixture(qso_common::now());
+        let (sent, received) = std::sync::mpsc::channel();
+        let fetcher: Fetcher = Arc::new(move |url: &str| {
+            sent.send(url.to_string()).unwrap();
+            Ok(body.clone().into_bytes())
+        });
+        let reporter = Arc::new(PskReporter::with_fetcher(cty(), fetcher));
+        reporter.set_context(Arc::new(|| PskContext {
+            call: "K1ABC".into(), grid: "FN42".into(), active: true, background_paused: true,
+        }));
+        reporter.tick();
+        assert!(!reporter.snapshot().loading);
+        assert!(received.try_recv().is_err());
+        reporter.refresh();
+        assert!(received.recv_timeout(Duration::from_secs(2)).unwrap().contains("senderCallsign=K1ABC"));
+        reporter.refresh();
+        assert!(received.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
     fn ticks_and_fetches_with_a_fake_server() {
         let body = fixture(qso_common::now());
         let asked = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -787,7 +819,7 @@ mod tests {
             Ok(body.clone().into_bytes())
         });
         let p = Arc::new(PskReporter::with_fetcher(cty(), fetcher));
-        p.set_context(Arc::new(|| PskContext { call: "k1abc".into(), grid: "FN42".into(), active: false }));
+        p.set_context(Arc::new(|| PskContext { call: "k1abc".into(), grid: "FN42".into(), active: false, background_paused: false }));
         // Not transmitting and nobody looking: no query.
         p.tick();
         std::thread::sleep(Duration::from_millis(50));
