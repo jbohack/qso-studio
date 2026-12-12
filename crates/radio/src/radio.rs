@@ -738,9 +738,6 @@ impl Radio {
     /// Keys or unkeys the transmitter. `max_seconds` is a hard limit: the radio is unkeyed then
     /// even if nothing else does it.
     pub fn ptt(&self, on: bool, max_seconds: f64, split_shift: i64) {
-        if !self.inner.is_connected() && on {
-            return;
-        }
         self.key_line(on, max_seconds, split_shift);
     }
 
@@ -754,9 +751,17 @@ impl Radio {
         let simulated = self.simulated();
         // State and command together under one lock, so two threads keying and unkeying at once
         // can't leave the radio keyed with no watchdog deadline.
-        {
+        let generation = {
+            // A timer can fire after disconnect or loss of contact. Take the
+            // locks in connect's order, then release published before any I/O.
+            // A release must always be allowed, even on a failed link.
+            let state = on.then(|| self.inner.published());
+            if state.as_ref().is_some_and(|p| !p.status.connected) {
+                return;
+            }
             let mut io = self.inner.io();
-            if on && simulated && !self.inner.is_connected() {
+            let generation = state.map(|p| p.generation);
+            if on && !simulated && io.proto.is_none() {
                 return;
             }
             if on && !simulated && shift != 0 && (io.rx_dial == 0 || io.split_failed) {
@@ -805,9 +810,10 @@ impl Radio {
                     io.unkey_locked(false);
                 }
             }
-        }
+            generation
+        };
         self.inner.update(|p| {
-            if on && simulated && !p.status.connected {
+            if generation.is_some_and(|g| !p.status.connected || p.generation != g) {
                 return false;
             }
             let mut ch = false;
@@ -1243,6 +1249,8 @@ impl Cat {
         io.writer = None;
         io.proto = None;
         io.ptt_line = None;
+        io.line_keyed = false;
+        io.line_deadline = None;
         // learnt again on the next connect
         io.rx_dial = 0;
         io.split_shift = 0;

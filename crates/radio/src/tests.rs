@@ -300,9 +300,24 @@ fn lost_contact() {
     wait_for("lost", 15.0, || matches!(r.radio.state(), State::Failed(_)));
     assert_eq!(r.radio.state(), State::Failed("Lost contact with the radio".into()));
     assert!(!r.radio.transmitting());
+    // Failure is published before the CAT worker releases PTT and closes the port.
+    wait_for("lost link closed", 2.0, || !r.radio.split_ready());
     // Unkeyed in case it could still hear.
     assert_eq!(r.mock.commands().last().map(String::as_str), Some("TX0;"));
-    assert!(!r.radio.split_ready());
+    r.radio.key_line(true, 16.0, 0);
+    assert!(!r.radio.transmitting(), "a late timer cannot key a failed link");
+}
+
+#[test]
+fn late_timer_cannot_key_after_disconnect() {
+    let r = ready();
+    let closed = r.radio.disconnect_with_completion();
+    closed.recv_timeout(Duration::from_secs(2)).unwrap();
+    let before = r.mock.commands();
+    r.radio.key_line(true, 16.0, 0);
+    assert_eq!(r.mock.commands(), before);
+    assert!(!r.radio.transmitting());
+    assert_eq!(r.radio.state(), State::Disconnected);
 }
 
 #[test]
