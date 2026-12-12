@@ -259,6 +259,16 @@ fn ap_decoding_setting() {
 }
 
 #[test]
+fn period_depth_only_backs_off_while_operating() {
+    assert_eq!(JT9Decoder::period_depth(3, true, 600), 3);
+    assert_eq!(JT9Decoder::period_depth(3, true, 601), 2);
+    assert_eq!(JT9Decoder::period_depth(3, false, 1200), 3);
+    assert_eq!(JT9Decoder::period_depth(1, true, 1200), 1);
+    assert_eq!(JT9Decoder::period_timeout(FtxMode::Ft8), 1.1);
+    assert_eq!(JT9Decoder::period_timeout(FtxMode::Ft4), 0.75);
+}
+
+#[test]
 fn jt9_parse() {
     let r = JT9Decoder::parse("000000 -12  0.1 1234 ~  CQ K1ABC FN42                          a1")
         .unwrap();

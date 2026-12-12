@@ -14,7 +14,7 @@ use std::time::Instant;
 use qso_common::Locator;
 use qso_ftx::{
     Decode, EngineContext, Event, FtxDecoder, FtxEncoder, FtxMode, JT9Context, JT9Decoder, OpMode,
-    QSOEngine, QSORecord, Raw, Step,
+    QSOEngine, QSORecord, Step,
 };
 
 const ME: &str = "KD0TST";
@@ -81,7 +81,9 @@ fn bare(m: &str) -> String {
 struct Rig {
     jt9: JT9Decoder,
     own: HashMap<FtxMode, FtxDecoder>,
-    times: HashMap<FtxMode, Vec<u128>>,
+    times: HashMap<FtxMode, Vec<i64>>,
+    fallbacks: HashMap<FtxMode, usize>,
+    last_ms: i64,
 }
 
 impl Rig {
@@ -103,18 +105,16 @@ impl Rig {
                 Some(Step::SeventyThree) => 5,
             },
         };
+        let depth = JT9Decoder::period_depth(3, e.running(), self.last_ms);
         let t0 = Instant::now();
-        let j = self.jt9.decode(x, mode, 3, &c, if mode == FtxMode::Ft8 { 1.1 } else { 0.75 });
         let dec = self.own.get_mut(&mode).unwrap();
         dec.set_ap(ME, &c.dx_call, t.map(|t| t.freq));
-        let own = dec.decode(x, 2);
-        let raw: Vec<Raw> = match &j {
-            Some(j) => JT9Decoder::merge(j, &own),
-            None => own,
-        };
-        self.times.entry(mode).or_default().push(t0.elapsed().as_millis());
-        if j.is_none() {
-            println!("   !! jt9 failed or ran late: own decoder used");
+        let (raw, completed) = self.jt9.decode_period(dec, x, depth, &c);
+        self.last_ms = t0.elapsed().as_millis() as i64;
+        self.times.entry(mode).or_default().push(self.last_ms);
+        if !completed {
+            *self.fallbacks.entry(mode).or_default() += 1;
+            println!("   !! jt9 failed or ran late at depth {depth}: own decoder used");
         }
         raw.iter()
             .map(|r| {
@@ -140,11 +140,12 @@ struct Dx {
     logged: bool,
     done: bool,
     heard_from_me: Vec<String>,
+    cq_audio: Option<Vec<f32>>,
 }
 
 impl Dx {
     fn new(call: &'static str, grid: &'static str, freq: i32, dt: f64, snr: f64, parity: i64, caller: bool) -> Dx {
-        let mut d = Dx { call, grid, freq, dt, snr, parity, caller, next: None, logged: false, done: false, heard_from_me: vec![] };
+        let mut d = Dx { call, grid, freq, dt, snr, parity, caller, next: None, logged: false, done: false, heard_from_me: vec![], cq_audio: None };
         if !caller {
             d.next = Some(d.cq());
         }
@@ -164,7 +165,7 @@ impl Dx {
             dx_grid: "DM79".into(),
             ..Default::default()
         };
-        let d = jt9.decode(x, mode, 3, &c, 5.0).unwrap_or_default();
+        let d = jt9.decode_with_history(x, mode, 3, &c, 5.0, self.cq_audio.as_deref()).unwrap_or_default();
         for r in d {
             let t: Vec<String> = r.text.split(' ').filter(|s| !s.is_empty()).map(bare).collect();
             self.heard_from_me.push(r.text.clone());
@@ -250,7 +251,9 @@ struct Outcome {
 #[allow(clippy::too_many_arguments)]
 fn scenario(rig: &mut Rig, name: &str, mode: FtxMode, op: OpMode, mut dx: Dx, snr_at_dx: f64, manual: bool, max_periods: i64) -> Outcome {
     println!("\n=== {name}");
-    let now0 = qso_common::now();
+    // Slot parity and the background messages depend on the starting time.
+    let now0 = 1_700_000_000.0;
+    rig.last_ms = 0;
     let mut e = QSOEngine::new(now0);
     e.settings.my_call = ME.into();
     e.settings.my_grid = MYGRID.into();
@@ -297,6 +300,11 @@ fn scenario(rig: &mut Rig, name: &str, mode: FtxMode, op: OpMode, mut dx: Dx, sn
             sigs.push(Sig { msg: m.clone(), freq: dx.freq, dt: dx.dt, snr: dx.snr });
         }
         let x = synth(&sigs, mode);
+        // A fresh command-line jt9 has no callsign history. Replay the actual
+        // compound station's CQ before its replies, so jt9 can look up the hash.
+        if dx.call.contains('/') && dx_msg.as_deref().is_some_and(|msg| msg.starts_with("CQ ")) {
+            dx.cq_audio = Some(x.clone());
+        }
         let decodes = rig.app_decode(&x, mode, s, &e, tx_freq);
         let strong: Vec<&Sig> = bg.iter().filter(|b| b.snr >= -15.0).collect();
         bg_sent += strong.len();
@@ -363,6 +371,8 @@ fn over_the_air_loopback() {
         jt9,
         own: HashMap::from([(FtxMode::Ft8, FtxDecoder::new(FtxMode::Ft8)), (FtxMode::Ft4, FtxDecoder::new(FtxMode::Ft4))]),
         times: HashMap::new(),
+        fallbacks: HashMap::new(),
+        last_ms: 0,
     };
     use FtxMode::{Ft4, Ft8};
     use OpMode::{Hunt, Run};
@@ -383,14 +393,15 @@ fn over_the_air_loopback() {
     for (m, t) in &rig.times {
         let mut v = t.clone();
         v.sort();
-        let limit = if *m == Ft8 { 1100 } else { 750 };
+        let limit = (JT9Decoder::period_timeout(*m) * 1000.0) as i64;
         println!(
-            "{} decode ms: median {}, worst {}, over limit {}/{}",
+            "{} decode ms: median {}, worst {}, over limit {}/{}, jt9 fallbacks {}",
             m.name(),
             v[v.len() / 2],
             v.last().unwrap(),
             v.iter().filter(|&&x| x > limit).count(),
-            v.len()
+            v.len(),
+            rig.fallbacks.get(m).copied().unwrap_or(0),
         );
     }
     let failed: Vec<&str> = results.iter().filter(|r| !r.ok).map(|r| r.name.as_str()).collect();
