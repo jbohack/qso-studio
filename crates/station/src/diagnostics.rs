@@ -1,3 +1,4 @@
+use qso_common::FtxMode;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -23,7 +24,35 @@ pub(crate) enum DiagnosticEvent {
 
 enum Request {
     Record(DiagnosticEvent),
+    Decode(FtxMode, u64, bool),
+    Skipped(FtxMode),
     Export(SyncSender<Vec<u8>>),
+}
+
+// Session counters stay in memory. Never pass messages, calls or frequencies
+// through this channel, and don't rewrite the event file for each period.
+#[derive(Default, Serialize)]
+struct DecodeStats {
+    periods: u64,
+    jt9_fallbacks: u64,
+    skipped_periods: u64,
+    last_ms: u64,
+    max_ms: u64,
+}
+
+#[derive(Default, Serialize)]
+struct DecoderSession {
+    ft8: DecodeStats,
+    ft4: DecodeStats,
+}
+
+impl DecoderSession {
+    fn stats(&mut self, mode: FtxMode) -> &mut DecodeStats {
+        match mode {
+            FtxMode::Ft8 => &mut self.ft8,
+            FtxMode::Ft4 => &mut self.ft4,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -38,6 +67,7 @@ impl Diagnostics {
             .spawn(move || {
                 let path = dir.join("diagnostics-v1.json");
                 let mut events = load(&path);
+                let mut decoder = DecoderSession::default();
                 let mut saved = true;
                 while let Ok(request) = rx.recv() {
                     match request {
@@ -48,6 +78,14 @@ impl Diagnostics {
                             events.push_back(event);
                             saved = save(&path, &events);
                         }
+                        Request::Decode(mode, ms, fallback) => {
+                            let stats = decoder.stats(mode);
+                            stats.periods += 1;
+                            stats.jt9_fallbacks += u64::from(fallback);
+                            stats.last_ms = ms;
+                            stats.max_ms = stats.max_ms.max(ms);
+                        }
+                        Request::Skipped(mode) => decoder.stats(mode).skipped_periods += 1,
                         Request::Export(reply) => {
                             // Build from typed events, never copy disk contents into the report.
                             let report = serde_json::json!({
@@ -56,6 +94,7 @@ impl Diagnostics {
                                 "platform": std::env::consts::OS,
                                 "history_persisted": saved,
                                 "events": events,
+                                "decoder_session": decoder,
                             });
                             if let Ok(body) = serde_json::to_vec_pretty(&report) {
                                 let _ = reply.try_send(body);
@@ -76,6 +115,14 @@ impl Diagnostics {
         let (tx, rx) = mpsc::sync_channel(1);
         self.0.try_send(Request::Export(tx)).ok()?;
         rx.recv_timeout(Duration::from_secs(1)).ok()
+    }
+
+    pub(crate) fn decoded(&self, mode: FtxMode, ms: u64, fallback: bool) {
+        let _ = self.0.try_send(Request::Decode(mode, ms, fallback));
+    }
+
+    pub(crate) fn skipped(&self, mode: FtxMode) {
+        let _ = self.0.try_send(Request::Skipped(mode));
     }
 }
 
@@ -101,6 +148,26 @@ fn save(path: &Path, events: &VecDeque<DiagnosticEvent>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_timings_count_consecutive_fallbacks_without_saving_station_data() {
+        let dir = std::env::temp_dir().join(format!("qso-timing-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let diagnostics = Diagnostics::start(dir.clone());
+        diagnostics.decoded(FtxMode::Ft8, 1103, true);
+        diagnostics.decoded(FtxMode::Ft8, 1101, true);
+        diagnostics.decoded(FtxMode::Ft4, 491, false);
+        diagnostics.skipped(FtxMode::Ft4);
+        let report: serde_json::Value = serde_json::from_slice(&diagnostics.export().unwrap()).unwrap();
+        assert_eq!(report["decoder_session"]["ft8"], serde_json::json!({
+            "periods": 2, "jt9_fallbacks": 2, "skipped_periods": 0, "last_ms": 1101, "max_ms": 1103
+        }));
+        assert_eq!(report["decoder_session"]["ft4"], serde_json::json!({
+            "periods": 1, "jt9_fallbacks": 0, "skipped_periods": 1, "last_ms": 491, "max_ms": 491
+        }));
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn persists_bounded_allowlisted_history_and_ignores_foreign_data() {

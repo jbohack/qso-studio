@@ -1323,6 +1323,7 @@ impl Inner {
             use_jt9: self.use_jt9,
         };
         if self.decode_tx.try_send(job).is_err() {
+            self.diagnostics.skipped(m);
             // The decoder still has a period waiting. Account for this one as unheard without
             // waiting on the station lock or letting the worker's backlog grow.
             self.run_engine(slot, Vec::new(), false);
@@ -1341,6 +1342,7 @@ impl Inner {
     }
 
     fn decoded(&mut self, stamp: DecodeStamp, mut decodes: Vec<Decode>, ms: i64, by: &str, now: f64) {
+        self.diagnostics.decoded(stamp.mode, ms.max(0) as u64, by == "own-late");
         if stamp.receive_epoch != self.receive_epoch
             || stamp.mode != self.mode()
             || stamp.connected != self.radio_connected()
