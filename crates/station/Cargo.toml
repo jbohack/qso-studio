@@ -20,5 +20,8 @@ qso-data = { path = "../data" }
 cpal = "0.18.2"
 ureq = "2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+socket2 = "0.4"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Media", "Win32_Networking_WinSock"] }

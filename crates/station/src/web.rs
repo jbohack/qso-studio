@@ -154,7 +154,28 @@ pub(crate) fn bind(port: u16, local_only: bool) -> std::io::Result<TcpListener> 
     {
         bind_exclusive(ip, port)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use socket2::{Domain, Socket, Type};
+
+        // macOS permits overlapping loopback and wildcard listeners with SO_REUSEADDR.
+        // Claim the requested address first, then check the other address while we
+        // still hold the first. Only the requested socket ever starts listening.
+        // Keep address reuse for prompt rebinding after an HTTP connection closes.
+        let reserve = |addr: SocketAddr| -> std::io::Result<Socket> {
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+            socket.set_reuse_address(true)?;
+            socket.bind(&addr.into())?;
+            Ok(socket)
+        };
+        let socket = reserve((ip, port).into())?;
+        let bound = socket.local_addr()?.as_socket().expect("bound IPv4 socket");
+        let other = if local_only { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+        let _guard = reserve((other, bound.port()).into())?;
+        socket.listen(128)?;
+        Ok(socket.into())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         TcpListener::bind((ip, port))
     }
