@@ -253,8 +253,10 @@ Only locally heard stations can be called from the roster.
 
 ### FT2 operating
 
-**FT2 (experimental)** on the Dashboard selects the native 3.75-second QSO engine.
-**FT2 RX** opens the separate receive-only monitor. Switching modes does not start a QSO.
+Select **FT2 (experimental)** on the Dashboard or in Band Activity. Leave operation
+stopped to listen. FT2 decodes appear in Band Activity every 3.75 seconds. Selecting
+the mode alone does not start a contact. The usual Call, Answer, Start and Tune
+controls remain available.
 
 1. Synchronize the computer clock. Check your callsign, grid, audio devices and PTT.
    Start with a simulated contact or a supervised test into a dummy load.
@@ -270,14 +272,12 @@ Only locally heard stations can be called from the roster.
 
 ### FT2 and SuperFox reception
 
-For receive-only FT2 use **FT2 RX** or **Band Activity › FT2 and SuperFox**.
-Set the receiver to the desired dial before choosing **Listen for FT2** on the station
-computer. The monitor uses the first 3.2 seconds of complete 12 kHz audio in each period.
-Signal strength is approximate. A dial change, disconnect, sleep, Privacy mode or Halt Tx
-ends the session. Transmitting, replying, logging and uploads from these rows are disabled.
+The native FT2 decoder uses the first 3.2 seconds of complete 12 kHz audio in each
+period. Signal strength is approximate. Optional external FT2 messages appear separately
+in **Band Activity › SuperFox and external decodes**.
 
 Native SuperFox reception runs during idle, connected FT8 listening on even periods
-(00 and 30 seconds UTC). Look in **Band Activity › FT2 and SuperFox** for **Local audio**.
+(00 and 30 seconds UTC). Look in **Band Activity › SuperFox and external decodes** for **Local audio**.
 Enable **Super Hound** for priority decoding and contact controls. No external decoder
 is required for FT2, SuperFox or WSPR.
 

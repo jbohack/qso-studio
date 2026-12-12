@@ -47,7 +47,6 @@
       <!-- Dashboard -->
       <section class="page" id="p-dash">
         <div class="notices" id="dNotices"></div>
-        <button class="btn small" type="button" id="ft2Dash" hidden>FT2 · View decodes or stop listening</button>
         <button type="button" class="btn small pota-dash" id="potaDash" hidden></button>
         <div class="card controls" id="controls">
           <div class="status-row">
@@ -160,17 +159,13 @@
           </div>
         </div>
         <details class="card" id="externalDecodes">
-          <summary class="panel-title" id="externalDecodeTitle">FT2 and SuperFox</summary>
-          <div class="ft2-controls">
-            <button class="btn small primary" type="button" id="ft2Listen">Listen for FT2</button>
-            <span class="hint" id="ft2Status" role="status"></span>
-          </div>
-          <div class="ft2-controls">
+          <summary class="panel-title" id="externalDecodeTitle">SuperFox and external decodes</summary>
+          <div class="superhound-controls">
             <button class="btn small primary" type="button" id="superHound">Enable Super Hound</button>
             <span class="hint" id="superHoundStatus" role="status"></span>
           </div>
           <p class="hint" id="externalDecodeHint"></p>
-          <div class="decodes" id="externalDecodeRows" tabindex="0" aria-label="FT2 and SuperFox decoded messages"></div>
+          <div class="decodes" id="externalDecodeRows" tabindex="0" aria-label="SuperFox and external decodes"></div>
         </details>
         <div class="filter-row">
           <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">

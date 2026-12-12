@@ -10,7 +10,6 @@ mod diagnostics;
 mod external_rx;
 pub mod files;
 pub mod fmt;
-mod ft2_monitor;
 mod goals;
 pub(crate) mod history;
 mod local_log;

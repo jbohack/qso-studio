@@ -402,7 +402,7 @@ impl Inner {
 
     pub(crate) fn beacon_readiness(&self) -> Result<(), String> {
         let dial = self.radio.dial_hz();
-        let reason = if self.shutting_down || self.s.privacy_mode || self.beacon.is_some() || self.wspr_locked() || self.super_hound.is_some() || self.ft2.is_some() || self.scout.locked() {
+        let reason = if self.shutting_down || self.s.privacy_mode || self.beacon.is_some() || self.wspr_locked() || self.super_hound.is_some() || self.scout.locked() {
             "Close the other operating session and turn off Privacy mode before starting WSPR."
         } else if !self.radio_connected() || crate::wspr::wspr_band(dial).is_none()
             || self.radio.receive_reading().is_none_or(|r| r.hz != dial)

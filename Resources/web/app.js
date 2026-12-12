@@ -111,10 +111,6 @@ async function act(action, value = null, confirm = null, report = toast) {
     const ok = await ask(confirm);
     if (!ok) return false;
   }
-  if (S?.ft2 && scoutBlockedActions.has(action) && !(action === "set" && value === "privacyMode=1")) {
-    report("Stop FT2 listening in Band Activity first.", false);
-    return false;
-  }
   if (S?.scout?.locked && scoutBlockedActions.has(action)) {
     report("Finish Band Scout and verify the return dial to use this control.", false);
     return false;
@@ -436,7 +432,7 @@ function fetchForPage(force = false) {
   // Also every 3 s while open (as on the Mac): a radio or sound device plugged in shows up, and
   // the radio and LoTW lines stay current. Not while a control here is in use.
   const idle = !$("setBody").contains(document.activeElement);
-  const settingsKey = JSON.stringify([v.settings, !!S.ft2, S.scout?.locked, S.scout?.phase === "checkDial", wsprLocked()]);
+  const settingsKey = JSON.stringify([v.settings, S.scout?.locked, S.scout?.phase === "checkDial", wsprLocked()]);
   if (page === "settings" && (changed("settings", settingsKey) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
   if (page === "settings" && changed("awards", awardKey())) loadAwards();
   if (page === "settings") renderAwardSettings();
@@ -479,7 +475,6 @@ function renderShell() {
   else if (s.running) { cls = "on"; text = "Tx Enabled"; }
   else if (s.beacon) { cls = "on"; text = "Beacon enabled"; }
   else if (s.wspr) text = "WSPR RX";
-  else if (s.ft2) text = "FT2 RX";
   else if (s.superHound?.enabled) text = "Super Hound RX";
   else if (s.scout?.locked) text = s.scout.phase === "checkDial" ? "Check dial" : "Receive only";
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
@@ -506,14 +501,14 @@ function renderShell() {
   const r = s.radio, au = s.audio;
   const radioLine = r.state === "connected" ? `CAT · ${r.port}` : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
   const canConnect = s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial");
-  fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, !!s.ft2, s.mode.name, s.counts.today, s.appVersion]), () => [
+  fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
       h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
     !canConnect || r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (au.ok ? "ok" : "bad") }),
       h("div", null, h("b", { text: au.name || "Audio" }),
         h("small", { text: au.ok ? join(`${Math.round(au.level)} dBFS`, s.decodeMs > 0 ? `decode ${s.decodeMs} ms` : "") : "Check Settings › Audio" }))),
-    h("div", { class: "ss-foot", text: join(s.ft2 ? "FT2 RX" : s.mode.name, s.band, s.counts.today + " today", s.privacy ? "privacy on" : "") }),
+    h("div", { class: "ss-foot", text: join(s.mode.name, s.band, s.counts.today + " today", s.privacy ? "privacy on" : "") }),
     s.appVersion ? h("div", { class: "ss-version", text: "QSO Studio " + s.appVersion }) : null,
   ]);
 }
@@ -569,7 +564,7 @@ function segment(el, items, current, onPick, disabled) {
 }
 
 function renderDash() {
-  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !s.ft2 && !wspr;
+  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !wspr;
   const superHound = !!s.superHound?.enabled;
   const canConfigure = can && !superHound;
   renderNotices($("dNotices"));
@@ -585,8 +580,7 @@ function renderDash() {
     icon.innerHTML = iconKind === "atu" ? ICON.fork : iconKind === "tx" ? ICON.tx : iconKind === "run" ? ICON.antenna : ICON.ear;
   }
   const head = $("stHead");
-  $("ft2Dash").hidden = !s.ft2;
-  head.textContent = can || s.swrAlert || s.notice ? s.headline : s.beacon ? "WSPR beacon" : s.wspr ? "WSPR monitor" : s.ft2 ? "Listening for FT2" : "Band Scout";
+  head.textContent = can || s.swrAlert || s.notice ? s.headline : s.beacon ? "WSPR beacon" : s.wspr ? "WSPR monitor" : "Band Scout";
   head.className = "headline" + (s.tuner.busy ? " atu" : "");
   const sub = $("stSub");
   if (s.tuner.busy) {
@@ -596,8 +590,6 @@ function renderDash() {
   } else if (!wspr && (s.transmitting || (s.running && s.txText))) {
     fill(sub, "x" + s.transmitting + s.txText, () => [s.transmitting ? "Sending " : "Next ",
       h("span", { class: "sending" + (s.transmitting ? " tx" : ""), text: s.txText })]);
-  } else if (s.ft2) {
-    fill(sub, "ft2" + s.ft2.periods, () => [join("Receive only", dialLabel(s.ft2.dialHz), plural(s.ft2.periods, "period"))]);
   } else if (wspr) {
     const detail = join(wsprPhase(), dialLabel((s.beacon || s.wspr).dialHz), "QSO controls paused");
     fill(sub, "wspr" + detail, () => [detail]);
@@ -868,12 +860,12 @@ function periodFrame(t) {
 }
 function drawPeriod() {
   if (!S || page !== "dash" || wsprLocked()) return;
-  const m = S.ft2 || S.mode;
+  const m = S.mode;
   const now = (Date.now() + clockOffset) / 1000;
   const slot = Math.floor(now / m.period);
   const into = now - slot * m.period;
   const atu = S.tuner.busy;
-  const tx = S.tuning || (!S.ft2 && isTx(slot)) || atu;
+  const tx = S.tuning || isTx(slot) || atu;
   if (!themeColors.text) readTheme();
   const color = atu ? themeColors.warn : tx ? TXC : RXC;
   const cap = $("pCap");
@@ -898,7 +890,7 @@ function drawPeriod() {
     g.beginPath(); g.moveTo(x(m.decodeAt), 0); g.lineTo(x(m.decodeAt), hh); g.stroke(); g.globalAlpha = 1;
   }
   setText($("pSec"), Math.max(0, m.period - into).toFixed(1) + " s");
-  const nextTx = !S.ft2 && isTx(slot + 1);
+  const nextTx = isTx(slot + 1);
   const n = $("pNext");
   setText(n, "Next: " + (nextTx ? "Tx" : "Rx"));
   n.classList.toggle("tx", nextTx);
@@ -984,7 +976,7 @@ function drawWF() {
   if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
   const g = c.getContext("2d");
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const s = S, m = s.ft2 || s.mode, bw = m.bandwidth;
+  const s = S, m = s.mode, bw = m.bandwidth;
   const stripH = 22, scaleH = 20;
   const specH = Math.max(50, (H - stripH - scaleH) * 0.28), fallH = H - stripH - scaleH - specH;
   const y0 = stripH + scaleH;
@@ -1393,26 +1385,10 @@ async function loadDecodes() {
   renderDecodes();
 }
 
-function showReceivers() {
-  setPage("band");
-  $("externalDecodes").open = true;
-  $("externalDecodes").scrollIntoView({ block: "nearest" });
-}
 function modeControls(el, locked) {
-  const options = [...S.modes.map((m) => [m, m === "FT2" ? "FT2 (experimental)" : m]), ["ft2rx", "FT2 RX"]];
-  segment(el, options, S.ft2 ? "ft2rx" : S.mode.name, (v) => v === "ft2rx" ? showReceivers() : act("mode", v), locked);
+  const options = S.modes.map((m) => [m, m === "FT2" ? "FT2 (experimental)" : m]);
+  segment(el, options, S.mode.name, (v) => act("mode", v), locked);
 }
-$("ft2Dash").addEventListener("click", showReceivers);
-$("ft2Listen").addEventListener("click", async () => {
-  if (S.ft2) return act("ft2Stop");
-  const hz = S.receiveDialHz;
-  if (!hz || !S.local || S.privacy || S.scout?.locked) return;
-  await act("ft2Start", hz, {
-    title: "Listen for FT2?",
-    text: `Keep the radio at ${dialLabel(hz)}. FT2 replaces normal decoding until stopped. Transmitting and tuning will be locked.`,
-    ok: "Listen for FT2",
-  });
-});
 
 $("superHound").addEventListener("click", () => {
   if (!S.local) return;
@@ -1457,7 +1433,6 @@ function renderExternalDecodes() {
   const el = $("externalDecodeRows");
   if (S.privacy && externalDecodes) externalDecodes.rows = [];
   const data = externalDecodes;
-  const rx = S.ft2;
   const sh = S.superHound;
   const candidates = new Map(sh?.candidates || []);
   const verification = new Map((sh?.candidates || []).map(([id, , status]) => [id, status]));
@@ -1467,14 +1442,6 @@ function renderExternalDecodes() {
     : sh?.enabled ? "Pick a local decode to call. Verify checks a single transmission with DXVerify."
     : !S.local ? "Enable Super Hound from the station computer."
     : "Tune to the DXpedition dial in FT8 and select your Tx offset before enabling.";
-  $("ft2Listen").textContent = rx ? "Stop FT2" : "Listen for FT2";
-  $("ft2Listen").disabled = !S.local || (!rx && (sh?.enabled || S.privacy || !S.connected || !S.receiveDialHz || S.running || S.tuning || S.transmitting || S.scout?.locked || wsprLocked() || S.followingWSJTX));
-  $("ft2Status").textContent = rx
-    ? join(dialLabel(rx.dialHz), rx.simulated ? "Simulated · silent audio" : "Native FT2", plural(rx.periods, "period"),
-        rx.skipped ? rx.skipped + " skipped" : "", rx.lastMs == null ? "" : rx.lastMs + " ms")
-    : !S.local ? "Start listening from the station computer." : S.privacy ? "Turn off Privacy mode to listen."
-      : !S.connected ? "Connect the radio and set the receive dial first."
-      : "Experimental · 3.75 s periods on this dial. Signal strength is approximate.";
   const hint = S.privacy ? "Decodes are hidden in Privacy mode."
     : !data ? "Loading receiver status…"
       : data.port ? `In WS or WSJT-X Improved, set the UDP server to 127.0.0.1:${data.port} and select FT2.`
@@ -1486,10 +1453,10 @@ function renderExternalDecodes() {
     !S.privacy && !data?.port && (data?.superFoxRxEnabled || sh?.enabled) ? "" : hint);
   const rows = data?.rows || [];
   const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-  const sig = JSON.stringify([S.versions.externalDecodes, rows.length, rows.at(-1), S.privacy, data?.port, data?.superFoxRxEnabled, !!rx, sh?.enabled, sh?.candidates]);
+  const sig = JSON.stringify([S.versions.externalDecodes, rows.length, rows.at(-1), S.privacy, data?.port, data?.superFoxRxEnabled, sh?.enabled, sh?.candidates]);
   if (fill(el, sig, () => {
-    if (!rows.length) return !S.privacy && (rx || sh?.enabled || data?.port || data?.superFoxRxEnabled || data?.sfrxEnabled)
-      ? h("div", { class: "empty", text: rx?.simulated ? "Simulated radio · No live audio" : "Waiting for decodes." }) : [];
+    if (!rows.length) return !S.privacy && (sh?.enabled || data?.port || data?.superFoxRxEnabled || data?.sfrxEnabled)
+      ? h("div", { class: "empty", text: "Waiting for decodes." }) : [];
     const out = [];
     let last = "";
     for (const r of rows) {
@@ -1524,23 +1491,22 @@ function renderExternalDecodes() {
 }
 
 function renderBand() {
-  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !s.ft2 && !wspr && !s.superHound?.enabled;
+  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !wspr && !s.superHound?.enabled;
   renderNotices($("bNotices"));
   const lock = !can || s.followingWSJTX;
   modeControls($("bMode"), lock);
-  $("p-band").classList.toggle("ft2-listening", !!s.ft2);
-  if (s.ft2 || s.superHound?.enabled) $("externalDecodes").open = true;
+  if (s.superHound?.enabled) $("externalDecodes").open = true;
   bandSelect($("bBand"), lock);
-  $("bBandHint").textContent = s.superHound?.enabled ? "Super Hound stays on the current dial" : wspr ? "WSPR controls the receive dial" : s.ft2 ? "FT2 · Current dial only" : s.scout?.locked ? "Band Scout controls receive sampling"
+  $("bBandHint").textContent = s.superHound?.enabled ? "Super Hound stays on the current dial" : wspr ? "WSPR controls the receive dial" : s.scout?.locked ? "Band Scout controls receive sampling"
     : s.followingWSJTX ? "Following WSJT-X's band and mode"
     : s.mode.name === "FT2" && !s.ft2DialReady ? "Select a preset or set a custom FT2 dial." : "";
-  $("ft2Dial").hidden = s.mode.name !== "FT2" || !s.local || !!s.ft2;
+  $("ft2Dial").hidden = s.mode.name !== "FT2" || !s.local;
   $("ft2Dial").disabled = lock || s.running || s.transmitting || s.tuning || s.tuner?.busy;
   stepper($("bTx"), "Tx", s.txFreq, "txFreq", !can);
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
   tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
-  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? "Stop WSPR to restore station controls." : s.ft2 ? "Stop FT2 listening to restore station controls." : s.tuning
+  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? "Stop WSPR to restore station controls." : s.tuning
     ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
     : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most." + (s.tuner.supported ? " Antenna Tuner: the radio's automatic tuner." : " Monitor SWR on the radio.");
   const pane = pref("pane", "all");
@@ -1584,7 +1550,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   let done = true;
   if (k === "." && !e.shiftKey) act("halt");
-  else if (sheetDone || S.swrAlert || S.ft2 || S.scout?.locked || wsprLocked() || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
+  else if (sheetDone || S.swrAlert || S.scout?.locked || wsprLocked() || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
   else if (k === "enter" && !e.shiftKey) {
     if (S.running) act("stop"); else if (S.canStart) act(S.manual ? "callCQ" : "start"); else toast(S.startWhy || "Can't start yet");
   } else if (e.shiftKey && k === "m") act("manual", S.manual ? "0" : "1");
@@ -3055,7 +3021,7 @@ function renderPropagation() {
 
 const pathScope = () => [pathBand || S?.band, pathMode || S?.mode.name];
 const pathKey = () => JSON.stringify([S?.versions.paths, S?.versions.psk, S?.versions.goals, S?.privacy,
-  S?.scout?.locked, !!S?.ft2, S?.band, S?.mode.name, pathDestination, ...pathScope(), Math.floor(Date.now() / 30000)]);
+  S?.scout?.locked, S?.band, S?.mode.name, pathDestination, ...pathScope(), Math.floor(Date.now() / 30000)]);
 async function loadPaths() {
   const seq = ++pathSeq, key = pathKey();
   if (S.privacy) { renderPaths(); return; }
@@ -3119,7 +3085,7 @@ function renderPaths() {
   const destinations = d?.destinations || [];
   const target = pathDestination ? destinations.find((p) => p.name === pathDestination) : destinations[0];
   const current = d?.status === "current" && s.now < d.freshUntil && !pathError && propagationOnline()
-    && band === s.band && mode === s.mode.name && !s.scout?.locked && !s.ft2;
+    && band === s.band && mode === s.mode.name && !s.scout?.locked;
   const latest = utcTime(d?.latestSampleAt);
   if (!$("pathControls")) {
     el.replaceChildren(
@@ -3545,7 +3511,7 @@ async function loadSettings() {
   const typing = document.activeElement;
   body.classList.remove("busy");
   if (typing && body.contains(typing) && typing.tagName === "INPUT" && typing.type === "text") { delete seen.settings; return; }
-  const can = !S?.scout?.locked && !S?.ft2 && !wsprLocked();
+  const can = !S?.scout?.locked && !wsprLocked();
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
@@ -3603,7 +3569,7 @@ async function loadSettings() {
   const sounds = a.sounds;
   const fx4cr = d.radio.fx4cr;
   $("setBody").replaceChildren(...[
-    !can ? propStatus("Radio and operating settings are paused during " + (wsprLocked() ? "WSPR." : S.ft2 ? "FT2 listening." : "Band Scout.")) : null,
+    !can ? propStatus("Radio and operating settings are paused during " + (wsprLocked() ? "WSPR." : "Band Scout.")) : null,
     d.local ? section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
       d.alerts.privacyMode ? ro("Callsign", d.station.call) : row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),

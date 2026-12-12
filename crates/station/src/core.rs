@@ -303,8 +303,6 @@ pub struct Inner {
     ft2_active_dial: Option<u64>,
     pub(crate) beacon: Option<crate::beacon::Beacon>,
     pub(crate) beacon_cooldown: Option<Instant>,
-    pub(crate) ft2: Option<crate::ft2_monitor::Monitor>,
-    pub(crate) ft2_version: u64,
     pub(crate) wspr: Option<crate::wspr::WsprSession>,
     pub(crate) wspr_decoder: Option<crate::wspr::Decoder>,
     pub(crate) wspr_version: u64,
@@ -441,9 +439,7 @@ impl Inner {
         let mut me = Inner {
             beacon: None,
             beacon_cooldown: None,
-            ft2: None,
             ft2_active_dial: None,
-            ft2_version: 0,
             wspr: None,
             wspr_decoder: None,
             wspr_version: 0,
@@ -1005,8 +1001,6 @@ impl Inner {
                 qso_radio::rig::hamlib::port_type(self.s.hamlib_model) != qso_radio::rig::hamlib::PortType::Serial))
         {
             Some("Band Scout requires a directly controlled serial receiver.")
-        } else if self.ft2.is_some() {
-            Some("Stop FT2 listening before starting a survey.")
         } else if self.wspr_locked() {
             Some("Stop WSPR before starting a survey.")
         } else if self.receiver_busy() {
@@ -1297,7 +1291,7 @@ impl Inner {
     }
 
     pub fn can_start(&self) -> bool {
-        self.beacon.is_none() && self.super_hound.is_none() && self.ft2.is_none() && !self.wspr_locked() && !self.on_wspr_dial() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty()
+        self.beacon.is_none() && self.super_hound.is_none() && !self.wspr_locked() && !self.on_wspr_dial() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty()
             && self.s.my_grid.len() >= 4 && !self.tuning
             && (self.mode() != FtxMode::Ft2 || (self.ft2_tx_dial_ready() && self.ft2_tx_delay_ready()))
     }
@@ -1316,7 +1310,7 @@ impl Inner {
 
     pub(crate) fn set_ft2_dial(&mut self, hz: u64) -> Result<(), &'static str> {
         let band = crate::settings::valid_ft2_dial(hz).ok_or("Enter a dial in Hz within a supported band.")?;
-        if self.mode() != FtxMode::Ft2 || self.receiver_busy() || self.wspr_locked() || self.scout.locked() || self.ft2.is_some() {
+        if self.mode() != FtxMode::Ft2 || self.receiver_busy() || self.wspr_locked() || self.scout.locked() {
             return Err("Select FT2 and stop operation before setting its dial.");
         }
         if self.fx4cr_profile() && !qso_radio::rig::fx4cr::supports_tx(hz) {
@@ -1458,7 +1452,6 @@ impl Inner {
         let now = qso_common::now();
         if self.woke_from_sleep {
             self.beacon_stop();
-            self.ft2_stop();
             self.wspr_stop();
             self.invalidate_receive();
         }
@@ -1482,7 +1475,6 @@ impl Inner {
         }
         self.beacon_tick(qso_common::now());
         self.scout_tick(now);
-        self.ft2_tick(now);
         self.wspr_tick(now);
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
@@ -1541,7 +1533,7 @@ impl Inner {
             if self.processed.len() > 200 {
                 self.processed.retain(|s| *s > slot - 100);
             }
-            if self.beacon.is_none() && self.ft2.is_none() && !self.wspr_locked() {
+            if self.beacon.is_none() && !self.wspr_locked() {
                 self.finish_slot(slot, m);
             }
         }
@@ -2220,7 +2212,7 @@ impl Inner {
     pub(crate) fn super_hound_available(&self) -> bool {
         !self.shutting_down && !self.s.privacy_mode && self.beacon.is_none() && !self.wspr_locked() && !self.on_wspr_dial()
             && self.s.tx_delay <= FtxMode::TX_START && self.mode() == FtxMode::Ft8
-            && self.ft2.is_none() && !self.scout.locked() && !self.receiver_busy()
+            && !self.scout.locked() && !self.receiver_busy()
             && self.receive_identity().connected && !self.band().is_empty() && self.s.ptt_method != PttMethod::Vox
             && Calls::is_callsign(&self.s.my_call) && qso_common::Locator::is_grid(&self.s.my_grid)
             && (simulate() || (self.sfrx.is_some() && matches!(self.rx.state(), RxState::Running(_))))
@@ -2365,7 +2357,7 @@ impl Inner {
 
     fn superfox_permitted(&self, period: Period) -> bool {
         !self.s.privacy_mode && !self.shutting_down
-            && self.ft2.is_none() && !self.wspr_locked() && !self.scout.locked() && crate::sfrx::eligible(&period)
+            && !self.wspr_locked() && !self.scout.locked() && crate::sfrx::eligible(&period)
             && (if self.super_hound.is_some() {
                 !self.tuning && !self.tuner_busy() && !self.radio.transmitting() && !self.tx_queued()
                     && self.tuner_requested_at.is_none() && self.swr_alert.is_none() && !self.wsjtx_running
@@ -2497,7 +2489,6 @@ impl Inner {
             return;
         }
         self.sequence_epoch += 1;
-        self.ft2_stop();
         self.wspr_stop();
         self.ft2_active_dial = None;
         self.scout_stop("Survey stopped.", true);
@@ -2556,7 +2547,6 @@ impl Inner {
             self.phase = "Stopped".into();
         }
         self.sequence_epoch += 1;
-        self.ft2_stop();
         self.wspr_stop();
         self.ft2_active_dial = None;
         self.goals.reset_preference();
@@ -2595,7 +2585,7 @@ impl Inner {
 
     /// A click on a decode or a roster entry: call that station.
     pub fn call(&mut self, d: Decode) {
-        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if !self.can_start() {
@@ -2710,7 +2700,7 @@ impl Inner {
     }
 
     pub fn set_band(&mut self, b: &str) {
-        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         self.invalidate_receive();
@@ -2730,7 +2720,7 @@ impl Inner {
     }
 
     pub fn set_mode(&mut self, m: FtxMode) {
-        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if m == self.mode() {
@@ -2754,7 +2744,7 @@ impl Inner {
     }
 
     pub fn set_op_mode(&mut self, m: OpMode) {
-        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if self.op_mode() != m {
@@ -2770,7 +2760,7 @@ impl Inner {
     /// Manual: nothing is called by itself; you pick a station (or Call CQ) and that one QSO is
     /// worked, then it waits for you again. Automatic: Start runs the strategy.
     pub fn set_manual_control(&mut self, on: bool) {
-        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if self.s.manual_control != on {
@@ -2839,7 +2829,7 @@ impl Inner {
     }
 
     fn schedule_at(&mut self, plan: TxPlan, decision_at: f64) {
-        if self.on_wspr_dial() || self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.on_wspr_dial() || self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         let m = self.mode();
@@ -3271,7 +3261,7 @@ impl Inner {
     }
 
     fn start_tune(&mut self) {
-        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() {
@@ -3346,7 +3336,7 @@ impl Inner {
 
     /// The radio's automatic antenna tuner.
     pub fn auto_tune(&mut self) {
-        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() || self.tuning || self.tuner_busy() || self.tuner_requested_at.is_some() {
@@ -3391,7 +3381,7 @@ impl Inner {
 
     /// Copies station, radio and audio settings from WSJT-X again.
     pub fn import_wsjtx(&mut self) -> bool {
-        if simulate() || self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if simulate() || self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
             return false;
         }
         let Some(w) = qso_common::WsjtxSettings::load() else {
@@ -3422,7 +3412,7 @@ impl Inner {
     // MARK: Radio
 
     pub fn connect_radio(&mut self) {
-        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.active() {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.active() {
             return;
         }
         self.invalidate_receive();
@@ -3479,7 +3469,7 @@ impl Inner {
 
     /// Device enumeration and playback must not hold the station lock.
     fn play_sound(&self, name: &str, alarm: Option<u64>) {
-        if alarm.is_none() && (self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.active()) {
+        if alarm.is_none() && (self.beacon.is_some() || self.wspr_locked() || self.scout.active()) {
             return;
         }
         if simulate() {
@@ -4114,7 +4104,7 @@ mod tests {
         assert_eq!(phone["log"]["path"], "");
         exercise_external_rx(&api);
         exercise_scout(&api);
-        exercise_ft2(&api);
+        exercise_retired_ft2_controls(&api);
         exercise_goals(&api, &jobs_rx);
         exercise_awards(&api, &jobs_rx);
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
@@ -4137,7 +4127,7 @@ mod tests {
         // The closing station must reject a request arriving before the caller has finished shutdown.
         assert!(!api.perform("connect", None, true).ok);
         assert!(!api.perform("tune", Some("1"), true).ok);
-        for action in ["ft2Stop", "scoutStop", "goalSave", "historyClear", "potaEnd", "awardPreview"] {
+        for action in ["superHoundDisable", "scoutStop", "goalSave", "historyClear", "potaEnd", "awardPreview"] {
             let result = api.perform(action, None, true);
             assert!(!result.ok && result.message.contains("shutting down"), "{action}");
         }
@@ -4285,7 +4275,7 @@ mod tests {
         assert!(!api.perform("wsprStop", Some("unexpected"), true).ok);
         assert!(api.perform("wsprStop", None, false).ok);
         assert!(api.perform("wsprStart", Some(&request), true).ok);
-        for cmd in ["start", "callCQ", "tune", "autotune", "band", "ft2Start", "scoutStart", "testSound"] {
+        for cmd in ["start", "callCQ", "tune", "autotune", "band", "mode", "scoutStart", "testSound"] {
             assert!(!api.perform(cmd, None, true).ok, "{cmd}");
         }
         {
@@ -4358,30 +4348,19 @@ mod tests {
         assert!(snapshot()["active"].is_null());
     }
 
-    fn exercise_ft2(api: &crate::api::Api) {
+    fn exercise_retired_ft2_controls(api: &crate::api::Api) {
         use crate::web::Handler;
-        let dial = api.inner.lock().unwrap().radio.dial_hz().to_string();
-        assert!(!api.perform("ft2Start", Some(&dial), false).ok);
-        assert!(!api.perform("ft2Start", Some("0"), true).ok);
-        assert!(api.perform("ft2Start", Some(&dial), true).ok);
-        assert!(!api.perform("set", Some("soundOutput="), true).ok);
-        for cmd in ["start", "call", "callCQ", "band", "tune", "autotune", "scoutStart", "testSound"] {
-            assert!(!api.perform(cmd, None, true).ok, "{cmd}");
+        let dial = api.inner.lock().unwrap().radio.dial_hz();
+        let hz = dial.to_string();
+        // A stale browser must not create a hidden session or change the active mode.
+        for local in [true, false] {
+            assert!(!api.perform("ft2Start", Some(&hz), local).ok);
+            assert!(!api.perform("ft2Stop", None, local).ok);
+            assert!(!api.perform("mode", Some("ft2rx"), local).ok);
         }
-        {
-            let mut station = api.inner.lock().unwrap();
-            station.tick();
-            assert!(station.ft2.is_some() && !station.can_start());
-            assert!(!station.running && !station.tx_queued() && !station.radio.transmitting());
-        }
-        assert!(api.perform("halt", None, false).ok);
-        assert!(api.inner.lock().unwrap().ft2.is_none());
-        assert!(api.perform("ft2Start", Some(&dial), true).ok);
-        assert!(api.perform("ft2Stop", None, true).ok);
-        assert!(api.perform("ft2Start", Some(&dial), true).ok);
-        assert!(api.perform("disconnect", None, true).ok);
-        assert!(api.inner.lock().unwrap().ft2.is_none());
-        assert!(api.perform("connect", None, true).ok);
+        let station = api.inner.lock().unwrap();
+        assert_eq!(station.radio.dial_hz(), dial);
+        assert!(!station.running && !station.tx_queued() && !station.radio.transmitting());
     }
 
     fn exercise_external_rx(api: &crate::api::Api) {
@@ -4682,7 +4661,7 @@ mod tests {
         };
         start();
         assert!(!api.perform("beaconStart", Some(request), true).ok);
-        for action in ["start", "callCQ", "callStation", "tune", "autotune", "scoutStart", "ft2Start", "band", "testSound", "connect"] {
+        for action in ["start", "callCQ", "callStation", "tune", "autotune", "mode", "scoutStart", "band", "testSound", "connect"] {
             assert!(!api.perform(action, None, true).ok, "{action}");
         }
         assert!(!api.perform("set", Some("txDelay=0.1"), true).ok);
@@ -5022,8 +5001,8 @@ mod tests {
     }
 
     #[test]
-    fn ft2_operating_decodes_native_audio_and_retains_the_receive_only_lock() {
-        if !in_simulated_child("core::tests::ft2_operating_decodes_native_audio_and_retains_the_receive_only_lock") {
+    fn ft2_decodes_native_audio_while_stopped_and_waits_for_a_call() {
+        if !in_simulated_child("core::tests::ft2_decodes_native_audio_while_stopped_and_waits_for_a_call") {
             return;
         }
         let (jobs, jobs_rx) = mpsc::channel();
@@ -5065,12 +5044,8 @@ mod tests {
         assert!((heard.freq - 1234).abs() <= 5);
         assert!(station.engine.plan().is_none(), "the stale slot cannot plan a transmission");
 
-        assert!(station.ft2_start(Some("14085000")).ok);
-        assert!(!station.can_start());
-        assert!(!station.web_perform("ft2Dial", Some("14084000")).ok);
-        station.ft2_stop();
         assert!(station.can_start());
-        assert!(!station.running && !station.tx_queued());
+        assert!(!station.running && !station.tx_queued() && !station.radio.transmitting());
 
         // Preflight for the upcoming slot closes before the preceding slot ends.
         let upcoming = slot + 1;

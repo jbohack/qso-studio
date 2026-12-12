@@ -169,11 +169,6 @@ impl Handler for Api {
                 }
                 return ActionResult::ok();
             }
-            "ft2Start" => return me.ft2_start(value),
-            "ft2Stop" if value.is_none() => {
-                me.ft2_stop();
-                return ActionResult::ok();
-            }
             "scoutStart" => return match me.scout_start(value.unwrap_or("")) {
                 Ok(()) => ActionResult::ok(),
                 Err(reason) => ActionResult::fail(reason),
@@ -202,7 +197,7 @@ impl Handler for Api {
         }
         // During receive-only operation, let web_perform reject audio controls
         // under the same lock as the other station controls.
-        if me.ft2.is_none() && !me.scout.locked() {
+        if !me.scout.locked() {
             if let (Some(output), Some(devices)) = (selection, outputs) {
                 return me.set_sound_output(output, &devices);
             }
@@ -452,7 +447,7 @@ impl Inner {
             "now": now, "local": local, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "goal": self.web_goal(),
-            "ft2": self.ft2_state(), "receiveDialHz": self.radio.dial_hz(),
+            "receiveDialHz": self.radio.dial_hz(),
             "superHound": {
                 "enabled": self.super_hound.is_some(), "available": local && self.super_hound_available(),
                 "candidates": if local { self.super_hound_candidates(now) } else { vec![] },
@@ -468,7 +463,7 @@ impl Inner {
                 "wspr": if !self.s.privacy_mode { self.wspr_version.wrapping_add(self.wspr_history.version()).wrapping_add(self.wspr_reports.version()) } else { 0 },
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
                 "externalDecodes": self.external_rx.as_ref().map_or(0, |rx| rx.version)
-                    .wrapping_add(self.superfox_rx.as_ref().map_or(0, |rx| rx.version())).wrapping_add(self.ft2_version)
+                    .wrapping_add(self.superfox_rx.as_ref().map_or(0, |rx| rx.version()))
                     .wrapping_add(self.sfrx.as_ref().map_or(0, |rx| rx.version)),
                 "log": format!("{}|{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0), self.goals.evidence_version()),
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
@@ -483,7 +478,7 @@ impl Inner {
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
             "beacon": self.beacon_state(),
-            "startWhy": if self.can_start() { "" } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT" } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity" } else if self.wspr_locked() { "Stop WSPR before operating" } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial" } else if self.ft2.is_some() { "Stop FT2 receive-only listening first" }
+            "startWhy": if self.can_start() { "" } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT" } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity" } else if self.wspr_locked() { "Stop WSPR before operating" } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial" }
                 else if !self.radio_connected() { "Connect the radio to transmit" }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial" }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2" }
@@ -550,7 +545,6 @@ impl Inner {
             rows.extend(rx.iter().flat_map(|rx| rx.rows.iter()).map(|row| json!(row)));
             rows.extend(self.superfox_rx.iter().flat_map(|rx| rx.rows()).map(|row| json!(row)));
             rows.extend(self.sfrx.iter().flat_map(|rx| rx.rows.iter().cloned()));
-            rows.extend(self.ft2.iter().flat_map(|rx| rx.rows.iter().cloned()));
         }
         json!({"port": rx.map(|rx| rx.port), "superFoxRxEnabled": self.superfox_rx.is_some(),
             "sfrxEnabled": self.sfrx.is_some(), "sfrxFailed": self.sfrx.as_ref().is_some_and(|rx| rx.failed), "rows": rows})
@@ -862,11 +856,6 @@ impl Inner {
             }
             return ActionResult::ok();
         }
-        if self.ft2.is_some() && !matches!(action, "halt" | "stop" | "disconnect" | "dismissNotice" | "dismissSwr")
-            && !(action == "set" && value == Some("privacyMode=1"))
-        {
-            return ActionResult::fail("Stop FT2 listening before changing station controls.");
-        }
         if (self.scout.locked() && matches!(action,
             "start" | "callCQ" | "call" | "callStation" | "tune" | "autotune" | "mode" | "band" | "ft2Dial" |
             "set" | "manual" | "strategy" | "importWSJTX" | "testSound" | "txFreq" | "rxFreq" | "clearSpot" |
@@ -1175,7 +1164,6 @@ impl Inner {
                         self.halt_tx();
                     }
                     self.beacon_stop();
-                    self.ft2_stop();
                     self.wspr_clear();
                     if let Some(rx) = &mut self.sfrx { rx.clear(); }
                 }

@@ -305,14 +305,11 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 #externalDecodes .dline .m { white-space: normal; overflow-wrap: anywhere; flex: 1; }
 #externalDecodes .dline .ctry { flex: 0 1 auto; }
 #externalDecodes summary { cursor: pointer; }
-.ft2-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
-.ft2-controls .hint { flex: 1 1 210px; }
-#ft2Dash { margin-bottom: 8px; color: var(--accent); }
-#p-band.ft2-listening :is(.panes, #paneSeg, .filter-row, .band-operating) { display: none; }
+.superhound-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
+.superhound-controls .hint { flex: 1 1 210px; }
 #externalDecodeRows .dsep { color: var(--muted); }
-#externalDecodes .ft2-controls .btn { min-height: 44px; }
-.desk #externalDecodes .ft2-controls .btn { min-height: 30px; }
-#p-band.ft2-listening #externalDecodes .decodes { max-height: min(60vh, 540px); }
+#externalDecodes .superhound-controls .btn { min-height: 44px; }
+.desk #externalDecodes .superhound-controls .btn { min-height: 30px; }
 .dsep { display: flex; align-items: center; gap: 6px; padding: 4px 10px; font: 10.5px -apple-system, system-ui, sans-serif; color: var(--faint); }
 .dsep::before, .dsep::after { content: ""; flex: 1; height: 0.5px; background: var(--line); }
 .dline { display: flex; align-items: center; gap: 6px; padding: 4px 10px; min-height: 30px; }
