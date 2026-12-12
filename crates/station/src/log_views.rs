@@ -318,7 +318,13 @@ mod tests {
             let _ = current.install_log(result.pota.clone());
             let mut rebuilt = pota::Pota::default();
             let _ = rebuilt.install_log(pota::Index::load(&self.paths[0]).map(Arc::new));
-            assert_eq!(current.view(&settings, NOW), rebuilt.view(&settings, NOW));
+            // Compare the whole portable index independently of the process-wide simulation flag.
+            let snapshot = |pota: &pota::Pota| {
+                let mut view = pota.view(&settings, NOW);
+                view.as_object_mut().unwrap().remove("simulate");
+                view
+            };
+            assert_eq!(snapshot(&current), snapshot(&rebuilt));
         }
     }
 
