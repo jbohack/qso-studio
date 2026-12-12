@@ -927,7 +927,13 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 .pota-dash-body { display: grid; gap: 8px; margin: 10px 0; }
 .pota-content, .portable-workspace { display: grid; gap: 12px; align-items: start; }
 .portable-workspace { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.pota-history-card { grid-column: 1 / -1; }
+.pota-history-card, .pota-hunting { grid-column: 1 / -1; }
+.portable-tools { display: flex; flex-wrap: wrap; gap: 12px; align-items: start; }
+.portable-tools > details { flex: 1 1 260px; min-width: 0; margin: 0 0 12px; padding: 14px; }
+.portable-tools > details[open] { flex-basis: 100%; }
+.portable-tools > details > summary { font-size: 16px; cursor: pointer; font-weight: 650; }
+.portable-tools > details:not([open]) { display: block; }
+.portable-tools > details[hidden] { display: none; }
 .pota-card { display: grid; gap: 12px; padding: 14px; min-width: 0; margin: 0; }
 .pota-card h2 { font-size: 17px; margin: 0; }
 .pota-card form, .pota-park-rows { display: grid; gap: 10px; }
@@ -1054,8 +1060,7 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 #spotDraftText { user-select: text; overflow-wrap: anywhere; }
 #spotDraft .pota-actions { margin-top: 8px; }
 #huntProgram, #huntScope { width: auto; max-width: 100%; }
-.atlas-panel { margin-top: 12px; min-width: 0; }
-.atlas-panel > summary, .atlas-tools > summary { cursor: pointer; font-weight: 650; }
+.atlas-tools > summary { cursor: pointer; font-weight: 650; }
 .atlas-body { display: grid; gap: 12px; margin-top: 12px; }
 .atlas-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; }
 .atlas-fields > label { min-width: 0; display: grid; align-content: end; gap: 4px; }
@@ -1103,9 +1108,7 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 @media (max-width: 650px) {
   .atlas-workspace { grid-template-columns: minmax(0, 1fr); }
 }
-.activation-outlook { margin-bottom: 12px; }
 .activation-outlook[hidden] { display: none; }
-.activation-outlook > summary { cursor: pointer; font-size: 17px; font-weight: 650; }
 .activation-outlook p { margin: 8px 0; }
 .activation-outlook-samples { margin-top: 12px; }
 .activation-outlook-list { margin: 6px 0; padding-left: 20px; }

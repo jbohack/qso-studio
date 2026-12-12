@@ -43,6 +43,7 @@ impl Station {
 struct Activation {
     site: Draft,
     started: f64,
+    share_progress: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -192,6 +193,11 @@ impl Pota {
             self.last_issue = None;
             self.revision += 1;
         }
+        if !s.web_enabled {
+            if let Some(active) = self.active.as_mut() {
+                active.share_progress = false;
+            }
+        }
         if s.privacy_mode {
             self.spots.clear();
         }
@@ -284,15 +290,30 @@ impl Pota {
     }
 
     pub(crate) fn state(&self, s: &Settings, now: f64, local: bool) -> Value {
-        if !local || s.privacy_mode {
+        if s.privacy_mode {
             return Value::Null;
         }
         let active = self.active(s, now);
+        if !local {
+            if !s.web_enabled || !active.is_some_and(|a| a.share_progress) {
+                return Value::Null;
+            }
+            // Allow-list just the counters. Never forward a site, draft, spot, warning or QSO.
+            let parks: Vec<_> = self.park_progress(active).into_iter().map(|p| {
+                json!({"count": p["qsos"], "target": p["target"]})
+            }).collect();
+            let summit = self.summit_progress(active).map(|p| {
+                json!({"count": p["stations"], "target": p["target"]})
+            });
+            return json!({"countsOnly": true, "parks": parks, "summit": summit, "logStatus": self.log_status()});
+        }
         let partner = self.partner(s, now);
         let parks = active.map_or(&[][..], |a| a.site.parks.as_slice());
         json!({
             "revision": self.revision,
             "date": files::utc_day(now),
+            "canShare": s.web_enabled && active.is_some(),
+            "sharing": active.is_some_and(|a| a.share_progress),
             "activePark": parks.first().map(|p| &p.park),
             "activeParks": parks,
             "activeSummit": active.and_then(|a| a.site.summit.as_ref()),
@@ -378,6 +399,21 @@ pub(crate) fn perform(me: &mut Inner, action: &str, value: Option<&str>, jobs: &
     match action {
         "potaStart" | "potaResume" => draft::start(me, action, value, jobs, now),
         "potaEnd" | "potaClearDraft" => draft::end(me, jobs),
+        "potaShareProgress" => {
+            if !me.s.web_enabled || me.pota.active(&me.s, now).is_none() {
+                return ActionResult::fail("Enable web access and confirm a site before sharing progress");
+            }
+            let share = match value {
+                Some("1") => true,
+                Some("0") => false,
+                _ => return ActionResult::fail("Choose whether to share progress"),
+            };
+            if let Some(active) = me.pota.active.as_mut() {
+                active.share_progress = share;
+            }
+            me.pota.revision += 1;
+            ActionResult::ok()
+        }
         "potaConfirmPartner" => confirm_partner(me, value, now),
         "potaClearPartner" => {
             me.pota.partner = None;
@@ -587,6 +623,7 @@ mod tests {
                     grid: s.my_grid.clone(),
                 },
                 started: start,
+                share_progress: false,
             }),
             partner: Some(Partner {
                 station: Station::read(&s),
@@ -660,6 +697,7 @@ mod tests {
             active: Some(Activation {
                 site: site.clone(),
                 started: start,
+                share_progress: false,
             }),
             draft: Some(site),
             partner: Some(Partner {

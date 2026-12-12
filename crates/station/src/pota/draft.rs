@@ -162,11 +162,12 @@ pub(super) fn start(me: &mut Inner, action: &str, value: Option<&str>, jobs: &Se
             let start = site.station.matches(&me.s) && site.date == files::utc_day(now) && !operating(me);
             me.pota.draft = Some(site.clone());
             if start {
-                me.pota.active = Some(Activation { site, started: now });
+                me.pota.active = Some(Activation { site, started: now, share_progress: false });
                 me.sync_portable_grid();
                 me.pota.partner = None;
                 me.pota.last_issue = None;
-                me.notice = Some("Portable logging active".into());
+                me.pota.last_issue = None;
+                me.log("Portable logging active");
             } else {
                 me.notice = Some("Portable draft saved. Stop operating and confirm your station and UTC date".into());
             }
@@ -204,6 +205,7 @@ pub(super) fn end(me: &mut Inner, jobs: &Sender<Job>) -> ActionResult {
         return ActionResult::fail("Could not start the activation draft writer");
     }
     me.pota.active = None;
+    me.pota.last_issue = None;
     me.sync_portable_grid();
     me.pota.partner = None;
     me.pota.last_issue = None;

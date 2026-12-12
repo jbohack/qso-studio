@@ -212,22 +212,121 @@
 
       <section class="page" id="p-pota" aria-label="POTA / SOTA">
         <div id="potaUnavailable" class="empty" hidden></div>
-        <details class="card pota-card activation-outlook" id="activationOutlook" hidden>
-          <summary>Plan an activation</summary>
-          <p class="hint">Compare bands and UTC hours using listening history on this computer. Available locally with Privacy mode off.</p>
-          <form id="activationOutlookForm">
-            <div class="pota-fields">
-              <label>Planned site grid
-                <input class="search mono" id="activationOutlookGrid" placeholder="FN42 or FN42ab" maxlength="6" required autocomplete="off" autocapitalize="characters" spellcheck="false">
-              </label>
+        <div class="portable-tools">
+          <details class="card atlas-panel" id="atlasPanel" hidden>
+            <summary>Offline reference atlas</summary>
+            <div class="atlas-body">
+              <div class="hint">Search local park and summit lists. Reference markers show approximate locations. Check the park boundary or summit activation zone in the field.</div>
+              <form id="atlasSearchForm" class="atlas-fields" autocomplete="off">
+                <label class="atlas-wide">Reference or name
+                  <input class="search" id="atlasQuery" type="search" maxlength="100" placeholder="US-0123 or W1/HA-001">
+                </label>
+                <label>Program
+                  <select class="search" id="atlasProgram">
+                    <option value="">POTA and SOTA</option>
+                    <option value="pota">POTA</option>
+                    <option value="sota">SOTA</option>
+                  </select>
+                </label>
+                <label>Valid on (UTC)
+                  <input class="search" id="atlasDate" type="date">
+                </label>
+                <div class="pota-actions atlas-wide">
+                  <button class="btn primary" type="submit">Search</button>
+                  <label class="atlas-check"><input type="checkbox" id="atlasSaved"> Saved only</label>
+                </div>
+              </form>
+              <div class="atlas-workspace">
+                <div class="atlas-position">
+                  <h3>Portable position</h3>
+                  <form id="atlasCoordinateForm" class="atlas-fields" autocomplete="off">
+                    <label>Latitude
+                      <input class="search mono" id="atlasLatitude" type="number" inputmode="decimal" min="-90" max="90" step="any" required>
+                    </label>
+                    <label>Longitude
+                      <input class="search mono" id="atlasLongitude" type="number" inputmode="decimal" min="-180" max="180" step="any" required>
+                    </label>
+                    <button class="btn atlas-wide" type="submit">Use these coordinates</button>
+                  </form>
+                  <form id="atlasLocatorForm" class="atlas-fields" autocomplete="off">
+                    <label class="atlas-wide">Maidenhead locator
+                      <input class="search mono" id="atlasLocator" maxlength="6" placeholder="FN42 or FN42AB" required autocapitalize="characters" spellcheck="false">
+                    </label>
+                    <button class="btn atlas-wide" type="submit">Use this locator</button>
+                  </form>
+                  <div class="pota-actions">
+                    <button class="btn" id="atlasGps" type="button">Get device location</button>
+                    <button class="btn" id="atlasClearPosition" type="button" hidden>Clear position</button>
+                    <button class="btn" id="atlasUseGrid" type="button" hidden>Copy grid to activation</button>
+                  </div>
+                  <div class="hint" id="atlasPositionStatus" role="status"></div>
+                </div>
+                <div>
+                  <div class="atlas-map" id="atlasMap" role="group" aria-label="Reference distance and bearing plot"></div>
+                  <div class="hint" id="atlasMapCaption"></div>
+                </div>
+              </div>
+              <div class="hint" id="atlasSources"></div>
+              <div class="hint" id="atlasSearchStatus" role="status"></div>
+              <div class="pota-list" id="atlasResults"></div>
+              <details class="atlas-tools">
+                <summary>Import or add references</summary>
+                <p class="hint">Place a regional <code>pota.csv</code> or a SOTA <code>sota.csv</code> summit list in <code>catalog-imports</code> inside QSO Studio’s data folder. Import a file up to 64 MiB to make its references available offline.</p>
+                <div class="pota-actions">
+                  <button class="btn" id="atlasImportPota" type="button">Import POTA list</button>
+                  <button class="btn" id="atlasImportSota" type="button">Import SOTA list</button>
+                </div>
+                <form id="atlasManualForm" class="atlas-fields" autocomplete="off">
+                  <label>Program
+                    <select class="search" id="atlasManualProgram">
+                      <option value="pota">POTA</option>
+                      <option value="sota">SOTA</option>
+                    </select>
+                  </label>
+                  <label>Reference
+                    <input class="search mono" id="atlasManualRef" maxlength="20" required autocapitalize="characters" spellcheck="false">
+                  </label>
+                  <label>Name <span class="hint">(optional)</span>
+                    <input class="search" id="atlasManualName" maxlength="120">
+                  </label>
+                  <label>Region <span class="hint">(optional)</span>
+                    <input class="search mono" id="atlasManualRegion" maxlength="24" autocapitalize="characters" spellcheck="false">
+                  </label>
+                  <label>Reference latitude <span class="hint">(optional)</span>
+                    <input class="search mono" id="atlasManualLat" type="number" inputmode="decimal" min="-90" max="90" step="any">
+                  </label>
+                  <label>Reference longitude <span class="hint">(optional)</span>
+                    <input class="search mono" id="atlasManualLon" type="number" inputmode="decimal" min="-180" max="180" step="any">
+                  </label>
+                  <label>Valid from (UTC) <span class="hint">(optional)</span>
+                    <input class="search" id="atlasManualFrom" type="date">
+                  </label>
+                  <label>Valid until (UTC) <span class="hint">(optional)</span>
+                    <input class="search" id="atlasManualTo" type="date">
+                  </label>
+                  <button class="btn atlas-wide" type="submit">Save manual reference</button>
+                </form>
+                <div class="hint" id="atlasToolsStatus" role="status"></div>
+              </details>
             </div>
-            <div class="pota-actions">
-              <button class="btn primary" type="submit" id="activationOutlookRun">Compare listening history</button>
-              <button class="btn" type="button" id="activationOutlookCopyGrid" hidden>Use activation grid</button>
-            </div>
-          </form>
-          <div id="activationOutlookResult" aria-live="polite"></div>
-        </details>
+          </details>
+          <details class="card pota-card activation-outlook" id="activationOutlook" hidden>
+            <summary>Plan an activation</summary>
+            <p class="hint">Compare bands and UTC hours using listening history on this computer. Available locally with Privacy mode off.</p>
+            <form id="activationOutlookForm">
+              <div class="pota-fields">
+                <label>Planned site grid
+                  <input class="search mono" id="activationOutlookGrid" placeholder="FN42 or FN42ab" maxlength="6" required autocomplete="off" autocapitalize="characters" spellcheck="false">
+                </label>
+              </div>
+              <div class="pota-actions">
+                <button class="btn primary" type="submit" id="activationOutlookRun">Compare listening history</button>
+                <button class="btn" type="button" id="activationOutlookCopyGrid" hidden>Use activation grid</button>
+              </div>
+            </form>
+            <div id="activationOutlookResult" aria-live="polite"></div>
+          </details>
+        </div>
         <div class="pota-content" id="potaContent" hidden>
           <div class="portable-workspace">
             <section class="card pota-card pota-activation" aria-labelledby="potaActivationTitle">
@@ -276,6 +375,7 @@
                   <a id="spotSotaLink" class="pota-site" target="_blank" rel="noopener noreferrer" href="https://sotawatch.sota.org.uk/en/">Open SOTAwatch</a>
                 </div>
               </details>
+              <button class="btn" type="button" id="potaShare" hidden>Share counts on LAN</button>
               <button class="btn" type="button" id="potaEnd" hidden>End activation logging</button>
               <div class="hint" id="potaActivationHint" role="status" hidden></div>
               <div class="pota-message" id="potaActivationMessage" role="status" hidden></div>
@@ -308,6 +408,25 @@
                 <div class="pota-message" id="potaPartnerMessage" role="status" hidden></div>
               </form>
             </section>
+            <section class="card pota-card pota-hunting" aria-labelledby="potaSpotsTitle">
+              <div class="pota-actions">
+                <h2 id="potaSpotsTitle">Hunt parks and chase summits</h2>
+                <button class="btn small" id="potaRefresh" type="button">Refresh POTA</button>
+                <button class="btn small" id="sotaRefresh" type="button">Refresh SOTA</button>
+              </div>
+              <div class="hint" id="potaSpotsStatus" aria-live="polite"></div>
+              <div class="pota-actions">
+                <select class="search" id="huntProgram" aria-label="Spot program">
+                  <option value="">Both programs</option><option>POTA</option><option>SOTA</option>
+                </select>
+                <select class="search" id="huntScope" aria-label="Spot filter">
+                  <option value="">All spots</option><option value="heard">Heard here</option>
+                  <option value="band">Current band</option><option value="new">New references</option>
+                </select>
+              </div>
+              <div class="hint">Heard here matches the last two minutes of local decodes. New references use this callsign’s local log. Check the call and reference before confirming.</div>
+              <div id="potaSpots"></div>
+            </section>
             <section class="card pota-card pota-history-card" aria-labelledby="potaHistoryTitle">
               <h2 id="potaHistoryTitle">History and exports</h2>
               <div class="hint">Review each file by UTC day. For parks with multiple locations, confirm the location in the <a class="pota-site" href="https://pota.app/#/user/logs" target="_blank" rel="noopener noreferrer">POTA log uploader</a>.</div>
@@ -324,123 +443,7 @@
               </section>
             </section>
           </div>
-          <section class="card pota-card" aria-labelledby="potaSpotsTitle">
-            <div class="pota-actions">
-              <h2 id="potaSpotsTitle">Hunt parks and chase summits</h2>
-              <button class="btn small" id="potaRefresh" type="button">Refresh POTA</button>
-              <button class="btn small" id="sotaRefresh" type="button">Refresh SOTA</button>
-            </div>
-            <div class="hint" id="potaSpotsStatus" aria-live="polite"></div>
-            <div class="pota-actions">
-              <select class="search" id="huntProgram" aria-label="Spot program">
-                <option value="">Both programs</option><option>POTA</option><option>SOTA</option>
-              </select>
-              <select class="search" id="huntScope" aria-label="Spot filter">
-                <option value="">All spots</option><option value="heard">Heard here</option>
-                <option value="band">Current band</option><option value="new">New references</option>
-              </select>
-            </div>
-            <div class="hint">Heard here matches the last two minutes of local decodes. New references use this callsign’s local log. Check the call and reference before confirming.</div>
-            <div id="potaSpots"></div>
-          </section>
         </div>
-        <details class="card atlas-panel" id="atlasPanel" hidden>
-          <summary>Offline reference atlas</summary>
-          <div class="atlas-body">
-            <div class="hint">Search local park and summit lists. Reference markers show approximate locations. Check the park boundary or summit activation zone in the field.</div>
-            <form id="atlasSearchForm" class="atlas-fields" autocomplete="off">
-              <label class="atlas-wide">Reference or name
-                <input class="search" id="atlasQuery" type="search" maxlength="100" placeholder="US-0123 or W1/HA-001">
-              </label>
-              <label>Program
-                <select class="search" id="atlasProgram">
-                  <option value="">POTA and SOTA</option>
-                  <option value="pota">POTA</option>
-                  <option value="sota">SOTA</option>
-                </select>
-              </label>
-              <label>Valid on (UTC)
-                <input class="search" id="atlasDate" type="date">
-              </label>
-              <div class="pota-actions atlas-wide">
-                <button class="btn primary" type="submit">Search</button>
-                <label class="atlas-check"><input type="checkbox" id="atlasSaved"> Saved only</label>
-              </div>
-            </form>
-            <div class="atlas-workspace">
-              <div class="atlas-position">
-                <h3>Portable position</h3>
-                <form id="atlasCoordinateForm" class="atlas-fields" autocomplete="off">
-                  <label>Latitude
-                    <input class="search mono" id="atlasLatitude" type="number" inputmode="decimal" min="-90" max="90" step="any" required>
-                  </label>
-                  <label>Longitude
-                    <input class="search mono" id="atlasLongitude" type="number" inputmode="decimal" min="-180" max="180" step="any" required>
-                  </label>
-                  <button class="btn atlas-wide" type="submit">Use these coordinates</button>
-                </form>
-                <form id="atlasLocatorForm" class="atlas-fields" autocomplete="off">
-                  <label class="atlas-wide">Maidenhead locator
-                    <input class="search mono" id="atlasLocator" maxlength="6" placeholder="FN42 or FN42AB" required autocapitalize="characters" spellcheck="false">
-                  </label>
-                  <button class="btn atlas-wide" type="submit">Use this locator</button>
-                </form>
-                <div class="pota-actions">
-                  <button class="btn" id="atlasGps" type="button">Get device location</button>
-                  <button class="btn" id="atlasClearPosition" type="button" hidden>Clear position</button>
-                  <button class="btn" id="atlasUseGrid" type="button" hidden>Copy grid to activation</button>
-                </div>
-                <div class="hint" id="atlasPositionStatus" role="status"></div>
-              </div>
-              <div>
-                <div class="atlas-map" id="atlasMap" role="group" aria-label="Reference distance and bearing plot"></div>
-                <div class="hint" id="atlasMapCaption"></div>
-              </div>
-            </div>
-            <div class="hint" id="atlasSources"></div>
-            <div class="hint" id="atlasSearchStatus" role="status"></div>
-            <div class="pota-list" id="atlasResults"></div>
-            <details class="atlas-tools">
-              <summary>Import or add references</summary>
-              <p class="hint">Place a regional <code>pota.csv</code> or a SOTA <code>sota.csv</code> summit list in <code>catalog-imports</code> inside QSO Studio’s data folder. Import a file up to 64 MiB to make its references available offline.</p>
-              <div class="pota-actions">
-                <button class="btn" id="atlasImportPota" type="button">Import POTA list</button>
-                <button class="btn" id="atlasImportSota" type="button">Import SOTA list</button>
-              </div>
-              <form id="atlasManualForm" class="atlas-fields" autocomplete="off">
-                <label>Program
-                  <select class="search" id="atlasManualProgram">
-                    <option value="pota">POTA</option>
-                    <option value="sota">SOTA</option>
-                  </select>
-                </label>
-                <label>Reference
-                  <input class="search mono" id="atlasManualRef" maxlength="20" required autocapitalize="characters" spellcheck="false">
-                </label>
-                <label>Name <span class="hint">(optional)</span>
-                  <input class="search" id="atlasManualName" maxlength="120">
-                </label>
-                <label>Region <span class="hint">(optional)</span>
-                  <input class="search mono" id="atlasManualRegion" maxlength="24" autocapitalize="characters" spellcheck="false">
-                </label>
-                <label>Reference latitude <span class="hint">(optional)</span>
-                  <input class="search mono" id="atlasManualLat" type="number" inputmode="decimal" min="-90" max="90" step="any">
-                </label>
-                <label>Reference longitude <span class="hint">(optional)</span>
-                  <input class="search mono" id="atlasManualLon" type="number" inputmode="decimal" min="-180" max="180" step="any">
-                </label>
-                <label>Valid from (UTC) <span class="hint">(optional)</span>
-                  <input class="search" id="atlasManualFrom" type="date">
-                </label>
-                <label>Valid until (UTC) <span class="hint">(optional)</span>
-                  <input class="search" id="atlasManualTo" type="date">
-                </label>
-                <button class="btn atlas-wide" type="submit">Save manual reference</button>
-              </form>
-              <div class="hint" id="atlasToolsStatus" role="status"></div>
-            </details>
-          </div>
-        </details>
       </section>
 
       <!-- Map -->

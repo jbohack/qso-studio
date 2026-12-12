@@ -304,7 +304,7 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
         assert!(!remote_control("set", Some(&format!("{key}=1"))), "{key}");
     }
     for action in ["potaStart", "potaEnd", "potaConfirmPartner", "potaClearPartner", "potaRefreshSpots", "potaRefreshSummitSpots",
-        "potaResume", "potaClearDraft"] {
+        "potaResume", "potaClearDraft", "potaShareProgress"] {
         assert!(!remote_control(action, None), "{action}");
     }
     for action in ["verifyFox", "superHoundEnable", "superHoundCall", "superHoundDisable",

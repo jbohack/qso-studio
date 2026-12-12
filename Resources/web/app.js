@@ -429,7 +429,7 @@ function fetchForPage(force = false) {
       : goalRowsKey() + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000);
     if ((!fieldBatterySaver() || !document.hidden) && changed("map", mapKey)) loadMap();
   }
-  if (page === "pota" && potaReady() && changed("pota", JSON.stringify([potaKey(), Math.floor(S.now / 60)]))) loadPota();
+  if ((page === "pota" || (page === "roster" && POTA)) && potaReady() && changed("pota", JSON.stringify([potaKey(), Math.floor(S.now / 60)]))) loadPota();
   if (page === "log" && changed("log", awardKey())) loadLog();
   if (page === "stats") {
     if (awardSubview === "overview" && changed("stats", JSON.stringify([v.log, S.privacy]))) loadStats();
@@ -2022,7 +2022,7 @@ $("rGoalFilter").addEventListener("click", () => {
 });
 
 function renderRoster() {
-  const spots = rosterSpots(), spotKey = [...spots];
+  const spots = rosterSpots(), spotKey = [[...spots], S.pota?.revision];
   const goal = !S?.privacy && S?.goal;
   if (rosterGoalId !== goal?.id) rosterGoalId = null;
   const matches = !!rosterGoalId;
@@ -2134,6 +2134,7 @@ async function loadPota() {
     POTA = data;
     potaIdentity = identity;
     if (page === "pota") renderPotaPage();
+    if (page === "roster") renderRoster();
   } catch {
     delete seen.pota;
   }
@@ -2162,7 +2163,7 @@ function renderPota() {
     closePotaExport();
     delete seen.pota;
   }
-  renderPotaDashboard(usable ? S.pota : null);
+  renderPotaDashboard(usable || (!S?.privacy && S?.pota?.countsOnly) ? S.pota : null);
   if (potaMapSpot && !potaFreshSpot(potaMapSpot)) {
     potaMapMarker?.remove();
     potaMapMarker = potaMapSpot = null;
@@ -2180,6 +2181,17 @@ function renderPota() {
 
 function renderPotaDashboard(state) {
   const dash = $("potaDash");
+  if (state?.countsOnly) {
+    const counts = [...state.parks.map((p, i) => "Park " + (i + 1) + " · " + p.count + "/" + p.target)];
+    if (state.summit) counts.push("Summit · " + state.summit.count + "/" + state.summit.target);
+    const offline = document.body.classList.contains("stale");
+    dash.hidden = false;
+    $("potaDashOpen").hidden = true;
+    $("potaDashSummary").textContent = join(offline ? "Offline" : "POTA / SOTA",
+      state.logStatus === "ready" ? counts.join(" · ") : "Checking log…");
+    fill($("potaDashBody"), "shared", () => h("div", { class: "hint", text: "Counts only. Manage this activation on the station computer." }));
+    return;
+  }
   const parks = state?.activeParks?.map((p) => p.park) || (state?.activePark ? [state.activePark] : []);
   const refs = [...parks, state?.activeSummit].filter(Boolean);
   dash.hidden = !state || (!refs.length && !state.draft);
@@ -2198,8 +2210,9 @@ function renderPotaDashboard(state) {
   const stale = document.body.classList.contains("stale");
   $("potaDashSummary").textContent = join("POTA / SOTA", status, stale ? "Offline" : "");
   $("potaDashOpen").hidden = !potaReady();
-  fill($("potaDashBody"), JSON.stringify([state.date, refs, progress, summit, state.draft, state.logStatus]), () => refs.length ? [
-    h("div", { class: "hint", text: join(...refs, `UTC day ${potaDate(state.date)}`, "Next POTA day starts at 00:00 UTC") }),
+  fill($("potaDashBody"), JSON.stringify([state.date, refs, progress, summit, state.draft, state.logStatus, state.lastIssue]), () => refs.length ? [
+    state.lastIssue && h("div", { class: "hint", text: state.lastIssue }),
+    h("div", { class: "hint", text: join(...refs, `UTC day ${potaDate(state.date)}`, "Reconfirm at 00:00 UTC") }),
     renderPortableProgress(progress, summit, ready, 10),
   ] : h("div", { class: "hint", text: "Confirm your station and field location to resume tagging contacts." }));
 }
@@ -2212,7 +2225,7 @@ function renderPortableProgress(parks, summit, ready, parkTarget) {
     ready ? h("progress", { max: target, value: Math.min(count, target), "aria-label": `${program} progress for ${ref}` }) : null,
     h("div", { class: "hint", text: ready ? detail : "Saved progress unavailable" }),
     ready && p.lastQso ? h("div", { class: "hint", text: portableLastQso(p.lastQso) }) : null,
-    ready && p.warnings?.length ? h("div", { class: "hint", text: p.warnings[0] }) : null);
+    ready && p.warnings?.length ? h("div", { class: "hint", text: p.warnings.at(-1) }) : null);
   if (!parks.length && !summit) return null;
   return h("div", { class: "pota-progress" },
     parks.map((p) => tile(p, "POTA", join(p.day.park, p.day.location), p.qsos, p.target || parkTarget,
@@ -2256,6 +2269,9 @@ function renderPotaPage() {
   $("potaResume").disabled = !draft || !can || !!blocked || waiting;
   $("potaActivationHint").textContent = saving ? "Saving activation changes…" : blocked || POTA.lastIssue || "";
   $("potaActivationHint").hidden = !$("potaActivationHint").textContent;
+  $("potaShare").hidden = !active || !S.pota.canShare;
+  $("potaShare").disabled = !can || waiting;
+  $("potaShare").textContent = S.pota.sharing ? "Stop sharing counts on LAN" : "Share counts on LAN";
   $("potaEnd").hidden = !active;
   $("potaEnd").disabled = !can || !!blocked || waiting;
   $("potaDraft").hidden = !draft;
@@ -2387,7 +2403,8 @@ async function loadHuntRoster() {
   huntRoster = null;
   try {
     const rows = await getJSON("/api/roster");
-    if (seq !== huntRequest || !potaOnline() || !POTA || stamp !== huntKey()) return;
+    if (seq !== huntRequest || !potaReady() || !POTA) return;
+    if (!potaOnline() || stamp !== huntKey()) { huntStamp = ""; return; }
     huntRoster = rows;
     if (page === "pota") renderPotaSpots();
   } catch {
@@ -2414,10 +2431,21 @@ function rosterSpots() {
   return badges;
 }
 
+function huntTag(spot) {
+  const summit = spot.program === "SOTA";
+  const worked = summit ? POTA.workedSummits : POTA.workedParks;
+  const cross = summit
+    ? S.pota.activeSummit && S.pota.activeSummit !== spot.reference
+    : S.pota.activePark && !S.pota.activeParks.some(p => p.park === spot.reference);
+  return join(cross ? (summit ? "S2S?" : "P2P?") : "", spot.reference,
+    POTA.logStatus === "ready" && !worked?.includes(spot.reference) ? "New" : "");
+}
+
 function huntBadge(matches, call) {
   return (matches.get(call) || []).map(spot => h("button", {
-    type: "button", class: "btn small hunt-ref", text: spot.reference,
-    title: "Review this " + spot.program + " reference before logging",
+    type: "button", class: "btn small hunt-ref", text: huntTag(spot),
+    title: join(spot.source || spot.program, new Date(spot.at * 1000).toISOString().slice(11, 16) + " UTC",
+      "Review this " + spot.program + " reference before logging"),
     onclick: () => reviewPotaSpot(spot),
   }));
 }
@@ -2643,6 +2671,9 @@ $("potaResume").addEventListener("click", () => {
     summit: draft.summit || "", grid: draft.grid || "" }, "potaActivationMessage");
 });
 $("potaDiscard").addEventListener("click", () => potaAction("potaClearDraft", null, "potaActivationMessage"));
+$("potaShare").addEventListener("click", () => {
+  if (potaOnline() && S.pota.canShare) act("potaShareProgress", S.pota.sharing ? "0" : "1");
+});
 $("potaEnd").addEventListener("click", () => potaAction("potaEnd", null, "potaActivationMessage"));
 $("potaClearPartner").addEventListener("click", () => potaAction("potaClearPartner", null, "potaPartnerMessage"));
 $("potaExportClose").addEventListener("click", () => closePotaExport(true));
@@ -4083,7 +4114,7 @@ async function loadSettings() {
       row(d.lotw.status, h("div", { class: "btn-row" },
         d.lotw.queued > 0 || d.lotw.storageFailed ? h("button", { class: "btn small", disabled: !can || d.lotw.busy, onclick: () => act("lotwRetry") }, "Retry Now") : null,
         h("button", { class: "btn small", disabled: !can || d.lotw.busy || d.lotw.tqsl === false,
-          onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO in QSO Studio's log goes through TQSL. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload Whole Log"))),
+          onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO goes through TQSL, including field contacts. Check the signing location for mixed-location logs. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload Whole Log"))),
       row("Matched confirmations", h("button", { class: "btn small", onclick: () => {
         $("awardSettings").scrollIntoView({ block: "start" });
         $("awardSettings").querySelector("h4")?.focus({ preventScroll: true });

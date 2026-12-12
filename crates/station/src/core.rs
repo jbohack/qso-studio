@@ -5380,7 +5380,23 @@ mod tests {
             }
             step(&mut me);
         }
+        // Exercise state serialization without opening a listener.
+        assert!(!me.pota_action("potaShareProgress", Some("1")).ok);
+        me.s.web_enabled = true;
+        assert!(!me.pota_action("potaShareProgress", Some("yes")).ok);
+        assert!(me.pota_action("potaShareProgress", Some("1")).ok);
+        let shared = me.pota.state(&me.s, now, false);
+        assert_eq!(shared["countsOnly"], true);
+        assert_eq!(shared["parks"].as_array().unwrap().len(), 2);
+        assert_eq!(shared["summit"]["target"], 4);
+        for private in ["CN89", "K1ABC", "DL1XYZ", "CA-", "VE7", "DM/", "DE-", "draft", "lastQso"] {
+            assert!(!shared.to_string().contains(private));
+        }
+        me.s.privacy_mode = true;
+        assert!(me.pota.state(&me.s, now, false).is_null());
+        me.s.privacy_mode = false;
         me.check_field_day(now + 86_400.);
+        assert!(me.pota.state(&me.s, now + 86_400., false).is_null());
         assert_eq!(me.engine.settings.my_grid, "FN42");
         assert!(!me.tx_queued());
         let recovered = crate::pota::Pota::recover_draft();

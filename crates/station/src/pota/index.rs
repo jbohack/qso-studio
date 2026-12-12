@@ -597,8 +597,8 @@ mod tests {
             qso("K5ABC", "20m", "150100"),
             qso("K6ABC", "20m", "150200"),
             qso("K7ABC", "20m", "150300"),
-            qso("K4ABC/P", "40m", "155600"),
-            qso("K4ABC/P", "40m", "155700"),
+            qso("K9ABC/P", "40m", "155600"),
+            qso("K9ABC/P", "40m", "155700"),
         ];
         contacts[0].insert("sota_ref".into(), "W4C/CM-001".into());
         contacts[0].insert("pota_ref".into(), "US-0999,US-0998".into());
@@ -667,6 +667,7 @@ mod tests {
         assert_eq!(rows[3][8], "W4C/CM-001");
         assert!(rows[3][9].contains("FT4 Tx:-19 Rx:+02"));
         assert_eq!(rows[4][5], "7.049000MHz");
+        assert_eq!(rows[4][7], "K9ABC/P");
     }
 
     #[test]
