@@ -35,6 +35,8 @@
       <div class="top-right">
         <button class="btn small" id="topSkip" hidden></button>
         <button class="btn small toggle" id="topZoom" hidden title="The map follows the action. Moving the map turns this off.">Auto Zoom</button>
+        <button class="btn small danger-outline" id="topScoutStop" hidden>Stop scout</button>
+        <button class="btn small danger-outline" id="topWsprStop" hidden>Stop WSPR</button>
         <button class="btn small danger-outline" id="topHalt" hidden>Halt Tx</button>
         <span class="txbadge" id="txBadge"></span>
       </div>
@@ -45,6 +47,11 @@
       <!-- Dashboard -->
       <section class="page" id="p-dash">
         <div class="notices" id="dNotices"></div>
+        <details class="card pota-dash" id="potaDash" hidden>
+          <summary id="potaDashSummary"></summary>
+          <div class="pota-dash-body" id="potaDashBody"></div>
+          <button type="button" class="btn small" id="potaDashOpen">Open POTA / SOTA</button>
+        </details>
         <div class="card controls" id="controls">
           <div class="status-row">
             <div class="status-icon" id="stIcon"></div>
@@ -72,6 +79,8 @@
             </div>
             <button class="btn small" id="clearSpot">Clear Spot</button>
             <button class="btn small toggle dx-toggle">DX only</button>
+            <button class="btn small" id="dashGoal" data-compact="Goals">Goals</button>
+            <button type="button" class="btn small wspr-dash" id="wsprDash">WSPR</button>
             <button class="btn small" id="dashTune">Tune</button>
             <button class="btn small" id="dashAtu">Antenna Tuner</button>
             <div class="meta">
@@ -138,21 +147,30 @@
         <div class="card">
           <div class="form-grid">
             <label>Mode</label><div class="seg" id="bMode"></div>
-            <label>Band</label><div><select id="bBand" class="select"></select> <span class="hint" id="bBandHint"></span></div>
-            <label>Tx / Rx</label>
-            <div class="wrap-row">
+            <label>Band</label><div><select id="bBand" class="select"></select> <button class="btn small" type="button" id="ft2Dial" hidden>Set FT2 dial</button> <span class="hint" id="bBandHint"></span></div>
+            <label class="band-operating">Tx / Rx</label>
+            <div class="wrap-row band-operating">
               <div class="stepper tx" id="bTx"><button data-d="-10">−</button><span class="mono">Tx</span><button data-d="10">+</button></div>
               <div class="stepper rx" id="bRx"><button data-d="-10">−</button><span class="mono">Rx</span><button data-d="10">+</button></div>
               <button class="btn small" id="bClear">Clear Spot</button>
             </div>
-            <label>Tune</label>
-            <div class="wrap-row">
+            <label class="band-operating">Tune</label>
+            <div class="wrap-row band-operating">
               <button class="btn" id="tuneBtn">Tune</button>
               <button class="btn" id="autotuneBtn">Antenna Tuner</button>
               <div class="hint" id="tuneHint"></div>
             </div>
           </div>
         </div>
+        <details class="card" id="externalDecodes">
+          <summary class="panel-title" id="externalDecodeTitle">SuperFox and external decodes</summary>
+          <div class="superhound-controls">
+            <button class="btn small primary" type="button" id="superHound">Enable Super Hound</button>
+            <span class="hint" id="superHoundStatus" role="status"></span>
+          </div>
+          <p class="hint" id="externalDecodeHint"></p>
+          <div class="decodes" id="externalDecodeRows" tabindex="0" aria-label="SuperFox and external decodes"></div>
+        </details>
         <div class="filter-row">
           <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
           <button class="btn small toggle dx-toggle">DX only</button>
@@ -176,9 +194,256 @@
         <div class="filter-row">
           <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
           <button class="btn small toggle dx-toggle">DX only</button>
+          <button class="btn small toggle" id="rGoalFilter" aria-pressed="false" hidden>Matches goal</button>
         </div>
+        <div class="caption" id="potaRosterNotice" hidden></div>
+        <div class="caption" id="pathRosterNotice" hidden></div>
         <div class="caption" id="rCaption"></div>
         <div class="list cards" id="rList"></div>
+      </section>
+
+      <section class="page" id="p-goals">
+        <div class="goals-content">
+          <div id="goalCurrent"></div>
+          <div id="goalEditor" hidden></div>
+          <div id="goalSaved"></div>
+        </div>
+      </section>
+
+      <section class="page" id="p-pota" aria-label="POTA / SOTA">
+        <div id="potaUnavailable" class="empty" hidden></div>
+        <div class="portable-tools">
+          <details class="card atlas-panel" id="atlasPanel" hidden>
+            <summary>Offline reference atlas</summary>
+            <div class="atlas-body">
+              <div class="hint">Search local park and summit lists. Reference markers show approximate locations. Check the park boundary or summit activation zone in the field.</div>
+              <form id="atlasSearchForm" class="atlas-fields" autocomplete="off">
+                <label class="atlas-wide">Reference or name
+                  <input class="search" id="atlasQuery" type="search" maxlength="100" placeholder="US-0123 or W1/HA-001">
+                </label>
+                <label>Program
+                  <select class="search" id="atlasProgram">
+                    <option value="">POTA and SOTA</option>
+                    <option value="pota">POTA</option>
+                    <option value="sota">SOTA</option>
+                  </select>
+                </label>
+                <label>Valid on (UTC)
+                  <input class="search" id="atlasDate" type="date">
+                </label>
+                <div class="pota-actions atlas-wide">
+                  <button class="btn primary" type="submit">Search</button>
+                  <label class="atlas-check"><input type="checkbox" id="atlasSaved"> Saved only</label>
+                </div>
+              </form>
+              <div class="atlas-workspace">
+                <div class="atlas-position">
+                  <h3>Portable position</h3>
+                  <form id="atlasCoordinateForm" class="atlas-fields" autocomplete="off">
+                    <label>Latitude
+                      <input class="search mono" id="atlasLatitude" type="number" inputmode="decimal" min="-90" max="90" step="any" required>
+                    </label>
+                    <label>Longitude
+                      <input class="search mono" id="atlasLongitude" type="number" inputmode="decimal" min="-180" max="180" step="any" required>
+                    </label>
+                    <button class="btn atlas-wide" type="submit">Use these coordinates</button>
+                  </form>
+                  <form id="atlasLocatorForm" class="atlas-fields" autocomplete="off">
+                    <label class="atlas-wide">Maidenhead locator
+                      <input class="search mono" id="atlasLocator" maxlength="6" placeholder="FN42 or FN42AB" required autocapitalize="characters" spellcheck="false">
+                    </label>
+                    <button class="btn atlas-wide" type="submit">Use this locator</button>
+                  </form>
+                  <div class="pota-actions">
+                    <button class="btn" id="atlasGps" type="button">Get device location</button>
+                    <button class="btn" id="atlasClearPosition" type="button" hidden>Clear position</button>
+                    <button class="btn" id="atlasUseGrid" type="button" hidden>Copy grid to activation</button>
+                  </div>
+                  <div class="hint" id="atlasPositionStatus" role="status"></div>
+                </div>
+                <div>
+                  <div class="atlas-map" id="atlasMap" role="group" aria-label="Reference distance and bearing plot"></div>
+                  <div class="hint" id="atlasMapCaption"></div>
+                </div>
+              </div>
+              <div class="hint" id="atlasSources"></div>
+              <div class="hint" id="atlasSearchStatus" role="status"></div>
+              <div class="pota-list" id="atlasResults"></div>
+              <details class="atlas-tools">
+                <summary>Import or add references</summary>
+                <p class="hint">Place a regional <code>pota.csv</code> or a SOTA <code>sota.csv</code> summit list in <code>catalog-imports</code> inside QSO Studio’s data folder. Import a file up to 64 MiB to make its references available offline.</p>
+                <div class="pota-actions">
+                  <button class="btn" id="atlasImportPota" type="button">Import POTA list</button>
+                  <button class="btn" id="atlasImportSota" type="button">Import SOTA list</button>
+                </div>
+                <form id="atlasManualForm" class="atlas-fields" autocomplete="off">
+                  <label>Program
+                    <select class="search" id="atlasManualProgram">
+                      <option value="pota">POTA</option>
+                      <option value="sota">SOTA</option>
+                    </select>
+                  </label>
+                  <label>Reference
+                    <input class="search mono" id="atlasManualRef" maxlength="20" required autocapitalize="characters" spellcheck="false">
+                  </label>
+                  <label>Name <span class="hint">(optional)</span>
+                    <input class="search" id="atlasManualName" maxlength="120">
+                  </label>
+                  <label>Region <span class="hint">(optional)</span>
+                    <input class="search mono" id="atlasManualRegion" maxlength="24" autocapitalize="characters" spellcheck="false">
+                  </label>
+                  <label>Reference latitude <span class="hint">(optional)</span>
+                    <input class="search mono" id="atlasManualLat" type="number" inputmode="decimal" min="-90" max="90" step="any">
+                  </label>
+                  <label>Reference longitude <span class="hint">(optional)</span>
+                    <input class="search mono" id="atlasManualLon" type="number" inputmode="decimal" min="-180" max="180" step="any">
+                  </label>
+                  <label>Valid from (UTC) <span class="hint">(optional)</span>
+                    <input class="search" id="atlasManualFrom" type="date">
+                  </label>
+                  <label>Valid until (UTC) <span class="hint">(optional)</span>
+                    <input class="search" id="atlasManualTo" type="date">
+                  </label>
+                  <button class="btn atlas-wide" type="submit">Save manual reference</button>
+                </form>
+                <div class="hint" id="atlasToolsStatus" role="status"></div>
+              </details>
+            </div>
+          </details>
+          <details class="card pota-card activation-outlook" id="activationOutlook" hidden>
+            <summary>Plan an activation</summary>
+            <p class="hint">Compare bands and UTC hours using listening history on this computer. Available locally with Privacy mode off.</p>
+            <form id="activationOutlookForm">
+              <div class="pota-fields">
+                <label>Planned site grid
+                  <input class="search mono" id="activationOutlookGrid" placeholder="FN42 or FN42ab" maxlength="6" required autocomplete="off" autocapitalize="characters" spellcheck="false">
+                </label>
+              </div>
+              <div class="pota-actions">
+                <button class="btn primary" type="submit" id="activationOutlookRun">Compare listening history</button>
+                <button class="btn" type="button" id="activationOutlookCopyGrid" hidden>Use activation grid</button>
+              </div>
+            </form>
+            <div id="activationOutlookResult" aria-live="polite"></div>
+          </details>
+        </div>
+        <div class="pota-content" id="potaContent" hidden>
+          <div class="portable-workspace">
+            <section class="card pota-card pota-activation" aria-labelledby="potaActivationTitle">
+              <h2 id="potaActivationTitle">Activation</h2>
+              <div class="hint">Use Call, Answer, or Manual Call CQ for each portable contact.</div>
+              <div class="pota-current" id="potaCurrent" aria-live="polite"></div>
+              <div class="pota-draft" id="potaDraft" hidden>
+                <div id="potaDraftStatus"></div>
+                <div class="pota-controls pota-actions">
+                  <button class="btn primary" type="button" id="potaResume">Confirm location and resume logging</button>
+                  <button class="btn" type="button" id="potaDiscard">Discard draft</button>
+                </div>
+              </div>
+              <form id="potaActivationForm">
+                <div class="pota-park-rows" id="potaParkRows">
+                  <div class="pota-fields pota-park-row">
+                    <label>Park references
+                      <input class="search mono portable-park" id="potaPark" placeholder="US-0123, US-0456" maxlength="240" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                    </label>
+                    <label><span>Park location <span class="hint">(optional)</span></span>
+                      <input class="search mono portable-location" id="potaLocation" placeholder="US-CA" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                    </label>
+                  </div>
+                </div>
+                <button class="btn small" type="button" id="potaAddPark">Add a different park location</button>
+                <div class="pota-fields">
+                  <label>Summit reference
+                    <input class="search mono" id="sotaSummit" placeholder="W6/CT-001" maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                  <label><span>Field grid <span class="hint">(optional)</span></span>
+                    <input class="search mono" id="potaGrid" placeholder="DM04" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                </div>
+                <div class="hint">Verify you are in every listed park and the summit activation zone. A different field grid applies on air until you end logging or the UTC day changes. Upload those contacts to LoTW manually with the correct station location.</div>
+                <div class="pota-controls pota-actions">
+                  <button class="btn primary" id="potaStart" type="submit">Confirm location and start logging</button>
+                </div>
+              </form>
+              <details id="spotDraft" hidden>
+                <summary>Prepare a self-spot</summary>
+                <p id="spotDraftText" class="mono"></p>
+                <div class="hint">Verify the dial frequency, mode and references. Copy these details and post on the program site yourself.</div>
+                <div class="pota-actions">
+                  <button class="btn small" id="spotCopy" type="button">Copy details</button>
+                  <a id="spotPotaLink" class="pota-site" target="_blank" rel="noopener noreferrer" href="https://pota.app/#/">Open POTA</a>
+                  <a id="spotSotaLink" class="pota-site" target="_blank" rel="noopener noreferrer" href="https://sotawatch.sota.org.uk/en/">Open SOTAwatch</a>
+                </div>
+              </details>
+              <button class="btn" type="button" id="potaShare" hidden>Share counts on LAN</button>
+              <button class="btn" type="button" id="potaEnd" hidden>End activation logging</button>
+              <div class="hint" id="potaActivationHint" role="status" hidden></div>
+              <div class="pota-message" id="potaActivationMessage" role="status" hidden></div>
+            </section>
+            <section class="card pota-card" aria-labelledby="potaPartnerTitle">
+              <h2 id="potaPartnerTitle">Other station's references</h2>
+              <div class="pota-current" id="potaPartnerStatus" aria-live="polite"></div>
+              <form id="potaPartnerForm">
+                <div class="pota-fields">
+                  <label>Callsign heard
+                    <input class="search mono" id="potaPartnerCall" placeholder="K1ABC/P" maxlength="12" required autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                  <label><span>Known station identity <span class="hint">(optional)</span></span>
+                    <input class="search mono" id="potaPartnerIdentity" placeholder="K1ABC" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                </div>
+                <div class="pota-fields">
+                  <label>Confirmed parks
+                    <input class="search mono" id="potaPartnerPark" placeholder="US-0123, US-0456" maxlength="240" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                  <label>Confirmed summit
+                    <input class="search mono" id="sotaPartnerSummit" placeholder="W6/CT-001" maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                </div>
+                <div class="hint" id="potaPartnerHelp">Applies once to the next matching QSO within 15 minutes.</div>
+                <div class="pota-actions">
+                  <button class="btn primary" id="potaConfirmPartner" type="submit">Confirm references</button>
+                  <button class="btn" type="button" id="potaClearPartner" hidden>Clear confirmation</button>
+                </div>
+                <div class="pota-message" id="potaPartnerMessage" role="status" hidden></div>
+              </form>
+            </section>
+            <section class="card pota-card pota-hunting" aria-labelledby="potaSpotsTitle">
+              <div class="pota-actions">
+                <h2 id="potaSpotsTitle">Hunt parks and chase summits</h2>
+                <button class="btn small" id="potaRefresh" type="button">Refresh POTA</button>
+                <button class="btn small" id="sotaRefresh" type="button">Refresh SOTA</button>
+              </div>
+              <div class="hint" id="potaSpotsStatus" aria-live="polite"></div>
+              <div class="pota-actions">
+                <select class="search" id="huntProgram" aria-label="Spot program">
+                  <option value="">Both programs</option><option>POTA</option><option>SOTA</option>
+                </select>
+                <select class="search" id="huntScope" aria-label="Spot filter">
+                  <option value="">All spots</option><option value="heard">Heard here</option>
+                  <option value="band">Current band</option><option value="new">New references</option>
+                </select>
+              </div>
+              <div class="hint">Heard here matches the last two minutes of local decodes. New references use this callsign’s local log. Check the call and reference before confirming.</div>
+              <div id="potaSpots"></div>
+            </section>
+            <section class="card pota-card pota-history-card" aria-labelledby="potaHistoryTitle">
+              <h2 id="potaHistoryTitle">History and exports</h2>
+              <div class="hint">Review each file by UTC day. For parks with multiple locations, confirm the location in the <a class="pota-site" href="https://pota.app/#/user/logs" target="_blank" rel="noopener noreferrer">POTA log uploader</a>.</div>
+              <div id="potaHistory"></div>
+              <section class="pota-preview" id="potaExportPreview" aria-labelledby="potaExportTitle" hidden>
+                <div class="pota-preview-head">
+                  <h3 id="potaExportTitle">Export preview</h3>
+                  <button class="btn small" type="button" id="potaExportClose">Close preview</button>
+                </div>
+                <div id="potaExportStatus" role="status"></div>
+                <ul id="potaExportWarnings" hidden></ul>
+                <pre class="mono" id="potaExportText" tabindex="0" aria-label="Export contents" hidden></pre>
+                <button class="btn primary" type="button" id="potaExportDownload" hidden>Download file</button>
+              </section>
+            </section>
+          </div>
+        </div>
       </section>
 
       <!-- Map -->
@@ -189,9 +454,151 @@
 
       <!-- Propagation -->
       <section class="page" id="p-prop">
-        <div id="propBody"></div>
+        <div class="seg prop-views" role="group" aria-label="Propagation views">
+          <button type="button" data-prop="station" aria-controls="pathBody">My station</button>
+          <button type="button" data-prop="scout" aria-controls="scoutBody">Band Scout</button>
+          <button type="button" data-prop="weather" aria-controls="propBody">Space weather</button>
+        </div>
+        <div id="pathBody" hidden></div>
+        <div id="scoutBody" hidden></div>
+        <div id="propBody" hidden></div>
       </section>
 
+      <!-- WSPR -->
+      <section class="page" id="p-wspr">
+        <div class="wspr-layout">
+          <section class="card wspr-radio" aria-labelledby="wsprRadioTitle">
+            <div class="wspr-heading">
+              <div>
+                <h2 id="wsprRadioTitle">WSPR monitor</h2>
+                <div class="hint" id="wsprDialStatus"></div>
+              </div>
+              <span class="wspr-state" id="wsprPhase" role="status">Loading…</span>
+            </div>
+            <div class="wspr-slot" id="wsprSlot" hidden>
+              <div class="wspr-heading">
+                <span id="wsprSlotLabel"></span>
+                <span class="mono-digits" id="wsprCountdown"></span>
+              </div>
+              <progress id="wsprProgress" aria-label="WSPR slot progress"></progress>
+            </div>
+            <div class="wspr-heading wspr-tuning" id="wsprTuning">
+              <label class="wspr-field">Receive dial preset
+                <select class="select" id="wsprPreset" disabled></select>
+              </label>
+              <button class="btn" type="button" id="wsprSetDial" hidden>Set dial</button>
+              <button class="btn primary" type="button" id="wsprListen" disabled>Start listening</button>
+              <button class="btn danger-outline" type="button" id="wsprStop" hidden>Stop WSPR</button>
+            </div>
+            <div class="hint" id="wsprGuidance"></div>
+            <details id="wsprOptions">
+              <summary>Schedule and upload</summary>
+              <fieldset class="wspr-config" id="wsprRxConfig" disabled>
+                <div class="wspr-fields">
+                  <label class="wspr-field">Start
+                    <select class="select" id="wsprStartKind">
+                      <option value="next">Next complete slot</option>
+                      <option value="later">Scheduled</option>
+                    </select>
+                  </label>
+                  <label class="wspr-field" id="wsprStartField" hidden>Start (local time)
+                    <input class="search" type="datetime-local" id="wsprStartAt">
+                  </label>
+                  <label class="wspr-field">Stop
+                    <select class="select" id="wsprStopKind">
+                      <option value="manual">When stopped</option>
+                      <option value="later">Scheduled</option>
+                    </select>
+                  </label>
+                  <label class="wspr-field" id="wsprStopField" hidden>Stop (local time)
+                    <input class="search" type="datetime-local" id="wsprStopAt">
+                  </label>
+                </div>
+                <label class="wspr-check">
+                  <input type="checkbox" id="wsprUpload"> Upload spots to WSPRnet for this session
+                </label>
+                <div class="hint">Uploading sends your callsign, grid and decoded spots to WSPRnet.</div>
+              </fieldset>
+            </details>
+          </section>
+          <section class="card wspr-beacon" aria-labelledby="wsprBeaconTitle">
+            <div class="wspr-heading">
+              <h2 id="wsprBeaconTitle">Beacon</h2>
+              <span class="wspr-state" id="wsprBeaconState" role="status">Off</span>
+            </div>
+            <div class="hint" id="wsprBeaconGuidance"></div>
+            <div class="hint" id="wsprBeaconPlan"></div>
+            <details id="wsprBeaconOptions">
+              <summary>Configure a beacon session</summary>
+              <form id="wsprBeaconForm">
+                <fieldset class="wspr-config" id="wsprTxConfig" disabled>
+                  <div class="wspr-fields">
+                    <label class="wspr-field">Audio offset (Hz)
+                      <input class="search mono-digits" type="number" id="wsprBeaconHz" min="1410" max="1590" value="1500" required>
+                    </label>
+                    <label class="wspr-field">Power on radio (dBm)
+                      <select class="select" id="wsprBeaconPower" required></select>
+                    </label>
+                    <label class="wspr-field">Transmit cadence
+                      <select class="select" id="wsprBeaconPercent">
+                        <option value="10">Every 10 slots (10%)</option>
+                        <option value="20">Every 5 slots (20%)</option>
+                        <option value="25">Every 4 slots (25%)</option>
+                      </select>
+                    </label>
+                    <label class="wspr-field">Session length (slots)
+                      <input class="search mono-digits" type="number" id="wsprBeaconPeriods" min="1" max="30" value="10" required>
+                    </label>
+                  </div>
+                  <div class="hint">Each slot lasts 2 minutes. The first is reserved for transmission.</div>
+                  <div class="wspr-actions">
+                    <button class="btn" type="submit">Review beacon</button>
+                  </div>
+                </fieldset>
+              </form>
+            </details>
+            <div class="wspr-actions" id="wsprBeaconStopRow" hidden>
+              <button class="btn danger-outline" type="button" id="wsprBeaconStop">Stop beacon</button>
+            </div>
+          </section>
+          <section class="card wspr-history" aria-labelledby="wsprHistoryTitle">
+            <div class="wspr-heading">
+              <h2 id="wsprHistoryTitle">Listening history</h2>
+              <span class="hint">UTC</span>
+            </div>
+            <div id="wsprHistory"></div>
+          </section>
+          <section class="card wspr-map-card" aria-labelledby="wsprMapTitle">
+            <div class="wspr-heading">
+              <h2 id="wsprMapTitle">Reception map</h2>
+              <button type="button" id="wsprFit" class="btn small" hidden>Fit stations</button>
+            </div>
+            <div class="map wspr-map" id="wsprMap" aria-label="WSPR reception map"></div>
+            <div class="wspr-key">
+              <span><i class="wspr-local-dot"></i>Decoded here</span>
+              <span><i class="wspr-report-dot"></i>Reported via WSPR.live</span>
+            </div>
+            <div class="hint" id="wsprMapStatus"></div>
+          </section>
+          <section class="card wspr-decoded" aria-labelledby="wsprDecodeTitle">
+            <div class="wspr-heading">
+              <h2 id="wsprDecodeTitle">Decoded stations</h2>
+              <span class="hint" id="wsprDecodeCount"></span>
+            </div>
+            <div id="wsprDecodedRows"></div>
+          </section>
+          <section class="card wspr-reports" aria-labelledby="wsprReportTitle">
+            <div class="wspr-heading">
+              <h2 id="wsprReportTitle">Reception reports</h2>
+            </div>
+            <div class="hint" id="wsprReportStatus" role="status"></div>
+            <div class="wspr-actions">
+              <button class="btn" type="button" id="wsprReportLookup" disabled>Look up who heard me</button>
+            </div>
+            <div id="wsprReportRows"></div>
+          </section>
+        </div>
+      </section>
       <!-- PSK Reporter -->
       <section class="page" id="p-psk">
         <div class="ctl-row psk-ctl"><div class="seg seg-small" id="pskWindow"></div><div class="seg seg-small" id="pskScope"></div></div>
@@ -211,7 +618,31 @@
 
       <!-- Statistics -->
       <section class="page" id="p-stats">
+        <div class="seg seg-full award-tabs" id="awardTabs" role="group" aria-label="Statistics view">
+          <button type="button" data-v="overview">Overview</button>
+          <button type="button" data-v="awards">Awards</button>
+        </div>
         <div id="statsBody"></div>
+        <div id="awardBody" hidden>
+          <div id="awardContext" aria-live="polite"></div>
+          <div class="card award-filters">
+            <label>Program <select id="awardProgram">
+              <option value="entity">DXCC entities</option>
+              <option value="state">US states</option>
+              <option value="grid">Grid squares</option>
+            </select></label>
+            <label>Band <select id="awardBand"><option value="all">All bands</option></select></label>
+            <label>Mode <select id="awardMode">
+              <option value="all">All modes</option>
+              <option value="FT8">FT8</option>
+              <option value="FT4">FT4</option>
+              <option value="FT2">FT2</option>
+            </select></label>
+            <label>Target <input id="awardSearch" type="search" placeholder="Search targets" autocomplete="off" spellcheck="false"></label>
+          </div>
+          <div id="awardSummary"></div>
+          <div id="awardMatrix"></div>
+        </div>
       </section>
 
       <!-- Activity -->
@@ -223,6 +654,7 @@
       <!-- Settings -->
       <section class="page" id="p-settings">
         <div id="setBody"></div>
+        <div id="awardSettings" class="set-section"></div>
       </section>
     </main>
 
@@ -231,7 +663,7 @@
 </div>
 
 <div id="sheetBack" class="sheet-back" hidden></div>
-<div id="sheet" class="sheet" hidden></div>
+<div id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden></div>
 <div id="swrAlert" class="alarm-back" hidden role="alertdialog" aria-modal="true" aria-labelledby="swrTitle"></div>
 <div id="toast" class="toast" hidden></div>
 

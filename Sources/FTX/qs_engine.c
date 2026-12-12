@@ -377,7 +377,7 @@ static void measure(int protocol, const float* x, int n, const qs_base_t* base, 
 }
 
 
-static void gfsk_pulse(int n_spsym, float bt, float* pulse);
+static void gfsk_pulse(int n_spsym, float bt, int offset, float* pulse);
 
 /// Moving average of a complex sequence over `w` samples (centered; shorter at the ends).
 static void smooth(float* re, float* im, int n, int w, float* tr, float* ti)
@@ -405,7 +405,7 @@ static void gfsk_phase(int protocol, const uint8_t* tones, int ntones, int nsym,
     if (!dphi || !pulse) { free(dphi); free(pulse); memset(phase, 0, sizeof(double) * n_wave); return; }
     double dphi_peak = 2 * M_PI / nsym;
     for (int i = 0; i < n_dphi; ++i) dphi[i] = 2 * M_PI * f0 / 12000.0;
-    gfsk_pulse(nsym, bt, pulse);
+    gfsk_pulse(nsym, bt, 0, pulse);
     for (int i = 0; i < ntones; ++i)
         for (int j = 0; j < 3 * nsym; ++j) dphi[j + i * nsym] += dphi_peak * tones[i] * pulse[j];
     for (int j = 0; j < 2 * nsym; ++j) {
@@ -740,11 +740,11 @@ int qs_encode(int protocol, const char* text, uint8_t* tones, char* normalized)
     return QS_FT8_TONES;
 }
 
-static void gfsk_pulse(int n_spsym, float bt, float* pulse)
+static void gfsk_pulse(int n_spsym, float bt, int offset, float* pulse)
 {
     const float k = 5.336446f; // pi * sqrt(2 / ln 2)
     for (int i = 0; i < 3 * n_spsym; ++i) {
-        float t = i / (float)n_spsym - 1.5f;
+        float t = (i + offset) / (float)n_spsym - 1.5f;
         pulse[i] = (erff(k * bt * (t + 0.5f)) - erff(k * bt * (t - 0.5f))) / 2;
     }
 }
@@ -752,8 +752,10 @@ static void gfsk_pulse(int n_spsym, float bt, float* pulse)
 int qs_synth(int protocol, const uint8_t* tones, int ntones, float f0, int sample_rate, float* out, int max_out)
 {
     if (!tones || ntones <= 0 || !out || sample_rate <= 0) return 0;
-    float period = protocol == QS_FT4 ? FT4_SYMBOL_PERIOD : FT8_SYMBOL_PERIOD;
-    float bt = protocol == QS_FT4 ? 1.0f : 2.0f;
+    const int ft2 = protocol == QS_FT2_SYNTH;
+    const int ft4 = protocol == QS_FT4;
+    float period = ft2 ? 0.5f * FT4_SYMBOL_PERIOD : (ft4 ? FT4_SYMBOL_PERIOD : FT8_SYMBOL_PERIOD);
+    float bt = ft2 || ft4 ? 1.0f : 2.0f;
     int n_spsym = (int)(0.5f + sample_rate * period);
     int n_wave = ntones * n_spsym;
     if (n_wave > max_out) return 0;
@@ -763,7 +765,8 @@ int qs_synth(int protocol, const uint8_t* tones, int ntones, float f0, int sampl
     if (!dphi || !pulse) { free(dphi); free(pulse); return 0; }
     double dphi_peak = 2 * M_PI / n_spsym; // modulation index 1
     for (int i = 0; i < n_dphi; ++i) dphi[i] = 2 * M_PI * f0 / sample_rate;
-    gfsk_pulse(n_spsym, bt, pulse);
+    // The Decodium FT2 generator evaluates the pulse on one-based sample indices.
+    gfsk_pulse(n_spsym, bt, ft2, pulse);
     for (int i = 0; i < ntones; ++i) {
         int ib = i * n_spsym;
         for (int j = 0; j < 3 * n_spsym; ++j) dphi[j + ib] += dphi_peak * tones[i] * pulse[j];
@@ -777,11 +780,16 @@ int qs_synth(int protocol, const uint8_t* tones, int ntones, float f0, int sampl
         out[k] = (float)sin(phi);
         phi = fmod(phi + dphi[k + n_spsym], 2 * M_PI);
     }
-    int n_ramp = n_spsym / 8;                       // soft start and end: no key clicks
+    int n_ramp = ft2 ? n_spsym : n_spsym / 8;        // soft start and end: no key clicks
     for (int i = 0; i < n_ramp; ++i) {
         float env = (1 - cosf((float)(2 * M_PI * i / (2 * n_ramp)))) / 2;
         out[i] *= env;
-        out[n_wave - 1 - i] *= env;
+        if (ft2) {
+            float end = (1 + cosf((float)(M_PI * i / n_ramp))) / 2;
+            out[n_wave - n_ramp + i] *= end;
+        } else {
+            out[n_wave - 1 - i] *= env;
+        }
     }
     free(dphi);
     free(pulse);

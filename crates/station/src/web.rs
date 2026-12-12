@@ -462,7 +462,12 @@ impl WebServer {
             let json: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null);
             let action = json.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let value = json.get("value").and_then(|v| v.as_str());
-            let res = self.handler.perform(action, value, local);
+            let res = if (action.starts_with("wspr") || action.starts_with("beacon") || action.starts_with("superHound") || action == "verifyFox")
+                && json.get("value").is_some_and(|v| !v.is_null() && !v.is_string()) {
+                ActionResult::fail("Send the action value as a string or null.")
+            } else {
+                self.handler.perform(action, value, local)
+            };
             let out = serde_json::json!({"ok": res.ok, "message": res.message}).to_string();
             self.send(s, if res.ok { "200 OK" } else { "403 Forbidden" }, "application/json", out.as_bytes(), false, "no-store", None);
         } else if r.path == "/" || r.path == "/api/action" {

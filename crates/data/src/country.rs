@@ -18,6 +18,8 @@ pub struct Entity {
 /// Loaded once, then read-only, except the lookup cache (locked): shared between threads.
 #[derive(Default)]
 pub struct CountryFile {
+    /// ADIF code to this file's entity spelling. Never resolve a deleted code by a live prefix.
+    pub(crate) dxcc_names: HashMap<u16, String>,
     exact: HashMap<String, Entity>,
     /// Each entity's location in cty.dat (latitude, longitude east), by name.
     centers: HashMap<String, Coord>,
@@ -151,6 +153,8 @@ impl CountryFile {
 
     pub fn load(&mut self, text: &str) -> bool {
         self.cache.lock().unwrap().clear();
+        self.dxcc_names.clear();
+        let by_prefix: HashMap<_, _> = crate::dxcc::CURRENT.iter().map(|&(code, prefix)| (prefix, code)).collect();
         let mut current: Option<(String, String)> = None;
         let mut wae_only = false;
         let mut wae_prefix = String::new();
@@ -172,6 +176,9 @@ impl CountryFile {
                 wae_only = f[7].starts_with('*');
                 wae_prefix = if wae_only { f[7][1..].split('/').next().unwrap_or("").to_uppercase() } else { String::new() };
                 if !wae_only && !f[7].is_empty() {
+                    if let Some(code) = by_prefix.get(f[7]) {
+                        self.dxcc_names.insert(*code, f[0].to_owned());
+                    }
                     self.add(f[7], Entity { name: f[0].to_string(), continent: f[3].to_string() });
                 }
                 pending.clear();

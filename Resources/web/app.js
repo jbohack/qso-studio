@@ -56,6 +56,7 @@ const ICON = {
   dash: svg('<rect x="3" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6"/>'),
   band: svg('<path d="M3 12h2l2-6 3 12 3-9 2 5 2-2h4"/>'),
   roster: svg('<circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><circle cx="17" cy="9" r="2.6"/><path d="M16 14.2c2.9.2 5 2.6 5 5.8"/>'),
+  goals: svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>'),
   map: svg('<path d="M9 4 3 6.5v13.5l6-2.5 6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>'),
   psk: svg('<circle cx="12" cy="12" r="1.6"/><path d="M12 13.6V21M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>'),
   prop: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/>'),
@@ -105,13 +106,21 @@ function toast(msg) {
 }
 
 /** Runs a control on the Mac. `confirm`: ask first (a sheet). */
-async function act(action, value = null, confirm = null) {
+async function act(action, value = null, confirm = null, report = toast) {
   if (confirm) {
     const ok = await ask(confirm);
     if (!ok) return false;
   }
+  if (S?.scout?.locked && scoutBlockedActions.has(action)) {
+    report("Finish Band Scout and verify the return dial to use this control.", false);
+    return false;
+  }
+  if (wsprLocked() && scoutBlockedActions.has(action) && !(action === "set" && value === "privacyMode=1")) {
+    report("Stop WSPR to use this control.", false);
+    return false;
+  }
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 8000);
+  const timer = setTimeout(() => ctl.abort(), ["awardDownload", "catalogImport"].includes(action) ? 35000 : 8000);
   try {
     const r = await fetch("/api/action", {
       method: "POST", cache: "no-store", signal: ctl.signal,
@@ -119,10 +128,10 @@ async function act(action, value = null, confirm = null) {
       body: JSON.stringify({ action, value: value == null ? null : String(value) }),
     });
     const j = await r.json().catch(() => ({}));
-    if (!j.ok) { toast(j.message || "Didn't work"); return false; }
-    if (j.message) toast(j.message);
+    if (!j.ok) { report(j.message || "Didn't work", false); return false; }
+    if (j.message) report(j.message, true);
   } catch (e) {
-    toast(e && e.name === "AbortError" ? "No answer from QSO Studio" : "Can't reach QSO Studio");
+    report(e && e.name === "AbortError" ? "No answer from QSO Studio" : "Can't reach QSO Studio", false);
     return false;
   } finally { clearTimeout(timer); }
   refreshState();
@@ -131,44 +140,91 @@ async function act(action, value = null, confirm = null) {
 
 // ---------------------------------------------------------------- sheet
 
-let sheetDone = null;
+let sheetDone = null, sheetFocus = null, sheetUpdate = null;
 function closeSheet(result) {
   $("sheet").hidden = true; $("sheetBack").hidden = true;
+  $("sheet").replaceChildren();
   const f = sheetDone; sheetDone = null;
+  sheetUpdate = null;
+  const focus = sheetFocus; sheetFocus = null;
+  if (focus && focus.isConnected) focus.focus({ preventScroll: true });
   if (f) f(result);
 }
 $("sheetBack").addEventListener("click", () => closeSheet(false));
+document.addEventListener("keydown", (e) => {
+  if (!sheetDone || S?.swrAlert) return;
+  if (e.key === "Escape") { e.preventDefault(); closeSheet(false); }
+  if (e.key !== "Tab") return;
+  const focusable = [...$("sheet").querySelectorAll("button:not(:disabled), input:not(:disabled), summary")];
+  const first = focusable[0], last = focusable.at(-1);
+  if (e.shiftKey ? document.activeElement === first : document.activeElement === last) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  }
+});
 /** A bottom sheet: title, text, an optional message (mono), and buttons. Resolves with the value
  *  of the button pressed (false for Cancel). */
-function sheet({ title, text, msg, actions = [], list = null }) {
+function sheet({ title, text, msg, content, actions = [], list = null }) {
   return new Promise((resolve) => {
     if (sheetDone) closeSheet(false);
     sheetDone = resolve;
+    sheetFocus = document.activeElement;
     const s = $("sheet");
     const kids = [];
-    if (title) kids.push(h("div", { class: "s-title", text: title }));
+    if (title) kids.push(h("div", { id: "sheetTitle", class: "s-title", text: title }));
     if (text) kids.push(h("div", { class: "s-text", text }));
     if (msg) kids.push(h("div", { class: "s-msg", text: msg }));
+    if (content) kids.push(content);
     if (list) kids.push(h("div", { class: "s-list" }, list.map((it) =>
       h("button", { onclick: () => closeSheet(it.value) }, h("span", { html: it.icon || "" }), it.label))));
     kids.push(h("div", { class: "s-actions" },
-      actions.map((a) => h("button", { class: "btn " + (a.cls || ""), disabled: a.disabled, onclick: () => closeSheet(a.value ?? true) }, a.label)),
+      actions.map((a) => h("button", { class: "btn " + (a.cls || ""), "data-choice": a.value, disabled: a.disabled, onclick: () => closeSheet(a.value ?? true) }, a.label)),
       h("button", { class: "btn", onclick: () => closeSheet(false) }, "Cancel")));
     s.replaceChildren(...kids);
     s.hidden = false; $("sheetBack").hidden = false;
+    s.querySelector("button:not(:disabled)").focus({ preventScroll: true });
   });
 }
 const ask = (q) => sheet({ title: q.title || q, text: q.text, actions: [{ label: q.ok || "OK", cls: q.cls || "primary" }] });
 
 /** Tap on a station anywhere: what it sent, and Call. */
-async function stationSheet({ call, info, message, id, freq }) {
-  const can = S && S.canStart;
+async function stationSheet({ call, info, message, id, freq, goalReason, goalGrid, fresh, listInfo }) {
+  const can = S && S.canStart && !S.scout?.locked;
   const actions = [];
   if (id || call) actions.push({ label: "Call " + call, cls: "primary", value: "call", disabled: !can });
-  if (freq != null) actions.push({ label: `Set Rx to ${freq} Hz`, value: "rx", disabled: !S });
-  const r = await sheet({ title: call, text: info, msg: message, actions });
+  if (freq != null) actions.push({ label: `Set Rx to ${freq} Hz`, value: "rx", disabled: !S || !!S.scout?.locked });
+  const band = S?.band, mode = S?.mode.name;
+  const valid = () => !!S && $("offline").hidden && !S.swrAlert && S.band === band && S.mode.name === mode && (!fresh || fresh());
+  const canDraft = !!call && S && !S.privacy;
+  if (canDraft) actions.push({ label: "Watch call", value: "watchCall", disabled: !valid() });
+  if (canDraft && goalGrid) actions.push({ label: "Create goal for this grid", value: "watchGrid", disabled: !valid() });
+  if (call && potaOnline()) actions.push({ label: "Confirm park or summit", value: "potaPark", disabled: !valid() });
+  const response = sheet({ title: call, text: join(info, listInfo, goalReason ? `Goal match — ${goalReason}` : ""), msg: message, actions });
+  sheetUpdate = () => {
+    const validRow = valid();
+    for (const button of $("sheet").querySelectorAll("[data-choice]")) {
+      button.disabled = !validRow || (button.dataset.choice === "call" && !S.canStart)
+        || (button.dataset.choice === "potaPark" && !potaOnline());
+      if (["call", "rx"].includes(button.dataset.choice) && S.scout?.locked) button.disabled = true;
+    }
+    let note = $("stationSheetStale");
+    if (!validRow && !note) {
+      note = h("div", { id: "stationSheetStale", class: "s-text", role: "status", text: "This selection is out of date. Close it and select the station again." });
+      $("sheet").querySelector(".s-actions").before(note);
+    }
+    if (note) note.hidden = validRow;
+  };
+  const r = await response;
+  if (!r || !valid()) return;
+  if ((r === "call" || r === "rx") && S.scout?.locked) return;
   if (r === "call") act(id ? "call" : "callStation", id || call);
   if (r === "rx") act("rxFreq", freq);
+  if (r === "potaPark" && potaOnline()) openPotaPartner(call);
+  if (canDraft && !S.privacy && (r === "watchCall" || r === "watchGrid")) {
+    const grid = r === "watchGrid";
+    setPage("goals");
+    openGoalEditor(null, { kind: grid ? "grid" : "call", target: grid ? goalGrid : call });
+  }
 }
 
 // ---------------------------------------------------------------- pages and navigation
@@ -177,8 +233,11 @@ const PAGES = [
   { id: "dash", title: "Dashboard", icon: "dash", tab: "Dashboard" },
   { id: "band", title: "Band Activity", icon: "band", tab: "Band" },
   { id: "roster", title: "Call Roster", icon: "roster", tab: "Roster" },
+  { id: "goals", title: "Goals", icon: "goals" },
   { id: "map", title: "Map", icon: "map" },
+  { id: "pota", title: "POTA / SOTA", icon: "map" },
   { id: "prop", title: "Propagation", icon: "prop" },
+  { id: "wspr", title: "WSPR", icon: "antenna" },
   { id: "psk", title: "PSK Reporter", icon: "psk" },
   { id: "log", title: "Log", icon: "log", tab: "Log" },
   { id: "stats", title: "Statistics", icon: "stats" },
@@ -201,6 +260,15 @@ async function moreSheet() {
   if (r) setPage(r);
 }
 function setPage(id) {
+  if (page === "goals" && id !== page) goalsLoadSeq++;
+  if (page === "roster" && id !== page) rosterPath = null;
+  if (page === "settings" && id !== page) {
+    awardWriteKey = "";
+    awardMessage = "";
+  }
+  if (page !== id) invalidateAwardView();
+  if (page === "prop" && id !== page) leavePropagation();
+  if (page === "wspr" && id !== page) leaveWspr();
   page = id; setPref("page", id);
   for (const p of PAGES) $("p-" + p.id).classList.toggle("on", p.id === id);
   const inMore = !PAGES.find((p) => p.id === id).tab;
@@ -213,6 +281,7 @@ function setPage(id) {
 
 // ---------------------------------------------------------------- state
 
+const fieldBatterySaver = () => S?.fieldBatterySaver === true;
 let S = null;                 // the latest /api/state
 let clockOffset = 0;          // the Mac's clock minus this device's, ms
 let lastOK = 0, inflight = false, reqStart = 0, graceUntil = 0;
@@ -229,7 +298,25 @@ async function refreshState() {
     // shouldn't make the bar jump, so it's smoothed (unless it moved a lot: a new clock).
     const off = s.now * 1000 - (t0 + t1) / 2;
     if (t1 - t0 < 400 || !lastOK) clockOffset = !lastOK || Math.abs(off - clockOffset) > 1000 ? off : clockOffset * 0.75 + off * 0.25;
+    const privacyChanged = S && S.privacy !== s.privacy;
+    const atlasAccessChanged = S && (privacyChanged || S.local !== s.local);
+    const newGoalNotice = s.goal?.notice && s.goal.notice !== S?.goal?.notice;
+    const saverChanged = fieldBatterySaver() !== (s.fieldBatterySaver === true);
     S = s; lastOK = t1;
+    if (saverChanged) {
+      document.body.classList.toggle("field-battery-saver", fieldBatterySaver());
+      for (const k of ["map", "psk", "prop"]) delete seen[k];
+      syncPeriodAnimation();
+    }
+    if (privacyChanged) {
+      clearPrivateGoalState();
+      clearPrivateAwardState();
+      clearPrivatePathState();
+      clearExternalDecodes();
+      clearWsprData();
+    }
+    if (atlasAccessChanged) clearPrivateAtlasState();
+    if (newGoalNotice && !s.privacy && !s.swrAlert && !s.notice && $("toast").hidden) toast(s.goal.notice);
     setOffline(false);
   } catch {
     checkOffline();
@@ -254,6 +341,14 @@ function setOffline(off) {
   if ($("offline").hidden === !off) return;
   $("offline").hidden = !off;
   document.body.classList.toggle("stale", off);
+  sheetUpdate?.();
+  if (page === "goals") renderGoals();
+  if (page === "prop" && propView === "scout") renderScout();
+  if (page === "prop" && propView === "station") renderPaths();
+  if (page === "wspr") renderWspr();
+  $("topScoutStop").disabled = off;
+  $("topWsprStop").disabled = off || wsprPending;
+  renderPota();
 }
 
 // ---------------------------------------------------------------- high-SWR alert
@@ -267,6 +362,8 @@ function renderSwrAlert() {
   if (!a) { if (swrShown) { el.hidden = true; el.replaceChildren(); swrShown = ""; } return; }
   if (swrShown === a.id) return;
   swrShown = a.id;
+  if (sheetDone) closeSheet(false);
+  if (page === "goals") renderGoals();
   const mhz = a.dialHz ? ` (${(a.dialHz / 1e6).toFixed(3)} MHz)` : "";
   const at = new Date(a.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   el.replaceChildren(h("div", { class: "alarm" },
@@ -304,8 +401,16 @@ function beepAlarm() {
 function render() {
   renderShell();
   renderSwrAlert();
+  renderPota();
+  updateActivationOutlook();
+  sheetUpdate?.();
+  if (page === "goals") renderGoals();
+  if (page === "roster") renderRoster();
   if (page === "dash") renderDash();
   if (page === "band") renderBand();
+  if (page === "wspr") renderWspr();
+  if (isPropView("station")) renderPaths();
+  if (isPropView("scout")) renderScout();
   fetchForPage();
 }
 
@@ -315,24 +420,49 @@ function fetchForPage(force = false) {
   const v = S.versions;
   const changed = (k, ver) => { if (force || seen[k] !== ver) { seen[k] = ver; return true; } return false; };
   if (page === "band" && changed("decodes", v.rows)) loadDecodes();
-  if (page === "roster" && changed("roster", v.rows)) loadRoster();
-  if ((page === "dash" || page === "map") && changed("map", v.rows + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000))) loadMap();
-  if (page === "log" && changed("log", v.log)) loadLog();
-  if (page === "stats" && changed("stats", v.log)) loadStats();
+  if (page === "band" && $("externalDecodes").open && changed("externalDecodes", v.externalDecodes + "|" + S.privacy)) loadExternalDecodes();
+  if (page === "roster" && changed("roster", goalRowsKey())) loadRoster();
+  if (page === "goals" && changed("goals", goalsKey())) loadGoals();
+  if (page === "dash" || page === "map") {
+    const mapKey = fieldBatterySaver() && page === "dash"
+      ? JSON.stringify([S.privacy, S.band, S.qsoCall, v.goals, Math.floor(Date.now() / 30000)])
+      : goalRowsKey() + "|" + S.qsoCall + "|" + Math.floor(Date.now() / 20000);
+    if ((!fieldBatterySaver() || !document.hidden) && changed("map", mapKey)) loadMap();
+  }
+  if ((page === "pota" || (page === "roster" && POTA)) && potaReady() && changed("pota", JSON.stringify([potaKey(), Math.floor(S.now / 60)]))) loadPota();
+  if (page === "log" && changed("log", awardKey())) loadLog();
+  if (page === "stats") {
+    if (awardSubview === "overview" && changed("stats", JSON.stringify([v.log, S.privacy]))) loadStats();
+    if (awardSubview === "awards" && changed("awards", awardKey())) loadAwards();
+  }
   if (page === "activity" && changed("events", v.events)) loadEvents();
-  if (page === "prop" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
+  if (page === "wspr" && changed("wspr", wsprStateKey())) loadWspr();
+  if (page === "prop") {
+    if (propView === "weather" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
+    if (propView === "station" && changed("paths", pathKey())) loadPaths();
+    if (propView === "scout" && changed("scout", scoutKey())) loadScout();
+  }
   // New reports, or a minute on (the "ago" times, and it keeps the Mac asking while the page is open).
   if (page === "psk" && changed("psk", v.psk + "|" + Math.floor(Date.now() / 60000))) loadPSK();
   // Also every 3 s while open (as on the Mac): a radio or sound device plugged in shows up, and
   // the radio and LoTW lines stay current. Not while a control here is in use.
   const idle = !$("setBody").contains(document.activeElement);
-  if (page === "settings" && (changed("settings", v.settings) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
+  const settingsKey = JSON.stringify([v.settings, S.scout?.locked, S.scout?.phase === "checkDial", wsprLocked()]);
+  if (page === "settings" && (changed("settings", settingsKey) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
+  if (page === "settings" && changed("awards", awardKey())) loadAwards();
+  if (page === "settings") renderAwardSettings();
 }
 
 function onPageShown() {
-  for (const k of ["decodes", "roster", "map", "log", "stats", "events", "prop", "settings"]) delete seen[k];
+  syncPeriodAnimation();
+  for (const k of ["decodes", "externalDecodes", "roster", "map", "goals", "pota", "log", "stats", "awards", "events", "prop", "paths", "scout", "settings"]) delete seen[k];
   if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
   if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
+  if (page === "prop") renderPropagation();
+  if (page === "wspr") {
+    delete seen.wspr;
+    if (wsprMap) requestAnimationFrame(() => { if (page === "wspr") wsprMap.invalidateSize(); });
+  }
   if (S) render();
 }
 
@@ -343,6 +473,7 @@ function renderShell() {
   // DX only: the buttons, and the lists again when it changed (here or on another device).
   const dx = dxOn();
   for (const b of document.querySelectorAll(".dx-toggle")) {
+    b.disabled = !!s.scout?.locked || wsprLocked();
     b.classList.toggle("on", dx);
     b.title = `Show and hunt only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
@@ -351,21 +482,32 @@ function renderShell() {
     renderShell._dx = dx;
     if (changed) setTimeout(rerenderDx, 0);
   }
-  $("topStation").textContent = join(s.station.call, s.station.grid, s.radio.state === "connected" ? s.radio.text : "Radio not connected");
+  $("topStation").textContent = join(s.station.call, s.station.grid, fieldBatterySaver() ? "Battery saver on" : "", s.radio.state === "connected" ? s.radio.text : "Radio not connected");
   const b = $("txBadge");
   let cls = "off", text = "Listening";
   if (s.tuner.busy) { cls = "atu"; text = s.tuner.atu ? "Tuner tuning" : "Radio transmitting"; }
   else if (s.tuner.starting) { cls = "atu"; text = "Tuner starting"; }
   else if (s.transmitting) { cls = "tx"; text = s.tuning ? "Tuning" : "Transmitting"; }
   else if (s.running) { cls = "on"; text = "Tx Enabled"; }
+  else if (s.beacon) { cls = "on"; text = "Beacon enabled"; }
+  else if (s.wspr) text = "WSPR RX";
+  else if (s.superHound?.enabled) text = "Super Hound RX";
+  else if (s.scout?.locked) text = s.scout.phase === "checkDial" ? "Check dial" : "Receive only";
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
   b.className = "txbadge " + cls;
   b.replaceChildren(h("span", { class: "dot" }), text);
   // Halt and Skip on every page, as in the Mac toolbar (the touch Dashboard has its own, bigger
   // ones); on a computer, Auto Zoom there too.
   const onDash = page === "dash" && !desk();
-  $("topHalt").hidden = onDash;
-  $("topZoom").hidden = !(desk() && page === "dash");
+  $("top").classList.toggle("scout-active", !!s.scout?.locked);
+  $("top").classList.toggle("wspr-active", wsprLocked());
+  $("topScoutStop").hidden = !canStopScout(s.scout?.phase);
+  $("topScoutStop").disabled = scoutPending || !propagationOnline();
+  $("topWsprStop").hidden = !wsprLocked();
+  $("topWsprStop").disabled = wsprPending || !propagationOnline();
+  setText($("topWsprStop"), s.beacon ? "Stop beacon" : "Stop WSPR");
+  $("topHalt").hidden = onDash && !s.scout?.locked && !wsprLocked();
+  $("topZoom").hidden = !(desk() && page === "dash") || !!s.scout?.locked || wsprLocked();
   $("topZoom").classList.toggle("on", pref("autoZoom", true));
   $("topHalt").disabled = !s.connected;
   const sk = $("topSkip"), skip = s.running && s.contact.working && s.qsoCall;
@@ -374,10 +516,11 @@ function renderShell() {
   // As in the Mac sidebar: the radio and the audio, each with a dot, and Connect when it isn't.
   const r = s.radio, au = s.audio;
   const radioLine = r.state === "connected" ? `CAT · ${r.port}` : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
-  fill($("sideStatus"), JSON.stringify([r, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
+  const canConnect = s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial");
+  fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
       h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
-    !s.local || r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
+    !canConnect || r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (au.ok ? "ok" : "bad") }),
       h("div", null, h("b", { text: au.name || "Audio" }),
         h("small", { text: au.ok ? join(`${Math.round(au.level)} dBFS`, s.decodeMs > 0 ? `decode ${s.decodeMs} ms` : "") : "Check Settings › Audio" }))),
@@ -416,8 +559,8 @@ function renderNotices(el) {
     h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss")));
   if (!s.audio.ok && (s.audio.title === "Microphone access is off" || s.audio.title === "No sound from the radio")) out.push(notice("red", ICON.micOff, s.audio.title, s.audio.detail));
   if (s.radio.state === "failed") out.push(notice("red", ICON.cable, "Radio", s.radio.text,
-    s.local ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
-  fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio]), () => out);
+    s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial") ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
+  fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio, s.scout?.phase]), () => out);
 }
 
 // ---------------------------------------------------------------- Dashboard
@@ -437,8 +580,13 @@ function segment(el, items, current, onPick, disabled) {
 }
 
 function renderDash() {
-  const s = S, can = true;
+  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !wspr;
+  const superHound = !!s.superHound?.enabled;
+  const canConfigure = can && !superHound;
   renderNotices($("dNotices"));
+  $("wsprDash").classList.toggle("wspr-active", wspr);
+  setText($("wsprDash"), s.beacon ? "WSPR · Beacon session" : s.wspr ? "WSPR · Monitor session" : "WSPR");
+  $("pCanvas").closest(".periodbar").hidden = wspr;
 
   // Status
   const icon = $("stIcon");
@@ -448,23 +596,31 @@ function renderDash() {
     icon.innerHTML = iconKind === "atu" ? ICON.fork : iconKind === "tx" ? ICON.tx : iconKind === "run" ? ICON.antenna : ICON.ear;
   }
   const head = $("stHead");
-  head.textContent = s.headline; head.className = "headline" + (s.tuner.busy ? " atu" : "");
+  head.textContent = can || s.swrAlert || s.notice ? s.headline : s.beacon ? "WSPR beacon" : s.wspr ? "WSPR monitor" : "Band Scout";
+  head.className = "headline" + (s.tuner.busy ? " atu" : "");
   const sub = $("stSub");
   if (s.tuner.busy) {
     fill(sub, "t" + s.tuner.seconds + s.tuner.swr, () => [`${s.tuner.seconds} s` + (s.tuner.swr > 0 ? ` · SWR ${s.tuner.swr.toFixed(1)}` : "") + " · QSO Studio waits until it's done"]);
   } else if (s.tuner.result && !s.transmitting) {
     fill(sub, "r" + s.tuner.result, () => [h("span", { class: s.tuner.resultWarn ? "warn" : "ok", text: s.tuner.result })]);
-  } else if (s.transmitting || (s.running && s.txText)) {
+  } else if (!wspr && (s.transmitting || (s.running && s.txText))) {
     fill(sub, "x" + s.transmitting + s.txText, () => [s.transmitting ? "Sending " : "Next ",
       h("span", { class: "sending" + (s.transmitting ? " tx" : ""), text: s.txText })]);
+  } else if (wspr) {
+    const detail = join(wsprPhase(), dialLabel((s.beacon || s.wspr).dialHz), "QSO controls paused");
+    fill(sub, "wspr" + detail, () => [detail]);
+  } else if (!can && !s.swrAlert && !s.notice) {
+    const progress = s.scout.legCount > 0 && s.scout.legIndex != null ? `Band ${s.scout.legIndex + 1} of ${s.scout.legCount}` : "";
+    const status = join(s.scout.phase === "checkDial" ? "Check dial" : "Receive only", s.scout.band, progress, scoutPhase(s.scout.phase, s.scout.simulated));
+    fill(sub, "scout" + status, () => [status]);
   } else {
     fill(sub, "s" + s.subline, () => [s.subline]);
   }
 
   // Automatic / Manual, strategy, Start / Stop / Call CQ, Halt
-  segment($("ctlMode"), [[false, "Automatic"], [true, "Manual"]], s.manual, (v) => act("manual", v ? "1" : "0"), !can);
+  segment($("ctlMode"), [[false, "Automatic"], [true, "Manual"]], s.manual, (v) => act("manual", v ? "1" : "0"), !canConfigure);
   $("autoRow").hidden = s.manual;
-  segment($("strategy"), s.opModes.map((m) => [m.id, m.label]), s.opMode, (v) => act("strategy", v), !can);
+  segment($("strategy"), s.opModes.map((m) => [m.id, m.label]), s.opMode, (v) => act("strategy", v), !canConfigure);
   $("strategyHint").textContent = (s.opModes.find((m) => m.id === s.opMode) || {}).detail || "";
   $("strategyHint").hidden = s.running;
   const go = $("goBtn");
@@ -476,15 +632,23 @@ function renderDash() {
   }
   go.disabled = !can || (!s.running && !s.canStart);
   go.title = s.running ? "" : s.startWhy;
-  $("haltBtn").disabled = !can || !s.connected;
+  $("haltBtn").disabled = !s.connected;
 
   // Mode, band, Tx
-  const lockBand = !can || s.followingWSJTX;
-  segment($("modeSeg"), s.modes.map((m) => [m, m]), s.mode.name, (v) => act("mode", v), lockBand);
+  const lockBand = !canConfigure || s.followingWSJTX;
+  modeControls($("modeSeg"), lockBand);
   bandSelect($("bandSel"), lockBand);
-  stepper($("txStep"), "Tx", s.txFreq, "txFreq", !can);
-  $("clearSpot").disabled = !can;
-  tuneButtons($("dashTune"), $("dashAtu"), can);
+  stepper($("txStep"), "Tx", s.txFreq, "txFreq", !canConfigure);
+  $("clearSpot").disabled = !canConfigure;
+  const goal = !s.privacy && s.goal;
+  const goalButton = $("dashGoal");
+  const goalName = goal ? `Goal · ${goal.label}` : "Goals";
+  setText(goalButton, goalName);
+  goalButton.dataset.compact = goal ? `Goal${goal.matches ? " · " + goal.matches : ""}` : "Goals";
+  goalButton.classList.toggle("goal-active", !!goal);
+  goalButton.title = goal ? join(goalName, goal.status, goal.prefer ? "Prefer in Hunt" : "Watch") : "Open Goals";
+  goalButton.setAttribute("aria-label", goalButton.title);
+  tuneButtons($("dashTune"), $("dashAtu"), canConfigure);
   $("metaMeters").textContent = s.meters;
   const cd = s.clockDT, dtBad = cd && Math.abs(cd.dt) > 1 ? " bad" : cd && Math.abs(cd.dt) > 0.5 ? " warn" : "";
   fill($("metaCounts"), JSON.stringify([s.counts.today, s.counts.session, s.counts.lastHour, cd && cd.dt.toFixed(1), cd && cd.count, dtBad]), () => [
@@ -493,13 +657,16 @@ function renderDash() {
       title: `Time offset: the median DT of the ${cd.count} stations heard in the latest period. Near 0 means the Mac's clock is right.` }) : null,
   ]);
 
-  drawPeriod();
+  if (!fieldBatterySaver()) drawPeriod();
+  if (periodAnimation === null && periodTimer === null) syncPeriodAnimation();
   renderContact();
   renderCQs();
   renderWFHeader();
-  drawWF();
+  drawWF(fieldBatterySaver());
   $("autoZoom").classList.toggle("on", pref("autoZoom", true));
 }
+$("dashGoal").addEventListener("click", () => setPage("goals"));
+$("wsprDash").addEventListener("click", () => setPage("wspr"));
 
 function bandSelect(sel, disabled) {
   const s = S;
@@ -522,11 +689,11 @@ function stepper(el, label, value, action, disabled) {
       act(action, next);
     });
   }
+  for (const b of el.querySelectorAll("button")) b.disabled = disabled;
   // Show what was pressed until the Mac reports it back.
   if (el._hold && Date.now() - el._hold < 2500 && el._value !== value) return;
   el._value = value; el._hold = 0;
   span.textContent = `${label} ${value} Hz`;
-  for (const b of el.querySelectorAll("button")) b.disabled = disabled;
 }
 
 /** The call QRZ.com knows a station by: "F4MXT/P" → F4MXT, "VE3/W1AW" → W1AW. Empty if
@@ -553,7 +720,17 @@ function renderContact() {
     h("span", { text: `${c.tries} ${c.tries === 1 ? "try" : "tries"}` }),
     h("button", { class: "btn small", onclick: () => act("skip", who) }, "Skip"),
   ] : []);
-  fill($("cBody"), JSON.stringify([c, s.manual]), () => {
+  const locked = !!s.scout?.locked;
+  const wspr = wsprLocked();
+  const goal = !s.privacy && !locked && !wspr && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
+  fill($("cBody"), JSON.stringify([c, s.manual, goal, locked, wspr]), () => {
+    if (goal) return h("div", { class: "contact-goal" },
+      h("div", null, h("b", { text: goal.label }), h("div", { class: "hint", text: join(goal.status, matchingCQs(goal.matches)) })),
+      goalButton("View path", () => openPropagation("station", GOALS?.items.find((item) => item.id === goal.id))));
+    if (!c.call && locked) return h("div", { class: "empty" }, "QSO controls are paused during Band Scout. ",
+      propButton("Survey status", () => openPropagation("scout")));
+    if (!c.call && wspr) return h("div", { class: "empty" }, "QSO controls are paused during WSPR. ",
+      propButton("WSPR status", () => setPage("wspr")));
     if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station."
       : s.running ? "No contact yet: the station that answers shows here." : "Press Start: the contact in progress shows here." });
     const kids = [h("div", { class: "c-call" }, h("b", null, qrzLink(c.call)), h("span", { class: "where", text: join(c.country, c.region) }))];
@@ -592,15 +769,14 @@ function callMatch(call, message) {
   return (message || "").toUpperCase().split(/\s+/).some((t) => t.length >= 3 && t.includes(callQ) && /\d/.test(t) && /[A-Z]/.test(t)
     && !GRID4.test(t) && !/^(R?[+-]|RR73$)/.test(t));
 }
-for (const el of document.querySelectorAll(".callq")) {
-  el.addEventListener("input", () => {
-    callQ = el.value.toUpperCase().replace(/[^A-Z0-9/]/g, "");
-    for (const o of document.querySelectorAll(".callq")) if (o !== el) o.value = el.value;
-    if (S) renderCQs();
-    renderDecodes();
-    renderRoster();
-  });
+function updateCallFilter(value) {
+  callQ = value.toUpperCase().replace(/[^A-Z0-9/]/g, "");
+  for (const o of document.querySelectorAll(".callq")) if (o.value !== value) o.value = value;
+  if (S) renderCQs();
+  renderDecodes();
+  renderRoster();
 }
+for (const el of document.querySelectorAll(".callq")) el.addEventListener("input", () => updateCallFilter(el.value));
 
 // DX only (one setting, in the app: it also tells Hunt and Auto to answer only DX). The lists and
 // maps then show only stations from other countries, but never hide a station calling you, the one
@@ -616,7 +792,7 @@ function rerenderDx() {
 }
 for (const b of document.querySelectorAll(".dx-toggle")) {
   b.addEventListener("click", () => {
-    if (!S) return;
+    if (!S || S.scout?.locked || wsprLocked()) return;
     const on = !S.dxOnly;
     S.dxOnly = on;                                    // at once; the app confirms on the next refresh
     rerenderDx();
@@ -631,6 +807,22 @@ function heardCell(r) {
     h("span", { text: r.heard }), dt ? h("span", { class: "hdt" + (Math.abs(r.dt) > 1 ? " warn" : ""), text: dt }) : null);
 }
 
+const watchBadge = (row) => !S?.privacy && row.watchlists?.length
+  ? h("span", { class: "badge goal-badge", title: row.watchlists.join(", "), text: row.watchlists.length > 1 ? `List ×${row.watchlists.length}` : "List" }) : null;
+const watchInfo = (row) => !S?.privacy && row.watchlists?.length ? "Watchlist · " + row.watchlists.join(", ") : "";
+const goalBadge = (reason) => reason ? h("span", { class: "badge goal-badge", title: reason, text: "Goal" }) : null;
+const stationLink = (call, onclick, worked = false) => h("button", {
+  type: "button", class: "call station-link" + (worked ? " worked" : ""), onclick,
+  "aria-label": `Details for ${call}`,
+}, call);
+function showCQ(r, working = false) {
+  const fresh = () => [...S.cqs, ...S.callers].some((current) => current.id === r.id &&
+    current.call === r.call && current.goalReason === r.goalReason && current.goalGrid === r.goalGrid);
+  stationSheet({ call: r.call, id: working ? null : r.id, message: r.message,
+    info: join(dB(r.snr), r.country, r.region, r.workedBand ? "worked today" : ""),
+    fresh, listInfo: watchInfo(r), goalReason: S.privacy ? "" : r.goalReason, goalGrid: S.privacy ? "" : r.goalGrid });
+}
+
 function renderCQs() {
   const s = S, can = s.canStart;
   const filtered = !!callQ || dxOn();
@@ -640,25 +832,28 @@ function renderCQs() {
   const qc = $("qCount");
   qc.textContent = filtered ? `${cqs.length} of ${s.cqs.length}` + (dxOn() && !callQ ? " · DX" : "") : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length);
   qc.style.color = fresh ? "var(--new)" : "";
-  fill($("qList"), JSON.stringify([s.callers, cqs, can, callQ]), () => {
+  fill($("qList"), JSON.stringify([s.callers, cqs, can, callQ, s.privacy]), () => {
     if (!s.callers.length && !cqs.length) return h("div", { class: "empty", text: callQ
       ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : dxOn() ? `No DX calling CQ in the latest period (DX only: outside ${s.myCountry || "your country"}).` : "Stations calling CQ appear here after each period." });
     const rows = [];
-    for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.id, message: r.message, info: join(dB(r.snr), r.country, r.region) }) },
+    for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => !e.target.closest("button") && showCQ(r) },
       h("span", { class: "arrow-in", text: "↙" }),
       h("div", { class: "mid" },
-        h("div", { class: "l1" }, h("span", { class: "call", text: r.call }), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
+        h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r)), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
+          goalBadge(!s.privacy && r.goalReason), watchBadge(r),
           h("span", { class: "hint", text: join(r.snr != null ? signed(r.snr) + " dB" : "", r.country, r.region) })),
-        h("div", { class: "l2 mono", text: r.message })),
+        h("div", { class: "l2 mono", text: r.message }),
+        !s.privacy && r.goalReason ? h("div", { class: "l2 goal-reason", text: r.goalReason }) : null),
       heardCell(r),
       h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
-    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => e.target.tagName !== "BUTTON" && stationSheet({ call: r.call, id: r.working ? null : r.id, message: r.message, info: join(dB(r.snr), r.country, r.region, r.workedBand ? "worked today" : "") }) },
+    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r, r.working) },
       h("span", { class: "snr", text: signed(r.snr) }),
       h("div", { class: "mid" },
-        h("div", { class: "l1" }, h("span", { class: "call" + (r.workedBand ? " worked" : ""), text: r.call }),
+        h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r, r.working), r.workedBand),
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
+          goalBadge(!s.privacy && r.goalReason), watchBadge(r),
           r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
-        h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "") })),
+        h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "", !s.privacy ? r.goalReason : "") })),
       heardCell(r),
       r.working ? h("span", { class: "working-label", text: "Working" })
         : h("button", { class: "btn small", disabled: !can, onclick: () => act("call", r.id) }, "Call")));
@@ -674,14 +869,31 @@ const themeColors = { warn: "", text: "" };
 function readTheme() { themeColors.warn = css("--warn"); themeColors.text = css("--text"); }
 /** Text or class of an element, set only when it changes (no style work 30 times a second). */
 function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
-function periodFrame(t) {
-  requestAnimationFrame(periodFrame);
-  if (t - lastPeriodFrame < 32) return;           // ~30 frames a second is smooth here, and half the battery
-  lastPeriodFrame = t;
-  drawPeriod();
+let periodAnimation = null, periodTimer = null;
+function syncPeriodAnimation() {
+  if (periodAnimation !== null) cancelAnimationFrame(periodAnimation);
+  if (periodTimer !== null) clearTimeout(periodTimer);
+  periodAnimation = periodTimer = null;
+  if (!S || page !== "dash" || document.hidden || wsprLocked()) return;
+  if (fieldBatterySaver()) {
+    periodTimer = setTimeout(() => {
+      periodTimer = null;
+      drawPeriod();
+      syncPeriodAnimation();
+    }, 250);
+  } else {
+    periodAnimation = requestAnimationFrame((t) => {
+      periodAnimation = null;
+      if (t - lastPeriodFrame >= 32) {
+        lastPeriodFrame = t;
+        drawPeriod();
+      }
+      syncPeriodAnimation();
+    });
+  }
 }
 function drawPeriod() {
-  if (!S || page !== "dash") return;
+  if (!S || page !== "dash" || document.hidden || wsprLocked()) return;
   const m = S.mode;
   const now = (Date.now() + clockOffset) / 1000;
   const slot = Math.floor(now / m.period);
@@ -745,11 +957,19 @@ function wfReset(cols, rowsMax) {
 }
 function b64(s) { const bin = atob(s); const a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return a; }
 
-async function loadWaterfall() {
-  if (WF.busy) return;
+function waterfallVisible() {
+  return page === "dash" && !document.hidden && (!fieldBatterySaver() || WF.inView !== false);
+}
+
+async function loadWaterfall(force = false) {
+  if (!S || !waterfallVisible() || WF.busy) return;
+  const now = performance.now();
+  if (!force && fieldBatterySaver() && now - (WF.requestAt ?? -Infinity) < 2900) return;
+  WF.requestAt = now;
   WF.busy = true;
   let d;
   try { d = await getJSON("/api/waterfall?since=" + WF.seq, WF.seq ? 4000 : 12000); } catch { return; } finally { WF.busy = false; }
+  if (fieldBatterySaver() && !waterfallVisible()) return;
   if (!WF.img || d.columns !== WF.cols || d.seq < WF.seq) { wfReset(d.columns, d.rowsMax); if (d.seq < WF.seq) return; }
   WF.maxHz = d.maxHz;
   const rows = d.rows.filter((r) => r.seq == null || r.seq > WF.seq);
@@ -790,23 +1010,26 @@ function renderWFHeader() {
   if (!a.ok) fill(msg, a.title, () => h("div", null, h("b", { text: a.title }), h("span", { text: a.detail })));
 }
 
-function drawWF() {
-  if (!S || page !== "dash") return;
+function drawWF(onlyIfStateChanged = false) {
+  if (!S || !waterfallVisible()) return;
+  const s = S, m = s.mode, bw = m.bandwidth;
+  const rx = s.rxFreq, tx = s.txFreq;
+  const slot = Math.floor((Date.now() + clockOffset) / 1000 / m.period);
+  const txNow = s.transmitting || s.tuning || isTx(slot);
+  const c0 = s.contact;
+  const key = JSON.stringify([rx, tx, m.name, txNow, s.tuning, c0.working, c0.freq, c0.call]);
+  if (onlyIfStateChanged && key === WF.overlayKey) return;
   const c = $("wfCanvas"), dpr = window.devicePixelRatio || 1;
   const W = c.clientWidth, H = c.clientHeight;
   if (!W || !H) return;
   if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
   const g = c.getContext("2d");
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const s = S, m = s.mode, bw = m.bandwidth;
+  WF.overlayKey = key;
   const stripH = 22, scaleH = 20;
   const specH = Math.max(50, (H - stripH - scaleH) * 0.28), fallH = H - stripH - scaleH - specH;
   const y0 = stripH + scaleH;
   const x = (hz) => (hz / WF.maxHz) * W;
-  const rx = s.rxFreq, tx = s.txFreq;
-  const slot = Math.floor(((Date.now() + clockOffset) / 1000) / m.period);
-  const txNow = s.transmitting || s.tuning || isTx(slot);
-  const c0 = s.contact;
   const awaiting = !txNow && c0.working;
 
   // Label strip: what to watch this period (solid) and the other (faint).
@@ -913,7 +1136,7 @@ function drawWF() {
 (() => {
   const c = $("wfCanvas");
   const hzAt = (e) => { const r = c.getBoundingClientRect(); return clamp(Math.round((((e.clientX - r.left) / r.width) * WF.maxHz) / 5) * 5, 200, 2900); };
-  c.addEventListener("pointerdown", (e) => { if (!S) return; WF.preview = hzAt(e); drawWF(); });
+  c.addEventListener("pointerdown", (e) => { if (!S || S.scout?.locked) return; WF.preview = hzAt(e); drawWF(); });
   c.addEventListener("pointermove", (e) => {
     if (WF.preview != null) { WF.preview = hzAt(e); drawWF(); return; }
     if (e.pointerType === "mouse" && S) { const f = hzAt(e); if (f !== WF.hover) { WF.hover = f; drawWF(); } }
@@ -921,6 +1144,7 @@ function drawWF() {
   c.addEventListener("pointerup", (e) => {
     if (WF.preview == null) return;
     const f = hzAt(e); WF.preview = null; drawWF();
+    if (S?.scout?.locked) return;
     if (e.ctrlKey || e.metaKey) { act("rxFreq", f); act("txFreq", f); }
     else act(e.shiftKey || WF.tap === "tx" ? "txFreq" : "rxFreq", f);
   });
@@ -942,9 +1166,13 @@ function myLine(layer, path) {
   L.polyline(path, { color: "#fff", weight: 1.6, opacity: 0.9, dashArray: "4 12", lineCap: "round", className: "my-flow", interactive: false }).addTo(layer);
 }
 let MAPDATA = null, mapSig = "";
+let mapSeq = 0;
 async function loadMap() {
+  const seq = ++mapSeq, privacy = S?.privacy, mapPage = page;
   let d;
-  try { d = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { delete seen.map; return; }
+  try { d = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { if (seq === mapSeq) delete seen.map; return; }
+  if (seq !== mapSeq || S?.privacy !== privacy || page !== mapPage) return;
+  if (fieldBatterySaver() && document.hidden) { delete seen.map; return; }
   // The same stations as last time: leave the markers be (no flicker, no work).
   const sig = JSON.stringify(d) + "|" + page;
   if (sig === mapSig) return;
@@ -1031,7 +1259,10 @@ function heardMarker(layer, s, at, big) {
   const rad = s.isTarget ? 6.5 : big ? 6 : 4.8;
   if (s.ringed) L.circleMarker(at, { radius: rad + 3, color: "#fff", weight: 1.2, opacity: 0.9, fill: false, interactive: false }).addTo(layer);
   const dot = L.circleMarker(at, { radius: rad, color, weight: 2, fillColor: color, fillOpacity: s.workedBand ? 0 : 1 }).addTo(layer);
-  dot.on("click", () => stationSheet({ call: s.call, info: s.info, message: s.message }));
+  dot.on("click", () => stationSheet({ call: s.call, info: s.info, message: s.message,
+    listInfo: watchInfo(s), goalReason: S?.privacy ? "" : s.goalReason, goalGrid: S?.privacy ? "" : s.goalGrid,
+    fresh: () => !!MAPDATA?.heard.some((row) => row.call === s.call && row.message === s.message &&
+      row.goalReason === s.goalReason && row.goalGrid === s.goalGrid) }));
   if (s.labelled) L.marker(at, { icon: labelIcon(s.call, color, s.isTarget), interactive: false, keyboard: false }).addTo(layer);
 }
 
@@ -1137,7 +1368,7 @@ function autoFrame(d, target, N) {
       && Math.abs(f.dLat - dLat) < f.dLat * 0.25 && Math.abs(f.dLon - dLon) < f.dLon * 0.25) return;
   dashFramed = { key, lat, lon, dLat, dLon };
   programmatic = true;
-  dashMap.fitBounds([[lat - dLat / 2, lon - dLon / 2], [lat + dLat / 2, lon + dLon / 2]], { animate: !!f, padding: [6, 6] });
+  dashMap.fitBounds([[lat - dLat / 2, lon - dLon / 2], [lat + dLat / 2, lon + dLon / 2]], { animate: !!f && !fieldBatterySaver(), padding: [6, 6] });
   setTimeout(() => (programmatic = false), 900);
 }
 
@@ -1187,7 +1418,7 @@ function drawFullMap() {
     fullMap._framed = true;
     const pts = [d.home.at, ...d.heard.map((s) => N(s.at))];
     const b = L.latLngBounds(pts.map((p) => L.latLng(p[0], p[1])));
-    fullMap.fitBounds(b.pad(0.25), { maxZoom: 6 });
+    fullMap.fitBounds(b.pad(0.25), { maxZoom: 6, animate: !fieldBatterySaver() });
   }
   renderFullLegend();
 }
@@ -1200,24 +1431,135 @@ async function loadDecodes() {
   renderDecodes();
 }
 
+function modeControls(el, locked) {
+  const options = S.modes.map((m) => [m, m === "FT2" ? "FT2 (experimental)" : m]);
+  segment(el, options, S.mode.name, (v) => act("mode", v), locked);
+}
+
+$("superHound").addEventListener("click", () => {
+  if (!S.local) return;
+  if (S.superHound?.enabled) return act("superHoundDisable");
+  if (!S.superHound?.available) return;
+  return act("superHoundEnable", S.receiveDialHz, {
+    title: "Enable Super Hound?",
+    text: `Listen on ${dialLabel(S.receiveDialHz)}. A deliberate Call from a local SuperFox decode starts one FT8 contact on the selected Tx offset. SuperFox callsigns are unverified.`,
+    ok: "Enable Super Hound",
+  });
+});
+
+let externalDecodes = null, externalDecodeRequest = 0;
+$("externalDecodes").addEventListener("toggle", () => {
+  if ($("externalDecodes").open) fetchForPage();
+});
+
+function clearExternalDecodes() {
+  externalDecodeRequest++;
+  delete seen.externalDecodes;
+  externalDecodes = null;
+  const el = $("externalDecodeRows");
+  el.replaceChildren();
+  el._sig = null;
+}
+
+async function loadExternalDecodes() {
+  const request = ++externalDecodeRequest;
+  try {
+    const data = await getJSON("/api/externalDecodes");
+    if (request !== externalDecodeRequest) return;
+    externalDecodes = data;
+  } catch {
+    if (request !== externalDecodeRequest) return;
+    delete seen.externalDecodes;
+    externalDecodes = null;
+  }
+  renderExternalDecodes();
+}
+
+function renderExternalDecodes() {
+  const el = $("externalDecodeRows");
+  if (S.privacy && externalDecodes) externalDecodes.rows = [];
+  const data = externalDecodes;
+  const sh = S.superHound;
+  const candidates = new Map(sh?.candidates || []);
+  const verification = new Map((sh?.candidates || []).map(([id, , status]) => [id, status]));
+  $("superHound").textContent = sh?.enabled ? "Stop Super Hound" : "Enable Super Hound";
+  $("superHound").disabled = !S.local || (!sh?.enabled && !sh?.available);
+  $("superHoundStatus").textContent = sh?.working ? S.contact.step
+    : sh?.enabled ? "Pick a local decode to call. Verify checks a single transmission with DXVerify."
+    : !S.local ? "Enable Super Hound from the station computer."
+    : "Tune to the DXpedition dial in FT8 and select your Tx offset before enabling.";
+  const hint = S.privacy ? "Decodes are hidden in Privacy mode."
+    : !data ? "Loading receiver status…"
+      : data.port ? `In WS or WSJT-X Improved, set the UDP server to 127.0.0.1:${data.port} and select FT2.`
+        : "Optional external receivers use QSOSTUDIO_WSJTX_UDP_PORT for FT2 and QSOSTUDIO_SUPERFOX_ALL for WSJT-X SuperFox.";
+  const sfAudio = !S.privacy && data?.sfrxEnabled
+    ? data.sfrxFailed ? "The optional WSJT-X sfrx helper failed or the decoder is busy."
+      : sh?.enabled ? "Local SuperFox listens in even FT8 periods near 750 Hz." : "Native SuperFox reception runs while idle in FT8." : "";
+  $("externalDecodeHint").textContent = join(sfAudio, !S.privacy && data?.superFoxRxEnabled ? "SuperFox from WSJT-X ALL.TXT." : "",
+    !S.privacy && !data?.port && (data?.superFoxRxEnabled || sh?.enabled) ? "" : hint);
+  const rows = data?.rows || [];
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+  const sig = JSON.stringify([S.versions.externalDecodes, rows.length, rows.at(-1), S.privacy, data?.port, data?.superFoxRxEnabled, sh?.enabled, sh?.candidates]);
+  if (fill(el, sig, () => {
+    if (!rows.length) return !S.privacy && (sh?.enabled || data?.port || data?.superFoxRxEnabled || data?.sfrxEnabled)
+      ? h("div", { class: "empty", text: "Waiting for decodes." }) : [];
+    const out = [];
+    let last = "";
+    for (const r of rows) {
+      const utc = new Date(r.utcMs).toISOString().slice(11, 23);
+      const dial = r.dialHz == null ? "" : `${(r.dialHz / 1e6).toFixed(3)} MHz`;
+      const status = verification.get(r.superHoundCandidate);
+      const proof = ({verified:"Verified frame", invalid:"Invalid code", checking:"Checking…", unavailable:"Verification unavailable"})[status];
+      const group = join(utc + " UTC", r.mode, dial, r.source, r.offAir ? "WAV playback" : "",
+        r.mode === "SuperFox" ? proof || "Unverified" : "");
+      if (last !== group) {
+        last = group;
+        out.push(h("div", { class: "dsep", text: group }));
+      }
+      const call = candidates.get(r.superHoundCandidate);
+      out.push(h("div", { class: "dline" },
+        h("span", { class: "n snr", text: signed(r.snr), title: "Signal-to-noise ratio (dB)" }),
+        h("span", { class: "n dt", text: r.dt.toFixed(1), title: "Time offset (s)" }),
+        h("span", { class: "n df", text: r.freq, title: "Audio offset (Hz)" }),
+        h("span", { class: "bar" }),
+        h("span", { class: "m", text: r.message }),
+        call && status === "available" ? h("button", { type: "button", class: "btn small",
+          onclick: () => act("verifyFox", r.superHoundCandidate, {
+            title: "Check this SuperFox transmission?", ok: "Verify",
+            text: "DXVerify (9dx.cc) will receive the Fox callsign, UTC time and the verification code from this frame."
+          }) }, "Verify") : null,
+        call ? h("button", { type: "button", class: "btn small", disabled: status === "checking" || status === "invalid",
+          onclick: () => act("superHoundCall", r.superHoundCandidate) }, `Call ${call}`)
+          : r.lowConfidence ? h("span", { class: "ctry", text: "Low confidence" }) : null));
+    }
+    return out;
+  }) && atBottom) el.scrollTop = el.scrollHeight;
+}
+
 function renderBand() {
-  const s = S, can = true;
+  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !wspr && !s.superHound?.enabled;
   renderNotices($("bNotices"));
   const lock = !can || s.followingWSJTX;
-  segment($("bMode"), s.modes.map((m) => [m, m]), s.mode.name, (v) => act("mode", v), lock);
+  modeControls($("bMode"), lock);
+  if (s.superHound?.enabled) $("externalDecodes").open = true;
   bandSelect($("bBand"), lock);
-  $("bBandHint").textContent = s.followingWSJTX ? "Following WSJT-X's band and mode" : "";
+  $("bBandHint").textContent = s.superHound?.enabled ? "Super Hound stays on the current dial" : wspr ? "WSPR controls the receive dial" : s.scout?.locked ? "Band Scout controls receive sampling"
+    : s.followingWSJTX ? "Following WSJT-X's band and mode"
+    : s.mode.name === "FT2" && !s.ft2DialReady ? "Select a preset or set a custom FT2 dial." : "";
+  $("ft2Dial").hidden = s.mode.name !== "FT2" || !s.local;
+  $("ft2Dial").disabled = lock || s.running || s.transmitting || s.tuning || s.tuner?.busy;
   stepper($("bTx"), "Tx", s.txFreq, "txFreq", !can);
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
   tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
-  $("tuneHint").textContent = s.tuning
+  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? "Stop WSPR to restore station controls." : s.tuning
     ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
     : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most." + (s.tuner.supported ? " Antenna Tuner: the radio's automatic tuner." : " Monitor SWR on the radio.");
   const pane = pref("pane", "all");
   segment($("paneSeg"), [["all", "Band Activity"], ["rx", "Rx Frequency"]], pane, (v) => { setPref("pane", v); renderBand(); }, false);
   $("p-band").querySelector(".panes").className = "panes show-" + pane;
   if (DECODES) renderDecodes();
+  renderExternalDecodes();
 }
 /** Tune and Antenna Tuner, on the Dashboard and the Band page alike. */
 function tuneButtons(tb, ab, can) {
@@ -1254,6 +1596,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   let done = true;
   if (k === "." && !e.shiftKey) act("halt");
+  else if (sheetDone || S.swrAlert || S.scout?.locked || wsprLocked() || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
   else if (k === "enter" && !e.shiftKey) {
     if (S.running) act("stop"); else if (S.canStart) act(S.manual ? "callCQ" : "start"); else toast(S.startWhy || "Can't start yet");
   } else if (e.shiftKey && k === "m") act("manual", S.manual ? "0" : "1");
@@ -1267,6 +1610,16 @@ const KEYS = MAC ? { go: "⌘↩", halt: "⌘." } : { go: "Ctrl+Enter", halt: "C
 $("haltBtn").title = $("topHalt").title = `Halt Tx (${KEYS.halt})`;
 $("bandSel").addEventListener("change", (e) => e.target.value && act("band", e.target.value));
 $("bBand").addEventListener("change", (e) => e.target.value && act("band", e.target.value));
+$("ft2Dial").addEventListener("click", async () => {
+  const dial = h("input", { type: "number", min: "1", step: "1", value: S.receiveDialHz || "", "aria-label": "FT2 dial in Hz" });
+  const result = await sheet({
+    title: "Custom FT2 dial",
+    text: "Enter the USB dial in Hz for your local band plan.",
+    content: dial,
+    actions: [{ value: "set", label: "Set dial", cls: "primary" }],
+  });
+  if (result === "set" && dial.value) await act("ft2Dial", dial.value);
+});
 
 function renderDecodes() {
   if (!DECODES || !S) return;
@@ -1309,66 +1662,1037 @@ function decodeList(el, rows, emptyText) {
   if (atBottom || !el._scrolled) { el.scrollTop = el.scrollHeight; el._scrolled = true; }
 }
 
-// ---------------------------------------------------------------- Call Roster
+// ---------------------------------------------------------------- Goals
 
-let ROSTER = null;
-async function loadRoster() {
-  try { ROSTER = await getJSON("/api/roster"); } catch { delete seen.roster; return; }
-  renderRoster();
+const GOAL_TYPES = { call: "Call watch", entity: "Entity", grid: "Grid square", newGrid: "New grid squares", newEntity: "New entity" };
+const newGoalType = (kind) => kind === "newGrid" || kind === "newEntity";
+const matchingCQs = (count) => `${count} matching CQ${count === 1 ? "" : "s"}`;
+const goalRowsKey = () => JSON.stringify([S.versions.rows, S.versions.goals, S.privacy, S.goal?.id]);
+const goalsKey = () => JSON.stringify([goalRowsKey(), S.versions.log, S.versions.settings, S.goal, S.running, S.band, S.mode.name]);
+let GOALS = null, goalsLoadSeq = 0, goalLoadError = false;
+let goalDraft = null, goalMutation = false, goalNeedsReload = false;
+
+function clearPrivateGoalState() {
+  if (sheetDone) closeSheet(false);
+  goalsLoadSeq++;
+  GOALS = null;
+  ROSTER = null;
+  rosterPath = null;
+  $("pathRosterNotice").hidden = true;
+  $("pathRosterNotice").replaceChildren();
+  delete $("pathRosterNotice")._sig;
+  MAPDATA = null;
+  mapSig = "";
+  delete seen.goals;
+  delete seen.roster;
+  delete seen.map;
+  $("rList").replaceChildren();
+  $("rList")._sig = null;
+  $("rCaption").textContent = "";
+  ["qList", "cBody", "qCount", "goalCurrent", "goalSaved"].forEach((id) => {
+    $(id).replaceChildren();
+    $(id)._sig = null;
+  });
+  $("dashGoal").textContent = "Goals";
+  $("dashGoal").dataset.compact = "Goals";
+  $("dashGoal").title = "Open Goals";
+  $("dashGoal").setAttribute("aria-label", "Open Goals");
+  dashMap?._layer.clearLayers();
+  fullMap?._layer.clearLayers();
+  fullMap?._grids.clearLayers();
+  closeGoalEditor();
+  if (S.privacy) $("toast").hidden = true;
 }
-function renderRoster() {
-  if (!ROSTER) return;
-  const f = pref("rFilter", "all");
-  segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ Only"], ["new", "Needed"]], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
-  const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : true)
-    && dxKeep(e) && callMatch(e.call, e.message));
-  $("rCaption").textContent = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
-  const sheet = (e) => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist) });
-  if (desk()) {
-    // On a computer, a table with the Mac roster's columns.
-    fill($("rList"), JSON.stringify([list, f, "t"]), () => list.length ? table(
-      ["Call", "Needed", "Country", "Grid", "Distance", "Heading", ["dB", "num"], ["Hz", "num"], "LoTW", "Last message"],
-      list.map((e) => ({ onclick: () => sheet(e), cells: [
-        h("span", { class: "tcall" + (e.workedBand ? " worked" : "") }, h("i", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }), e.call),
-        e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag })
-          : h("span", { class: "muted", text: e.workedBand ? "Worked today" : e.workedAny === false ? "New Call" : "" }),
-        join(e.country, e.region) || "—", e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
-        [h("span", { text: String(e.freq), title: e.heard ? `Last heard ${e.heard}` : "" }), "num muted"],
-        e.lotw ? h("span", { class: "seal", text: "✓", title: "Uploads to LoTW" }) : "",
-        [e.message, "mono"],
-      ] })))
-      : h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." }));
+
+async function loadGoals() {
+  const seq = ++goalsLoadSeq;
+  const key = goalsKey();
+  try {
+    const data = await getJSON("/api/goals");
+    if (seq !== goalsLoadSeq || page !== "goals" || key !== goalsKey() || data.privacy !== S.privacy) return;
+    GOALS = data;
+    goalNeedsReload = false;
+    goalLoadError = false;
+    if (goalDraft && !goalDraft.revision) goalDraft.revision = data.revision;
+  } catch {
+    if (seq !== goalsLoadSeq || page !== "goals") return;
+    delete seen.goals;
+    goalLoadError = true;
+  }
+  renderGoals();
+}
+
+const goalButton = (label, onclick, disabled = false, style = "") =>
+  h("button", { type: "button", class: `btn small ${style}`, disabled, onclick }, label);
+const goalBusy = () => !GOALS || GOALS.busy || GOALS.readOnly || goalLoadError || goalMutation ||
+  goalNeedsReload || S.privacy || S.swrAlert || !$("offline").hidden;
+const goalsPart = (label) => h("h2", { class: "goal-section-label", text: label });
+
+function goalActions(item, busy) {
+  return [
+    goalButton("Edit", () => openGoalEditor(item), busy || !!goalDraft),
+    GOALS.local && item.id !== GOALS.selectedId && item.kind === "call" && item.completion === "watch"
+      ? goalButton(item.pinned ? "Unpin" : "Pin watchlist", () => changeGoal("goalPin", item.id, { enabled: !item.pinned }), busy || (!item.available && !item.pinned)) : null,
+    GOALS.local && newGoalType(item.kind) ? goalButton("Start over", () => confirmGoal(
+      "Start over?", "This uses the current log to set a new baseline.", "Start over", "goalRestart", item.id), busy || !item.available) : null,
+    GOALS.local ? goalButton("Delete", () => confirmGoal(
+      "Delete goal?", "This removes the saved goal.", "Delete goal", "goalDelete", item.id), busy) : null,
+  ];
+}
+
+function renderGoals() {
+  if (!S) return;
+  const data = GOALS;
+  const busy = goalBusy();
+  const ready = !S.privacy && !!data;
+  const active = ready ? data.items.find((item) => item.id === data.selectedId) : null;
+  const live = active && S.goal?.id === active.id ? S.goal : null;
+  fill($("goalCurrent"), JSON.stringify([data, busy, live, S.privacy, goalLoadError, !!goalDraft]), () => {
+    if (S.privacy) return goalNotice("Goals are hidden while Privacy mode is on.");
+    if (!data) return goalNotice(goalLoadError ? "Can't load goals. Retrying…" : "Loading goals…");
+    const cards = [];
+    if (data.error) cards.push(goalNotice(data.error));
+    if (!data.stationReady) cards.push(goalNotice("Set your station call and grid in Settings to save goals."));
+    if (goalLoadError) cards.push(goalNotice("Can't refresh goals. Retrying…"));
+    else if (data.busy || goalMutation) cards.push(goalNotice("Updating goals…"));
+    if (!active) {
+      cards.push(h("div", { class: "panel goal-card goal-current" },
+        goalsPart("Active goal"),
+        h("h3", { text: "No active goal" }),
+        h("div", { class: "goal-meta", text: "Watch for a call, entity or grid as stations come in." }),
+        h("div", { class: "goal-actions" }, goalButton("New goal", () => openGoalEditor(), !data.stationReady || busy || !!goalDraft, "primary"))));
+    } else {
+      cards.push(h("div", { class: "panel goal-card goal-current" },
+        goalsPart("Active goal"),
+        h("div", { class: "goal-card-head" }, h("h3", { text: active.label }),
+          h("span", { class: "badge goal-badge", text: data.prefer ? "Prefer in Hunt" : "Watch" })),
+        goalScope(active),
+        h("div", { class: "goal-meta", text: join(live?.status || active.status, live?.progress || active.progress, matchingCQs(live?.matches ?? active.matches)) }),
+        live?.notice ? h("div", { class: "goal-notice", text: live.notice }) : null,
+        h("div", { class: "goal-actions" },
+          goalButton("View path", () => openPropagation("station", active)),
+          goalButton("Scout bands", () => openPropagation("scout", active)),
+          goalButton("Pause", () => changeGoal("goalPause", active.id), busy),
+          data.local ? goalButton(data.prefer ? "Return to Watch" : "Prefer in Hunt",
+            () => changeGoal("goalPreference", active.id, { enabled: !data.prefer }), busy || (!data.prefer && !data.canPrefer)) : null,
+          ...goalActions(active, busy),
+          goalButton("New goal", () => openGoalEditor(), !data.stationReady || busy || !!goalDraft, "primary")),
+        h("div", { class: "goal-meta", text: !data.local
+          ? "Use the station computer to enable Hunt preference."
+          : !data.prefer && !data.canPrefer
+            ? "To prefer a goal, connect the radio and select Automatic Hunt while idle on a matching band and mode. The goal must be available and incomplete."
+            : "Hunt ranks eligible CQs by new country, then goal match, then the usual score. Completion restores normal priority. Pause keeps the session running." })));
+    }
+    if (data.local) cards.push(h("div", { class: "goal-meta", text: "To follow several groups, create an ongoing call goal and choose Save as watchlist. Pinned lists highlight calls independently. Only the active goal can notify or affect Hunt." }));
+    return cards;
+  });
+  fill($("goalSaved"), JSON.stringify([data?.items, data?.selectedId, data?.local, busy, ready, !!goalDraft]), () => {
+    const saved = ready ? data.items.filter((item) => item.id !== data.selectedId) : [];
+    if (!saved.length) return [];
+    return [goalsPart("Watchlists & saved goals"), h("div", { class: "goal-list" }, saved.map((item) => {
+      return h("article", { class: "panel goal-card goal-saved" },
+        h("div", { class: "goal-card-head" }, h("h3", { text: item.label }),
+          h("span", { class: "goal-meta", text: item.status })),
+        goalScope(item),
+        item.progress ? h("div", { class: "goal-meta", text: item.progress }) : null,
+        h("div", { class: "goal-actions" },
+          goalButton("Watch", () => changeGoal("goalActivate", item.id), busy || !item.available),
+          ...goalActions(item, busy)));
+    }))];
+  });
+  updateGoalEditor();
+}
+
+const goalNotice = (text) => h("div", { class: "goal-notice", role: "status", text });
+function goalScope(item) {
+  const expiry = item.expiresUtc ? `Expires ${new Date(item.expiresUtc * 1000).toLocaleString()}` : "";
+  const target = item.targets.join(", ");
+  const completion = { watch: "Ongoing watch", worked: "Until worked", confirmed: "Until confirmed" }[item.completion];
+  return h("div", { class: "goal-meta", text: join(GOAL_TYPES[item.kind], target, item.bands.join(", "), item.modes.join(" / "), completion, expiry) });
+}
+
+async function confirmGoal(title, text, ok, action, id) {
+  if (goalBusy()) return;
+  const revision = GOALS.revision;
+  if (await ask({ title, text, ok })) changeGoal(action, id, {}, revision);
+}
+
+async function changeGoal(action, id, extra = {}, revision = GOALS?.revision) {
+  if (goalBusy()) return;
+  await submitGoal(action, { id, expectedRevision: revision, ...extra });
+}
+
+async function submitGoal(action, payload, draft = null) {
+  if (goalBusy()) return;
+  const preview = action === "goalPreview";
+  let result = "";
+  goalMutation = true;
+  renderGoals();
+  const ok = await act(action, JSON.stringify(payload), null, (message) => { result = message; });
+  goalMutation = false;
+  if (ok && !preview && goalDraft && goalDraft === draft) closeGoalEditor(true);
+  if (!S.privacy && page === "goals" && (!draft || goalDraft === draft || !preview)) {
+    if (draft && goalDraft === draft && (preview || !ok)) {
+      draft.result.textContent = result || (ok ? "Preview ready." : "Goal action failed.");
+    }
+    if (result && !preview) toast(result);
+  }
+  if (!preview || !ok) {
+    goalNeedsReload = true;
+    if (page === "goals") {
+      seen.goals = goalsKey();
+      await loadGoals();
+    }
+  }
+  if (page === "goals") renderGoals();
+}
+
+function closeGoalEditor(restoreFocus = false) {
+  const focus = goalDraft?.focus;
+  goalDraft = null;
+  $("goalEditor").hidden = true;
+  $("goalEditor").replaceChildren();
+  if (restoreFocus) {
+    renderGoals();
+    if (focus && focus.isConnected && !focus.disabled) focus.focus();
+    else $("goalCurrent").querySelector("button:not(:disabled)")?.focus();
+  }
+}
+
+const goalField = (label, input) => h("label", null, h("span", { text: label }), input);
+const goalOptions = (choices, current) =>
+  choices.map(([value, text]) => h("option", { value, selected: current === value, text }));
+const goalChecks = (name, choices, selected) =>
+  choices.map((value) => h("label", { class: "goal-check" },
+    h("input", { type: "checkbox", name, value, checked: selected.includes(value) }), value));
+const checkedGoals = (group) => [...group.querySelectorAll(":checked")].map((input) => input.value);
+
+function openGoalEditor(item = null, shortcut = null) {
+  if (S?.privacy || S?.swrAlert || goalDraft) {
+    if (goalDraft) $("goalEditorTitle").focus();
     return;
   }
-  fill($("rList"), JSON.stringify([list, f]), () => list.length ? list.map((e) => h("div", {
-    class: "r-item tappable", onclick: () => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist) }),
+  const initialKind = shortcut?.kind || item?.kind || "call";
+  const label = h("input", { type: "text", maxlength: "64", required: true,
+    value: item?.label || (shortcut ? `Watch ${shortcut.targetLabel || shortcut.target}`.slice(0, 64) : "") });
+  const kind = h("select", null, goalOptions(Object.entries(GOAL_TYPES), initialKind));
+  const target = h("textarea", { rows: "2", autocomplete: "off", autocapitalize: "characters", spellcheck: "false" });
+  target.value = initialKind === "entity" ? "" : shortcut?.target || item?.targets.join(", ") || "";
+  const targetLabel = h("span", { text: "Targets" });
+  const targetField = h("label", null, targetLabel, target);
+  const entity = h("select", { required: true });
+  const entityField = goalField("Entity", entity);
+  const count = h("input", { type: "number", min: "1", max: "100", required: true, value: item?.count || 1 });
+  const countField = goalField("Distinct squares", count);
+  const completion = h("select");
+  const modes = h("div", { class: "goal-checks" }, goalChecks("modes", S.modes, shortcut?.modes || item?.modes || [S.mode.name]));
+  const bands = h("div", { class: "goal-checks" });
+  const expiry = h("input", { type: "datetime-local", step: "1" });
+  if (item?.expiresUtc) {
+    const date = new Date(item.expiresUtc * 1000);
+    expiry.value = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  }
+  const notify = h("input", { type: "checkbox", checked: item?.notify });
+  const summary = h("div", { class: "goal-notice goal-summary" });
+  const result = h("div", { class: "goal-meta", role: "status" });
+  const notice = goalNotice("");
+  const reload = goalButton("Reload current", () => {
+    if (goalBusy() || !goalDraft || (goalDraft.id && !GOALS.items.some(({ id }) => id === goalDraft.id))) return;
+    goalDraft.revision = GOALS.revision;
+    result.textContent = "Current revision loaded. Review your draft before saving.";
+    updateGoalEditor();
+  });
+  const preview = goalButton("Preview matches", () => sendDraft("goalPreview"));
+  const save = h("button", { type: "submit", class: "btn small primary", text: "Save & watch" });
+  const pin = goalButton("Save as watchlist", () => sendDraft("goalSaveList"));
+  const form = h("form", { onsubmit: (e) => { e.preventDefault(); sendDraft("goalSave"); } },
+    h("div", { class: "goal-fields" },
+      goalField("Goal type", kind), goalField("Name", label), targetField, entityField, countField,
+      goalField("Completion", completion), goalField("Expires (optional, local time)", expiry)),
+    h("fieldset", null, h("legend", { text: "Modes" }), modes),
+    h("fieldset", null, h("legend", { text: "Bands" }), bands),
+    h("label", { class: "goal-check" }, notify, "Notify when a station matches"),
+    summary, notice, result,
+    h("div", { class: "goal-actions" }, preview, save, pin, reload,
+      goalButton("Cancel", () => closeGoalEditor(true))));
+  const title = h("h2", { id: "goalEditorTitle", tabindex: "-1", text: item ? `Edit ${item.label}` : "New goal" });
+  goalDraft = {
+    id: item?.id || null, revision: GOALS?.revision, focus: document.activeElement,
+    form, label, kind, target, targetLabel, targetField, entity, entityField, count, countField,
+    completion, modes, bands, expiry, notify, summary, result, notice, reload, preview, save, pin,
+    initialCompletion: shortcut?.completion || item?.completion || "watch",
+    initialEntity: initialKind === "entity" ? shortcut?.target || item?.targets[0] : "",
+    selectedBands: new Set(shortcut?.bands || item?.bands || [S.band]),
+  };
+  form.addEventListener("input", () => {
+    for (const checkbox of bands.querySelectorAll("input")) {
+      if (checkbox.checked) goalDraft.selectedBands.add(checkbox.value);
+      else goalDraft.selectedBands.delete(checkbox.value);
+    }
+    result.textContent = "";
+    updateGoalEditor();
+  });
+  $("goalEditor").replaceChildren(h("div", { class: "panel goal-card goal-editor" }, title, form));
+  $("goalEditor").hidden = false;
+  renderGoals();
+  title.focus();
+  title.scrollIntoView({ block: "nearest" });
+}
+
+function updateGoalEditor() {
+  const d = goalDraft, data = GOALS;
+  if (!d) return;
+  const kind = d.kind.value;
+  const isNew = newGoalType(kind);
+  d.targetField.hidden = isNew || kind === "entity";
+  d.target.required = !d.targetField.hidden;
+  d.target.placeholder = kind === "grid" ? "FN42, EM12" : "JA1ABC, K1ABC/P";
+  d.targetLabel.textContent = kind === "grid" ? "Grids (comma separated)" : "Calls (commas or new lines)";
+  d.entityField.hidden = kind !== "entity";
+  d.entity.required = kind === "entity";
+  d.countField.hidden = kind !== "newGrid";
+  d.count.required = !d.countField.hidden;
+  d.count.disabled = d.countField.hidden;
+  const choices = [["watch", "Keep watching"], ["worked", "When worked"], ["confirmed", "When confirmed"]];
+  const choice = d.completion.value || d.initialCompletion;
+  fill(d.completion, String(isNew), () => goalOptions(isNew ? [choices[1]] : choices, isNew ? "worked" : choice));
+  fill(d.entity, JSON.stringify(data?.entities || []), () => goalOptions(
+    [["", "Choose an entity"], ...(data?.entities || []).map((name) => [name, name])], d.entity.value || d.initialEntity));
+  const modes = checkedGoals(d.modes);
+  const bands = modes.length ? (data?.bands[modes[0]] || []).filter((band) =>
+    modes.every((mode) => data.bands[mode]?.includes(band))) : [];
+  fill(d.bands, JSON.stringify(bands), () => goalChecks("bands", bands, [...d.selectedBands]));
+  const scope = checkedGoals(d.bands);
+  const stale = !!data && d.revision !== data.revision;
+  const deleted = stale && d.id && !data.items.some(({ id }) => id === d.id);
+  const busy = goalBusy();
+  const blocked = busy || stale || !data.stationReady || !scope.length;
+  d.reload.hidden = !stale || deleted;
+  d.reload.disabled = busy;
+  d.save.textContent = data && !data.local ? "Save on station computer" : "Save & watch";
+  d.save.disabled = blocked || !data.local;
+  d.pin.hidden = kind !== "call" || d.completion.value !== "watch" || !!(d.id && d.id === data?.selectedId);
+  d.pin.disabled = d.pin.hidden || d.save.disabled;
+  d.preview.disabled = blocked || !data.local;
+  d.notice.textContent = deleted ? "This goal was deleted on another screen. Cancel and create a new goal."
+    : stale ? "Goals changed on another screen. Reload the current revision and review your draft."
+    : data && !data.local ? "Preview and save goals on the station computer."
+    : data && !data.stationReady ? "Set the station call and grid in Settings to save goals."
+    : !scope.length ? "Choose a mode and at least one band." : "";
+  d.notice.hidden = !d.notice.textContent;
+  const target = isNew ? (kind === "newGrid" ? `${d.count.value || 1} new grid squares` : "a new entity")
+    : (kind === "entity" ? d.entity.value : d.target.value.trim()) || (kind === "entity" ? "an entity" : kind === "call" ? "a call" : "a grid square");
+  const match = { watch: "", worked: " until worked", confirmed: " until confirmed" }[d.completion.value];
+  const evidence = d.completion.value === "confirmed" ? " Confirmation uses LoTW evidence matched to the local log." : "";
+  d.summary.textContent = `Watch for ${target}${scope.length ? " on " + scope.join(", ") : ""}${modes.length ? " in " + modes.join(" or ") : ""}${match}.${evidence}`;
+}
+
+function sendDraft(action) {
+  const d = goalDraft;
+  const button = action === "goalSave" ? d.save : action === "goalSaveList" ? d.pin : d.preview;
+  if (button.disabled || !d.form.reportValidity()) return;
+  const kind = d.kind.value;
+  const targets = newGoalType(kind) ? [] : kind === "entity" ? [d.entity.value] : d.target.value.trim().split(/[\s,;]+/).filter(Boolean);
+  if (!newGoalType(kind) && !targets.length) {
+    d.result.textContent = "Enter at least one target.";
+    return;
+  }
+  submitGoal(action, { expectedRevision: d.revision, id: d.id, label: d.label.value.trim(), kind, targets,
+    bands: checkedGoals(d.bands), modes: checkedGoals(d.modes), completion: d.completion.value,
+    count: kind === "newGrid" ? Number(d.count.value) : 1, notify: d.notify.checked,
+    expiresUtc: d.expiry.value ? Math.floor(new Date(d.expiry.value).getTime() / 1000) : null }, d);
+}
+
+// ---------------------------------------------------------------- Call Roster
+
+let ROSTER = null, rosterSeq = 0, rosterGoalId = null, rosterPath = null;
+async function loadRoster() {
+  const seq = ++rosterSeq, key = goalRowsKey();
+  try {
+    const rows = await getJSON("/api/roster");
+    if (seq !== rosterSeq || page !== "roster" || key !== goalRowsKey()) return;
+    ROSTER = rows;
+  } catch { if (seq === rosterSeq) delete seen.roster; return; }
+  renderRoster();
+  sheetUpdate?.();
+}
+$("rGoalFilter").addEventListener("click", () => {
+  rosterGoalId = rosterGoalId ? null : S?.goal?.id || null;
+  renderRoster();
+});
+
+function renderRoster() {
+  const spots = rosterSpots(), spotKey = [[...spots], S.pota?.revision];
+  const goal = !S?.privacy && S?.goal;
+  if (rosterGoalId !== goal?.id) rosterGoalId = null;
+  const matches = !!rosterGoalId;
+  const toggle = $("rGoalFilter");
+  toggle.hidden = !goal;
+  toggle.classList.toggle("on", matches);
+  toggle.setAttribute("aria-pressed", String(matches));
+  const notice = $("pathRosterNotice");
+  if (rosterPath && (S.privacy || S.band !== rosterPath.band || S.mode.name !== rosterPath.mode)) rosterPath = null;
+  notice.hidden = !rosterPath;
+  if (rosterPath) fill(notice, rosterPath.name, () => [
+    h("span", { text: `Live roster · ${rosterPath.name} ` }),
+    propButton("Clear destination", () => { rosterPath = null; renderRoster(); }),
+  ]);
+  if (!ROSTER) return;
+  const f = S.privacy && pref("rFilter", "all") === "list" ? "all" : pref("rFilter", "all");
+  segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ Only"], ["new", "Needed"], ...(!S.privacy ? [["list", "Watchlists"]] : [])], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
+  const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : f === "list" ? !!e.watchlists?.length : true)
+    && (!matches || e.goalReason) && (!rosterPath || e.country === rosterPath.name) && dxKeep(e) && callMatch(e.call, e.message));
+  const caption = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
+  $("rCaption").textContent = matches ? caption + " · Matches goal only on this screen" : caption;
+  const show = (e) => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist),
+    listInfo: watchInfo(e), goalReason: goal ? e.goalReason : "", goalGrid: S.privacy ? "" : e.goalGrid,
+    fresh: () => !!ROSTER?.entries.some((row) => row.call === e.call && row.message === e.message &&
+      row.freq === e.freq && row.goalGrid === e.goalGrid && row.goalReason === e.goalReason) });
+  const empty = () => {
+    if (rosterPath) return h("div", { class: "empty", text: "No live stations from this destination match the current filters." });
+    if (!matches) return h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." });
+    const hidden = ROSTER.entries.filter((e) => !!e.goalReason);
+    const hiddenByDx = hidden.length && hidden.every((e) => !dxKeep(e));
+    return h("div", { class: "empty goal-filter-empty" },
+      h("div", { text: hiddenByDx ? "DX only hides these matches and also applies to Hunt."
+        : hidden.length ? "Roster or search filters hide the matching stations."
+        : "No matching stations in the current roster." }),
+      hidden.length && (f !== "all" || callQ) ? goalButton("Clear screen filters", () => {
+        setPref("rFilter", "all");
+        updateCallFilter("");
+      }) : null);
+  };
+  if (desk()) {
+    // On a computer, a table with the Mac roster's columns.
+    fill($("rList"), JSON.stringify([list, f, "t", matches, !!goal, dxOn(), callQ, rosterPath, spotKey]), () => list.length ? table(
+      ["Call", "Needed", "Country", "Grid", "Distance", "Heading", ["dB", "num"], ["Hz", "num"], "LoTW", "Last message"],
+      list.map((e) => ({ onclick: (event) => !event.target.closest("button") && show(e), cells: [
+        h("span", { class: "tcall" + (e.workedBand ? " worked" : "") }, h("i", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }), stationLink(e.call, () => show(e), e.workedBand)),
+        e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag })
+          : h("span", { class: "muted", text: e.workedBand ? "Worked today" : e.workedAny === false ? "New Call" : "" }),
+        h("div", { class: "roster-country" }, join(e.country, e.region) || "—", goalBadge(goal && e.goalReason), watchBadge(e), huntBadge(spots, e.call),
+          watchInfo(e) || (goal && e.goalReason) ? h("div", { class: "goal-reason", text: join(goal ? e.goalReason : "", watchInfo(e)) }) : null),
+        e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
+        [h("span", { text: String(e.freq), title: e.heard ? `Last heard ${e.heard}` : "" }), "num muted"],
+        e.lotw ? h("span", { class: "seal", text: "✓", title: "Uses LoTW", "aria-label": "Uses LoTW" }) : "",
+        [e.message, "mono"],
+      ] })))
+      : empty());
+    return;
+  }
+  fill($("rList"), JSON.stringify([list, f, matches, !!goal, dxOn(), callQ, rosterPath, spotKey]), () => list.length ? list.map((e) => h("div", {
+    class: "r-item tappable", onclick: (event) => !event.target.closest("button") && show(e),
   },
     h("span", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }),
     h("div", { class: "mid" },
-      h("div", { class: "top" }, h("span", { class: "call", text: e.call }),
+      h("div", { class: "top" }, stationLink(e.call, () => show(e), e.workedBand),
+        goalBadge(goal && e.goalReason), watchBadge(e), huntBadge(spots, e.call),
         e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag }) : null,
-        e.lotw ? h("span", { class: "seal", text: "LoTW ✓" }) : null),
-      h("div", { class: "sub", text: join(e.country, e.region) }),
+        e.lotw ? h("span", { class: "seal", text: "Uses LoTW" }) : null),
+      h("div", { class: "sub", text: join(e.country, e.region, goal ? e.goalReason : "", watchInfo(e)) }),
       h("div", { class: "sub", text: join(e.grid, e.dist, e.heading) }),
       h("div", { class: "msg", text: e.message })),
     h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: e.heard ? `Last heard ${e.heard}` : "" }),
       // As on the Mac: worked today on this band, or a call never worked anywhere.
       e.tag ? null : e.workedBand ? h("div", { text: "Worked today" }) : e.workedAny === false ? h("div", { class: "newcall", text: "New Call" }) : null)))
-    : h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." }));
+    : empty());
 }
+
+// ---------------------------------------------------------------- POTA / SOTA
+
+let POTA = null;
+let potaIdentity = null;
+let potaExport = null;
+let potaExportRequest = 0;
+let potaExportTrigger = null;
+let potaPartnerFocus = null;
+const potaPending = new Set();
+let potaLoad = 0;
+let potaRosterSpot = null;
+let potaMapMarker = null;
+let potaMapSpot = null;
+
+const potaReady = () => S?.pota && !S.privacy && S.local && loopbackPage;
+const potaOnline = () => potaReady() && !document.body.classList.contains("stale");
+const potaKey = () => JSON.stringify([S.pota, S.station.call, S.station.grid]);
+const potaDate = (s) => s?.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3") || "";
+const portableRefs = (s) => s.trim().toUpperCase().split(/[\s,]+/).filter(Boolean);
+const potaFreshSpot = (s) => potaOnline() && S.now < s.expires;
+
+function potaParkLink(park) {
+  return h("a", { class: "pota-site mono", href: "https://pota.app/#/park/" + encodeURIComponent(park),
+    target: "_blank", rel: "noopener noreferrer" }, park);
+}
+
+async function loadPota() {
+  if (!potaReady()) return;
+  const sequence = ++potaLoad;
+  const identity = S.station.call;
+  try {
+    const data = await getJSON("/api/pota");
+    if (sequence !== potaLoad || !potaReady() || S.station.call !== identity) return;
+    POTA = data;
+    potaIdentity = identity;
+    if (page === "pota") renderPotaPage();
+    if (page === "roster") renderRoster();
+  } catch {
+    delete seen.pota;
+  }
+}
+
+function renderPota() {
+  const usable = potaReady();
+  const identity = usable ? S.station.call : null;
+  if (potaIdentity !== identity) {
+    POTA = null;
+    potaPartnerFocus = null;
+    potaIdentity = identity;
+    potaLoad++;
+    huntRequest++;
+    huntStamp = "";
+    huntRoster = null;
+    $("spotDraftText").textContent = "";
+    $("spotDraft").hidden = true;
+    $("spotDraft").open = false;
+    resetPortableActivationForm();
+    $("potaPartnerForm").reset();
+    for (const id of ["potaCurrent", "potaPartnerStatus", "potaDraftStatus", "potaHistory", "potaSpots"]) {
+      fill($(id), null, () => []);
+    }
+    for (const id of ["potaActivationMessage", "potaPartnerMessage"]) portableMessage(id, "");
+    closePotaExport();
+    delete seen.pota;
+  }
+  renderPotaDashboard(usable || (!S?.privacy && S?.pota?.countsOnly) ? S.pota : null);
+  if (potaMapSpot && !potaFreshSpot(potaMapSpot)) {
+    potaMapMarker?.remove();
+    potaMapMarker = potaMapSpot = null;
+  }
+  if (potaRosterSpot && !potaFreshSpot(potaRosterSpot)) potaRosterSpot = null;
+  const notice = $("potaRosterNotice");
+  notice.hidden = !potaRosterSpot || !usable;
+  if (notice.hidden) fill(notice, null, () => []);
+  else fill(notice, JSON.stringify(potaRosterSpot), () => [
+    h("span", { text: `${potaRosterSpot.program} spot for ${potaRosterSpot.call} · ${potaRosterSpot.reference}. The roster shows locally heard stations. ` }),
+    h("button", { class: "btn small", type: "button", onclick: () => { potaRosterSpot = null; updateCallFilter(""); renderPota(); } }, "Clear"),
+  ]);
+  if (page === "pota") renderPotaPage();
+}
+
+function renderPotaDashboard(state) {
+  const dash = $("potaDash");
+  if (state?.countsOnly) {
+    const counts = [...state.parks.map((p, i) => "Park " + (i + 1) + " · " + p.count + "/" + p.target)];
+    if (state.summit) counts.push("Summit · " + state.summit.count + "/" + state.summit.target);
+    const offline = document.body.classList.contains("stale");
+    dash.hidden = false;
+    $("potaDashOpen").hidden = true;
+    $("potaDashSummary").textContent = join(offline ? "Offline" : "POTA / SOTA",
+      state.logStatus === "ready" ? counts.join(" · ") : "Checking log…");
+    fill($("potaDashBody"), "shared", () => h("div", { class: "hint", text: "Counts only. Manage this activation on the station computer." }));
+    return;
+  }
+  const parks = state?.activeParks?.map((p) => p.park) || (state?.activePark ? [state.activePark] : []);
+  const refs = [...parks, state?.activeSummit].filter(Boolean);
+  dash.hidden = !state || (!refs.length && !state.draft);
+  if (dash.hidden) {
+    dash.open = false;
+    $("potaDashSummary").textContent = "";
+    fill($("potaDashBody"), null, () => []);
+    return;
+  }
+  const progress = state.parkProgress || [];
+  const summit = state.summitProgress;
+  const numbers = [...progress.map((p) => `${p.day.park} ${p.qsos}/${p.target || 10}`),
+    ...(summit ? [`${summit.day.summit} ${summit.stations}/${summit.target || 4}`] : [])];
+  const ready = state.logStatus !== "error" && state.logStatus !== "loading";
+  const status = refs.length ? (ready && numbers.length ? numbers : refs).join(" · ") : "Activation draft";
+  const stale = document.body.classList.contains("stale");
+  $("potaDashSummary").textContent = join("POTA / SOTA", status, stale ? "Offline" : "");
+  $("potaDashOpen").hidden = !potaReady();
+  fill($("potaDashBody"), JSON.stringify([state.date, refs, progress, summit, state.draft, state.logStatus, state.lastIssue]), () => refs.length ? [
+    state.lastIssue && h("div", { class: "hint", text: state.lastIssue }),
+    h("div", { class: "hint", text: join(...refs, `UTC day ${potaDate(state.date)}`, "Reconfirm at 00:00 UTC") }),
+    renderPortableProgress(progress, summit, ready, 10),
+  ] : h("div", { class: "hint", text: "Confirm your station and field location to resume tagging contacts." }));
+}
+
+function renderPortableProgress(parks, summit, ready, parkTarget) {
+  const tile = (p, program, ref, count, target, detail) => h("section", { class: "pota-progress-card" },
+    h("div", { class: "pota-progress-heading" },
+      h("strong", { text: join(program, ref) }),
+      ready && h("span", { class: "mono", text: `${count} / ${target}` })),
+    ready ? h("progress", { max: target, value: Math.min(count, target), "aria-label": `${program} progress for ${ref}` }) : null,
+    h("div", { class: "hint", text: ready ? detail : "Saved progress unavailable" }),
+    ready && p.lastQso ? h("div", { class: "hint", text: portableLastQso(p.lastQso) }) : null,
+    ready && p.warnings?.length ? h("div", { class: "hint", text: p.warnings.at(-1) }) : null);
+  if (!parks.length && !summit) return null;
+  return h("div", { class: "pota-progress" },
+    parks.map((p) => tile(p, "POTA", join(p.day.park, p.day.location), p.qsos, p.target || parkTarget,
+      `${p.qsos} qualifying QSOs · ${p.parkToPark} park-to-park`)),
+    summit && tile(summit, "SOTA", summit.day.summit, summit.stations, summit.target || 4,
+      `${summit.stations} distinct stations · ${summit.summitToSummit} summit-to-summit`));
+}
+
+function portableLastQso(last) {
+  if (typeof last === "string") return `Last saved QSO · ${last}`;
+  const time = last.time?.replace(/^(\d{2})(\d{2})(?:\d{2})?$/, "$1:$2");
+  return join("Last saved QSO", last.call, potaDate(last.date), time ? time + " UTC" : "", last.band, last.mode);
+}
+
+function renderPotaPage() {
+  renderAtlasAvailability();
+  const enabled = potaReady();
+  $("potaContent").hidden = !enabled || !POTA;
+  const unavailable = $("potaUnavailable");
+  unavailable.hidden = !!(enabled && POTA);
+  if (!enabled) {
+    unavailable.textContent = !S ? "Connecting to QSO Studio…" : S.privacy ? "Turn off Privacy mode to use POTA / SOTA."
+      : "Open POTA / SOTA on the station computer.";
+    return;
+  }
+  if (!POTA) { unavailable.textContent = "Loading POTA / SOTA…"; return; }
+
+  const parks = POTA.currentParks || (POTA.current ? [POTA.current] : []);
+  const summit = POTA.summitCurrent;
+  const active = parks.length > 0 || !!summit;
+  const draft = !active && ("draft" in POTA ? POTA.draft : S.pota.draft);
+  const ready = POTA.logStatus === "ready";
+  const can = potaOnline();
+  const saving = POTA.draftPending ?? S.pota.draftPending;
+  const waiting = potaPending.has("potaActivationMessage") || saving;
+  const blocked = !POTA.validCall ? "Set your station callsign in Settings"
+    : S.running || S.tuning || S.transmitting || S.qsoCall ? "Stop operating before changing the activation" : "";
+  if (active && !$("potaActivationForm").hidden) resetPortableActivationForm();
+  $("potaActivationForm").hidden = active || !!draft;
+  $("potaStart").disabled = active || !!draft || !can || !!blocked || waiting;
+  $("potaResume").disabled = !draft || !can || !!blocked || waiting;
+  $("potaActivationHint").textContent = saving ? "Saving activation changes…" : blocked || POTA.lastIssue || "";
+  $("potaActivationHint").hidden = !$("potaActivationHint").textContent;
+  $("potaShare").hidden = !active || !S.pota.canShare;
+  $("potaShare").disabled = !can || waiting;
+  $("potaShare").textContent = S.pota.sharing ? "Stop sharing counts on LAN" : "Share counts on LAN";
+  $("potaEnd").hidden = !active;
+  $("potaEnd").disabled = !can || !!blocked || waiting;
+  $("potaDraft").hidden = !draft;
+  $("potaDiscard").disabled = !can || waiting;
+  fill($("potaDraftStatus"), JSON.stringify(draft || null), () => draft && [
+    h("strong", { text: "Saved activation draft" }),
+    h("div", { class: "hint", text: join(draft.station.call, draft.grid || draft.station.grid,
+      ...draft.parks.map((p) => join(p.park, p.location)), draft.summit) }),
+    h("div", { class: "hint", text: "Verify your callsign, field grid and location before resuming." }),
+  ]);
+  fill($("potaCurrent"), JSON.stringify([parks, summit, ready, POTA.target, S.pota.date]), () => active ? [
+    h("div", { class: "hint", text: join(S.station.call, POTA.grid || S.pota.grid || S.station.grid,
+      `UTC day ${potaDate(S.pota.date)}`, "Progress estimate") }),
+    renderPortableProgress(parks, summit, ready, POTA.target || 10),
+  ] : []);
+
+  const partner = POTA.partner;
+  const partnerWaiting = potaPending.has("potaPartnerMessage");
+  $("potaConfirmPartner").disabled = !can || !POTA.validCall || partnerWaiting;
+  $("potaClearPartner").hidden = !partner;
+  $("potaClearPartner").disabled = !can || partnerWaiting;
+  $("potaPartnerHelp").textContent = `Applies once to the next matching ${S.mode.name} QSO on ${S.band} within 15 minutes.`;
+  $("potaPartnerStatus").textContent = partner ? join(partner.call,
+    ...(partner.parks || [partner.park]), partner.summit,
+    partner.stationIdentity && partner.stationIdentity !== partner.call ? `Station identity ${partner.stationIdentity}` : "",
+    `${partner.mode} on ${partner.band}`,
+    `until ${new Date(partner.expires * 1000).toISOString().slice(11, 16)} UTC`) : "";
+
+  const lists = [POTA.history || [], POTA.summitHistory || [], POTA.hunts || [], POTA.chases || []];
+  fill($("potaHistory"), JSON.stringify([POTA.logStatus, lists, can]), () => {
+    if (!ready || lists.every((list) => !list.length)) return h("div", { class: "empty", text:
+      POTA.logStatus === "error" ? "Couldn't read the station log. Reload it from Settings after restoring access."
+        : !ready ? "Reading the station log…" : "No saved portable contacts for this callsign." });
+    const rows = [
+      ["POTA activations", lists[0], (p) => [join(p.day.park, p.day.location), p.day, "ADIF", `${p.parkToPark} park-to-park`]],
+      ["SOTA activations", lists[1], (p) => [p.day.summit, { ...p.day, program: "sota" }, "CSV", `${p.stations} distinct stations`]],
+      ["POTA hunts", lists[2], (p) => ["Hunt log", { date: p.date, program: "pota-hunt" }, "ADIF"]],
+      ["SOTA chases", lists[3], (p) => ["Chase log", { date: p.date, program: "sota" }, "CSV"]],
+    ];
+    return rows.filter(([, entries]) => entries.length).map(([title, entries, fields]) =>
+      h("section", { class: "pota-history-group" }, h("h3", { text: title }),
+        h("div", { class: "pota-list" }, entries.map((p) => {
+          const [ref, query, format, detail] = fields(p);
+          const date = `${potaDate(query.date)} UTC`;
+          return h("div", { class: "pota-list-row" },
+            h("div", null, h("strong", { class: "mono", text: ref }),
+              h("div", { class: "hint", text: join(date, `${p.qsos} QSO${p.qsos === 1 ? "" : "s"}`, detail) })),
+            h("button", { class: "btn small", type: "button", disabled: !can,
+              onclick: (e) => previewPotaExport(query, e.currentTarget),
+              "aria-label": `Review ${format} for ${ref}, ${date}` }, `Review ${format}`));
+        }))));
+  });
+  $("potaExportDownload").disabled = !can;
+  potaPartnerFocus?.focus();
+  potaPartnerFocus = null;
+  renderPotaSpots();
+}
+
+async function previewPotaExport(query, button) {
+  if (!potaOnline()) return;
+  const identity = S.station.call;
+  const sequence = ++potaExportRequest;
+  potaExportTrigger = button;
+  showPotaExport(null, "Checking the export…");
+  $("potaExportClose").focus();
+  try {
+    const data = await getJSON("/api/pota-export?" + new URLSearchParams(query));
+    if (sequence !== potaExportRequest || !potaOnline() || identity !== S.station.call) return;
+    if (!data.filename || typeof (data.csv ?? data.adif) !== "string") throw new Error("Missing export");
+    showPotaExport(data, data.filename);
+  } catch {
+    if (sequence === potaExportRequest && potaReady() && identity === S.station.call) {
+      showPotaExport(null, "Couldn't prepare the export. Check that the log is readable and try again.");
+    }
+  }
+}
+
+function showPotaExport(data, status) {
+  potaExport = data;
+  $("potaExportPreview").hidden = false;
+  const warnings = data?.warnings || [];
+  const raw = data?.csv ?? data?.adif ?? "";
+  const lines = raw.split(/\r?\n/);
+  const limit = 20;
+  const trimmed = lines.length > limit || raw.length > 12000;
+  $("potaExportStatus").textContent = join(status, data ? (warnings.length ? `${warnings.length} validation notice(s)` : "No validation notices") : "",
+    trimmed ? "Preview truncated" : "");
+  $("potaExportWarnings").replaceChildren(...warnings.map((warning) => h("li", { text: warning })));
+  $("potaExportWarnings").hidden = !warnings.length;
+  $("potaExportText").hidden = !data;
+  $("potaExportText").textContent = lines.slice(0, limit).join("\n").slice(0, 12000);
+  $("potaExportDownload").hidden = !data;
+}
+
+function closePotaExport(restoreFocus = false) {
+  potaExportRequest++;
+  const trigger = potaExportTrigger;
+  potaExportTrigger = null;
+  showPotaExport(null, "");
+  $("potaExportPreview").hidden = true;
+  if (restoreFocus && trigger?.isConnected) trigger.focus();
+}
+
+function downloadPotaExport() {
+  if (!potaOnline() || !potaExport || potaIdentity !== S.station.call) return;
+  const data = potaExport;
+  const uri = URL.createObjectURL(new Blob([data.csv ?? data.adif], { type: data.csv == null ? "application/octet-stream" : "text/csv" }));
+  const link = h("a", { href: uri, download: data.filename });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(uri), 30000);
+}
+
+// Public reports never make a station callable. Only an exact match to our own
+// recent decodes is marked heard, and even that requires manual confirmation.
+let huntRoster = null, huntRequest = 0, huntStamp = "";
+const huntKey = () => JSON.stringify([S.station, S.band, S.mode.name, S.versions.rows]);
+const spotStale = (feed) => feed.error || feed.stale || S.now - feed.fetchedAt >= 300;
+const spotFeeds = () => [POTA.spots, POTA.sotaSpots];
+const currentSpots = () => spotFeeds().flatMap(feed =>
+  feed.items.filter(spot => S.now < spot.expires).map(spot => ({ ...spot, stale: spotStale(feed) })));
+
+async function loadHuntRoster() {
+  const stamp = huntKey();
+  if (stamp === huntStamp) return;
+  const seq = ++huntRequest;
+  huntStamp = stamp;
+  huntRoster = null;
+  try {
+    const rows = await getJSON("/api/roster");
+    if (seq !== huntRequest || !potaReady() || !POTA) return;
+    if (!potaOnline() || stamp !== huntKey()) { huntStamp = ""; return; }
+    huntRoster = rows;
+    if (page === "pota") renderPotaSpots();
+  } catch {
+    if (seq === huntRequest) huntStamp = "";
+  }
+}
+
+function heardSpot(spot, roster) {
+  if (!roster || roster.mode !== S.mode.name || roster.band !== S.band || spot.band !== roster.band ||
+      (spot.mode && spot.mode !== roster.mode)) return null;
+  return roster.entries.find(e => e.call === spot.call && e.heardAt <= S.now + 2 && S.now - e.heardAt <= 120);
+}
+
+function rosterSpots() {
+  const badges = new Map();
+  if (POTA && potaOnline()) {
+    for (const spot of currentSpots()) {
+      if (!spot.stale && heardSpot(spot, ROSTER)) {
+        if (!badges.has(spot.call)) badges.set(spot.call, []);
+        badges.get(spot.call).push(spot);
+      }
+    }
+  }
+  return badges;
+}
+
+function huntTag(spot) {
+  const summit = spot.program === "SOTA";
+  const worked = summit ? POTA.workedSummits : POTA.workedParks;
+  const cross = summit
+    ? S.pota.activeSummit && S.pota.activeSummit !== spot.reference
+    : S.pota.activePark && !S.pota.activeParks.some(p => p.park === spot.reference);
+  return join(cross ? (summit ? "S2S?" : "P2P?") : "", spot.reference,
+    POTA.logStatus === "ready" && !worked?.includes(spot.reference) ? "New" : "");
+}
+
+function huntBadge(matches, call) {
+  return (matches.get(call) || []).map(spot => h("button", {
+    type: "button", class: "btn small hunt-ref", text: huntTag(spot),
+    title: join(spot.source || spot.program, new Date(spot.at * 1000).toISOString().slice(11, 16) + " UTC",
+      "Review this " + spot.program + " reference before logging"),
+    onclick: () => reviewPotaSpot(spot),
+  }));
+}
+
+function showSpotRefresh(id, feed, program) {
+  const refresh = $(id);
+  const seconds = Math.max(0, Math.ceil((feed.refreshAt || 0) - S.now));
+  refresh.disabled = !potaOnline() || POTA.simulate || feed.loading || seconds > 0;
+  refresh.textContent = feed.loading ? "Fetching " + program + "…" : "Refresh " + program + (seconds ? " · " + seconds + "s" : "");
+  if (feed.fetchedAt == null) return feed.error ? program + " unavailable" : "";
+  const time = new Date(feed.fetchedAt * 1000).toISOString().slice(11, 16);
+  return join(program + " " + time + " UTC", feed.error ? "refresh failed" : spotStale(feed) ? "cached" : "");
+}
+
+function renderPotaSpots() {
+  const [parks, summits] = spotFeeds();
+  const pota = showSpotRefresh("potaRefresh", parks, "POTA");
+  const sota = showSpotRefresh("sotaRefresh", summits, "SOTA");
+  $("potaSpotsStatus").textContent = POTA.simulate ? "Public spot requests are disabled in a dry run."
+    : join(pota, sota) || "Refresh a feed to see public spots. SOTA reports come via Spothole.";
+  renderSpotDraft();
+  const filter = $("huntScope").value;
+  const program = $("huntProgram").value;
+  const ready = POTA.logStatus === "ready";
+  const worked = new Set([...(POTA.workedParks || []), ...(POTA.workedSummits || [])]);
+  const spots = currentSpots();
+  if (spots.length && potaOnline()) loadHuntRoster();
+  const roster = huntStamp === huntKey() && potaOnline() ? huntRoster : null;
+  const rows = [];
+  for (const spot of spots) {
+    if (program && program !== spot.program) continue;
+    const heard = !spot.stale && heardSpot(spot, roster);
+    const needed = ready && !worked.has(spot.reference);
+    if ((filter === "new" && !needed) || (filter === "heard" && !heard) ||
+        (filter === "band" && spot.band !== S.band)) continue;
+    rows.push({ spot, heard: heard ? dB(heard.snr) : "", needed });
+  }
+  rows.sort((a,b) => Number(b.heard !== "") - Number(a.heard !== "") ||
+    Number(a.spot.stale) - Number(b.spot.stale) || Number(b.needed) - Number(a.needed) || b.spot.at - a.spot.at);
+  fill($("potaSpots"), JSON.stringify([rows, Math.floor(S.now / 60), filter, program, ready, potaOnline()]), () => {
+    if (!rows.length) {
+      if (filter === "new" && !ready) return h("div", { class: "empty", text: "Waiting for the station log." });
+      return parks.fetchedAt || summits.fetchedAt ? h("div", { class: "empty", text: "No current spots match these filters." }) : [];
+    }
+    return h("div", { class: "pota-list" }, rows.map(({spot, heard, needed}) =>
+      h("div", { class: "pota-list-row" },
+        h("div", null, h("strong", { class: "mono", text: spot.call }), " · ",
+          spot.park ? potaParkLink(spot.park) : h("strong", { class: "mono", text: spot.reference }),
+          heard && h("span", { class: "hunt-heard", text: "Heard here " + heard }),
+          h("div", { class: "hint", text: join(spot.name, spot.band, spot.mode, spot.khz + " kHz",
+            Math.max(0, Math.floor((S.now - spot.at) / 60)) + " min ago", spot.source || spot.program,
+            spot.stale ? "Cached" : "", ready ? (needed ? "New reference" : "Worked") : "") })),
+        h("div", { class: "pota-actions" },
+          h("button", { class: "btn small", type: "button", disabled: !potaOnline(), onclick: () => showPotaRoster(spot) }, "Roster"),
+          spot.parkAt && h("button", { class: "btn small", type: "button", disabled: !potaOnline(), onclick: () => showPotaMap(spot) }, "Map"),
+          h("button", { class: "btn small", type: "button", disabled: !potaOnline() || spot.stale,
+            onclick: () => reviewPotaSpot(spot) }, "Review")))));
+  });
+}
+
+function renderSpotDraft() {
+  const refs = [...(S.pota.activeParks || []).map(p => p.park), S.pota.activeSummit].filter(Boolean);
+  $("spotDraft").hidden = !refs.length;
+  if (!refs.length) $("spotDraft").open = false;
+  const dial = S.receiveDialHz > 0 ? (S.receiveDialHz / 1000).toFixed(3) + " kHz" : "";
+  $("spotDraftText").textContent = refs.length ? [S.station.call, dial, S.mode.name, ...refs].filter(Boolean).join(" ") : "";
+  $("spotCopy").disabled = !refs.length || !potaOnline();
+  $("spotPotaLink").hidden = !S.pota.activePark;
+  $("spotSotaLink").hidden = !S.pota.activeSummit;
+}
+
+$("spotCopy").addEventListener("click", async () => {
+  if (!potaOnline() || $("spotDraft").hidden) return;
+  const draft = $("spotDraftText").textContent;
+  if (!draft) return;
+  try {
+    await navigator.clipboard.writeText(draft);
+    toast("Copied. Check frequency, mode and references before posting.");
+  } catch {
+    toast("Select the draft text to copy it manually.");
+  }
+});
+for (const id of ["huntScope", "huntProgram"]) $(id).addEventListener("change", () => {
+  if (POTA && potaReady()) renderPotaSpots();
+});
+$("sotaRefresh").addEventListener("click", () => potaAction("potaRefreshSummitSpots"));
+
+function showPotaRoster(spot) {
+  if (!potaFreshSpot(spot)) return;
+  potaRosterSpot = spot;
+  setPage("roster");
+  updateCallFilter(spot.call);
+}
+
+function showPotaMap(spot) {
+  if (!potaFreshSpot(spot) || !spot.parkAt) return;
+  setPage("map");
+  potaMapMarker?.remove();
+  potaMapSpot = spot;
+  fullMap._framed = true;
+  fullMap.setView(spot.parkAt, 7);
+  const popup = h("div", null, h("strong", { text: spot.name || spot.park }), " ", potaParkLink(spot.park),
+    h("div", { text: `Approximate park location · public POTA spot for ${spot.call}` }));
+  potaMapMarker = L.circleMarker(spot.parkAt, { radius: 8, color: "#d0a335", fillOpacity: 0.65 })
+    .addTo(fullMap).bindPopup(popup).openPopup();
+}
+
+function openPotaPartner(call, park = "") {
+  if (!potaOnline()) return;
+  const spot = typeof call === "object" ? call : { call, park };
+  if (page !== "pota") setPage("pota");
+  $("potaPartnerForm").reset();
+  $("potaPartnerCall").value = spot.call;
+  $("potaPartnerPark").value = spot.parks?.join(", ") || spot.park || "";
+  $("sotaPartnerSummit").value = spot.summit || "";
+  portableMessage("potaPartnerMessage", "");
+  const focus = spot.summit && !$("potaPartnerPark").value ? $("sotaPartnerSummit") : $("potaPartnerPark");
+  if ($("potaContent").hidden) potaPartnerFocus = focus;
+  else focus.focus();
+}
+
+function reviewPotaSpot(spot) {
+  if (!potaFreshSpot(spot)) return;
+  const feed = spot.program === "SOTA" ? POTA?.sotaSpots : POTA?.spots;
+  if (!feed || spotStale(feed) || !feed.items.some(s => s.call === spot.call && s.reference === spot.reference && s.at === spot.at)) return;
+  openPotaPartner(spot.park ? spot : { call: spot.call, summit: spot.reference });
+  toast("Verify the callsign and reference before confirming");
+}
+
+function portableMessage(id, message, ok = false) {
+  const element = $(id);
+  element.textContent = message;
+  element.hidden = !message;
+  element.classList.toggle("error", !!message && !ok);
+}
+
+async function potaAction(action, data = null, status = null) {
+  if (!potaOnline() || potaPending.has(status)) return false;
+  const identity = S.station.call;
+  const report = status ? (message, ok) => {
+    if (ok && status === "potaActivationMessage") return;
+    if (potaReady() && identity === S.station.call) portableMessage(status, message, ok);
+  } : toast;
+  if (status) {
+    portableMessage(status, "");
+    potaPending.add(status);
+    renderPotaPage();
+  }
+  try {
+    const ran = await act(action, data == null ? null : JSON.stringify(data), null, report);
+    if (ran) await loadPota();
+    return ran && potaReady() && identity === S.station.call;
+  } finally {
+    if (status) {
+      potaPending.delete(status);
+      if (page === "pota") renderPotaPage();
+    }
+  }
+}
+
+function resetPortableActivationForm() {
+  $("potaActivationForm").reset();
+  for (const row of $("potaParkRows").querySelectorAll(".pota-park-row:not(:first-child)")) row.remove();
+}
+
+function addPortableParkRow(park = "", location = "") {
+  const input = (field, example, length) => h("input", { class: "search mono portable-" + field,
+    placeholder: example, maxlength: length, autocomplete: "off", autocapitalize: "characters", spellcheck: "false" });
+  const parkInput = input("park", "US-0123", 240);
+  const locationInput = input("location", "US-CA", 6);
+  parkInput.value = park;
+  locationInput.value = location;
+  const row = h("div", { class: "pota-fields pota-park-row" },
+    h("label", null, "Park references", parkInput),
+    h("label", null, "Park location (optional)", locationInput),
+    h("button", { type: "button", class: "btn small", "aria-label": "Remove this park location",
+      onclick: () => { row.remove(); $("potaAddPark").focus(); } }, "Remove"));
+  $("potaParkRows").append(row);
+  parkInput.focus();
+}
+
+$("potaDashOpen").addEventListener("click", () => setPage("pota"));
+$("potaAddPark").addEventListener("click", () => addPortableParkRow());
+$("potaActivationForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!potaOnline() || $("potaStart").disabled) return;
+  const rows = [...$("potaParkRows").querySelectorAll(".pota-park-row")];
+  const parks = rows.flatMap((row) => portableRefs(row.querySelector(".portable-park").value)
+    .map((park) => ({ park, location: row.querySelector(".portable-location").value.trim().toUpperCase() })));
+  const summit = $("sotaSummit").value.trim().toUpperCase();
+  const grid = $("potaGrid").value.trim().toUpperCase();
+  const status = "potaActivationMessage";
+  if (!parks.length && !summit) {
+    portableMessage(status, "Enter a park reference or a summit reference.");
+    return;
+  }
+  if (rows.some((row) => row.querySelector(".portable-location").value.trim() && !portableRefs(row.querySelector(".portable-park").value).length)) {
+    portableMessage(status, "Enter a park reference for each park location.");
+    return;
+  }
+  await potaAction("potaStart", { station: S.station, date: S.pota.date, parks, summit, grid }, status);
+});
+$("potaPartnerForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!potaOnline() || $("potaConfirmPartner").disabled) return;
+  const form = e.currentTarget;
+  const parks = portableRefs($("potaPartnerPark").value);
+  const summit = $("sotaPartnerSummit").value.trim().toUpperCase();
+  const stationIdentity = $("potaPartnerIdentity").value.trim().toUpperCase();
+  const status = "potaPartnerMessage";
+  if (!parks.length && !summit && !stationIdentity) {
+    portableMessage(status, "Enter a confirmed park, summit or station identity.");
+    return;
+  }
+  if (await potaAction("potaConfirmPartner", { station: S.station, parks, summit, stationIdentity,
+    call: $("potaPartnerCall").value, band: S.band, mode: S.mode.name }, status)) form.reset();
+});
+$("potaResume").addEventListener("click", () => {
+  if (!potaOnline() || $("potaResume").disabled) return;
+  const draft = POTA?.draft || S.pota.draft;
+  if (!draft) return;
+  potaAction("potaResume", { station: S.station, date: S.pota.date, parks: draft.parks,
+    summit: draft.summit || "", grid: draft.grid || "" }, "potaActivationMessage");
+});
+$("potaDiscard").addEventListener("click", () => potaAction("potaClearDraft", null, "potaActivationMessage"));
+$("potaShare").addEventListener("click", () => {
+  if (potaOnline() && S.pota.canShare) act("potaShareProgress", S.pota.sharing ? "0" : "1");
+});
+$("potaEnd").addEventListener("click", () => potaAction("potaEnd", null, "potaActivationMessage"));
+$("potaClearPartner").addEventListener("click", () => potaAction("potaClearPartner", null, "potaPartnerMessage"));
+$("potaExportClose").addEventListener("click", () => closePotaExport(true));
+$("potaExportDownload").addEventListener("click", downloadPotaExport);
+$("potaRefresh").addEventListener("click", () => potaAction("potaRefreshSpots"));
+
 
 // ---------------------------------------------------------------- Log
 
 let logTimer = 0, logSeq = 0;
 async function loadLog() {
   const scope = pref("logScope", "today"), q = $("logSearch").value.trim();
-  const mine = ++logSeq;
+  const mine = ++logSeq, key = awardKey();
   let d;
   // On a computer, sorted by the column picked (by the app, so it's the whole log, not just the
   // part sent); the phone's list stays newest first.
   const sort = desk() ? pref("logSort", "-time") : "";
   try { d = await getJSON(`/api/log?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`); } catch { delete seen.log; return; }
-  if (mine !== logSeq) return;                    // a newer search (or scope) is on its way
+  if (mine !== logSeq || page !== "log" || key !== awardKey()) return;
   segment($("logScope"), [["today", "Today"], ["session", "This Session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false);
   $("logCaption").textContent = `${d.count} QSO${d.count === 1 ? "" : "s"}` + (d.count > d.entries.length ? ` · showing the latest ${d.entries.length}` : "");
   if (desk()) {
@@ -1381,16 +2705,17 @@ async function loadLog() {
     } };
     fill($("logList"), JSON.stringify([d.entries, "t", sort]), () => d.entries.length ? table(
       [["Time (UTC)", "", "time"], ["Call", "", "call"], ["Country", "", "country"], ["Grid", "", "grid"], ["Band", "", "band"],
-        ["Mode", "", "mode"], ["Sent", "num", "sent"], ["Rcvd", "num", "rcvd"], ["Distance", "num", "dist"]],
+        ["Mode", "", "mode"], ["Sent", "num", "sent"], ["Rcvd", "num", "rcvd"], ["Distance", "num", "dist"], "LoTW QSL"],
       d.entries.map((e) => ({ cells: [[e.time, "muted mono-digits"], h("b", null, qrzLink(e.call)), e.country || "—", e.grid, e.band, e.mode,
-        [e.sent, "num"], [e.rcvd, "num"], [e.dist || "—", "num"]] })), sorting)
+        [e.sent, "num"], [e.rcvd, "num"], [e.dist || "—", "num"], awardLogState(e)] })), sorting)
       : h("div", { class: "empty", text: "No QSOs" }));
     return;
   }
   fill($("logList"), JSON.stringify(d.entries), () => d.entries.length ? d.entries.map((e) => h("div", { class: "r-item" },
     h("div", { class: "mid" },
       h("div", { class: "top" }, h("span", { class: "call" }, qrzLink(e.call)), h("span", { class: "sub", text: join(e.band, e.mode) })),
-      h("div", { class: "sub", text: join(e.country, e.grid, e.dist) })),
+      h("div", { class: "sub", text: join(e.country, e.grid, e.dist) }),
+      e.confirmed != null ? awardLogState(e) : null),
     h("div", { class: "right" }, h("div", { text: e.time.slice(5) + " UTC" }), h("div", { text: `↗ ${e.sent}  ↙ ${e.rcvd}`, title: "Sent / received" }))))
     : h("div", { class: "empty", text: "No QSOs" }));
 }
@@ -1494,9 +2819,416 @@ const tilesEl = (tiles) => h("div", { class: "tiles" }, tiles.map((t) => h("div"
 
 // ---------------------------------------------------------------- Statistics
 
+const awardViewLink = new URLSearchParams(location.hash.slice(1)).get("view");
+let awardSubview = (awardViewLink || pref("statsView", "overview")) === "awards" ? "awards" : "overview";
+let awardData = null, awardDataKey = "", awardLoadSeq = 0, awardDetailSeq = 0;
+let awardMessage = "", awardMessageError = false, awardBusy = false;
+let awardDetailSheet = false, awardLoadFailed = false, awardWriteKey = "";
+const awardStates = { unworked: "Unworked", worked: "Worked", confirmed: "Confirmed", review: "Review" };
+const awardEvidenceNote = {
+  entity: "Award eligibility depends on the entity and contact date.",
+  state: "Official Worked All States review includes operating-location eligibility.",
+  grid: "Counts valid four-character grid squares in the selected scope.",
+};
+const awardKey = () => JSON.stringify([S?.versions.awards, S?.versions.log, S?.versions.settings, S?.privacy, S?.local]);
+const awardMode = () => $("awardMode").value;
+const awardScopeKey = () => JSON.stringify([awardKey(), page, page === "stats" ? awardMode() : "all"]);
+const awardButton = (label, onclick, disabled = false, primary = false) => h("button", {
+  type: "button", class: primary ? "btn primary" : "btn", onclick, disabled,
+}, label);
+const awardTimestamp = (seconds) => Number.isFinite(seconds) && seconds > 0
+  ? new Date(seconds * 1000).toISOString().replace("T", " ").slice(0, 16) + " UTC" : "";
+const awardNotice = (message) => h("div", { class: "award-notice", text: message });
+
+function invalidateAwardView() {
+  awardLoadSeq++;
+  awardDetailSeq++;
+  awardDataKey = "";
+  delete seen.awards;
+  if (awardDetailSheet && sheetDone) closeSheet(false);
+  const credentials = $("awardSettings").querySelector("form");
+  if (credentials) credentials.reset();
+}
+
+function clearPrivateAwardState() {
+  invalidateAwardView();
+  awardData = null;
+  awardMessage = "";
+  awardWriteKey = "";
+  for (const id of ["awardContext", "awardSummary", "awardMatrix", "awardSettings", "statsBody", "logList"]) {
+    const el = $(id);
+    el.replaceChildren();
+    delete el._sig;
+  }
+  $("logCaption").textContent = "";
+  $("awardSearch").value = "";
+  delete seen.log;
+  delete seen.stats;
+}
+
+function showAwardSubview(view) {
+  if (awardSubview !== view) invalidateAwardView();
+  awardSubview = view;
+  $("statsBody").hidden = view !== "overview";
+  $("awardBody").hidden = view !== "awards";
+  for (const button of $("awardTabs").querySelectorAll("button")) {
+    const selected = button.dataset.v === view;
+    button.classList.toggle("on", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+}
+
+showAwardSubview(awardSubview);
+$("awardTabs").addEventListener("click", ({ target }) => {
+  const view = target.closest("button")?.dataset.v;
+  if (!view || view === awardSubview) return;
+  showAwardSubview(view);
+  setPref("statsView", view);
+  fetchForPage(true);
+});
+for (const id of ["awardProgram", "awardBand"]) $(id).addEventListener("change", () => {
+  awardDetailSeq++;
+  renderAwards();
+});
+$("awardMode").addEventListener("change", () => {
+  invalidateAwardView();
+  renderAwards();
+  fetchForPage();
+});
+$("awardSearch").addEventListener("input", renderAwards);
+
+async function loadAwards() {
+  const seq = ++awardLoadSeq, key = awardScopeKey();
+  const mode = page === "stats" ? awardMode() : "all";
+  try {
+    const data = await getJSON(mode === "all" ? "/api/awards" : "/api/awards?" + new URLSearchParams({ mode }));
+    if (seq !== awardLoadSeq || key !== awardScopeKey()) return false;
+    awardData = data;
+    awardDataKey = key;
+    awardLoadFailed = false;
+    if (page === "stats") renderAwards();
+    if (page === "settings") renderAwardSettings();
+    return true;
+  } catch {
+    if (seq !== awardLoadSeq || key !== awardScopeKey()) return false;
+    delete seen.awards;
+    awardLoadFailed = true;
+    if (page === "stats") renderAwards();
+    if (page === "settings") renderAwardSettings();
+    return false;
+  }
+}
+
+function awardLogState(entry) {
+  const confirmed = entry.confirmed;
+  return h("span", { class: "award-qsl" + (confirmed === true ? " confirmed" : ""),
+    title: confirmed == null ? "LoTW confirmation status unavailable" : confirmed === true
+      ? "Matched LoTW confirmation" : "No matched LoTW confirmation",
+    text: confirmed == null ? "—" : confirmed === true ? "Confirmed" : "Unmatched" });
+}
+
+function renderAwards() {
+  const current = awardDataKey === awardScopeKey() ? awardData : null;
+  const { scope, programs = [], bands = [], hasConfirmations, issues = [], lastUpdateUtc, earliestUtc, latestUtc, error } = current || {};
+  const scopeLabel = join(scope?.call, scope?.grid) || "Unavailable";
+  const firstDay = awardTimestamp(earliestUtc)?.slice(0, 10), lastDay = awardTimestamp(latestUtc)?.slice(0, 10);
+  const coverage = firstDay && lastDay ? (firstDay === lastDay ? firstDay + " UTC" : `${firstDay} to ${lastDay} UTC`) : "";
+  const bandPicker = $("awardBand");
+  const band = bands.includes(bandPicker.value) ? bandPicker.value : "all";
+  fill(bandPicker, JSON.stringify(bands), () =>
+    [["all", "All bands"], ...bands.map((b) => [b, b])].map(([value, label]) => new Option(label, value, false, band === value)));
+  const program = programs.find(({ id }) => id === $("awardProgram").value);
+  const mode = awardMode(), filter = $("awardSearch").value.trim().toLowerCase();
+  const notice = current?.hidden || S?.privacy ? "Awards details are hidden in Privacy mode."
+    : current?.loading ? "Building the award index…"
+    : current?.available ? "" : awardLoadFailed ? "Couldn't load Awards. Retrying…"
+    : current ? error || "Award progress is unavailable for this station." : "Loading award progress…";
+  fill($("awardContext"), JSON.stringify([notice, scopeLabel, mode, lastUpdateUtc, coverage, hasConfirmations, issues, error]), () => {
+    if (notice) return awardNotice(notice);
+    return h("section", { class: "card award-context", "aria-label": "Award scope" },
+      h("div", null, h("span", { class: "award-kicker", text: "Station" }), h("strong", { text: scopeLabel }),
+        h("span", { class: "award-meta", text: mode === "all" ? S.modes.join(" + ") : mode })),
+      h("div", null, h("span", { class: "award-kicker", text: "Last confirmation update" }),
+        h("strong", { text: awardTimestamp(lastUpdateUtc) || "Unavailable" }),
+        coverage ? h("span", { class: "award-meta", text: coverage }) : null),
+      h("p", { text: "Progress estimate for scoped contacts in the local logs. Award credit is decided by the issuing organization." }),
+      !hasConfirmations ? h("p", { text: "Confirmation data is unavailable. A dash indicates unknown confirmation status." }) : null,
+      error ? awardNotice(error) : null,
+      h("details", { ontoggle: loadAwardReview }, h("summary", { text: "Review unmatched receipts and conflicts" }), h("div", { class: "award-evidence" })),
+      issues.length ? h("details", null, h("summary", { text: "Scope and evidence exclusions" }), h("ul", null,
+        issues.map((issue) => h("li", { text: issue })))) : null);
+  });
+  const rows = !notice && program ? program.rows : [];
+  const shown = rows.filter((row) => String(row.label).toLowerCase().includes(filter) || String(row.id).toLowerCase().includes(filter));
+  const columns = band === "all" ? ["all", ...bands] : [band];
+  const cells = rows.map((row) => row.cells[band]).filter(Boolean);
+  const counts = {
+    worked: cells.filter((cell) => cell.worked > 0).length,
+    confirmed: hasConfirmations ? cells.filter((cell) => cell.confirmed > 0).length : null,
+    review: cells.filter((cell) => cell.status === "review").length,
+  };
+  const bandResult = band === "all" ? program : program?.byBand?.[band];
+  const total = { worked: bandResult?.worked ?? counts.worked,
+    confirmed: bandResult?.confirmed ?? counts.confirmed, review: bandResult?.review ?? counts.review };
+  const toTarget = program?.target == null ? "—" : total.confirmed == null ? "Unknown" : Math.max(0, program.target - total.confirmed);
+  fill($("awardSummary"), JSON.stringify([!!rows.length, program?.id, total, toTarget, program?.target, current?.available]), () =>
+    notice || !program ? [] : tilesEl([
+      { title: "Worked", value: total.worked, detail: "Distinct targets in scope" },
+      { title: "Confirmed", value: total.confirmed ?? "Unknown", detail: "Targets with matched LoTW evidence" },
+      { title: "To target", value: toTarget, detail: program.target ? `Towards ${program.target} confirmed` : "Tracking distinct squares" },
+      { title: "Needs review", value: total.review, detail: "Targets with unresolved evidence" },
+    ]));
+  const matrix = $("awardMatrix"), previousScroll = matrix.querySelector(".award-table-wrap");
+  const active = matrix.contains(document.activeElement) ? document.activeElement : null;
+  const changed = fill(matrix, JSON.stringify([notice, program?.id, band, mode, bands, shown]), () => {
+    if (notice || !program) return [];
+    if (!shown.length) return awardNotice(filter ? "No matching award targets." : "No targets in the scoped log.");
+    const title = (b) => b === "all" ? "All bands" : b;
+    const cellButton = (row, b) => {
+      const state = row.cells[b]?.status || "unworked";
+      const label = awardStates[state] || "Review";
+      return h("button", { type: "button", class: `award-cell ${state}`,
+        "data-unit": row.id, "data-band": b,
+        "aria-label": join(row.label, title(b), label),
+        onclick: () => showAwardCell(program, row, b) }, label);
+    };
+    return [
+      h("div", { class: "award-table-wrap", tabindex: "0", "aria-label": `${program.label} matrix` },
+        h("table", { class: "award-table" },
+          h("thead", null, h("tr", null, h("th", { scope: "col", text: "Target" }),
+            columns.map((b) => h("th", { scope: "col", text: title(b) })))),
+          h("tbody", null, shown.map((row) => h("tr", null, h("th", { scope: "row", text: row.label }),
+            columns.map((b) => h("td", null, cellButton(row, b)))))))),
+      h("ul", { class: "award-cards", "aria-label": program.label }, shown.map((row) =>
+        h("li", null, h("strong", { text: row.label }), cellButton(row, band)))),
+    ];
+  });
+  if (changed && previousScroll) {
+    const tableScroll = matrix.querySelector(".award-table-wrap");
+    if (tableScroll) {
+      tableScroll.scrollTop = previousScroll.scrollTop;
+      tableScroll.scrollLeft = previousScroll.scrollLeft;
+    }
+  }
+  if (changed && active?.dataset.unit) {
+    for (const button of matrix.querySelectorAll(".award-cell")) {
+      if (button.dataset.unit === active.dataset.unit && button.dataset.band === active.dataset.band && button.offsetParent) {
+        button.focus({ preventScroll: true });
+        break;
+      }
+    }
+  }
+}
+
+async function loadAwardReview(event) {
+  const box = event.currentTarget, list = box.lastElementChild, key = awardScopeKey();
+  if (!box.open || S?.privacy || awardDataKey !== key) return;
+  list.textContent = "Checking all bands and modes…";
+  try {
+    const data = await getJSON("/api/awards?review=1");
+    if (!box.isConnected || S?.privacy || key !== awardScopeKey() || data.hidden) return;
+    list.replaceChildren(h("p", { text: data.count ? `${plural(data.count, "item")} across all bands and modes${data.truncated ? " · First 250 shown" : ""}` : "No unresolved evidence." }),
+      ...data.entries.map((r) => h("p", { text: join(r.call, r.band, r.mode, awardTimestamp(r.utc), r.reason) })));
+  } catch {
+    list.textContent = "Couldn’t load evidence. Reopen to retry.";
+  }
+}
+
+async function showAwardCell(program, row, band) {
+  if (awardDataKey !== awardScopeKey() || S?.swrAlert || !$("offline").hidden) return;
+  const seq = ++awardDetailSeq, key = awardScopeKey();
+  const cell = row.cells[band] || { worked: 0, confirmed: awardData.hasConfirmations ? 0 : null };
+  const query = new URLSearchParams({ program: program.id, unit: row.id, band });
+  if (awardMode() !== "all") query.set("mode", awardMode());
+  const view = band === "all" ? "All bands" : band;
+  const status = cell.status || "unworked";
+  const supported = program.id === "entity" || program.id === "grid";
+  const reply = sheet({
+    title: row.label,
+    text: join(program.label, view, awardStates[status]),
+    actions: [
+      ...(program.id === "entity" ? [{ value: "path", label: "View path" }] : []),
+      ...(supported ? [{ value: "goal", label: "Create goal", cls: "primary", disabled: true }] : []),
+    ],
+  });
+  awardDetailSheet = true;
+  const content = h("div", { class: "award-evidence", "aria-live": "polite", text: "Loading contact evidence…" });
+  const action = $("sheet").querySelector('[data-choice="goal"]');
+  $("sheet").querySelector(".s-actions").before(content);
+  const valid = () => content.isConnected && seq === awardDetailSeq && key === awardScopeKey()
+    && $("offline").hidden && !document.body.classList.contains("stale") && !S.privacy && !S.swrAlert;
+  sheetUpdate = () => {
+    if (valid()) return;
+    content.textContent = "The award scope or contact evidence changed. Reopen this cell for the current result.";
+    for (const button of $("sheet").querySelectorAll("[data-choice]")) button.disabled = true;
+  };
+  getJSON("/api/awards?" + query).then((data) => {
+    if (!valid()) return;
+    if (data.hidden) {
+      content.textContent = "Contact evidence is hidden in Privacy mode.";
+      return;
+    }
+    if (!Array.isArray(data.contacts)) {
+      content.textContent = "Contact evidence unavailable.";
+      return;
+    }
+    const contacts = data.contacts.slice().sort((a, b) => b.utc - a.utc);
+    const props = [
+      cell?.worked != null ? `${cell.worked} worked` : "",
+      cell?.confirmed != null ? `${cell.confirmed} confirmed` : "Confirmations unknown",
+    ];
+    content.replaceChildren(h("div", null,
+      h("p", { text: join(...props) }),
+      h("p", { class: "award-meta", text: awardEvidenceNote[program.id] }),
+      data.reason ? awardNotice(data.reason) : null,
+      status === "review" || data.review ? awardNotice("Check the recorded station scope and evidence before relying on this cell.") : null,
+      contacts.length ? h("ul", { class: "award-contacts" }, contacts.map((c) =>
+        h("li", null,
+          h("strong", { text: c.call }), awardLogState(c),
+          h("span", { text: join(awardTimestamp(c.utc), c.band, c.mode, c.grid, c.state, c.minutePrecision ? "Minute precision" : "") }),
+          Array.isArray(c.sources) && c.sources.length ? h("span", { text: c.sources.join(" · ") }) : null,
+          Array.isArray(c.confirmationSources) && c.confirmationSources.length
+            ? h("span", { text: join("Confirmation", c.confirmationSources.join(", ")) }) : null,
+          c.review ? h("span", { text: "Conflicting evidence needs review." }) : null,
+          c.reason ? h("span", { text: c.reason }) : null))) : awardNotice("No matched contacts for this cell."),
+      data.truncated ? awardNotice("Showing the latest contacts in this cell.") : null,
+    ));
+    if (action && !S.privacy) action.disabled = false;
+  }).catch(() => {
+    if (valid()) content.textContent = "Couldn't load contact evidence. Reopen the cell to retry.";
+  });
+  const result = await reply;
+  awardDetailSheet = false;
+  if (key !== awardScopeKey() || seq !== awardDetailSeq || S.privacy || S.swrAlert || !$("offline").hidden) return;
+  if (result === "path" && program.id === "entity") {
+    openPropagation("station", { kind: "entity", targets: [row.id],
+      bands: [band === "all" ? S.band : band], modes: [awardMode() === "all" ? S.mode.name : awardMode()] });
+    return;
+  }
+  if (result !== "goal") return;
+  const modes = awardMode() === "all" ? S.modes : [awardMode()];
+  const bands = band === "all" ? awardData.bands : [band];
+  setPage("goals");
+  openGoalEditor(null, {
+    kind: program.id, target: program.id === "entity" ? row.label : row.id, targetLabel: row.label,
+    bands, modes, completion: status === "worked" ? "confirmed" : status === "unworked" ? "worked" : "watch",
+  });
+}
+
+function canWriteAwards(data) {
+  return S?.local && loopbackPage && !S.privacy && !S.swrAlert && $("offline").hidden && !document.body.classList.contains("stale")
+    && data?.local && !data.hidden && !data.loading && !data.readOnly && !data.busy && typeof data.revision === "string"
+    && awardDataKey === awardScopeKey();
+}
+
+async function writeAwards(action, payload, pending, done) {
+  if (awardBusy || !canWriteAwards(awardData)) return;
+  const key = awardWriteKey = awardScopeKey();
+  awardBusy = true;
+  awardMessage = pending;
+  awardMessageError = false;
+  renderAwardSettings();
+  let message = done;
+  const succeeded = await act(action, payload == null ? null : JSON.stringify(payload), null, (msg, ok) => {
+    // Download diagnostics come from the server only after sanitization. Keep provider and
+    // transport errors generic in the UI as well.
+    message = action === "awardDownload" && !ok ? "LoTW could not stage a preview. Check the credentials and date, then retry." : msg;
+  });
+  awardBusy = false;
+  if (awardWriteKey !== key || page !== "settings" || S.privacy) return;
+  awardMessage = message;
+  awardMessageError = !succeeded;
+  // An action may have succeeded even if the browser timed out. Refresh before another write.
+  awardDataKey = "";
+  renderAwardSettings();
+  delete seen.awards;
+  await loadAwards();
+}
+
+function renderAwardSettings() {
+  const root = $("awardSettings");
+  const data = awardDataKey === awardScopeKey() ? awardData : null;
+  const ready = canWriteAwards(data);
+  const stage = data?.preview;
+  const staleStage = stage && stage.revision !== data.revision;
+  const usableStage = stage && !staleStage && stage.canApply !== false;
+  const pending = awardBusy || data?.busy || data?.previewLoading;
+  const offline = !$("offline").hidden || document.body.classList.contains("stale");
+  const restricted = !S?.local || !loopbackPage ? "Preview and apply confirmations on the station computer."
+    : S.privacy || data?.hidden ? "Confirmation import is hidden in Privacy mode."
+    : offline ? "Waiting for the station to reconnect…"
+    : awardLoadFailed ? "Couldn't load LoTW confirmations. Retrying…" : "";
+  const signature = JSON.stringify([restricted, stage, usableStage, data?.previewLoading, data?.simulated, data?.downloadEnabled,
+    data?.error, data?.lastUpdateUtc, data?.issues || [], data?.loading, data?.revision != null, data?.readOnly]);
+  fill(root, signature, () => {
+    const title = h("h4", { text: "LoTW confirmations", tabindex: "-1" });
+    if (restricted) return [title, h("div", { class: "card", text: restricted })];
+    const last = awardTimestamp(data?.lastUpdateUtc);
+    const stats = stage ? [
+      ["Matched", stage.matched], ["Unchanged", stage.unchanged], ["Updated", stage.updated],
+      ["Unmatched", stage.unmatched], ["Ambiguous", stage.ambiguous], ["Invalid", stage.invalid],
+    ] : [];
+    const run = (action, payload, pending, done) => () => writeAwards(action, payload, pending, done);
+    const login = h("input", { type: "text", maxlength: "64", required: true, autocomplete: "off",
+      autocapitalize: "characters", spellcheck: "false" });
+    const password = h("input", { type: "password", maxlength: "128", required: true, autocomplete: "off" });
+    const since = h("input", { type: "date", required: true, max: new Date().toISOString().slice(0, 10) });
+    const download = data?.downloadEnabled === true && !data.simulated ? h("form", {
+      class: "award-download", autocomplete: "off", onsubmit: (event) => {
+        event.preventDefault();
+        if (!canWriteAwards(awardData) || awardBusy || awardData.downloadEnabled !== true || awardData.simulated) return;
+        const values = { login: login.value.trim(), password: password.value, since: since.value, expectedRevision: awardData.revision };
+        password.value = "";
+        if (!values.login || !values.password || !values.since) return;
+        writeAwards("awardDownload", values, "Downloading and checking the LoTW report…", "LoTW report requested.");
+      },
+    }, h("fieldset", null,
+      h("legend", { text: "Download from LoTW" }),
+      h("p", { text: "Enter the earliest confirmation date to include. Your password is used for this request." }),
+      h("div", { class: "award-credential-grid" },
+        h("label", null, "LoTW username", login), h("label", null, "Password", password),
+        h("label", null, "Confirmed since (UTC)", since)),
+      h("button", { type: "submit", class: "btn", "data-award-write": true }, "Download preview"))) : null;
+    return [title, h("div", { class: "card award-settings" },
+      h("p", { text: last ? "Last successful update · " + last : "No confirmation report has been applied." }),
+      h("p", { text: "Place a downloaded LoTW confirmation report named lotw.adi in the imports folder, then preview its matches." }),
+      h("div", { class: "award-actions", "data-award-controls": true },
+        awardButton("Open imports folder", run("awardOpenImports", null, "Opening imports…", "Imports folder opened.")),
+        awardButton("Preview import", run("awardPreviewImport", null, "Checking the report…", "Import preview ready."))),
+      download,
+      data?.simulated ? h("p", { class: "award-meta", text: "LoTW download is unavailable in a dry run. You can preview a local report." }) : null,
+      data?.readOnly ? awardNotice("Confirmation evidence is read-only. Restore the evidence file before importing reports.") : null,
+      h("div", { "data-award-message": true, role: "status", class: "award-meta" }),
+      data?.error ? awardNotice(data.error) : null,
+      stage ? h("section", { class: "award-preview", "aria-label": "LoTW import preview" },
+        h("h5", { text: "Review matches" }), h("dl", null, stats.flatMap(([label, value]) =>
+          [h("dt", { text: label }), h("dd", { text: value ?? "—" })])),
+        h("p", { text: "Unmatched and ambiguous reports can be checked again when the station log changes." }),
+        staleStage ? awardNotice("The log or scope changed. Preview the report again before applying.")
+          : !usableStage ? awardNotice("This report has no eligible confirmation evidence to apply.") : null,
+        h("div", { class: "award-actions", "data-award-controls": true },
+          awardButton("Apply confirmations", run("awardApplyImport", { id: stage.id, revision: stage.revision },
+            "Saving confirmations…", "Confirmations applied."), !usableStage, true),
+          awardButton("Discard preview", run("awardCancelImport", null, "Discarding preview…", "Preview discarded.")))) : null,
+      data?.issues?.length ? h("details", null, h("summary", { text: "Review exclusions" }), h("ul", null,
+        data.issues.map((issue) => h("li", { text: issue })))) : null)];
+  });
+  const status = root.querySelector("[data-award-message]");
+  if (status) {
+    const message = data?.previewLoading ? "Preparing a confirmation preview…" : awardMessage || (data?.loading ? "Loading station evidence…" : "");
+    if (status.textContent !== message) status.textContent = message;
+    status.classList.toggle("warn", awardMessageError);
+  }
+  for (const button of root.querySelectorAll("[data-award-controls] button, [data-award-write]")) {
+    button.disabled = !ready || pending || (button.textContent === "Apply confirmations" && !usableStage);
+  }
+}
+
 async function loadStats() {
+  const key = seen.stats;
   let d;
   try { d = await getJSON("/api/stats"); } catch { delete seen.stats; return; }
+  if (page !== "stats" || awardSubview !== "overview" || key !== seen.stats) return;
   const el = $("statsBody");
   if (!d.total) { el.replaceChildren(h("div", { class: "empty", text: "No QSOs logged yet. Statistics come from your log." })); return; }
   const perDay = h("div", { class: "card" }, h("h3", null, "QSOs per day", h("small", { text: `Last ${d.perDay.length} days, UTC` })));
@@ -1569,7 +3301,7 @@ async function loadPSK() {
   const seq = ++pskSeq;
   let d;
   try { d = await getJSON(`/api/psk?window=${win}&all=${all ? 1 : 0}`); } catch { delete seen.psk; return; }
-  if (seq !== pskSeq) return;
+  if (seq !== pskSeq || page !== "psk" || (fieldBatterySaver() && document.hidden)) return;
   const redo = () => { delete seen.psk; loadPSK(); };
   segment($("pskWindow"), d.windows.map((w) => [w.s, w.label]), d.window, (v) => { setPref("pskWindow", +v); redo(); });
   segment($("pskScope"), [[false, d.band], [true, "All bands"]], d.allBands, (v) => { setPref("pskAll", v === true || v === "true"); redo(); });
@@ -1580,9 +3312,14 @@ async function loadPSK() {
         h("div", { class: "sun st-" + d.status, html: ICON.psk }),
         h("div", { class: "h", style: "flex:1;min-width:0", text: d.headline + (d.loading ? " …" : "") })),
       h("div", { class: "summary-body" },
-        d.detail ? h("div", { class: "d", text: d.detail }) : null,
+        fieldBatterySaver() ? h("div", { class: "d" },
+          "Automatic refresh paused. PSK Reporter allows one update every 5 minutes. ",
+          h("button", { class: "btn small", disabled: d.loading, onclick: async () => {
+            if (await act("refreshPSK") && page === "psk") loadPSK();
+          } }, "Refresh")) : null,
+        d.detail && (d.updated || (!fieldBatterySaver() && !d.error)) ? h("div", { class: "d", text: d.detail }) : null,
         d.error ? h("div", { class: "d", text: d.error }) : null,
-        d.updated ? h("div", { class: "hint", style: "margin-top:4px", text: "Updated " + d.updated + " · checked every 5 minutes" }) : null)),
+        d.updated ? h("div", { class: "hint", style: "margin-top:4px", text: "Updated " + d.updated + (fieldBatterySaver() ? "" : " · checked every 5 minutes") }) : null)),
     tilesEl(d.tiles));
 
   // The map: made once, its dots redrawn.
@@ -1601,7 +3338,7 @@ async function loadPSK() {
   const frameKey = `${d.window}|${d.allBands}|${d.band}|${pts.length > 1}`;
   if (pskFramed !== frameKey && pts.length) {
     pskFramed = frameKey;
-    if (pts.length > 1) pskMap.fitBounds(pts, { padding: [24, 24], maxZoom: 6 }); else pskMap.setView(pts[0], 4);
+    if (pts.length > 1) pskMap.fitBounds(pts, { padding: [24, 24], maxZoom: 6, animate: !fieldBatterySaver() }); else pskMap.setView(pts[0], 4, { animate: !fieldBatterySaver() });
   }
 
   const list = d.receivers.slice();
@@ -1633,15 +3370,476 @@ async function loadPSK() {
 
 // ---------------------------------------------------------------- Propagation
 
+const propViews = { station: "pathBody", scout: "scoutBody", weather: "propBody" };
+let propView = pref("propView", "weather");
+if (!Object.hasOwn(propViews, propView)) propView = "weather";
+let propTimer = 0, weatherSeq = 0, pathSeq = 0, scoutSeq = 0;
+let paths = null, pathError = false, pathBand = "", pathMode = "", pathDestination = "";
+let scout = null, scoutError = false, scoutBands = [], scoutPreset = "standard", scoutPending = false;
+let showOperatingHistory = false;
+const isPropView = (view) => page === "prop" && propView === view;
+const propagationOnline = () => $("offline").hidden && !document.body.classList.contains("stale");
+const propButton = (label, onclick, disabled = false, style = "") =>
+  h("button", { type: "button", class: "btn small " + style, onclick, disabled }, label);
+const propNote = (text) => h("p", { class: "prop-note", text });
+const propStatus = (text) => h("div", { class: "card prop-status", role: "status", text });
+const dialLabel = (hz) => hz ? `${(hz / 1e6).toFixed(6)} MHz` : "Waiting for verified dial";
+const utcTime = (seconds) => seconds ? new Date(seconds * 1000).toISOString().slice(11, 16) + " UTC" : "";
+const utcWindow = (hour) => `${String(hour).padStart(2, "0")}:00–${String((hour + 1) % 24).padStart(2, "0")}:00 UTC`;
+const equivalentTime = (seconds) => seconds >= 60 ? `${+(seconds / 60).toFixed(1)} min` : `${seconds || 0} s`;
+const plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+
+function leavePropagation() {
+  clearTimeout(propTimer);
+  weatherSeq++;
+  pathSeq++;
+  scoutSeq++;
+}
+function clearPrivatePathState() {
+  leavePropagation();
+  paths = scout = null;
+  pathError = scoutError = false;
+  pathBand = pathMode = pathDestination = "";
+  scoutBands = [];
+  showOperatingHistory = false;
+  settingsSeq++;
+  for (const key of ["paths", "scout", "settings", "prop"]) delete seen[key];
+  for (const id of ["pathBody", "scoutBody", "setBody"]) {
+    $(id).replaceChildren();
+    delete $(id)._sig;
+  }
+  if (sheetDone) closeSheet(false);
+  if (page === "prop") renderPropagation();
+}
+function openPropagation(view, goal = null) {
+  leavePropagation();
+  if (goal && view === "station") {
+    pathBand = goal.bands.includes(S.band) ? S.band : goal.bands[0] || "";
+    pathMode = goal.modes.includes(S.mode.name) ? S.mode.name : goal.modes[0] || "";
+    pathDestination = goal.kind === "entity" && goal.targets.length === 1 ? goal.targets[0] : "";
+    paths = null;
+  }
+  if (goal && view === "scout") scoutBands = goal.bands.slice(0, 6);
+  propView = view;
+  setPref("propView", view);
+  if (page !== "prop") setPage("prop");
+  else {
+    renderPropagation();
+    fetchForPage(true);
+  }
+}
+for (const button of document.querySelectorAll(".prop-views button")) {
+  button.addEventListener("click", () => {
+    if (propView !== button.dataset.prop) openPropagation(button.dataset.prop);
+  });
+}
+function renderPropagation() {
+  for (const button of document.querySelectorAll(".prop-views button")) {
+    const selected = button.dataset.prop === propView;
+    button.classList.toggle("on", selected);
+    button.setAttribute("aria-pressed", String(selected));
+    $(propViews[button.dataset.prop]).hidden = !selected;
+  }
+  if (propView === "station") renderPaths();
+  if (propView === "scout") renderScout();
+}
+
+const pathScope = () => [pathBand || S?.band, pathMode || S?.mode.name];
+const pathKey = () => JSON.stringify([S?.versions.paths, S?.versions.psk, S?.versions.goals, S?.privacy,
+  S?.scout?.locked, S?.band, S?.mode.name, pathDestination, ...pathScope(), Math.floor(Date.now() / 30000)]);
+async function loadPaths() {
+  const seq = ++pathSeq, key = pathKey();
+  if (S.privacy) { renderPaths(); return; }
+  const [band, mode] = pathScope();
+  try {
+    const query = new URLSearchParams({ mode });
+    if (band && S.bands.includes(band)) query.set("band", band);
+    if (pathDestination) query.set("destination", pathDestination);
+    const result = await getJSON("/api/paths?" + query);
+    if (seq !== pathSeq || !isPropView("station") || key !== pathKey()) return;
+    if (result.stale) { delete seen.paths; return; }
+    paths = result;
+    pathError = false;
+  } catch {
+    if (seq !== pathSeq || !isPropView("station")) return;
+    pathError = true;
+    delete seen.paths;
+  }
+  renderPaths();
+}
+function pathSelect(label, value, choices, choose) {
+  return h("label", { class: "prop-select" }, label,
+    h("select", { class: "select", onchange: (e) => choose(e.target.value) },
+      choices.map(([key, text]) => new Option(text, key, false, key === value))));
+}
+function selectDestination(value) {
+  pathDestination = value;
+  paths = null;
+  renderPaths();
+  fetchForPage(true);
+}
+function changePathScope(band, mode) {
+  pathBand = band;
+  pathMode = mode;
+  pathError = false;
+  paths = null;
+  renderPaths();
+  fetchForPage(true);
+}
+function pathHistory(history, destination) {
+  if (history?.status === "unavailable") return "Listening history is unavailable.";
+  if (history?.status === "clearing" || history?.status === "loading") return "Updating listening history…";
+  const base = destination?.baseline;
+  if (!base?.daysMonitored) return history?.enabled
+    ? "No comparable listening days in the last 30 days."
+    : "Listening history recording is off.";
+  return `${base.daysHeard} of ${plural(base.daysMonitored, "monitored day")} heard · ${equivalentTime(base.equivalentSeconds)} equivalent listening.`;
+}
+function renderPaths() {
+  const el = $("pathBody"), s = S;
+  if (s?.privacy || paths?.private) {
+    fill(el, "private", () => propStatus("My station is hidden while Privacy mode is on."));
+    return;
+  }
+  if (!s) {
+    fill(el, "loading state", () => propStatus("Waiting for station state…"));
+    return;
+  }
+  const [band, mode] = pathScope();
+  const d = paths?.band === band && paths?.mode === mode ? paths : null;
+  const destinations = d?.destinations || [];
+  const target = pathDestination ? destinations.find((p) => p.name === pathDestination) : destinations[0];
+  const current = d?.status === "current" && s.now < d.freshUntil && !pathError && propagationOnline()
+    && band === s.band && mode === s.mode.name && !s.scout?.locked;
+  const latest = utcTime(d?.latestSampleAt);
+  if (!$("pathControls")) {
+    el.replaceChildren(
+      h("div", { class: "prop-heading" }, h("h2", { text: "My station" }), h("div", { id: "pathControls", class: "prop-controls" })),
+      h("div", { id: "pathDestinations", class: "prop-destinations" }),
+      h("div", { id: "pathEvidence" }));
+  }
+  fill($("pathControls"), JSON.stringify([pathBand, pathMode, s.bands, s.modes]), () => [
+    pathSelect("Band", pathBand, [["", "Station band"], ...s.bands.map((b) => [b, b])], (value) => changePathScope(value, pathMode)),
+    pathSelect("Mode", pathMode, [["", "Station mode"], ...s.modes.map((m) => [m, m])], (value) => changePathScope(pathBand, value)),
+  ]);
+  const names = (d?.choices || destinations.map((p) => p.name)).map((name) => [name, name]);
+  if (pathDestination && !names.some(([name]) => name === pathDestination)) names.push([pathDestination, pathDestination]);
+  fill($("pathDestinations"), JSON.stringify([names, pathDestination, !!target]), () => names.length ? [
+    pathSelect("Destination", pathDestination, [["", "Best available evidence"], ...names], selectDestination),
+    d && pathDestination && !target ? propNote("No observations for this destination in the selected scope.") : null,
+  ] : []);
+  fill($("pathEvidence"), JSON.stringify([{ ...d, asOf: null }, band, mode, current, pathDestination, pathError]), () => {
+    if (!d) return propStatus(pathError ? "Can’t load listening evidence. Retrying…" : "Collecting listening evidence…");
+    const state = current ? "Recent local listening" : latest ? `Last sampled at ${latest}` : "No monitoring coverage";
+    const evidence = target?.active && current ? `${target.name} is active on ${band} ${mode}.`
+      : target?.uniqueCalls ? `${target.name} was heard on ${band} ${mode}.`
+        : target ? `${target.name} · ${band} ${mode}` : `Collecting local evidence on ${band} ${mode}.`;
+    const details = target ? join(
+      target.matchesGoal && current ? "Matches active goal" : "",
+      target.uncommon && current ? "Uncommon here" : "",
+      target.trendDb != null && current ? `${dB(target.trendDb)} across repeat stations` : "") : "";
+    const heard = target?.uniqueCalls
+      ? `${plural(target.uniqueCalls, "distinct call")} across ${plural(target.qualifyingPeriods, "period")}.`
+      : target && d.monitoredPeriods ? `No recent decodes from ${target.name}.`
+      : d.uniqueCalls ? `${plural(d.uniqueCalls, "distinct call")} across this band and mode.`
+        : d.monitoredPeriods ? "No stations decoded in the sampled periods." : "Waiting for usable receive periods.";
+    const reports = target?.heardYou;
+    const otherOpenings = current ? d.openings.filter((o) => o.name !== target?.name) : [];
+    return [
+      pathError ? propStatus("Can’t refresh listening evidence. Retrying…") : null,
+      h("article", { class: "card prop-overview" },
+        h("div", { class: "prop-state", text: state }),
+        h("h3", { text: evidence }),
+        details ? propNote(details) : null,
+        target?.log ? h("p", { class: "prop-contacts", text: join("Station log", `${target.log.worked} worked`,
+          target.log.confirmed == null ? "Confirmations unknown" : `${target.log.confirmed} confirmed`,
+          target.log.status === "review" ? "Needs review" : "") }) : null,
+        propNote(join(plural(d.monitoredPeriods, "monitored period"), equivalentTime(d.equivalentSeconds) + " equivalent listening",
+          d.excludedPeriods ? plural(d.excludedPeriods, "excluded period") : "",
+          d.source === "scout" ? "Scout sample" : "")),
+        d.incompletePeriods ? propNote(`Decode lists were truncated in ${plural(d.incompletePeriods, "period")}.`) : null,
+        d.droppedPeriods ? propNote(`The listening recorder missed ${plural(d.droppedPeriods, "period")} since launch.`) : null,
+        d.exclusions?.length ? h("details", { class: "prop-exclusions" },
+          h("summary", { text: "Why periods were excluded" }),
+          h("ul", null, d.exclusions.map((e) => h("li", { text: `${e.reason} · ${e.periods}` })))) : null),
+      otherOpenings.length ? h("div", { class: "prop-actions prop-openings" },
+        h("span", { class: "prop-state", text: "Active now" }),
+        otherOpenings.map((o) => propButton(join(o.name, plural(o.calls, "call"),
+          o.currentCqs ? plural(o.currentCqs, "CQ") : ""), () => selectDestination(o.name)))) : null,
+      h("div", { class: "prop-evidence" },
+        h("article", { class: "card prop-card" }, h("h3", { text: "Heard here" }),
+          propNote(join(d.source === "scout" ? "Scout receiver sample" : "Local receiver", utcTime(target?.lastHeardAt) || latest)),
+          h("p", { text: heard }),
+          current && target?.currentCqs ? propNote(`${plural(target.currentCqs, "CQ")} in the latest period.`) : null,
+          target?.stations?.length ? h("div", { class: "prop-actions" },
+            current ? propButton("Live roster", () => {
+              if (S.privacy || S.now >= d.freshUntil || S.band !== band || S.mode.name !== mode || !propagationOnline()) return;
+              rosterPath = { name: target.name, band, mode };
+              potaRosterSpot = null;
+              rosterGoalId = null;
+              ROSTER = null;
+              $("rList").replaceChildren();
+              delete $("rList")._sig;
+              $("rCaption").textContent = "";
+              updateCallFilter("");
+              setPage("roster");
+            }) : null,
+            propButton(current ? "View sample" : "Review sample", () => showPathStations(target))) : null),
+        h("article", { class: "card prop-card" }, h("h3", { text: "Heard you" }),
+          propNote(join("PSK Reporter", utcTime(reports?.latestAt) || (d.psk?.lastFetchAt ? `Checked ${utcTime(d.psk.lastFetchAt)}` : ""))),
+          h("p", { text: reports?.receivers ? `${plural(reports.receivers, "receiver")} reported your signal.` : "No recent reports." }),
+          propNote(`Reports can take ${d.psk?.delayMinutes || 10} minutes to arrive.`),
+          propButton("View reports", () => setPage("psk"))),
+        h("article", { class: "card prop-card" }, h("h3", { text: "History" }),
+          propNote("Past 30 days · comparable listening during this UTC hour"),
+          h("p", { text: pathHistory(d.history, target) }),
+          target?.hours?.length ? propButton("View UTC hours", () => showPathHours(target)) : null)),
+      h("div", { class: "prop-actions" },
+        target && s.bands.includes(band) ? propButton("Create goal", () => {
+          if (S.privacy || S.swrAlert || !$("offline").hidden) return;
+          setPage("goals");
+          openGoalEditor(null, { kind: "entity", target: target.name, bands: [band], modes: [mode],
+            completion: target.log?.status === "worked" ? "confirmed" : target.log?.status === "unworked" ? "worked" : "watch" });
+        }) : null,
+        propButton("Scout bands", () => openPropagation("scout", { bands: band ? [band] : [] })),
+        s.local ? propButton("Operating record", () => {
+          showOperatingHistory = true;
+          setPage("settings");
+        }) : null),
+    ];
+  });
+}
+function showPathStations(target) {
+  if (S?.privacy || S?.swrAlert) return;
+  sheet({ title: `${target.name} · Recent stations`,
+    text: "Local decodes from the recent listening sample.",
+    content: h("ul", { class: "prop-sample-list" }, target.stations.map((s) => h("li", null,
+      h("b", { class: "mono", text: s.call }), h("span", { text: join(s.grid, dB(s.snr), s.cq ? "CQ" : "", utcTime(s.lastHeardAt),
+        watchInfo(s), s.heardYouAt ? `Reported you at ${utcTime(s.heardYouAt)}` : "") })))) });
+}
+async function showPathHours(target) {
+  if (S?.privacy || S?.swrAlert) return;
+  const hours = target.hours.filter((hour) => hour.daysMonitored > 0);
+  const grid = h("div", { class: "prop-hour-grid", role: "img", "aria-label": "UTC hour grid. Exact values follow in a list." },
+    Array.from({ length: 24 }, (_, hour) => {
+      const entry = hours.find((value) => value.hour === hour);
+      const heard = entry ? entry.daysHeard / entry.daysMonitored * 36 + 8 : 0;
+      return h("div", { class: "prop-hour", "aria-hidden": "true", style: `--heard: ${heard}%` },
+        h("span", { text: String(hour).padStart(2, "0") }), h("b", { text: entry ? `${entry.daysHeard}/${entry.daysMonitored}` : "—" }));
+    }));
+  const details = h("div", { class: "prop-hour-details" });
+  sheet({
+    title: `${target.name} · UTC hours`,
+    text: "Days heard out of days monitored. An hour counts after five equivalent minutes of listening that day.",
+    content: hours.length ? h("div", null, grid, h("ul", { class: "prop-sample-list", "aria-label": "UTC hour observations" },
+      hours.map((entry) => h("li", null, h("b", { text: utcWindow(entry.hour) }),
+        h("span", { text: `${entry.daysHeard} of ${entry.daysMonitored} days heard · ${equivalentTime(entry.equivalentSeconds)}` })))), details)
+      : propNote("No hours with comparable listening time."),
+  });
+  if (!hours.length) return;
+  const [band, mode] = pathScope();
+  try {
+    const query = new URLSearchParams({ band, mode, destination: target.name });
+    const result = hours.every((h) => Array.isArray(h.dates)) ? { destinations: [target] } : await getJSON("/api/paths?" + query);
+    if (!details.isConnected || !isPropView("station") || S?.privacy || S?.swrAlert || result.private) return;
+    if (result.stale) { details.append(propNote("The listening scope changed. Reopen this view to see the latest dates.")); return; }
+    const dated = result.destinations.find((entry) => entry.name === target.name)?.hours.filter((hour) => hour.dates?.length) || [];
+    for (const hour of dated) {
+      details.append(h("details", null,
+        h("summary", { text: `Dates for ${utcWindow(hour.hour)}` }),
+        h("ul", { class: "prop-sample-list" }, hour.dates.map((entry) => h("li", {
+          text: join(entry.day, entry.heard ? "Heard" : "No qualifying reception", equivalentTime(entry.equivalentSeconds)),
+        })))));
+    }
+  } catch {
+    if (details.isConnected) details.append(propNote("Can’t load the detailed dates."));
+  }
+}
+
+const scoutPhase = (phase, simulated) => ({
+  preflight: "Waiting for radio",
+  moving: simulated ? "Moving simulated radio" : "Set the radio dial",
+  settling: "Waiting for a complete receive period",
+  listening: "Listening",
+  returning: simulated ? "Returning" : "Return the radio dial",
+  finished: "Restored",
+  stopped: "Stopped",
+  checkDial: "Check dial",
+}[phase] || "Waiting for radio");
+const scoutBlockedActions = new Set(["ft2Dial",
+  "start", "callCQ", "call", "callStation", "tune", "autotune", "mode", "band",
+  "set", "manual", "strategy", "importWSJTX", "testSound", "txFreq", "rxFreq", "clearSpot",
+]);
+const canStopScout = (phase) => ["preflight", "moving", "settling", "listening"].includes(phase);
+const scoutKey = () => JSON.stringify([S?.versions.scout, S?.band, S?.mode.name, S?.privacy, Math.floor(Date.now() / 3000)]);
+async function loadScout() {
+  const seq = ++scoutSeq, privacy = S?.privacy;
+  try {
+    const result = await getJSON("/api/scout");
+    if (seq !== scoutSeq || !isPropView("scout") || privacy !== S?.privacy) return;
+    scout = result;
+    scoutError = false;
+  } catch {
+    if (seq !== scoutSeq || !isPropView("scout")) return;
+    scoutError = true;
+    delete seen.scout;
+  }
+  renderScout();
+}
+function scoutSelection() {
+  return scoutBands.filter((name) => scout?.bands?.some((b) => b.band === name));
+}
+function scoutCanStart() {
+  return scout?.local && !scout.readiness && !!scout.dialHz && !scoutPending && !scoutError && !S?.scout?.locked
+    && !canStopScout(scout.survey?.phase) && !["returning", "checkDial"].includes(scout.survey?.phase)
+    && !S?.swrAlert && !S?.notice && !wsprLocked() && propagationOnline() && scoutSelection().length > 0;
+}
+const scoutListenSeconds = () => scoutPreset === "quick" ? 30 : 60;
+async function changeScout(action, value = null) {
+  if (scoutPending || !propagationOnline()) return;
+  scoutPending = true;
+  $("topScoutStop").disabled = true;
+  if (isPropView("scout")) renderScout();
+  await act(action, value);
+  await refreshState();
+  if (isPropView("scout")) await loadScout();
+  scoutPending = false;
+  $("topScoutStop").disabled = !propagationOnline();
+  if (isPropView("scout")) renderScout();
+}
+$("topScoutStop").addEventListener("click", () => changeScout("scoutStop"));
+
+async function confirmScout() {
+  if (!scoutCanStart()) return;
+  const { dialHz, mode, simulated } = scout;
+  const bands = scoutSelection(), preset = scoutPreset;
+  const plan = bands.map((name) => {
+    const item = scout.bands.find((entry) => entry.band === name);
+    return join(name, dialLabel(item.dialHz));
+  });
+  const valid = () => isPropView("scout") && scoutCanStart() && S.mode.name === mode
+    && scout.mode === mode && scout.dialHz === dialHz;
+  const result = sheet({
+    title: "Start receive-only survey?",
+    text: join(mode, `${scoutListenSeconds()} s per band plus retuning and alignment`,
+      `Return to ${dialLabel(dialHz)}`,
+      simulated ? "The simulated radio follows the survey automatically." : "Set each frequency on the radio when prompted and return to the original dial at the end."),
+    msg: plan.join("\n") + "\n\nQSO, Tune and band controls are paused until the survey ends and the return dial is verified.",
+    actions: [{ label: "Start receive-only survey", value: "scout", cls: "primary" }],
+  });
+  sheetUpdate = () => {
+    if (S.swrAlert || S.notice) { closeSheet(false); return; }
+    $("sheet").querySelector('[data-choice="scout"]').disabled = !valid();
+  };
+  if (await result && valid()) await changeScout("scoutStart", JSON.stringify({ bands, preset, dialHz, mode }));
+}
+function scoutSetup(d, locked) {
+  const selection = scoutSelection();
+  const change = (name, checked) => {
+    if (checked) scoutBands.push(name);
+    else scoutBands = scoutBands.filter((band) => band !== name);
+    updateScoutSetup();
+  };
+  return h("article", { class: "card prop-scout-setup" },
+    h("h3", { text: "Survey setup" }),
+    propNote(join(d.mode, dialLabel(d.dialHz), d.simulated ? "Simulated radio" : "Operator-guided")),
+    !d.simulated ? propNote("Scout checks the dial frequency only. Check your VFO, split, antenna and data mode before operating again.") : null,
+    d.readiness ? propNote(d.readiness) : null,
+    !d.local ? propNote("Start a survey on the station computer. You can watch and stop it here.") : null,
+    d.local ? h("fieldset", { class: "prop-field", disabled: locked || scoutPending },
+      h("legend", { text: "Bands to sample in selection order" }),
+      h("div", { class: "prop-bandlist" }, d.bands.map((item) =>
+        h("label", { class: "prop-bandcheck" },
+          h("input", { type: "checkbox", value: item.band, checked: selection.includes(item.band),
+            onchange: (e) => change(item.band, e.target.checked) }),
+          h("span", null, h("b", { text: item.band }), h("small", { text: dialLabel(item.dialHz) }))))),
+      d.bands.length ? propNote("Choose up to six bands supported by your radio and antenna.") : propNote("No bands available for this mode."),
+      pathSelect("Listening per band", scoutPreset, [["quick", "Quick · 30 s"], ["standard", "Standard · 60 s"]],
+        (value) => { scoutPreset = value; updateScoutSetup(); }),
+      h("div", { id: "scoutEstimate", class: "prop-note", role: "status" }),
+      h("div", { class: "prop-actions" }, h("button", {
+        type: "button", id: "scoutStart", class: "btn primary", onclick: confirmScout,
+      }, "Review receive-only survey"))) : null);
+}
+function updateScoutSetup() {
+  const start = $("scoutStart");
+  if (!start) return;
+  const selection = scoutSelection();
+  start.disabled = !scoutCanStart();
+  for (const field of $("scoutSetup").querySelectorAll("input[type=checkbox]")) field.disabled = !field.checked && selection.length >= 6;
+  $("scoutEstimate").textContent = selection.length
+    ? `${selection.join(" → ")} · ${equivalentTime(selection.length * scoutListenSeconds())} listening, plus retuning and alignment.`
+    : "Select bands to see the plan.";
+}
+function renderScout() {
+  const root = $("scoutBody"), d = scout;
+  if (!d) {
+    fill(root, "scout waiting " + scoutError, () => propStatus(scoutError ? "Can’t load Band Scout. Retrying…" : "Loading Band Scout…"));
+    return;
+  }
+  const locked = !!S?.scout?.locked;
+  if (!$("scoutSetup")) {
+    root.replaceChildren(h("h2", { class: "prop-heading", text: "Band Scout" }),
+      h("div", { id: "scoutProgress" }), h("div", { id: "scoutResults" }), h("div", { id: "scoutSetup" }));
+  }
+  $("scoutSetup").hidden = locked;
+  fill($("scoutSetup"), JSON.stringify([d.bands, d.mode, d.dialHz, d.local, d.readiness, d.simulated, locked, scoutPending,
+    scoutSelection().join("|")]), () => scoutSetup(d, locked));
+  updateScoutSetup();
+  const survey = d.survey;
+  fill($("scoutProgress"), JSON.stringify([survey?.phase, survey?.reason, survey?.legIndex, survey?.originalHz, survey?.finalHz,
+    survey?.legs[survey?.legIndex]?.dialHz, survey?.legs.length, d.simulated, d.local, scoutPending, propagationOnline(), scoutError]),
+  () => {
+    if (!survey) return scoutError ? propStatus("Can’t refresh Band Scout. Retrying…") : [];
+    const leg = survey.legs[survey.legIndex], phase = survey.phase;
+    const guidance = phase === "moving" ? (d.simulated ? `Tuning to ${dialLabel(leg?.dialHz)}` : `Set your radio to ${dialLabel(leg?.dialHz)}`)
+      : phase === "returning" || phase === "checkDial" ? (survey.originalHz ? `Return to ${dialLabel(survey.originalHz)}` : "Original dial unavailable")
+        : phase === "finished" || phase === "stopped" ? join(survey.finalHz ? dialLabel(survey.finalHz) : "", "Operating stopped") : "";
+    return [
+      scoutError ? propStatus("Can’t refresh Band Scout. Retrying…") : null,
+      h("article", { class: "card prop-overview" },
+        h("div", { class: "prop-state", role: "status", text: scoutPhase(phase, d.simulated) }),
+        h("h3", { text: guidance || (leg && locked ? `${leg.band} · Band ${survey.legIndex + 1} of ${survey.legs.length}` : "Receive-only survey") }),
+        locked && survey.originalHz ? propNote(`Return dial ${dialLabel(survey.originalHz)}`) : null,
+        survey.reason ? propNote(survey.reason) : null,
+        canStopScout(phase) ? propButton("Stop scout", () => changeScout("scoutStop"), scoutPending || !propagationOnline(), "danger-outline") : null,
+        phase === "checkDial" && d.local ? propButton("Verify return dial", () => changeScout("scoutVerify"), scoutPending || !propagationOnline() || !!S?.swrAlert) : null),
+    ];
+  });
+  fill($("scoutResults"), JSON.stringify([survey?.legs, survey?.expectedPeriods, survey?.recommendedBand, survey?.rankingStale, survey?.preview, S?.privacy]), () => survey?.legs?.length
+    ? [!S?.privacy && survey.preview?.length ? h("section", { class: "card prop-card" },
+        h("h3", { text: "Latest Scout decodes" }),
+        survey.preview.map((row) => h("div", { class: "prop-note", text: join(row.utc, row.band, signed(row.snr) + " dB", row.freq + " Hz", row.message) }))) : null,
+      h("h3", { class: "prop-results-heading", text: "Survey results" }),
+      survey.recommendedBand && !survey.rankingStale ? propNote(`${survey.recommendedBand} had the most useful sampled activity.`) : null,
+      survey.rankingStale ? propNote("The goal or station scope changed. Goal matches reflect the time of the survey.") : null,
+      h("div", { class: "prop-scout-results" }, survey.legs.map((leg) => h("article", { class: "card prop-card" },
+        h("div", { class: "prop-heading" }, h("h3", { text: leg.band }), h("span", { class: "prop-state", text: ({
+          pending: "Waiting", sampling: "Sampling", complete: "Sampled", incomplete: "Partial sample",
+        })[leg.status] || "Waiting" })),
+        propNote(join(dialLabel(leg.dialHz), utcTime(leg.startedAt), leg.endedAt ? `Ended ${utcTime(leg.endedAt)}` : "")),
+        h("p", { text: `${leg.validPeriods} of ${plural(survey.expectedPeriods, "receive period")} monitored` }),
+        leg.excludedPeriods ? propNote(`${plural(leg.excludedPeriods, "period")} excluded`) : null,
+        leg.validPeriods ? propNote(join(plural(leg.calls, "distinct call"), plural(leg.cqs, "CQ"))) : null,
+        leg.validPeriods && leg.eligibleCqs != null ? propNote(join(plural(leg.eligibleCqs, "eligible CQ"),
+          `${leg.entities} ${leg.entities === 1 ? "entity" : "entities"}`,
+          leg.newEntities ? `${leg.newEntities} new` : "",
+          leg.goalMatches ? `${leg.goalMatches} goal ${leg.goalMatches === 1 ? "match" : "matches"}` : "")) : null)))] : []);
+  sheetUpdate?.();
+}
+
 const STATUS_COLOR = { good: "#0aac23", warning: "#fbb315", serious: "#f18a59", critical: "#dc3c3d" };
 const bandStatus = (s) => ({ good: "good", fair: "warning" }[String(s).toLowerCase()] || "critical");
 const kpStatus = (k) => (k < 4 ? "good" : k < 5 ? "warning" : k < 7 ? "serious" : "critical");
-let propTimer = 0;
 async function loadProp() {
+  const seq = ++weatherSeq;
   let d;
-  try { d = await getJSON("/api/propagation"); } catch { delete seen.prop; return; }
+  try { d = await getJSON("/api/propagation"); } catch { if (seq === weatherSeq) delete seen.prop; return; }
+  if (seq !== weatherSeq || !isPropView("weather")) return;
   clearTimeout(propTimer);
-  if (d.loading || (!d.kp.length && !d.error)) propTimer = setTimeout(() => page === "prop" && loadProp(), 4000);   // still fetching
+  if (d.loading || (!fieldBatterySaver() && !d.kp.length && !d.error)) {
+    propTimer = setTimeout(() => !document.hidden && isPropView("weather") && loadProp(), 4000);
+  }
   const el = $("propBody");
   const chip = (st, text, now) => h("span", { class: "chipst", style: `background:${STATUS_COLOR[st]}` + (now ? ";outline:1px solid var(--text);outline-offset:1px" : ""), text });
   const kpCard = h("div", { class: "card" }, h("h3", null, "Planetary K index", h("small", { text: "last 7 days, every 3 hours" })));
@@ -1652,10 +3850,16 @@ async function loadProp() {
     h("div", { class: "card" },
       h("div", { class: "summary", style: "align-items:center" },
         h("div", { class: "sun st-" + d.status, html: ICON.sun }),
-        h("div", { class: "h", style: "flex:1;min-width:0", text: d.headline + (d.loading ? " …" : "") }),
-        h("button", { class: "btn small", onclick: async () => { await act("refreshPropagation"); setTimeout(loadProp, 4000); } }, "Refresh")),
+        h("div", { class: "h", style: "flex:1;min-width:0", text: fieldBatterySaver() && !d.updated && !d.loading ? "Space weather" : d.headline + (d.loading ? " …" : "") }),
+        h("button", { class: "btn small", onclick: async () => {
+          if (!await act("refreshPropagation")) return;
+          if (!isPropView("weather") || seq !== weatherSeq) return;
+          clearTimeout(propTimer);
+          if (!document.hidden) loadProp();
+        } }, "Refresh")),
       h("div", { class: "summary-body" },
-        h("div", { class: "d", text: d.detail }),
+        fieldBatterySaver() ? h("div", { class: "d", text: "Automatic refresh paused." }) : null,
+        (!fieldBatterySaver() || d.updated || d.loading) ? h("div", { class: "d", text: d.detail }) : null,
         d.qth ? h("div", { class: "d", text: d.qth }) : null,
         d.updated ? h("div", { class: "hint", style: "margin-top:4px", text: "Updated " + d.updated }) : null)),
     tilesEl(d.tiles),
@@ -1697,25 +3901,53 @@ async function loadProp() {
 // ---------------------------------------------------------------- Settings
 
 let settingsSeq = 0, settingsAt = 0;
+let historyPending = false, historyRevision;
+async function changeHistory(action, payload) {
+  if (historyPending || !S?.local || S.swrAlert || !propagationOnline()) return;
+  historyPending = true;
+  $("setBody").classList.add("busy");
+  try {
+    await act(action, JSON.stringify(payload));
+  } finally {
+    historyPending = false;
+    if (page === "settings") await loadSettings();
+  }
+}
+async function confirmHistoryClear(history) {
+  const dateRange = history.firstDay && history.lastDay && history.firstDay !== history.lastDay
+    ? `${history.firstDay}–${history.lastDay}` : history.firstDay;
+  const ok = await ask({
+    title: "Clear listening history?",
+    text: join(dateRange ? `Recorded dates ${dateRange}` : "", "This permanently deletes the local listening aggregates."),
+    ok: "Clear history", cls: "danger",
+  });
+  if (!ok || page !== "settings" || S?.privacy) return;
+  if (historyRevision === history.revision) {
+    await changeHistory("historyClear", { confirm: true, revision: history.revision });
+  } else toast("Listening history settings changed. Review the latest details and try again.");
+}
 async function loadSettings() {
+  if (historyPending) return;
   const seq = ++settingsSeq;
+  const privacy = S?.privacy;
   let d;
   try { d = await getJSON("/api/settings"); } catch { delete seen.settings; return; }
-  if (seq !== settingsSeq) return;                         // a newer load is on its way
+  if (seq !== settingsSeq || historyPending || S?.privacy !== privacy) return;
   settingsAt = Date.now();
   const body = $("setBody");
   // Don't wipe what's being typed (Directed CQ): try again once it's done.
   const typing = document.activeElement;
   body.classList.remove("busy");
   if (typing && body.contains(typing) && typing.tagName === "INPUT" && typing.type === "text") { delete seen.settings; return; }
-  const can = true;
+  const can = !S?.scout?.locked && !wsprLocked();
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
   const row = (label, control, small) => h("div", { class: "set-row" }, h("div", { class: "lab" }, label, small ? h("small", { text: small }) : null), control);
   const ro = (label, value) => row(label, h("span", { class: "val", text: value || "—" }));
   const toggle = (label, k, v, small) => row(label, h("label", { class: "switch" },
-    h("input", { type: "checkbox", checked: v, disabled: !can, onchange: (e) => set(k, e.target.checked ? 1 : 0) }), h("span")), small);
+    h("input", { type: "checkbox", checked: v, disabled: !can && !(wsprLocked() && k === "privacyMode" && !v),
+      onchange: (e) => set(k, e.target.checked ? 1 : 0) }), h("span")), small);
   const step = (label, k, v, min, max, by, fmt) => row(label, h("div", { class: "stepper" },
     h("button", { disabled: !can || v <= min, onclick: () => set(k, Math.round(Math.max(min, v - by) * 100) / 100) }, "−"),
     h("span", { text: fmt(v) }),
@@ -1735,10 +3967,37 @@ async function loadSettings() {
     return sel;
   };
   const host = d.hostName || "this computer";
-  const o = d.operating, a = d.audio;
+  const o = d.operating, a = d.audio, history = d.history;
+  historyRevision = history?.revision;
+  const operatingHistory = () => {
+    const canEdit = !S?.swrAlert && propagationOnline() && !historyPending
+      && history.status !== "loading" && history.status !== "clearing";
+    const setHistory = (enabled, retentionDays) => changeHistory("historySet", {
+      enabled, retentionDays, revision: history.revision,
+    });
+    const retentionDays = history.retentionDays;
+    const options = [...new Set([1, 7, 14, 30, 60, 90, retentionDays])].sort((left, right) => left - right);
+    const size = history.bytes == null ? "" : history.bytes >= 1048576 ? `${(history.bytes / 1048576).toFixed(1)} MiB`
+      : history.bytes >= 1024 ? `${(history.bytes / 1024).toFixed(1)} KiB` : `${history.bytes} B`;
+    const range = history.firstDay ? join(history.firstDay === history.lastDay || !history.lastDay ? history.firstDay
+      : `${history.firstDay}–${history.lastDay}`, size) : size;
+    return h("div", { id: "operatingHistory", class: "set-section" },
+      h("h4", { text: "Operating record" }),
+      h("div", { class: "set-group" },
+        row("Record listening history", h("label", { class: "switch" },
+          h("input", { type: "checkbox", "aria-label": "Record listening history", checked: history.enabled, disabled: !canEdit,
+            onchange: (e) => setHistory(e.target.checked, retentionDays) }), h("span"))),
+        row("Retention", h("select", { class: "select", "aria-label": "History retention", disabled: !canEdit,
+          onchange: (e) => setHistory(history.enabled, Number(e.target.value)) },
+          options.map((days) => new Option(plural(days, "day"), days, false, days === retentionDays)))),
+        !privacy ? row("Stored history", propButton("Clear history", () => confirmHistoryClear(history), !canEdit, "danger-outline"),
+          history.status === "unavailable" ? "Listening history unavailable" : range || "No history stored") : null),
+      h("div", { class: "foot", text: "Saves local listening aggregates. Turning recording off keeps the history already stored." }));
+  };
   const sounds = a.sounds;
   const fx4cr = d.radio.fx4cr;
   $("setBody").replaceChildren(...[
+    !can ? propStatus("Radio and operating settings are paused during " + (wsprLocked() ? "WSPR." : "Band Scout.")) : null,
     d.local ? section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
       d.alerts.privacyMode ? ro("Callsign", d.station.call) : row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),
@@ -1752,8 +4011,8 @@ async function loadSettings() {
       const ports = r.ports || [];
       return section("Radio", [
         row(r.text, r.connected
-          ? h("button", { class: "btn small", disabled: !can, onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
-          : h("button", { class: "btn small primary", disabled: !can || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
+          ? h("button", { class: "btn small", onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
+          : h("button", { class: "btn small primary", disabled: (!can && S.scout?.phase !== "checkDial") || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
         row("Radio type", pick("rigType", r.kind, r.kinds, "")),
         ...(r.kind === "hamlib" ? [r.hamlibFound
           ? row("Model", pick("hamlibModel", r.hamlibModel, r.hamlibModels, "Choose your radio's model"))
@@ -1792,11 +4051,11 @@ async function loadSettings() {
       step("PTT to audio delay", "txDelay", a.txDelay, 0, 0.5, 0.1, (v) => `${v.toFixed(1)} s`),
       d.local && fx4cr ? h("div", { class: "set-note", text: "Select the FX-4CR’s USB audio device for radio input and output." }) : null,
       sounds ? row("Application sounds", h("div", { class: "sound-output" },
-        h("select", { class: "select", "aria-label": "Application sound output", onchange: (e) => set("soundOutput", e.target.value) },
+        h("select", { class: "select", "aria-label": "Application sound output", disabled: !can, onchange: (e) => set("soundOutput", e.target.value) },
           new Option(join("System default", sounds.default), "", false, !sounds.output),
           sounds.output && sounds.problem ? h("option", { value: sounds.output, selected: true, disabled: true, text: sounds.output }) : null,
           sounds.options.map((x) => new Option(x.label, x.id, false, x.id === sounds.output))),
-        h("button", { class: "btn small", disabled: !!sounds.problem, title: "Play the log sound", onclick: () => act("testSound") }, "Test")),
+        h("button", { class: "btn small", disabled: !can || !!sounds.problem, title: "Play the log sound", onclick: () => act("testSound") }, "Test")),
         "Log chime, new country alerts and high SWR alarm") : null,
       sounds && sounds.problem ? h("div", { class: "set-note sound-warning", text: sounds.problem }) : null,
     ]),
@@ -1807,6 +4066,7 @@ async function loadSettings() {
         onchange: (e) => { e.target.blur(); set("cqWord", e.target.value.trim()); } }), "optional"),
       step("FT8: give up after", "maxCalls", o.maxCalls, 1, 20, 1, (v) => `${v} calls`),
       step("FT4: give up after", "maxCallsFT4", o.maxCallsFT4, 1, 30, 1, (v) => `${v} calls`),
+      step("FT2: give up after", "maxCallsFT2", o.maxCallsFT2, 1, 30, 1, (v) => `${v} calls`),
       toggle("No repeat QSOs", "skipWorked", o.skipWorked, "skip stations already worked on this band today (UTC)"),
       toggle("Split operation (Fake It)", "splitFakeIt", o.splitFakeIt, "as in WSJT-X: Tx audio always 1500–2000 Hz. The dial moves in 500 Hz steps while transmitting, so the audio stays where the passband is flat and its harmonics fall outside it."),
       toggle("Move off busy Tx frequencies automatically (before a CQ or a call)", "autoClearFreq", o.autoClearFreq),
@@ -1821,10 +4081,19 @@ async function loadSettings() {
       ro("Decoder", o.decoder),
       h("div", { class: "set-note", text: "WSJT-X's own decoder (jt9) decodes each period when it's installed, so you see what WSJT-X would. QSO Studio's decoder runs alongside: it names hashed calls (<...>) and adds the few weak signals jt9 misses." }),
     ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
+    section("Power", [
+      row("Field battery saver", d.local ? h("label", { class: "switch" },
+        h("input", { type: "checkbox", "aria-label": "Field battery saver", checked: d.fieldBatterySaver === true, disabled: !can,
+          onchange: (e) => set("fieldBatterySaver", e.target.checked ? 1 : 0) }), h("span"))
+        : h("span", { class: "val", text: d.fieldBatterySaver ? "On" : "Off" }),
+        d.local ? "Slower waterfall and Dashboard map updates, reduced motion, and manual refresh for PSK Reporter and space weather."
+          : "Change this on the station computer."),
+    ]),
+    d.local && history ? operatingHistory() : null,
     section("Log", [
       ...(d.log.path ? [row("QSO Studio's log", h("div", { class: "btn-row" },
-        h("button", { class: "btn small", disabled: !can, onclick: () => act("openLogFolder") }, `Show on ${host}`),
-        h("button", { class: "btn small", disabled: !can, onclick: () => act("reloadLog") }, "Reload")), d.log.path)] : []),
+        h("button", { class: "btn small", onclick: () => act("openLogFolder") }, `Show on ${host}`),
+        h("button", { class: "btn small", onclick: () => act("reloadLog") }, "Reload")), d.log.path)] : []),
       d.local ? toggle("Also add QSOs to WSJT-X's log (wsjtx_log.adi), if WSJT-X is installed", "writeWSJTXLog", d.log.writeWSJTXLog) : null,
       toggle("Play a sound when a QSO is logged", "soundOnLog", d.log.soundOnLog, `plays on ${host}`),
       row("Sound", h("div", { class: "btn-row" },
@@ -1845,7 +4114,11 @@ async function loadSettings() {
       row(d.lotw.status, h("div", { class: "btn-row" },
         d.lotw.queued > 0 || d.lotw.storageFailed ? h("button", { class: "btn small", disabled: !can || d.lotw.busy, onclick: () => act("lotwRetry") }, "Retry Now") : null,
         h("button", { class: "btn small", disabled: !can || d.lotw.busy || d.lotw.tqsl === false,
-          onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO in QSO Studio's log goes through TQSL. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload Whole Log"))),
+          onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO goes through TQSL, including field contacts. Check the signing location for mixed-location logs. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload Whole Log"))),
+      row("Matched confirmations", h("button", { class: "btn small", onclick: () => {
+        $("awardSettings").scrollIntoView({ block: "start" });
+        $("awardSettings").querySelector("h4")?.focus({ preventScroll: true });
+      } }, "Manage confirmations")),
     ], "Signed and uploaded with ARRL's TQSL, like GridTracker does. If TQSL or the internet isn't available, QSOs wait (even across restarts) and are retried every 5 minutes. TQSL skips anything already uploaded, so nothing is sent twice."),
     ...(d.local && d.web ? [section("Web page", [
       row("Web page on the local network", h("label", { class: "switch" },
@@ -1869,27 +4142,913 @@ async function loadSettings() {
         h("a", { class: "btn small kofi", href: "https://ko-fi.com/jbohack", target: "_blank", rel: "noopener noreferrer" }, "♥ Ko-fi")),
     ]),
   ].filter(Boolean));
+  if (showOperatingHistory) {
+    showOperatingHistory = false;
+    if (page === "settings") $("operatingHistory")?.scrollIntoView({ block: "start" });
+  }
 }
+
+// ---------------------------------------------------------------- WSPR
+
+let wsprData = null, wsprSeq = 0, wsprError = false, wsprPending = false, wsprReportPending = false;
+let wsprReportCall = "";
+let wsprMap = null, wsprPoints = [], wsprMapKey = "";
+const wsprSlotSeconds = 120;
+
+function wsprLocked() { return !!(S?.wspr || S?.beacon); }
+function wsprPhase() {
+  if (S.beacon) return S.beacon.phase === "transmitting" ? "Transmitting" : "Waiting for beacon slot";
+  if (!S.wspr) return "Idle";
+  return ({ scheduled: "Waiting for start", listening: "Listening", decoding: "Decoding" })[S.wspr.phase] || "Listening";
+}
+const wsprStateKey = () => JSON.stringify([
+  S.versions.wspr, S.privacy, S.receiveDialHz, S.station.call, S.station.grid,
+  S.wspr?.phase, S.beacon?.phase, Math.floor(S.now / 3),
+]);
+const wsprUtc = (seconds) => seconds ? new Date(seconds * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "";
+const wsprPreset = () => Number($("wsprPreset").value);
+const wsprRequestOnline = () => !!S && propagationOnline() && !S.swrAlert && !S.notice;
+
+async function loadWspr() {
+  const seq = ++wsprSeq, privacy = S.privacy;
+  try {
+    const data = await getJSON("/api/wspr");
+    if (page !== "wspr" || seq !== wsprSeq || privacy !== S.privacy) return;
+    wsprData = data;
+    wsprError = false;
+  } catch {
+    if (page !== "wspr" || seq !== wsprSeq) return;
+    wsprError = true;
+  }
+  renderWspr();
+}
+
+function leaveWspr() {
+  wsprSeq++;
+  if (sheetUpdate === updateWsprConfirmation) closeSheet(false);
+}
+
+function clearWsprData() {
+  wsprData = null;
+  wsprError = false;
+  wsprReportCall = "";
+  wsprSeq++;
+  delete seen.wspr;
+  $("wsprUpload").checked = false;
+  for (const id of ["wsprHistory", "wsprDecodedRows", "wsprReportRows"]) {
+    const el = $(id);
+    fill(el, "", () => []);
+  }
+  $("wsprDecodeCount").textContent = "";
+  $("wsprReportStatus").textContent = "";
+  drawWsprMap([], []);
+}
+
+function wsprCanChange() {
+  return page === "wspr" && wsprRequestOnline() && !wsprError && !wsprPending && S.local && !S.privacy && !!wsprData?.local;
+}
+
+async function changeWspr(action, value = null) {
+  if (wsprPending || !S || !propagationOnline()) return false;
+  wsprPending = true;
+  renderShell();
+  if (page === "wspr") renderWspr();
+  try {
+    return await act(action, value == null ? null : JSON.stringify(value));
+  } finally {
+    wsprPending = false;
+    if (page === "wspr") {
+      await loadWspr();
+      renderWspr();
+    }
+    renderShell();
+  }
+}
+
+let wsprConfirmation = null;
+function updateWsprConfirmation() {
+  if (!wsprConfirmation || S.swrAlert || S.notice || S.privacy) { closeSheet(false); return; }
+  $("sheet").querySelector('[data-choice="wspr"]').disabled = !wsprConfirmation();
+}
+async function confirmWspr({ title, text, msg, label, danger = false }, valid) {
+  const answer = sheet({ title, text, msg, actions: [{ label, value: "wspr", cls: danger ? "danger" : "primary" }] });
+  wsprConfirmation = valid;
+  sheetUpdate = updateWsprConfirmation;
+  updateWsprConfirmation();
+  const confirmed = await answer;
+  wsprConfirmation = null;
+  return confirmed && valid();
+}
+
+function wsprReceivePlan() {
+  const timestamp = (id) => Date.parse($(id).value) / 1000;
+  return {
+    dialHz: wsprPreset(),
+    start: $("wsprStartKind").value === "later" ? timestamp("wsprStartAt") : 0,
+    end: $("wsprStopKind").value === "later" ? timestamp("wsprStopAt") : 0,
+    upload: $("wsprUpload").checked,
+  };
+}
+function wsprScheduleError({ start, end }) {
+  if (!Number.isFinite(start)) return "Choose a start time.";
+  if (!Number.isFinite(end)) return "Choose a stop time.";
+  if (start && start <= S.now) return "Choose a start time in the future.";
+  if (end && end <= Math.max(start, S.now)) return "The stop time must come after the start.";
+  return "";
+}
+function wsprVerifiedDial(dialHz) {
+  return !!dialHz && wsprData?.dialHz === dialHz && S.receiveDialHz === dialHz;
+}
+function wsprCanSetDial(dialHz, fromHz) {
+  return wsprCanChange() && !wsprLocked() && wsprData.dialReady && !!fromHz &&
+    wsprData.dialHz === fromHz && S.receiveDialHz === fromHz && fromHz !== dialHz &&
+    wsprData.presets.some((preset) => preset.dialHz === dialHz && preset.supported !== false);
+}
+async function setWsprDial() {
+  const dialHz = wsprPreset(), fromHz = S.receiveDialHz;
+  const valid = () => wsprCanSetDial(dialHz, fromHz) && dialHz === wsprPreset();
+  if (!valid()) return;
+  if (await confirmWspr({
+    title: "Set the radio’s WSPR dial?",
+    text: "Move the dial from " + dialLabel(fromHz) + " to " + dialLabel(dialHz) + ". The station stays stopped.",
+    label: "Set dial",
+  }, valid)) await changeWspr("wsprDial", { fromHz, dialHz });
+}
+function wsprCanListen(plan) {
+  return wsprCanChange() && !wsprLocked() && wsprData.ready && wsprVerifiedDial(plan.dialHz) && !wsprScheduleError(plan);
+}
+async function startWspr() {
+  const plan = wsprReceivePlan();
+  const { dialHz, start, end, upload } = plan;
+  const { call, grid } = wsprData || {};
+  const valid = () => wsprCanListen(plan) && dialHz === wsprPreset() &&
+    (!upload || (!!call && !!grid && wsprData.call === call && wsprData.grid === grid &&
+      S.station.call === call && S.station.grid?.startsWith(grid)));
+  if (!valid()) return;
+  if (await confirmWspr({
+    title: "Start WSPR listening?",
+    text: join(dialLabel(dialHz), start ? "Start " + wsprUtc(start) : "Next complete receive slot",
+      end ? "Stop " + wsprUtc(end) : "Until stopped"),
+    msg: "Set your radio to USB or data USB. QSO controls are paused during the session." +
+      (upload ? "\n\nUpload enabled. WSPRnet will receive " + join(call, grid) + " and your decoded spots." : ""),
+    label: "Start listening",
+  }, valid)) {
+    if (await changeWspr("wsprStart", upload ? { ...plan, call, grid } : plan)) $("wsprUpload").checked = false;
+  }
+}
+
+async function startWsprBeacon(event) {
+  event.preventDefault();
+  const call = wsprData?.call, grid = wsprData?.grid?.slice(0, 4);
+  const dialHz = wsprPreset();
+  const { value: dbm } = $("wsprBeaconPower");
+  const plan = {
+    call, grid, dialHz, dbm: Number(dbm),
+    hz: $("wsprBeaconHz").valueAsNumber, percent: Number($("wsprBeaconPercent").value),
+    periods: $("wsprBeaconPeriods").valueAsNumber,
+  };
+  const valid = () => wsprCanChange() && !wsprLocked() && wsprData.beaconReady &&
+    wsprVerifiedDial(dialHz) && dialHz === wsprPreset() && !!dbm && wsprData.powers.includes(plan.dbm) &&
+    !!call && !!grid && wsprData.call === call && wsprData.grid?.slice(0, 4) === grid &&
+    S.station.call === call && S.station.grid?.slice(0, 4) === grid;
+  if (!valid()) return;
+  if (await confirmWspr({
+    title: wsprData.simulated ? "Simulate a WSPR beacon?" : "Enable WSPR beacon transmissions?",
+    text: join(call, grid, dialLabel(dialHz), plan.hz + " Hz audio", plan.dbm + " dBm",
+      "Every " + (100 / plan.percent) + " slots", (2 * plan.periods) + " min session"),
+    msg: "Confirm the radio is in USB or data USB, with split, RIT, XIT and VOX off. Set its actual transmit power to match the declared level. QSO Studio leaves the radio’s power setting alone.\n\nThe first period transmits for about 110.6 seconds. The selected interval limits repeats, so a short session can have a higher duty cycle. Check your station can handle that duty, use adequate cooling and supervise the complete session.",
+    label: wsprData.simulated ? "Start simulated beacon" : "Confirm and enable beacon", danger: true,
+  }, valid)) {
+    if (await changeWspr("beaconStart", plan)) $("wsprBeaconPower").value = "";
+  }
+}
+
+async function lookupWsprReports() {
+  const call = wsprData?.call;
+  const valid = () => wsprCanChange() && !!call && call === wsprData.call && call === S.station.call &&
+    !wsprData.simulated && !S.beacon && !wsprData.reports?.busy && !wsprReportPending;
+  if (!valid() || !await confirmWspr({
+    title: "Look up reception reports?",
+    text: "QSO Studio will send " + call + " to WSPR.live to look up stations that reported hearing your beacon.",
+    label: "Look up reports",
+  }, valid)) return;
+  wsprReportPending = true;
+  renderWspr();
+  try { if (await act("wsprReports", call) && !S.privacy) wsprReportCall = call; }
+  finally {
+    wsprReportPending = false;
+    if (page === "wspr") await loadWspr();
+  }
+}
+
+function drawWsprClock() {
+  if (page !== "wspr" || !$("wsprSlot") || $("wsprSlot").hidden) return;
+  const rx = S?.wspr, beacon = S?.beacon;
+  const now = (Date.now() + clockOffset) / 1000;
+  const duringRx = rx?.phase === "listening" && rx.periodStart;
+  const duringTx = beacon?.phase === "transmitting";
+  const currentSlot = Math.floor(now / wsprSlotSeconds) * wsprSlotSeconds;
+  const deadline = duringTx ? currentSlot + wsprSlotSeconds : duringRx ? rx.periodStart + wsprSlotSeconds
+    : beacon?.nextTx || (rx?.phase === "scheduled" ? rx.start : 0);
+  const countdown = deadline && propagationOnline() ? Math.max(0, Math.ceil(deadline - now)) : null;
+  const label = duringTx ? "Beacon slot" : duringRx ? "Complete receive slot"
+    : beacon?.nextTx ? "Next beacon" : rx?.phase === "scheduled" ? "Scheduled start" : wsprPhase();
+  setText($("wsprSlotLabel"), label);
+  setText($("wsprCountdown"), countdown != null ? Math.floor(countdown / 60) + ":" + String(countdown % 60).padStart(2, "0") : "");
+  const bar = $("wsprProgress");
+  bar.hidden = !(duringRx || duringTx);
+  if (!bar.hidden && countdown != null) {
+    bar.max = wsprSlotSeconds;
+    bar.value = clamp(wsprSlotSeconds - (deadline - now), 0, wsprSlotSeconds);
+  }
+}
+
+function renderWspr() {
+  if (!S) return;
+  const d = wsprData, rx = S.wspr, beacon = S.beacon, active = rx || beacon;
+  const hidden = S.privacy;
+  const available = wsprCanChange(), locked = wsprLocked();
+  const preset = $("wsprPreset"), dial = S.receiveDialHz || d?.dialHz;
+  const oldPreset = preset.value;
+  fill(preset, JSON.stringify(d?.presets || []), () => [
+    new Option("Choose a band", ""),
+    ...(d?.presets || []).map((p) => new Option(join(p.band, dialLabel(p.dialHz)), p.dialHz)),
+  ]);
+  if (oldPreset && [...preset.options].some((option) => option.value === oldPreset)) preset.value = oldPreset;
+  else if (dial && [...preset.options].some((option) => Number(option.value) === dial)) preset.value = dial;
+  if (active?.dialHz && [...preset.options].some((option) => Number(option.value) === active.dialHz)) preset.value = active.dialHz;
+  preset.disabled = !available || locked;
+  $("wsprStartField").hidden = $("wsprStartKind").value !== "later";
+  $("wsprStopField").hidden = $("wsprStopKind").value !== "later";
+  $("wsprRxConfig").disabled = !available || locked;
+  $("wsprUpload").disabled = !!d?.simulated;
+  if (d?.simulated) $("wsprUpload").checked = false;
+  $("wsprOptions").hidden = locked;
+
+  const status = $("wsprPhase");
+  setText(status, !d && !active ? wsprError ? "Status unavailable" : "Loading…" : wsprPhase());
+  status.classList.toggle("wspr-rx", !!rx);
+  status.classList.toggle("wspr-tx", beacon?.phase === "transmitting");
+  const dialTitle = dial ? "Current dial " + dialLabel(dial) : "Waiting for verified radio dial";
+  setText($("wsprDialStatus"), join(dialTitle, d?.simulated ? "Simulated radio" : ""));
+  $("wsprSlot").hidden = !active;
+  $("wsprSlot").classList.toggle("wspr-tx", beacon?.phase === "transmitting");
+  $("wsprListen").hidden = locked;
+  const plan = wsprReceivePlan();
+  $("wsprListen").disabled = !wsprCanListen(plan);
+  const showSetDial = !!d?.local && !locked && !hidden && !!plan.dialHz && !wsprVerifiedDial(plan.dialHz);
+  $("wsprSetDial").hidden = !showSetDial;
+  $("wsprSetDial").disabled = !wsprCanSetDial(plan.dialHz, S.receiveDialHz);
+  $("wsprSetDial").title = $("wsprSetDial").disabled ? d?.dialReason || "" : "";
+  $("wsprStop").hidden = !rx;
+  $("wsprStop").disabled = wsprPending || !propagationOnline();
+  let guidance = "";
+  if (rx) guidance = join(
+    rx.start && rx.phase === "scheduled" ? "Start " + wsprUtc(rx.start) : "", rx.end ? "Stop " + wsprUtc(rx.end) : "",
+    plural(rx.periods, "completed slot"), rx.skipped ? plural(rx.skipped, "skipped slot") : "");
+  else if (beacon) guidance = "Listening between transmissions. Spots stay local during beacon operation.";
+  else if (hidden) guidance = "Turn off Privacy mode to start WSPR.";
+  else if (!d || wsprError) guidance = wsprError ? "Can’t load WSPR status. Retrying…" : "Reading station status…";
+  else if (!d.local) guidance = "Start a listening session on the station computer.";
+  else if (plan.dialHz && !wsprVerifiedDial(plan.dialHz)) guidance = join(
+    "Set the radio’s USB dial to " + dialLabel(plan.dialHz) + " and wait for readback.",
+    $("wsprSetDial").disabled ? d.dialReason : "");
+  else if (!d.ready && d.reason) guidance = d.reason;
+  else if (!plan.dialHz) guidance = "Choose a band and tune the radio to its WSPR USB dial.";
+  else guidance = wsprScheduleError(plan) || "Decodes appear after a complete two-minute receive slot.";
+  setText($("wsprGuidance"), guidance);
+  drawWsprClock();
+
+  setText($("wsprBeaconState"), beacon?.phase === "transmitting" ? (d?.simulated ? "Simulated Tx" : "On air") : beacon ? "Enabled" : "Off");
+  $("wsprBeaconState").classList.toggle("wspr-tx", beacon?.phase === "transmitting");
+  $("wsprBeaconOptions").hidden = locked || !d?.local || hidden;
+  $("wsprBeaconStopRow").hidden = !beacon;
+  $("wsprBeaconStop").disabled = wsprPending || !propagationOnline();
+  const beaconPower = $("wsprBeaconPower"), oldPower = beaconPower.value;
+  if (fill(beaconPower, JSON.stringify(d?.powers || []), () => [
+    new Option("Match your radio", ""), ...(d?.powers || []).map((dbm) => new Option(dbm + " dBm", dbm)),
+  ]) && [...beaconPower.options].some((option) => option.value === oldPower)) beaconPower.value = oldPower;
+  $("wsprTxConfig").disabled = !available || !d?.beaconReady || !wsprVerifiedDial(plan.dialHz);
+  setText($("wsprBeaconGuidance"), beacon ? join(dialLabel(beacon.dialHz), beacon.hz + " Hz audio", beacon.dbm + " dBm",
+    plural(beacon.sent, "transmission"), beacon.end ? "Ends " + wsprUtc(beacon.end) : "")
+    : rx ? "Stop listening before starting a beacon session."
+      : hidden ? "Beacon operation is unavailable in Privacy mode."
+        : !d ? "" : !d.local ? "Enable a beacon from the station computer."
+          : d.beaconReason || (!wsprVerifiedDial(plan.dialHz) ? "Select a preset and verify the radio dial." : join(d.call, d.grid)));
+  setText($("wsprBeaconPlan"), beacon ? join("Every " + (100 / beacon.percent) + " slots",
+    beacon.nextTx ? "Next " + wsprUtc(beacon.nextTx) : "", "Stop beacon or Halt Tx to cancel") : "");
+
+  const history = hidden ? null : d?.history;
+  const live = hidden ? [] : d?.rows || [];
+  const archived = history?.rows || [];
+  const decoded = live.length ? live : archived;
+  const reports = hidden ? null : d?.reports;
+  const reportRows = reports?.rows || [];
+  renderWsprHistory(history);
+  setText($("wsprDecodeCount"), decoded.length ? join(live.length ? "Current decodes" : "Last 24 hours", plural(decoded.length, "spot")) : "");
+  renderWsprTable("wsprDecodedRows", decoded, false, hidden ? "Decodes are hidden in Privacy mode." : rx ? "Waiting for decodes from a complete slot." : "No WSPR decodes yet.");
+  const lookingUp = reports?.busy || wsprReportPending;
+  $("wsprReportLookup").disabled = !available || !d?.call || !!lookingUp || !!d?.simulated || !!beacon;
+  const reportSummary = reportRows.length ? plural(reportRows.length, "report") + " from WSPR.live"
+    : !reports?.error && wsprReportCall === d?.call ? "No reception reports found." : "";
+  setText($("wsprReportStatus"), hidden ? "Report lookup and display are unavailable in Privacy mode."
+    : !d ? "" : !d.local ? "Request reports on the station computer."
+      : d.simulated ? "Uploads and report lookups are disabled in a dry run."
+      : beacon ? "Look up reception reports after the beacon session."
+      : lookingUp ? "Looking up reports on WSPR.live…"
+        : join(reports?.error, reportSummary, reports?.uploaded ? plural(reports.uploaded, "spot") + " uploaded to WSPRnet" : "",
+          reports?.failed ? plural(reports.failed, "upload failure") : ""));
+  renderWsprTable("wsprReportRows", reportRows, true, "");
+  drawWsprMap(archived.length ? archived : live, reportRows);
+}
+
+function renderWsprHistory(history) {
+  const utcHour = S.now - S.now % 3600;
+  fill($("wsprHistory"), JSON.stringify([history, utcHour, S.privacy, wsprError]), () => {
+    if (S.privacy) return propNote("Listening history is hidden in Privacy mode.");
+    if (!history) return propNote(wsprError ? "Listening history unavailable." : "Loading listening history…");
+    const samples = new Map((history.hours || []).map((hour) => [hour.utc - hour.utc % 3600, hour]));
+    const hours = Array.from({ length: 24 }, (_, i) => {
+      const utc = utcHour - (23 - i) * 3600;
+      return samples.get(utc) || { utc, count: 0, stations: 0 };
+    });
+    const max = Math.max(1, ...hours.map(({ count }) => count));
+    const axis = (utc) => new Date(utc * 1000).toISOString().slice(11, 16);
+    return [
+      h("div", { class: "wspr-totals" },
+        h("span", null, h("b", { text: history.total }), "Spots"),
+        h("span", null, h("b", { text: history.stations }), "Stations"),
+        h("span", null, h("b", { text: "24 h" }), "Window")),
+      h("div", { class: "wspr-hours", role: "list", "aria-label": "Hourly decoded spots, last 24 hours" },
+        hours.map((hour) => {
+          const label = join(wsprUtc(hour.utc), plural(hour.count, "spot"), plural(hour.stations, "station"));
+          return h("div", { class: "wspr-hour", role: "listitem", title: label, "aria-label": label,
+            "data-empty": hour.count === 0 ? "true" : "false" },
+          h("i", { "aria-hidden": "true", style: "--wspr-height:" + (hour.count / max * 54) + "px" }));
+        })),
+      h("div", { class: "wspr-hour-axis", "aria-hidden": "true" }, h("span", { text: axis(hours[0].utc) }),
+        h("span", { text: axis(hours[8].utc) }), h("span", { text: axis(hours[16].utc) }), h("span", { text: axis(utcHour) })),
+      history.error ? propNote(history.error) : null,
+      history.dropped ? propNote(plural(history.dropped, "spot") + " dropped from history.") : null,
+    ];
+  });
+}
+
+function renderWsprTable(id, rows, report, empty) {
+  fill($(id), JSON.stringify([rows, empty]), () => {
+    if (!rows.length) return empty ? propNote(empty) : [];
+    const header = ["Callsign", "Grid", "UTC", "Band", "SNR", "Power", "RF (MHz)"];
+    if (!report) header.push("DT (s)", "Drift");
+    const cell = (text) => h("td", { text: text ?? "—", class: "mono-digits" });
+    const sorted = rows.slice().sort((a, b) => b.utc - a.utc);
+    return h("div", { class: "wspr-table-wrap", tabindex: "0", role: "region",
+      "aria-label": report ? "WSPR.live reception reports" : "WSPR stations decoded here" },
+      h("table", { class: "wspr-table" },
+        h("thead", null, h("tr", null, header.map((text) => h("th", { scope: "col", text })))),
+        h("tbody", null, sorted.map((row) => h("tr", null,
+          h("th", { scope: "row", text: row.call }), cell(row.grid || "—"),
+          h("td", { class: "mono-digits", text: utcTime(row.utc).replace(" UTC", ""), title: wsprUtc(row.utc) }),
+          cell(row.band), cell(dB(row.snr)), cell(row.dbm != null ? row.dbm + " dBm" : null),
+          cell(row.hz ? (row.hz / 1e6).toFixed(6) : null),
+          report ? null : cell(row.dt?.toFixed(1)), report ? null : cell(row.drift))))));
+  });
+}
+
+// Plot the centre of the transmitted locator. Standard WSPR spots may carry only a four-character
+// locator, so a marker is an area estimate rather than a precise antenna location.
+function wsprGridCentre(grid) {
+  const g = String(grid || "").toUpperCase();
+  if (!/^[A-R]{2}[0-9]{2}(?:[A-X]{2})?$/.test(g)) return null;
+  const lon = (g.charCodeAt(0) - 65) * 20 - 180 + Number(g[2]) * 2;
+  const lat = (g.charCodeAt(1) - 65) * 10 - 90 + Number(g[3]);
+  if (g.length === 4) return [lat + .5, lon + 1];
+  return [lat + (g.charCodeAt(5) - 65 + .5) / 24, lon + (g.charCodeAt(4) - 65 + .5) / 12];
+}
+
+function fitWsprMap() {
+  if (wsprPoints.length) wsprMap.fitBounds(wsprPoints, { maxZoom: 6, padding: [20, 20] });
+}
+function drawWsprMap(decoded, reports) {
+  if (!wsprMap && page === "wspr" && !S.privacy) {
+    $("wsprMap").hidden = false;
+    wsprMap = newMap($("wsprMap"));
+    wsprMap.setView([15, 0], 1);
+    tiles(wsprMap, false);
+  }
+  $("wsprMap").hidden = S.privacy;
+  if (S.privacy) setText($("wsprMapStatus"), "Station locations are hidden in Privacy mode.");
+  if (!wsprMap) return;
+  const key = JSON.stringify([S.privacy, decoded, reports]);
+  if (wsprMapKey === key) return;
+  wsprMapKey = key;
+  wsprMap._layer.clearLayers();
+  wsprPoints = [];
+  $("wsprFit").hidden = true;
+  if (S.privacy) {
+    wsprMap.setView([15, 0], 1);
+    return;
+  }
+  const sources = [
+    { rows: decoded, label: "Decoded here", color: css("--gridc"), reporter: false },
+    { rows: reports, label: "Reported via WSPR.live", color: css("--me"), reporter: true },
+  ];
+  for (const { rows, label, color, reporter } of sources) {
+    const latest = new Map();
+    for (const row of rows) {
+      const key = row.call + "|" + row.grid;
+      if (!latest.has(key) || latest.get(key).utc < row.utc) latest.set(key, row);
+    }
+    for (const row of latest.values()) {
+      const point = wsprGridCentre(row.grid);
+      if (!point) continue;
+      const spot = reporter
+        ? L.marker(point, { icon: L.divIcon({ className: "wspr-reporter-marker", iconSize: [11, 11] }),
+          title: join(row.call, row.grid, label) })
+        : L.circleMarker(point, { radius: 5, color, fillOpacity: .8, weight: 2 });
+      spot.addTo(wsprMap._layer).bindPopup(h("div", null,
+        h("b", { text: join(row.call, row.grid) }),
+        h("div", { text: label }),
+        h("div", { text: join(wsprUtc(row.utc), row.band, dB(row.snr)) })));
+      wsprPoints.push(point);
+    }
+  }
+  $("wsprFit").hidden = !wsprPoints.length;
+  setText($("wsprMapStatus"), wsprPoints.length ? "Markers show the centres of reported grids." : "No stations with grid locators to map.");
+  if (page === "wspr") wsprMap.invalidateSize();
+}
+
+for (const id of ["wsprPreset", "wsprStartKind", "wsprStopKind"]) $(id).addEventListener("change", renderWspr);
+for (const id of ["wsprStartAt", "wsprStopAt"]) $(id).addEventListener("input", renderWspr);
+$("wsprListen").addEventListener("click", startWspr);
+$("wsprSetDial").addEventListener("click", setWsprDial);
+$("wsprStop").addEventListener("click", () => changeWspr("wsprStop"));
+$("topWsprStop").addEventListener("click", () => changeWspr(S?.beacon ? "beaconStop" : "wsprStop"));
+$("wsprBeaconStop").addEventListener("click", () => changeWspr("beaconStop"));
+$("wsprBeaconForm").addEventListener("submit", startWsprBeacon);
+$("wsprReportLookup").addEventListener("click", lookupWsprReports);
+$("wsprFit").addEventListener("click", fitWsprMap);
+
+// ---------------------------------------------------------------- offline reference atlas
+
+let atlasPosition = null, atlasItems = [], atlasSearchSeq = 0, atlasGpsSeq = 0;
+let atlasSession = 0, atlasBusy = false, atlasGpsPending = false, atlasLoaded = false;
+const atlasAvailable = () => !!(S?.local && loopbackPage && !S.privacy);
+const atlasOnline = () => atlasAvailable() && $("offline").hidden && !document.body.classList.contains("stale");
+const atlasPoint = (lat, lon) => Number.isFinite(lat) && Math.abs(lat) <= 90
+  && Number.isFinite(lon) && Math.abs(lon) <= 180;
+const atlasStatus = (id, message) => setText($(id), message);
+const atlasSource = (item) => join(item.source === "csv" ? "Local CSV" : item.source === "manual" ? "Manual entry" : item.source,
+  item.sourceDate ? (item.source === "csv" ? "file date " : "") + item.sourceDate : "",
+  item.ageDays == null ? "" : plural(item.ageDays, "day") + " old");
+
+function clearPrivateAtlasState() {
+  atlasSession++;
+  atlasSearchSeq++;
+  atlasGpsSeq++;
+  atlasPosition = null;
+  atlasItems = [];
+  atlasBusy = atlasGpsPending = atlasLoaded = false;
+  for (const id of ["atlasSearchForm", "atlasCoordinateForm", "atlasLocatorForm", "atlasManualForm"]) $(id).reset();
+  for (const id of ["atlasMap", "atlasMapCaption", "atlasResults", "atlasSources", "atlasSearchStatus", "atlasPositionStatus", "atlasToolsStatus"])
+    $(id).replaceChildren();
+  $("atlasPanel").hidden = true;
+  $("atlasPanel").open = false;
+}
+
+function renderAtlasAvailability() {
+  const available = atlasAvailable();
+  const panel = $("atlasPanel");
+  if (!available && !panel.hidden) clearPrivateAtlasState();
+  panel.hidden = !available;
+  if (!available || !panel.open) return;
+  const writable = atlasOnline() && !atlasBusy;
+  $("atlasUseGrid").hidden = !atlasPosition;
+  $("atlasUseGrid").disabled = !atlasCanCopy();
+  $("atlasClearPosition").hidden = !atlasPosition && !atlasGpsPending;
+  $("atlasGps").disabled = atlasGpsPending;
+  for (const el of panel.querySelectorAll("#atlasImportPota, #atlasImportSota, #atlasManualForm button, .atlas-pin"))
+    el.disabled = !writable;
+  for (const el of panel.querySelectorAll(".atlas-copy")) el.disabled = !atlasCanCopy();
+  if (!atlasLoaded && atlasOnline()) searchAtlas();
+}
+
+async function searchAtlas() {
+  if (!atlasAvailable()) return;
+  if (!atlasOnline()) {
+    atlasStatus("atlasSearchStatus", "Reconnect to QSO Studio to search its local reference lists.");
+    return;
+  }
+  atlasLoaded = true;
+  const seq = ++atlasSearchSeq;
+  const params = new URLSearchParams();
+  const q = $("atlasQuery").value.trim(), program = $("atlasProgram").value, date = $("atlasDate").value;
+  if (q) params.set("q", q);
+  if (program) params.set("program", program);
+  if (date) params.set("date", date);
+  if ($("atlasSaved").checked) params.set("saved", "1");
+  if (atlasPosition) {
+    params.set("lat", atlasPosition.latitude);
+    params.set("lon", atlasPosition.longitude);
+  }
+  atlasItems = [];
+  $("atlasResults").replaceChildren();
+  drawAtlasMap();
+  atlasStatus("atlasSearchStatus", "Searching local reference lists…");
+  try {
+    const data = await getJSON("/api/catalog?" + params);
+    if (seq !== atlasSearchSeq || !atlasAvailable()) return;
+    if (!data.available) {
+      $("atlasSources").replaceChildren();
+      atlasStatus("atlasSearchStatus", data.message || "Reference lists are unavailable.");
+      return;
+    }
+    atlasItems = data.items || [];
+    const sources = (data.sources || []).map((s) => join(s.program?.toUpperCase(), atlasSource(s)));
+    atlasStatus("atlasSources", sources.join("  /  "));
+    atlasStatus("atlasSearchStatus", atlasItems.length
+      ? join(plural(atlasItems.length, "reference"), atlasPosition ? "closest mapped references first" : "",
+        data.asOfDate ? "validity checked for " + data.asOfDate + " UTC" : "", data.message)
+      : data.message || "No matching references. Import a local list or add a reference manually.");
+    renderAtlasResults();
+    drawAtlasMap();
+  } catch {
+    if (seq !== atlasSearchSeq || !atlasAvailable()) return;
+    atlasStatus("atlasSearchStatus", "Could not read the local reference lists. Try searching again.");
+  }
+}
+
+function atlasCanCopy() {
+  return atlasOnline() && !$("potaContent").hidden && !$("potaActivationForm").hidden;
+}
+
+function copyAtlasReference(item) {
+  if (!atlasCanCopy()) return;
+  if (item.program === "sota") {
+    const summit = $("sotaSummit");
+    if (!summit) return;
+    summit.value = item.reference;
+    summit.focus();
+    return;
+  }
+  const park = $("potaPark"), location = $("potaLocation");
+  const existing = park.value.trim().toUpperCase();
+  if (existing.split(/[\s,]+/).includes(item.reference)) {
+    park.focus();
+    return;
+  }
+  const region = /^[A-Z]{2}-[A-Z0-9]{1,3}$/.test(item.region || "") ? item.region : "";
+  if (existing) {
+    if (typeof addPortableParkRow === "function") addPortableParkRow(item.reference, region);
+    else atlasStatus("atlasSearchStatus", "Clear or add to the existing park field before copying another park.");
+    return;
+  }
+  park.value = item.reference;
+  if (region) location.value = region;
+  park.focus();
+}
+
+function renderAtlasResults() {
+  $("atlasResults").replaceChildren(...atlasItems.map((item, i) => {
+    const details = join(item.region, item.distanceKm == null ? "" : formatAtlasDistance(item.distanceKm),
+      item.validFrom || item.validTo ? `Valid ${item.validFrom || "…"} to ${item.validTo || "…"}` : "",
+      item.active === false ? "Marked inactive" : item.valid === false ? "Outside validity dates" : "");
+    const source = atlasSource(item);
+    return h("div", { class: "pota-list-row", id: "atlasResult" + i, tabindex: "-1" },
+      h("div", null, h("strong", { class: "mono", text: item.reference }), item.name ? " · " + item.name : "",
+        h("div", { class: "hint", text: join(item.program?.toUpperCase(), details) }),
+        source ? h("div", { class: "hint", text: source }) : null),
+      h("div", { class: "pota-actions" },
+        h("button", { class: "btn small atlas-pin", type: "button", "aria-pressed": String(!!item.saved),
+          "aria-label": `${item.saved ? "Unsave" : "Save"} ${item.reference}`, onclick: () => changeAtlas("catalogPin",
+            JSON.stringify({ program: item.program, reference: item.reference, saved: !item.saved }), "atlasSearchStatus") },
+        item.saved ? "Saved" : "Save"),
+        h("button", { class: "btn small atlas-copy", type: "button", "aria-label": "Copy " + item.reference + " to activation",
+          onclick: () => copyAtlasReference(item) }, "Copy to activation")));
+  }));
+  renderAtlasAvailability();
+}
+
+function formatAtlasDistance(km) {
+  return (km < 10 ? km.toFixed(1) : Math.round(km).toLocaleString()) + " km";
+}
+
+// North is up. Use great-circle distance and initial bearing so nearby markers across
+// the antimeridian stay close and the radial scale works at high latitudes.
+function atlasPolar(center, point) {
+  const rad = Math.PI / 180, from = center.latitude * rad, to = point.latitude * rad;
+  const lon = (point.longitude - center.longitude) * rad;
+  const hav = Math.sin((to - from) / 2) ** 2 + Math.cos(from) * Math.cos(to) * Math.sin(lon / 2) ** 2;
+  return {
+    km: 12742 * Math.asin(Math.sqrt(Math.min(1, hav))),
+    bearing: Math.atan2(Math.sin(lon) * Math.cos(to), Math.cos(from) * Math.sin(to) - Math.sin(from) * Math.cos(to) * Math.cos(lon)),
+  };
+}
+
+function drawAtlasMap() {
+  const map = $("atlasMap");
+  const mapped = atlasItems.map((item, i) => ({ item, i })).filter(({ item }) => atlasPoint(item.latitude, item.longitude));
+  const center = atlasPosition || mapped[0]?.item;
+  map.hidden = !center;
+  if (!center) {
+    map.replaceChildren();
+    atlasStatus("atlasMapCaption", "Enter a position or find references with coordinates to plot them.");
+    return;
+  }
+  const points = mapped.map(({ item, i }) => ({ item, i, ...atlasPolar(center, item) }));
+  const farthest = Math.max(1, ...points.map(({ km }) => km));
+  const radius = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 21000].find((km) => km >= farthest);
+  const label = (text, className) => h("span", { class: "atlas-map-label " + className, "aria-hidden": "true", text });
+  map.replaceChildren(label("N", "north"), label("E", "east"), label("S", "south"), label("W", "west"),
+    h("i", { class: "atlas-map-ring atlas-map-ring-outer", "aria-hidden": "true" }),
+    h("i", { class: "atlas-map-ring atlas-map-ring-inner", "aria-hidden": "true" }),
+    ...points.map(({ item, i, km, bearing }) => {
+      const title = join(item.reference, item.name, formatAtlasDistance(km));
+      const x = 50 + Math.sin(bearing) * km / radius * 43;
+      const y = 50 - Math.cos(bearing) * km / radius * 43;
+      return h("button", { class: "atlas-marker " + (item.program === "sota" ? "atlas-summit" : "atlas-park"),
+        type: "button", "aria-label": title, title, style: `left:${x}%;top:${y}%`,
+        onclick: () => $("atlasResult" + i)?.focus() });
+    }));
+  if (atlasPosition) map.append(h("span", { class: "atlas-marker atlas-origin", role: "img",
+    "aria-label": "Portable position", title: "Portable position" }));
+  atlasStatus("atlasMapCaption", join(atlasPosition ? "Centered on your portable position" : "Centered on " + center.reference,
+    `outer ring ${formatAtlasDistance(radius)}`, "circle park / diamond summit", "local reference lists and Maidenhead"));
+}
+
+// Use half-open Maidenhead fields, including the longitude wrap and the northern endpoint.
+function atlasGrid(latitude, longitude) {
+  const x = longitude === 180 ? 0 : Math.min(longitude + 180, 360 - 1e-12);
+  const y = Math.min(latitude + 90, 180 - 1e-12);
+  const fieldX = Math.floor(x / 20), fieldY = Math.floor(y / 10);
+  const squareX = Math.floor(x / 2) % 10, squareY = Math.floor(y) % 10;
+  const subX = Math.min(23, Math.floor((x % 2) * 12));
+  const subY = Math.min(23, Math.floor((y % 1) * 24));
+  const alpha = (i) => String.fromCharCode(65 + i);
+  return alpha(fieldX) + alpha(fieldY) + squareX + squareY + alpha(subX) + alpha(subY);
+}
+
+function useAtlasPosition(latitude, longitude, grid, note) {
+  if (!atlasAvailable()) return;
+  if (!atlasPoint(latitude, longitude)) {
+    atlasStatus("atlasPositionStatus", "Enter a latitude from −90 to 90 and a longitude from −180 to 180.");
+    return;
+  }
+  atlasGpsSeq++;
+  atlasGpsPending = false;
+  atlasPosition = { latitude, longitude, grid: grid || atlasGrid(latitude, longitude) };
+  atlasStatus("atlasPositionStatus", join(atlasPosition.grid, note));
+  renderAtlasAvailability();
+  drawAtlasMap();
+  searchAtlas();
+}
+
+function clearAtlasPosition() {
+  atlasSearchSeq++;
+  atlasGpsSeq++;
+  atlasGpsPending = false;
+  atlasPosition = null;
+  atlasItems = [];
+  $("atlasResults").replaceChildren();
+  $("atlasCoordinateForm").reset();
+  $("atlasLocatorForm").reset();
+  atlasStatus("atlasPositionStatus", "");
+  renderAtlasAvailability();
+  drawAtlasMap();
+  searchAtlas();
+}
+
+function getAtlasGps() {
+  if (!atlasAvailable() || atlasGpsPending) return;
+  if (!navigator.geolocation || !window.isSecureContext) {
+    atlasStatus("atlasPositionStatus", "Device location is unavailable here. Enter coordinates or a Maidenhead locator.");
+    return;
+  }
+  const seq = ++atlasGpsSeq;
+  atlasGpsPending = true;
+  renderAtlasAvailability();
+  atlasStatus("atlasPositionStatus", "Requesting location permission…");
+  const failed = (error) => {
+    if (seq !== atlasGpsSeq || !atlasAvailable()) return;
+    atlasGpsPending = false;
+    renderAtlasAvailability();
+    atlasStatus("atlasPositionStatus", (error?.code === 1 ? "Location access was denied." : "Device location is unavailable.")
+      + " Enter coordinates or a Maidenhead locator.");
+  };
+  try {
+    navigator.geolocation.getCurrentPosition(({ coords }) => {
+      if (seq !== atlasGpsSeq || !atlasAvailable()) return;
+      const { latitude, longitude, accuracy } = coords;
+      if (!atlasPoint(latitude, longitude)) { failed(); return; }
+      useAtlasPosition(latitude, longitude, "", `device location, accuracy about ${Math.round(accuracy)} m`);
+    }, failed, { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 });
+  } catch { failed(); }
+}
+
+async function changeAtlas(action, value, status) {
+  if (atlasBusy || !atlasOnline()) return false;
+  const session = atlasSession;
+  atlasBusy = true;
+  renderAtlasAvailability();
+  atlasStatus(status, action === "catalogImport" ? "Importing local reference list…" : "Saving…");
+  let report = "";
+  const ok = await act(action, value, null, (message) => { report = message; });
+  if (session !== atlasSession || !atlasAvailable()) return false;
+  atlasBusy = false;
+  renderAtlasAvailability();
+  atlasStatus(status, report || (ok ? "Saved." : "Could not save the reference list."));
+  if (ok) await searchAtlas();
+  return session === atlasSession && ok;
+}
+
+$("atlasPanel").addEventListener("toggle", renderAtlasAvailability);
+$("atlasSearchForm").addEventListener("submit", (e) => { e.preventDefault(); searchAtlas(); });
+$("atlasSaved").addEventListener("change", searchAtlas);
+$("atlasCoordinateForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  useAtlasPosition($("atlasLatitude").valueAsNumber, $("atlasLongitude").valueAsNumber, "", "operator-entered coordinates");
+});
+$("atlasLocatorForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const grid = $("atlasLocator").value.trim().toUpperCase();
+  const center = wsprGridCentre(grid);
+  if (!center) {
+    atlasStatus("atlasPositionStatus", "Enter a four- or six-character Maidenhead locator, such as FN42 or FN42AB.");
+    return;
+  }
+  useAtlasPosition(...center, grid, "locator center, approximate");
+});
+$("atlasGps").addEventListener("click", getAtlasGps);
+$("atlasClearPosition").addEventListener("click", clearAtlasPosition);
+$("atlasUseGrid").addEventListener("click", () => {
+  const grid = $("potaGrid");
+  if (!grid || !atlasCanCopy() || !atlasPosition) return;
+  grid.value = atlasPosition.grid;
+  grid.focus();
+});
+$("atlasImportPota").addEventListener("click", () => changeAtlas("catalogImport", "pota", "atlasToolsStatus"));
+$("atlasImportSota").addEventListener("click", () => changeAtlas("catalogImport", "sota", "atlasToolsStatus"));
+$("atlasManualForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!atlasAvailable()) return;
+  const field = (id) => $(id).value.trim();
+  const latitude = $("atlasManualLat").valueAsNumber, longitude = $("atlasManualLon").valueAsNumber;
+  if ((Number.isNaN(latitude) !== Number.isNaN(longitude)) ||
+      (!Number.isNaN(latitude) && !atlasPoint(latitude, longitude))) {
+    atlasStatus("atlasToolsStatus", "Enter both reference coordinates or leave both empty.");
+    return;
+  }
+  const item = { program: field("atlasManualProgram"), reference: field("atlasManualRef").toUpperCase(),
+    name: field("atlasManualName") || undefined, region: field("atlasManualRegion").toUpperCase() || undefined,
+    latitude: Number.isNaN(latitude) ? undefined : latitude, longitude: Number.isNaN(longitude) ? undefined : longitude,
+    validFrom: field("atlasManualFrom") || undefined, validTo: field("atlasManualTo") || undefined };
+  await changeAtlas("catalogSave", JSON.stringify(item), "atlasToolsStatus");
+});
+
+// ---------------------------------------------------------------- Activation planning
+
+const activationOutlookPanel = $("activationOutlook");
+const activationOutlookForm = $("activationOutlookForm");
+const activationOutlookGrid = $("activationOutlookGrid");
+const activationOutlookResult = $("activationOutlookResult");
+const activationOutlookCopyGrid = $("activationOutlookCopyGrid");
+let activationOutlookSequence = 0;
+let activationOutlookPending = false;
+let activationOutlookContext = "";
+
+const activationOutlookAvailable = () => !!S?.local && loopbackPage && !S.privacy;
+const activationOutlookKey = () => activationOutlookAvailable()
+  ? JSON.stringify([S.station.call, S.station.grid, S.versions.settings, Math.floor(S.now / 86400)]) : "";
+
+function resetActivationOutlookResult() {
+  activationOutlookSequence++;
+  activationOutlookPending = false;
+  activationOutlookResult.replaceChildren();
+}
+
+function updateActivationOutlook() {
+  const context = activationOutlookKey();
+  if (context !== activationOutlookContext) {
+    activationOutlookContext = context;
+    resetActivationOutlookResult();
+  }
+  activationOutlookPanel.hidden = !context;
+  if (!context) {
+    activationOutlookPanel.open = false;
+    activationOutlookForm.reset();
+    return;
+  }
+  activationOutlookCopyGrid.hidden = !$("potaGrid")?.value.trim();
+  $("activationOutlookRun").disabled = activationOutlookPending;
+}
+
+function activationOutlookSamples(title, evidence, data) {
+  const windowTime = (hour) => String(hour).padStart(2, "0") + ":00";
+  const suggestions = evidence.suggestions;
+  const message = !evidence.sampled ? "No valid listening recorded for this grid in the period."
+    : evidence.mostValidDays < data.minValidDays
+      ? `Insufficient listening history. The best-covered band, mode and hour has ${plural(evidence.mostValidDays, "valid day")}.`
+      : "No identified stations were heard in windows with enough listening.";
+  return h("section", { class: "activation-outlook-samples" }, h("h2", { text: title }),
+    suggestions.length ? h("ul", { class: "activation-outlook-list" }, suggestions.map((row) => h("li", null,
+      h("strong", { text: `${row.band} ${row.mode} · ${windowTime(row.hour)}–${windowTime(row.hour + 1)} UTC` }),
+      h("span", { class: "hint", text: `Heard on ${row.heardDays} of ${row.validDays} valid days · ${Math.round(row.monitoredSeconds / 60)} min listened` }))))
+      : h("p", { class: "hint", text: message }));
+}
+
+function renderActivationOutlook(data) {
+  const messages = {
+    invalidGrid: "Enter a valid 4- or 6-character Maidenhead grid.",
+    stationNotReady: "Set your station callsign and grid in Settings first.",
+    loading: "Listening history is loading. Try again in a moment.",
+    clearing: "Listening history is being cleared. Try again in a moment.",
+    unavailable: "Listening history is unavailable.",
+    stale: "Station or history settings changed. Compare again.",
+  };
+  if (data.status !== "ready") {
+    activationOutlookResult.textContent = messages[data.status] || messages.unavailable;
+    return;
+  }
+  const period = data.firstDay
+    ? `UTC dates checked · ${data.firstDay} to ${data.lastDay}`
+    : "The retention setting includes no completed UTC days.";
+  activationOutlookResult.replaceChildren(
+    h("p", { class: "hint", text: period }),
+    h("p", { class: "hint", text: `A valid day has at least ${data.minMinutesPerHour} minutes of listening for that band, mode and hour. Suggestions require ${data.minValidDays} valid days and rank by the share with an identified station heard.` }),
+    activationOutlookSamples(`Site grid · ${data.siteGrid}`, data.site, data),
+    data.homeCoveredBySite ? h("p", { class: "hint", text: `The site search includes the home grid (${data.homeGrid}).` })
+      : activationOutlookSamples(`Home grid reference · ${data.homeGrid}`, data.home, data),
+    !data.homeCoveredBySite ? h("p", { class: "hint", text: "Conditions at the activation site can differ from those at home." }) : "",
+    !data.recording ? h("p", { class: "hint", text: "Recording is off. Enable Record listening history in Settings › Operating to collect more samples." }) : "");
+}
+
+activationOutlookGrid.addEventListener("input", () => {
+  resetActivationOutlookResult();
+  updateActivationOutlook();
+});
+activationOutlookCopyGrid.addEventListener("click", () => {
+  const grid = $("potaGrid")?.value.trim();
+  if (!grid) return;
+  activationOutlookGrid.value = grid;
+  resetActivationOutlookResult();
+  updateActivationOutlook();
+  activationOutlookGrid.focus();
+});
+activationOutlookForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!activationOutlookAvailable() || activationOutlookPending) return;
+  if (document.body.classList.contains("stale")) {
+    activationOutlookResult.textContent = "Wait for the station connection to return.";
+    return;
+  }
+  const context = activationOutlookKey();
+  const sequence = ++activationOutlookSequence;
+  const grid = activationOutlookGrid.value.trim();
+  activationOutlookPending = true;
+  updateActivationOutlook();
+  activationOutlookResult.textContent = "Comparing listening history…";
+  try {
+    const data = await getJSON("/api/activation-outlook?" + new URLSearchParams({ grid }));
+    if (sequence === activationOutlookSequence && context === activationOutlookKey()) renderActivationOutlook(data);
+  } catch {
+    if (sequence === activationOutlookSequence && context === activationOutlookKey()) {
+      activationOutlookResult.textContent = "Couldn't load listening history. Try again.";
+    }
+  } finally {
+    if (sequence === activationOutlookSequence) {
+      activationOutlookPending = false;
+      updateActivationOutlook();
+    }
+  }
+});
 
 // ---------------------------------------------------------------- start
 
+if ("IntersectionObserver" in window) {
+  new IntersectionObserver(([entry]) => {
+    const entered = entry.isIntersecting && WF.inView === false;
+    WF.inView = entry.isIntersecting;
+    if (entered && fieldBatterySaver()) loadWaterfall(true);
+  }).observe($("wfCanvas"));
+}
 buildNav();
 setPage(page);
-requestAnimationFrame(periodFrame);
-refreshState().then(() => page === "dash" && loadWaterfall());
+refreshState().then(() => loadWaterfall());
 setInterval(() => {
   if (document.hidden) return;
   checkStalled();
   refreshState();
-  if (page === "dash") loadWaterfall();
+  loadWaterfall();
 }, 1000);
 document.addEventListener("visibilitychange", () => {
+  syncPeriodAnimation();
   if (document.hidden) return;
+  delete seen.psk;
   // Back from the background (or the lock screen): what's shown is old until the Mac answers.
   markStale();
   if (Date.now() - reqStart > 4000) inflight = false;      // frozen while suspended: its answer is old anyway
-  for (const k of ["settings", "stats", "log", "events", "prop"]) delete seen[k];
-  refreshState(); if (page === "dash") loadWaterfall();
+  for (const k of ["settings", "stats", "awards", "log", "events", "prop", "paths", "scout", "wspr"]) delete seen[k];
+  refreshState();
+  loadWaterfall(true);
 });
 // iOS can restore the page from its back/forward cache, timers and all, long after it was left.
 window.addEventListener("pageshow", (e) => { if (e.persisted) { markStale(); refreshState(); } });
@@ -1901,6 +5060,7 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   readTheme();
   if (dashMap) tiles(dashMap, pref("mapClean", true));
   if (fullMap) tiles(fullMap, false);
+  if (wsprMap && !S?.privacy) tiles(wsprMap, false);
   for (const c of document.querySelectorAll(".page.on canvas.chart")) if (c._opts) drawChart(c);
 });
 

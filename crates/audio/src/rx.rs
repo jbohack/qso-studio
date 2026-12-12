@@ -2,7 +2,7 @@
 //!
 //! Reads the rig's audio (read-only: macOS and Windows let several apps share an input, so
 //! WSJT-X keeps working; on Linux that depends on the PCM, see devices.rs), converts it to 12 kHz
-//! mono, and keeps the last 90 s indexed by UTC time so each period can be cut out exactly. Also
+//! mono, and keeps the last 125 s indexed by UTC time so each period can be cut out exactly. Also
 //! computes the waterfall.
 //!
 //! Threads: cpal streams stay on an owner thread ("qso-rx-audio"), which opens and closes them
@@ -60,25 +60,29 @@ pub struct RxStatus {
     pub all_zero: bool,
 }
 
-pub(crate) const RING_SIZE: usize = 12_000 * 90;
+pub(crate) const RING_SIZE: usize = 12_000 * 125;
 
-/// The last 90 s of 12 kHz audio, indexed by absolute sample number (UTC seconds * 12000).
+/// The last 125 s of 12 kHz audio, indexed by absolute sample number (UTC seconds * 12000).
 pub(crate) struct Ring {
     ring: Vec<f32>,
     /// Absolute index (UTC seconds * 12000) of the next sample; -1 before any audio.
     write_pos: i64,
     /// The first sample written since the audio (re)started or jumped: anything older in the ring
-    /// is from before a gap, possibly 90 s old (the ring's length), and must read as silence.
+    /// is from before a gap, possibly 125 s old (the ring's length), and must read as silence.
     valid_from: i64,
+    /// Padded samples are fine for the decoder but cannot establish listening time.
+    /// This is the start of the latest gap-free range, even after a short dropout.
+    continuous_from: i64,
 }
 
 impl Ring {
     pub(crate) fn new() -> Ring {
-        Ring { ring: vec![0.0; RING_SIZE], write_pos: -1, valid_from: i64::MAX }
+        Ring { ring: vec![0.0; RING_SIZE], write_pos: -1, valid_from: i64::MAX, continuous_from: i64::MAX }
     }
 
     pub(crate) fn reset(&mut self) {
         self.write_pos = -1;
+        self.continuous_from = i64::MAX;
     }
 
     /// Writes `out`, whose first sample was measured at absolute index `measured`.
@@ -88,9 +92,11 @@ impl Ring {
         if self.write_pos < 0 {
             self.write_pos = measured;
             self.valid_from = measured;
+            self.continuous_from = measured;
         } else if measured - self.write_pos > 480 {
+            self.continuous_from = measured;
             // A gap (capture stalled, device restarted, sleep): what's between is silence, not
-            // whatever the ring held from 90 s ago.
+            // whatever the ring held before the gap.
             if measured - self.write_pos >= size {
                 self.valid_from = measured;
             } else {
@@ -101,11 +107,19 @@ impl Ring {
             self.write_pos = measured;
         } else if self.write_pos - measured > 480 {
             self.write_pos = measured; // clock stepped back: rewrite from here
+            self.continuous_from = measured;
         }
         for (i, v) in out.iter().enumerate() {
             self.ring[(self.write_pos + i as i64).rem_euclid(size) as usize] = *v;
         }
         self.write_pos += out.len() as i64;
+    }
+
+    fn covers(&self, start: i64, count: usize) -> bool {
+        count != 0
+            && self.write_pos > 0
+            && start >= self.continuous_from.max(self.valid_from).max(self.write_pos - RING_SIZE as i64)
+            && start.checked_add_unsigned(count as u64).is_some_and(|end| end <= self.write_pos)
     }
 
     /// `count` samples from absolute index `start`. Missing audio is silence.
@@ -497,6 +511,18 @@ impl RxAudio {
         lock(&self.shared.data).ring.samples(start, count)
     }
 
+    /// Copy exactly the samples used for decoding and snapshot their continuity under one
+    /// lock. Inspect silence after releasing the lock so the capture worker can continue.
+    pub fn period_samples(&self, from: f64, count: usize) -> (Vec<f32>, bool) {
+        copy_period(&self.shared, from, count)
+    }
+
+    /// Read a period on a decoder thread without making it own the capture stream.
+    pub fn period_reader(&self) -> impl Fn(f64, usize) -> (Vec<f32>, bool) + Send + 'static {
+        let shared = Arc::clone(&self.shared);
+        move |from, count| copy_period(&shared, from, count)
+    }
+
     /// UTC time of the newest sample, or 0 before any audio.
     pub fn newest_time(&self) -> f64 {
         lock(&self.shared.data).ring.newest_time()
@@ -571,6 +597,16 @@ impl RxAudio {
         }
         self.shared.process(Chunk { gen, rate, first_utc, data: mono.to_vec() });
     }
+}
+
+fn copy_period(shared: &Shared, from: f64, count: usize) -> (Vec<f32>, bool) {
+    let start = (from * RxAudio::RATE).round() as i64;
+    let (audio, covered) = {
+        let data = lock(&shared.data);
+        (data.ring.samples(start, count), !data.all_zero && data.ring.covers(start, count))
+    };
+    let usable = covered && audio.iter().any(|x| x.is_finite() && *x != 0.0);
+    (audio, usable)
 }
 
 impl Drop for RxAudio {
@@ -766,6 +802,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn coverage_rejects_padding_stalls_clock_steps_and_overwrites() {
+        let mut ring = Ring::new();
+        let first = 12_000_000;
+        assert!(!ring.covers(first, 1));
+        ring.write(first, &[1.0; 1200]);
+        assert!(ring.covers(first, 1200));
+        assert!(!ring.covers(first - 1, 1200));
+        assert!(!ring.covers(first, 1201));
+        ring.write(first + 1200 + 481, &[1.0; 1000]);
+        assert!(!ring.covers(first, 2681));
+        assert!(ring.covers(first + 1681, 1000));
+        ring.write(first + 2000, &[1.0; 700]);
+        assert!(!ring.covers(first + 1681, 1000));
+        assert!(ring.covers(first + 2000, 700));
+        ring.write(first + 2700, &vec![1.0; RING_SIZE]);
+        assert!(!ring.covers(first + 2000, 1));
+        ring.reset();
+        assert!(!ring.covers(first + 2700, 1));
+    }
+
+    #[test]
+    fn observed_period_distinguishes_audio_from_silent_padding() {
+        let rx = RxAudio::new();
+        let t = 1_765_000_000.0;
+        rx.inject(12_000, t, &tone(12_000, 500., 12_000, 0.5, 0));
+        let (samples, valid) = rx.period_samples(t, 11900);
+        assert!(valid);
+        assert_eq!(samples, rx.samples(t, 11900));
+        assert!(!rx.period_samples(t, 13000).1);
+        rx.inject(12_000, t + 1.0, &[0.0; 12000]);
+        assert!(!rx.period_samples(t + 1.1, 9000).1);
+    }
+
+    #[test]
     fn ring_bookkeeping() {
         let mut r = Ring::new();
         assert_eq!(r.samples(100, 4), vec![0.0; 4]);
@@ -799,10 +869,11 @@ mod tests {
         let mut r = Ring::new();
         let t0: i64 = 1_765_000_005 * 12_000;
         let block: Vec<f32> = vec![1.0; 12_000];
-        for s in 0..100 {
+        let seconds = RING_SIZE as i64 / 12_000;
+        for s in 0..seconds + 10 {
             r.write(t0 + s * 12_000, &block);
         }
-        // 100 s written; the ring holds 90.
+        // The first 10 s have been overwritten.
         assert_eq!(r.samples(t0, 12_000), vec![0.0; 12_000]);
         let s = r.samples(t0 + 10 * 12_000 - 1, 3);
         assert_eq!(s, vec![0.0, 1.0, 1.0]);

@@ -77,6 +77,7 @@ device uses QSO Studio's synthesized chimes.
 | **Live map** | See who's calling you, today's contacts and lines between stations working each other. Toggle the lines with **QSOs**. |
 | **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. |
 | **Decoding** | Run the built-in FT8 and FT4 decoder alone or alongside WSJT-X's `jt9`. |
+| **Experimental modes** | [FT2](#ft2-operating), [Super Hound](#super-hound) and [WSPR monitoring and beacon](#wspr) use native codecs. |
 | **Radio control** | Use native CAT drivers or Hamlib, with transmit watchdogs and high-SWR protection on radios that report SWR. |
 | **Logging** | Save contacts in ADIF, play an optional sound when logged and queue LoTW uploads while offline. |
 | **PSK Reporter** | See where you're heard and compare signal reports in both directions. |
@@ -145,6 +146,273 @@ Pick a strategy and press **Start**. Stay with the station while it operates.
 
 </details>
 
+### Goals
+
+Open **Goals** from the Dashboard, the sidebar or **More** on a phone. On the station
+computer, choose **New goal** or open a station's details to watch its call or received grid.
+Choose the bands and modes, then **Preview matches** to count recent CQs. **Save & watch**
+highlights matches and explains them on the Dashboard and in the Call Roster. Only one goal
+can be active. **Matches goal** filters the roster on this screen only.
+
+- Watch exact calls (including portable suffixes), countries or four-character grid squares.
+  Keep watching, set an expiry, or finish when all targets are worked or confirmed.
+  Optional in-app notices repeat at most once per target and band in ten minutes.
+- For **New grid squares** and **New entity**, the starting point is what you've already
+  worked in those bands and modes. Only later contacts count. **Pause** keeps that starting
+  point. **Start over** replaces it with the current log.
+- Progress uses the station and WSJT-X logs. A contact needs the same station call and
+  station grid, including grid precision. Changing either suspends the goal. Confirmation
+  uses `LOTW_QSL_RCVD=Y` or [matched LoTW receipts](#confirmations-and-awards).
+  The LoTW user badge and an upload alone don't count.
+- To highlight several groups alongside the active goal, paste up to 64 exact calls per
+  group, choose **Keep watching**, then **Save as watchlist**. Pinned lists add badges and a
+  **Watchlists** filter to the roster. They follow their own bands, modes and expiry. Only
+  the active goal can notify or affect Hunt. **Watch** promotes a list to the active goal.
+- Watch leaves normal selection in place. To **Prefer in Hunt**, select Automatic and Hunt
+  on the station computer while connected and idle on a matching band and mode. Press
+  **Start** separately. Callers still come first. Among eligible CQs, Hunt considers new
+  countries first, then goal matches, then its usual priorities. A match never bypasses
+  exclusions or interrupts a contact. Manual, Auto and Run keep their usual behavior.
+- Completion or pausing returns Hunt to normal priority. Use **Stop** or **Halt Tx** to stop
+  operating. Preference clears on stop, disconnect, sleep, restart, a band or mode change,
+  a change of station or goal, or enabling privacy mode. A saved Watch survives restart.
+  A phone on the trusted network can view, pause and activate saved goals in Watch.
+  Privacy mode hides goal details on all screens.
+
+### Confirmations and awards
+
+In **Settings › LoTW** on the station computer, open the imports folder, save a LoTW
+ADIF report as `lotw.adi` there and choose **Preview import**. Alternatively, enter a login,
+password and date to download one [LoTW confirmation report](https://lotw.arrl.org/lotw-help/developer-query-qsos-qsls/)
+over HTTPS. Credentials are used once. Downloads are manual and unavailable in simulation.
+Reports are limited to 32 MiB. Review the counts, then **Apply confirmations** or discard.
+If the log, file or station changes, preview again. Applying saves evidence separately in
+`confirmations-v1.json`. It never rewrites ADIF or uploads contacts. Repeating an import
+doesn't duplicate contacts. A partial report doesn't revoke previously matched receipts.
+
+Open **Statistics › Awards** to explore entity, US state and grid progress by band and mode,
+inspect the contacts behind a cell or create a goal for a country or grid. Estimates cover
+FT8 and FT4 from this station call and grid. Matching uses call, band, mode and UTC start,
+allowing a minute-only timestamp when unambiguous. Review conflicting evidence and unmatched
+receipts in the scope panel. Explicit [ADIF DXCC codes](https://www.adif.org/316/ADIF_316_annotated.htm#DXCC_Entity_Code_Enumeration)
+take precedence over current prefix estimates. Deleted or conflicting codes stay unresolved.
+Historical eligibility, applications and official credit remain with the award issuer.
+
+### Personal propagation and Band Scout
+
+Under **Propagation › My station**, compare recent reception by destination, band and mode.
+Choose **View path** on an entity in Awards to check the same destination here. For an
+all-band or all-mode cell, the station's current band or mode fills in the missing choice.
+Worked and confirmed totals use the same scoped log as Awards. A contact alone never
+counts as listening coverage. **Create goal** carries the destination, band and mode into
+an editable draft. **Active now** lists other openings on this band and mode. Inspect
+a sample to see calls and matching watchlists, or open **Live roster** to filter the
+current roster by destination. Clear the filter or leave the roster to reset it.
+
+**Active** requires at least one minute monitored, three distinct calls and two periods in
+the current five-minute window. **Uncommon** also requires ten or more monitored days for
+this UTC hour with that path heard on at most two. Time spent transmitting, retuning, missing
+audio and interrupted periods don't qualify as quiet listening. PSK Reporter provides separate,
+delayed evidence of who heard you. An opening is an observation, never a command to call.
+
+Turn on **Record listening history** in **Settings › Operating** to retain local aggregates
+in `history-v1/` for 1–90 days. Recording defaults off. History is scoped by station call
+and grid and stores no archive of decoded calls. The hourly comparison uses up to 30 days,
+requiring five monitored minutes per qualifying hour. Clear history separately from your log.
+
+On the station computer, open **Plan an activation** on the portable operating page and
+enter the planned Maidenhead grid. The planner compares saved reception by band, mode
+and UTC hour over the last 30 completed days within your retention setting. A band and
+hour needs at least five minutes of valid listening on each of three days. Results rank
+by the share of those days with an identified station heard. A four-character grid
+includes its subsquares. A six-character grid requires a matching saved subsquare.
+Home-grid history, when shown, is a separate reference. The planner uses local history
+with Privacy mode off and makes no radio or logging changes.
+
+In **Propagation › Band Scout**, select up to six bands in the current mode, review the order
+and choose 30 or 60 seconds per band. Start locally while idle. On a supported direct serial
+connection, move the dial **by hand** when prompted. Scout checks idle receive readback and
+the exact requested frequency, waits for complete periods and ranks samples using goal matches,
+new entities and eligible CQs. Only the simulator changes frequencies automatically. A phone
+can follow and stop a survey. Scout samples never queue a call or start operation.
+With the FX-4CR profile, Scout offers the same 80 m through 6 m presets as the Dashboard.
+
+Return to the original dial and verify it before resuming. If disrupted, reconnect the same
+receiver, restore the original frequency and use **Verify return dial**. A pending check in
+`scout-recovery-v1.json` blocks operating across restarts. Frequency readback cannot establish
+VFO, split, mode or antenna configuration. Check those yourself. Select **Start** separately.
+
+### POTA and SOTA
+
+Open **POTA / SOTA** on the station computer with Privacy mode off. You can prepare
+a trip, log contacts and export files offline. No separate logger, mapping service
+or format converter is required for these steps.
+
+1. **Prepare the site.** In **Offline reference atlas**, enter references manually
+   or import a regional CSV. Save sites for later. Enter a Maidenhead grid or
+   coordinates, or request device location once if the browser supports it.
+   The plot shows distance and direction to reference points without map tiles.
+   Verify park boundaries and the summit activation zone yourself. Copy your
+   position and references into the form and check them before starting.
+2. **Confirm the activation while idle.** Enter one or more parks with optional
+   location codes, a summit, or both. A field grid applies to on-air messages,
+   reception history, distance calculations, reporting and the local log. The
+   saved home grid remains in Settings. A different field grid suspends automatic
+   LoTW uploads for those contacts. Use the correct station location when signing.
+3. **Operate from the Dashboard.** Use Call, Answer or Manual Call CQ for each
+   contact. Automatic contacts stay in the ordinary log without portable tags.
+   Confirm the other station's exact call, parks, summit and any separate station
+   identity for the next matching QSO on this band and mode within 15 minutes.
+   Confirming a site or partner never starts transmission.
+4. **Check progress.** Expand the Dashboard strip for separate park and summit
+   counts, the last saved contact and review notes. The local estimates track
+   10 qualifying QSOs per park and UTC day and 4 distinct summit stations.
+   A repeat on another band can advance a park while the summit count stays put.
+   The programs determine official credit. With web access enabled, **Share
+   counts on LAN** lets a phone follow progress for this activation. References,
+   partner details, draft, history, exports and activation controls stay local.
+5. **Finish or resume.** Stop operating and end logging before moving. Restart,
+   Privacy mode or a new UTC day requires a fresh confirmation. An interrupted
+   trip reopens as a draft. If a different field grid expires at UTC midnight,
+   the app stops operating and restores the home grid. Confirm the location
+   again before operating from the field.
+6. **Review the files.** Check the preview and warnings, then download one
+   [POTA ADIF](https://docs.pota.app/docs/activator_reference/ADIF_for_POTA_reference.html)
+   per park, location and UTC date or SOTA V2 CSV for a summit activation or
+   chaser day. Park-to-park and summit-to-summit records retain both ends.
+   POTA hunt ADIF is for your records. Upload activator logs and SOTA files
+   yourself. Check the UTC date, call, reports and references before submitting.
+
+**Reference lists.** Put a park list in `catalog-imports/pota.csv` or a
+[summit list](https://www.sotadata.org.uk/summitslist.csv) in
+`catalog-imports/sota.csv` in the [data folder](#files). The atlas accepts
+regional subsets with `reference,name,latitude,longitude` or
+`SummitCode,SummitName,Latitude,Longitude` headers. Importing replaces the list
+for that program. Manual sites and pinned sites missing from the replacement
+remain available. The file date indicates cache age. Check any validity dates
+against the current program list.
+
+**Hunting and chasing.** Refresh the POTA and SOTA feeds separately. Summit
+reports come through [Spothole](https://spothole.app/help/usage/clients).
+Reports become cached after five minutes or a refresh failure and expire within
+30 minutes. **Heard here** requires a recent local decode of that call on the
+same band, with a matching mode when reported. **New references** uses this
+callsign's local log. The roster marks possible cross-activation contacts.
+Review and confirm references yourself. Spots cannot tune, call or tag a QSO
+on their own. **Prepare a self-spot** copies details for you to check and post
+on the program website. Privacy mode clears the active labels and spot cache.
+
+### FT2 operating
+
+Select **FT2 (experimental)** on the Dashboard or in Band Activity. Leave operation
+stopped to listen. FT2 decodes appear in Band Activity every 3.75 seconds. Selecting
+the mode alone does not start a contact. The usual Call, Answer, Start and Tune
+controls remain available.
+
+1. Synchronize the computer clock. Check your callsign, grid, audio devices and PTT.
+   Start with a simulated contact or a supervised test into a dummy load.
+2. Select a testing preset (7.052, 14.084 or 21.144 MHz) or use **Band Activity › Set FT2 dial**
+   on the station computer. Check local allocations and coordinate a clear frequency with your
+   test partner. The single saved override applies to its band. The app excludes 60 m and
+   WSPR presets. Verify the radio's readback and set Tx delay to 0.4 s or less.
+3. Choose Manual or Automatic as for FT8. Use **Start** only when ready. The 2.52-second
+   waveform needs a fast turnaround. The scheduler drops a late start and stops if it cannot
+   verify the dial. Check Activity for timing or audio failures. Use **Halt Tx** to cancel.
+4. Confirm the exchange with the other station. Completed contacts use ADIF `MODE=MFSK`
+   and `SUBMODE=FT2`. Check support in your logging and award services before uploading.
+
+### FT2 and SuperFox reception
+
+The native FT2 decoder uses the first 3.2 seconds of complete 12 kHz audio in each
+period. Signal strength is approximate. Optional external FT2 messages appear separately
+in **Band Activity › SuperFox and external decodes**.
+
+Native SuperFox reception runs during idle, connected FT8 listening on even periods
+(00 and 30 seconds UTC). Look in **Band Activity › SuperFox and external decodes** for **Local audio**.
+Enable **Super Hound** for priority decoding and contact controls. No external decoder
+is required for FT2, SuperFox or WSPR.
+
+#### Super Hound
+
+Tune to the DXpedition's announced FT8 dial, pick a clear Tx audio offset and check the
+radio's readback. Use CAT, RTS or DTR and a Tx delay of at most 0.5 s. On the station
+computer, choose **Enable Super Hound** and wait for a fresh local decode. Enabling
+listening alone does not start a call.
+
+- A decoded callsign starts unverified. **Verify** optionally sends the Fox callsign,
+  frame time and verification code to DXVerify (9dx.cc) for that frame only. Wait for
+  a result before calling. A pending or invalid check blocks that candidate. A failed
+  network request does not authenticate the Fox.
+- **Call** starts one contact. The app uses odd FT8 periods on the selected offset,
+  waits for another transmission from the same Fox if necessary, and sends its R+report
+  after an addressed report. A matching RR73 after the acknowledgment logs one FT8 QSO.
+  The watchdog caps the attempt at five minutes. **Halt Tx** cancels the session.
+- This implementation requires unambiguous addresses. Unresolved callsign hashes,
+  free text, external decoder rows and stale results cannot authorize a call. Check
+  the [SuperFox operating guide](https://wsjt.sourceforge.io/SuperFox_User_Guide.pdf)
+  and the expedition's own instructions. SuperFox transmission is outside this feature.
+
+#### Optional receiver feeds
+
+You can also set these optional environment variables before launch.
+
+- `QSOSTUDIO_WSJTX_UDP_PORT` selects an unused local UDP port for FT2. In WS or WSJT-X
+  Improved, configure the [UDP server](https://wsjt-x-improved.sourceforge.io/ws-main_en.html#_udp_server)
+  for that port on `127.0.0.1`. New [FT2 Decode messages](https://sourceforge.net/p/wsjt-x-improved/mailman/message/59300908/)
+  appear with their sender and playback flag.
+- `QSOSTUDIO_SFRX` selects an absolute path to a trusted, separately built WSJT-X
+  [sfrx executable](https://github.com/WSJTX/wsjtx/blob/master/lib/superfox/sfrx.f90).
+  While connected and idle in FT8, QSO Studio submits complete local audio from even
+  periods with a 750 Hz sync frequency and 50 Hz tolerance. The helper runs off the
+  operating thread with a four-second timeout. A temporary WAV in the station data
+  directory is removed after each attempt. This option is off in simulation.
+- `QSOSTUDIO_SUPERFOX_ALL` selects the absolute path of a WSJT-X `ALL.TXT`. Enable logging
+  and [Super Hound reception](https://wsjt.sourceforge.io/SuperFox_User_Guide.pdf) there.
+  QSO Studio follows newly appended `Rx FT8_SH` lines from 00 and 30 seconds UTC. Change
+  the path if the log filename changes. A recent playback can look live. These rows do
+  not establish Fox identity or authentication.
+
+The app labels each source. The external feeds have no control over the radio or sequencer.
+Privacy mode clears the received rows. FT2 in an imported ADIF submode appears in Log.
+
+### WSPR
+
+Open **WSPR** from the Dashboard or navigation bar. The native codec supports standard
+Type 1 messages with a callsign, four-character grid and power. Compound calls and hashed
+messages are unsupported. Spots are separate from contacts, awards and LoTW.
+
+1. Stop other operating sessions. Set the radio to USB or data USB, select a receive
+   preset and choose **Set dial** if needed. Confirm the readback. After stopping WSPR,
+   select a QSO band and verify the ordinary dial before resuming FT operation.
+2. Choose **Start listening** for the next full two-minute UTC period. **Schedule and upload**
+   also accepts local start and stop times. One session holds one dial. Keep the app open
+   and the computer awake. The session locks transmit controls even while waiting.
+   Changing the dial, losing the receiver or sleeping cancels monitoring. A recording
+   with a gap is skipped. Restarting the app leaves operation stopped.
+3. The map and hourly history show recent reception over 24 hours. Grid positions are
+   approximate. Signal strength and drift are estimates. The station keeps up to seven
+   days of local history and displays up to 200 recent spots. Privacy mode hides history
+   and cancels operating and reporting work. Existing history remains on disk.
+4. **Upload spots to WSPRnet** opts in for this monitoring session only. It sends the
+   station call, grid and received spots to WSPRnet. Looking up reception reports sends
+   your callsign to WSPR.live and shows other receivers' reports separately. Network
+   reporting is disabled in simulation and Privacy mode. Public reports can be delayed.
+
+#### WSPR beacon
+
+Stop monitoring first. On the station computer review the beacon callsign, grid, dial,
+audio tone, power, interval and duration. **The dBm value is the power encoded in the
+message. Set and verify the radio's actual output separately.** Confirm that the station
+can handle a continuous 110.6-second transmission. Check cooling, SWR, time sync and
+frequency accuracy. Use CAT, RTS or DTR with VOX, split, RIT and XIT off.
+
+The explicit confirmation arms a finite session of 1–30 two-minute periods. The first
+eligible period transmits. The 10%, 20% and 25% settings repeat every tenth, fifth or
+fourth period respectively. A short session can therefore spend much more than the
+selected percentage transmitting. The app listens between transmissions and stores
+those spots locally. **Stop beacon** or **Halt Tx** cancels pending and active frames.
+Supervise the whole session. It will not resume after a restart.
+
 ### Keyboard shortcuts
 
 | Action | Windows and Linux | macOS |
@@ -163,8 +431,9 @@ Pick a strategy and press **Start**. Stay with the station while it operates.
 | **Dashboard** | Map, current contact, waterfall, CQs from the latest period and clock check |
 | **Band Activity** | Full decode lists (as in WSJT-X), Rx frequency, Tune |
 | **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
+| **[Goals](#goals)** | Watch a call, country or grid, follow progress and optionally prefer matching CQs in Hunt |
 | **Map** | Stations on the air and the grids you've worked |
-| **Propagation** | Band conditions |
+| **Propagation** | Space weather, personal paths, UTC listening history and receive-only Band Scout |
 | **PSK Reporter** | Reception map, signal reports, distances and receivers by band and continent |
 | **Log** | Your log |
 | **Statistics** | Contact counts and other figures |
@@ -183,6 +452,18 @@ is open or you've transmitted in the past hour. It sends your call sign. Reports
 CQs Now, Band Activity and the Call Roster share a call sign filter. Type part of a call
 (`K1ABC`, `VK` or `/P`) to see matches, including stations being called. The filter resets
 on restart. Each phone has its own filter.
+
+### Field battery saver
+
+Turn on **Settings › Power › Field battery saver** on the station computer. The setting
+is saved across restarts and applies to the app window and connected web pages. It is off
+by default.
+
+The waterfall updates about every three seconds while in view and stops requesting data
+when hidden. The period bar updates four times per second and the Dashboard map redraws
+less often. Use **Refresh** on PSK Reporter and Space Weather to request fresh online data
+when you need it. The profile keeps state and controls responsive and uses the same audio,
+decoder and PTT timing.
 
 ### Phone and tablet
 
@@ -325,8 +606,8 @@ leaves the power setting alone and omits this imprecise value from the display a
   ("A RR73; B <FOX> -05") is treated as WSJT-X's Hound mode treats a Fox. It's called above
   1000 Hz, even with the automatic move off. Calling continues while the Fox works others, for up
   to 5 minutes (WSJT-X's Hound watchdog). The R+report goes out on the frequency the Fox called
-  you on (300 Hz off it if that brings no RR73), and its RR73 logs the QSO with no 73. SuperFox
-  signals can't be decoded; use WSJT-X for those.
+  you on (300 Hz off it if that brings no RR73), and its RR73 logs the QSO with no 73. [SuperFox reception](#ft2-and-superfox-reception)
+  has its own opt-in Super Hound session.
 - **Split safety:** every dial move is read back. The dial goes back 0.1 s after unkeying, since
   the FT-991 can miss a change sent right after TX0. If the radio doesn't follow a move, that
   transmission is stopped rather than sent off frequency, and split stays off until the radio
@@ -393,7 +674,9 @@ below on your machine before using it. Unset the variable and restart to restore
 
 ## LoTW
 
-With uploads enabled, QSO Studio uses TQSL to sign and upload each logged contact. If TQSL or the internet is
+With uploads enabled, QSO Studio uses TQSL to sign and upload logged contacts, except
+when using a different portable field grid. Review mixed-location logs before using
+**Upload Whole Log**, which does include those contacts. If TQSL or the internet is
 unavailable, uploads are queued, survive restarts, and are retried every 5 minutes. Pick the TQSL
 station location in **Settings › LoTW**, where Upload Whole Log sends everything (TQSL skips what's
 already there).
@@ -424,7 +707,7 @@ the WSJT-X log. Writing new contacts back to `wsjtx_log.adi` is optional.
 lookups, PSK Reporter and LoTW need internet access. Pending uploads survive restarts.
 
 **Does it support DXpeditions?** QSO Studio recognizes standard Fox/Hound exchanges.
-Use WSJT-X for SuperFox signals. See [frequency handling](#transmit-and-receive-frequencies).
+See [SuperFox reception](#ft2-and-superfox-reception). See [frequency handling](#transmit-and-receive-frequencies).
 
 **Can I try it without a radio?** Yes. Use a [dry run](#dry-run). The `--headless` option
 alone only hides the window and can still operate real hardware.
@@ -459,13 +742,27 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | File | Contents |
 |---|---|
 | `settings.json` | Settings |
+| `goals-v1.json` | Saved goals, station call and grid, starting points and active selection. If unreadable, back it up and repair it or move it aside before restarting. |
+| `goals-v1.lock` | Coordinates goal updates across instances |
+| `imports/lotw.adi` | Optional LoTW report for local preview and import |
+| `confirmations-v1.json` | Applied LoTW receipts and per-station update information. Back up before restoring older data. |
+| `wspr-history-v1/` | Local WSPR spots by UTC hour, retained up to seven days. Close the app before removing these files. |
+| `history-v1/` | Optional daily listening aggregates. Manage retention and clearing in Settings. |
+| `scout-recovery-v1.json` | Original receiver settings for an interrupted survey. Resolve the recovery prompt before removing this file. |
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
 | `ALL.TXT` | Every decode and transmission |
+| `portable-draft.json` | Last confirmed portable site for manual recovery |
+| `portable-catalog.json` | Local park and summit lists, saved references and source dates |
+| `catalog-imports/` | Optional operator-supplied POTA and SOTA CSV files |
 | `lotw_queue.json` | Contacts waiting to upload |
 | `regions.json` | States and regions already looked up, by grid |
 | `qsostudio_log.pending.json` | Pending local ADIF writes. Keep this file during recovery. |
 | `qsostudio_log.lock` | Coordinates log updates across instances |
 | `diagnostics-v1.json` | Up to 128 recent diagnostic events |
+
+Before reverting to a build without watchlists, back up the station folder. Older Goals
+builds can reject `goals-v1.json` with pinned lists. Restore a compatible copy when
+downgrading, and keep the newer file for use when upgrading again.
 
 If a log write fails, QSO Studio retries after 15 seconds and checks pending writes on startup.
 If the warning says contacts are only in memory, keep the app open and restore write access.
@@ -521,6 +818,9 @@ for pull requests and pushes to `main`. Use stable Rust with Clippy and a C comp
 cargo test --locked --workspace --release
 cargo clippy --locked --workspace --release --all-targets -- -D warnings
 cargo build --locked --release -p qso-studio --no-default-features
+
+# Compare verified log updates to complete rebuilds on disposable logs
+cargo test --locked --release -p qso-station --lib log_view_latency -- --ignored --nocapture
 
 # Optional synthetic loopback and timed FT8 replay (require jt9)
 cargo test --locked --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
@@ -602,7 +902,7 @@ data=$(mktemp -d) &&
 ```
 crates/
   common/    shared types: modes, bands, calls, grids, paths
-  ftx/       FT8/FT4 decoding and encoding (wraps Sources/FTX), jt9, the QSO sequencer
+  ftx/       FT8/FT4, FT2, WSPR, SuperFox reception, optional jt9 and QSO sequencing
   radio/     CAT (Yaesu, Kenwood, FX-4CR, Icom, FT-817, Hamlib's rigctld), PTT, serial ports, unkey-on-crash
   audio/     radio audio in and out, resampling, the waterfall
   data/      the log and statistics, LoTW, PSK Reporter, propagation, regions

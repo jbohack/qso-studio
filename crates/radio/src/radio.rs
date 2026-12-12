@@ -211,7 +211,16 @@ pub struct Radio {
     events_thread: Option<JoinHandle<()>>,
 }
 
+/// Idle physical readback from a completed CAT poll.
+#[derive(Clone, Copy, Debug)]
+pub struct ReceiveReading {
+    pub hz: u64,
+    pub generation: u64,
+    pub at: Instant,
+}
+
 struct Published {
+    receive: Option<ReceiveReading>,
     status: RadioStatus,
     /// Bumped by every connect and disconnect: a connect that finishes after a disconnect, or
     /// after a newer connect, mustn't mark the radio connected.
@@ -256,7 +265,11 @@ struct Io {
     check_id: u64,
     checked: Option<(u64, i64, Instant)>,
     line_keyed: bool,
+    receive_only: bool,
+    tx_generation: u64,
+    cat_mutations: usize,
     line_deadline: Option<Instant>,
+    beacon_watch: Option<(u64, Instant)>,
     unkeyed_at: Option<Instant>,
     /// When the tuner was first seen tuning.
     tuner_since: Option<Instant>,
@@ -290,8 +303,14 @@ enum Msg {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum KeyGuard {
+    Exact(u64, f64),
+    Beacon(u64),
+}
+
+#[derive(Debug, Clone, Copy)]
 enum Task {
-    CheckTx { id: u64, dial: u64, shift: i64, expires: Instant },
+    CheckTx { id: u64, dial: u64, shift: i64, expires: Instant, exact: bool, beacon: bool },
     RestoreDial(u32),
     VerifyMove(i64, u32),
 }
@@ -369,6 +388,12 @@ impl Io {
             }
         }
         let _ = self.cmd.send(Msg::Persist(hz));
+    }
+
+    fn beacon_ready(&self) -> bool {
+        !self.receive_only && !self.line_keyed && !self.own_tx && self.tuner_since.is_none()
+            && !self.dial_failed && !self.split_failed && self.split_shift == 0 && !self.restore_pending
+            && self.cat_mutations == 0 && self.ptt != PttMethod::Vox
     }
 
     fn cancel_check(&mut self) {
@@ -468,7 +493,7 @@ impl Radio {
     }
 
     fn create(opts: RadioOptions, simulated_dial: Option<u64>) -> Radio {
-        let mut published = Published { status: RadioStatus::default(), generation: 0 };
+        let mut published = Published { status: RadioStatus::default(), generation: 0, receive: None };
         if let Some(dial_hz) = simulated_dial {
             published.status.simulated = true;
             published.status.dial_hz = dial_hz;
@@ -492,7 +517,11 @@ impl Radio {
                 check_id: 0,
                 checked: None,
                 line_keyed: false,
+                receive_only: false,
+                tx_generation: 0,
+                cat_mutations: 0,
                 line_deadline: None,
+                beacon_watch: None,
                 unkeyed_at: None,
                 tuner_since: None,
                 own_tx: false,
@@ -737,6 +766,87 @@ impl Radio {
 
     // MARK: Commands
 
+    /// Acquire the receive-only gate under the same lock that dispatches key-on.
+    pub fn begin_receive_only(&self) -> bool {
+        let p = self.inner.published();
+        let mut io = self.inner.io();
+        if !p.status.connected || p.status.transmitting || io.line_keyed || io.own_tx || io.tuner_since.is_some()
+            || io.split_shift != 0 || io.restore_pending || io.split_failed || io.cat_mutations != 0 || io.receive_only
+        {
+            return false;
+        }
+        // Retire any queued FX-4CR preflight before it can shift the dial.
+        // A split already in progress was rejected above.
+        io.cancel_check();
+        io.receive_only = true;
+        io.tx_generation = io.tx_generation.wrapping_add(1);
+        true
+    }
+
+    pub fn end_receive_only(&self) {
+        let mut io = self.inner.io();
+        if io.receive_only {
+            // A request captured during listening must also stay invalid after release.
+            io.tx_generation = io.tx_generation.wrapping_add(1);
+            io.receive_only = false;
+        }
+    }
+
+    pub fn tx_generation(&self) -> u64 {
+        self.inner.io().tx_generation
+    }
+
+    /// A physical idle readback, or a synchronous observation from a simulated radio.
+    pub fn receive_reading(&self) -> Option<ReceiveReading> {
+        let p = self.inner.published();
+        if !p.status.connected || p.status.transmitting || p.status.dial_hz == 0 {
+            return None;
+        }
+        let io = self.inner.io();
+        if io.line_keyed || io.own_tx || io.tuner_since.is_some() || io.cat_mutations != 0
+            || io.split_shift != 0 || io.restore_pending || io.split_failed
+        {
+            return None;
+        }
+        if self.simulated() {
+            return Some(ReceiveReading { hz: p.status.dial_hz, generation: p.generation, at: Instant::now() });
+        }
+        p.receive.filter(|r| {
+            r.generation == p.generation && r.hz == p.status.dial_hz &&
+                r.at.elapsed() <= Duration::from_secs(3) && io.moved_at.is_none_or(|moved| r.at > moved)
+        })
+    }
+
+    /// Change only the simulated dial, with a current receive-only lease.
+    pub fn scout_simulate_dial(&self, generation: u64, hz: u64) -> bool {
+        if !self.simulated() {
+            return false;
+        }
+        let mut moved = false;
+        self.inner.update(|p| {
+            if p.generation != generation || !p.status.connected || !self.inner.io().receive_only {
+                return false;
+            }
+            p.status.dial_hz = hz;
+            moved = true;
+            true
+        });
+        moved
+    }
+
+    fn queue_mutation(&self, msg: Msg) {
+        let mut io = self.inner.io();
+        if !io.receive_only {
+            if matches!(msg, Msg::SetDial(_)) && io.proto.as_ref().is_some_and(|p| p.is_fx4cr()) && !io.line_keyed {
+                io.cancel_check();
+            }
+            io.cat_mutations += 1;
+            if self.inner.cmd.send(msg).is_err() {
+                io.cat_mutations -= 1;
+            }
+        }
+    }
+
     /// Sets the dial (and the data mode: DATA-USB, USB-D…). Mid-transmission with the dial moved for split, the move is
     /// kept and the dial comes back to `hz`.
     pub fn set_dial(&self, hz: u64) {
@@ -745,19 +855,16 @@ impl Radio {
         }
         if self.simulated() {
             self.inner.update(|p| {
+                if self.inner.io().receive_only {
+                    return false;
+                }
                 let ch = p.status.dial_hz != hz;
                 p.status.dial_hz = hz;
                 ch
             });
             return;
         }
-        {
-            let mut io = self.inner.io();
-            if io.proto.as_ref().is_some_and(|p| p.is_fx4cr()) && !io.line_keyed {
-                io.cancel_check();
-            }
-        }
-        let _ = self.inner.cmd.send(Msg::SetDial(hz));
+        self.queue_mutation(Msg::SetDial(hz));
     }
 
     /// Keys or unkeys the transmitter. `max_seconds` is a hard limit: the radio is unkeyed then
@@ -773,7 +880,7 @@ impl Radio {
     /// With `split_shift` (split, Fake It), the dial is moved by that many Hz before keying, as
     /// WSJT-X does, and back after unkeying.
     pub fn key_line(&self, on: bool, max_seconds: f64, split_shift: i64) {
-        self.key_line_checked(on, max_seconds, split_shift, None, None);
+        self.key_line_checked(on, max_seconds, split_shift, None, None, None);
     }
 
     /// Prepare a one-shot key request for this connection only. A true result
@@ -786,9 +893,27 @@ impl Radio {
     pub fn scheduled_key_with_check(
         self: &Arc<Self>, max_seconds: f64, shift: i64, ticket: Option<u64>,
     ) -> impl FnOnce() -> bool + Send + 'static {
+        self.key_request(max_seconds, shift, ticket, None)
+    }
+
+    /// Only keys an intact-frame transmission with verified CAT and sufficient audio lead.
+    pub fn scheduled_exact_key(
+        self: &Arc<Self>, max_seconds: f64, shift: i64, ticket: Option<u64>, dial: u64, latest: f64,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        self.key_request(max_seconds, shift, ticket, Some((dial, latest)))
+    }
+
+    fn key_request(
+        self: &Arc<Self>, max_seconds: f64, shift: i64, ticket: Option<u64>, exact: Option<(u64, f64)>,
+    ) -> impl FnOnce() -> bool + Send + 'static {
         let radio = self.clone();
-        let generation = self.inner.published().generation;
-        move || radio.key_line_checked(true, max_seconds, shift, Some(generation), ticket)
+        // Capture both the connection and the receive-only lease generation.
+        // A job issued before a survey must not key even after it ends.
+        let expected = {
+            let state = self.inner.published();
+            (state.generation, self.tx_generation())
+        };
+        move || radio.key_line_checked(true, max_seconds, shift, Some(expected), ticket, exact.map(|(d, t)| KeyGuard::Exact(d, t)))
     }
 
     pub fn is_fx4cr(&self) -> bool {
@@ -798,8 +923,16 @@ impl Radio {
     /// Reserve a CAT check before PTT. No port waits on the caller's thread.
     /// Present the ticket at key-up or cancel it when the plan changes.
     pub fn plan_key(&self, dial: u64, shift: i64, until_key: Duration) -> Option<u64> {
+        self.plan_check(dial, shift, until_key, false)
+    }
+
+    pub fn plan_exact_key(&self, dial: u64, shift: i64, until_key: Duration) -> Option<u64> {
+        self.plan_check(dial, shift, until_key, true)
+    }
+
+    fn plan_check(&self, dial: u64, shift: i64, until_key: Duration, exact: bool) -> Option<u64> {
         let mut io = self.inner.io();
-        if !io.proto.as_ref()?.is_fx4cr() {
+        if io.receive_only || (!io.proto.as_ref()?.is_fx4cr() && !exact) {
             return None;
         }
         if !io.line_keyed && io.split_shift != 0 {
@@ -809,8 +942,66 @@ impl Radio {
         io.checked = None;
         let id = io.check_id;
         let expires = Instant::now() + until_key + Duration::from_millis(100);
-        io.schedule(until_key.saturating_sub(Duration::from_millis(150)), Task::CheckTx { id, dial, shift, expires });
+        io.schedule(until_key.saturating_sub(Duration::from_millis(150)), Task::CheckTx { id, dial, shift, expires, exact, beacon: false });
         Some(id)
+    }
+
+    /// The identity of the current CAT connection, used to stop a beacon even
+    /// if a reconnect completed between station ticks.
+    pub fn connection_generation(&self) -> u64 {
+        self.inner.published().generation
+    }
+
+    /// Prepare a fresh readback of the operator's dial, with no CAT dial writes.
+    /// Voice-operated PTT cannot enforce cancellation and is excluded.
+    pub fn plan_beacon_key(&self, dial: u64, until_key: Duration) -> Option<u64> {
+        let state = self.inner.published();
+        let mut io = self.inner.io();
+        if !state.status.connected || state.status.dial_hz != dial || dial == 0
+            || !io.beacon_ready()
+            || (!self.simulated() && io.proto.as_ref().is_none_or(|p| !p.reads_own_tx()))
+        {
+            return None;
+        }
+        io.check_id += 1;
+        io.checked = None;
+        let id = io.check_id;
+        let expires = Instant::now() + until_key + Duration::from_millis(100);
+        if self.simulated() {
+            io.checked = Some((dial, 0, expires));
+        } else {
+            io.schedule(until_key.saturating_sub(Duration::from_millis(650)), Task::CheckTx {
+                id, dial, shift: 0, expires, exact: false, beacon: true,
+            });
+        }
+        Some(id)
+    }
+
+    pub fn scheduled_beacon_key(
+        self: &Arc<Self>, dial: u64, max_seconds: f64, ticket: u64,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        let radio = self.clone();
+        let expected = (self.connection_generation(), self.tx_generation());
+        // WSPR-2 occupies 110.6 seconds, plus the relay lead and the tail.
+        // This independent ceiling also covers a lost station or timing task.
+        let bounded_seconds = max_seconds.min(113.0);
+        move || radio.key_line_checked(true, bounded_seconds, 0, Some(expected), Some(ticket), Some(KeyGuard::Beacon(dial)))
+    }
+
+    /// A live station must confirm the same dial throughout a WSPR frame.
+    pub fn refresh_beacon_watchdog(&self, dial: u64) -> bool {
+        let state = self.inner.published();
+        let mut io = self.inner.io();
+        if !io.line_keyed || !state.status.connected || state.status.dial_hz != dial {
+            return false;
+        }
+        if let Some((want, deadline)) = &mut io.beacon_watch {
+            if *want == dial && Instant::now() < *deadline {
+                *deadline = Instant::now() + Duration::from_secs(2);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn cancel_check(&self, ticket: Option<u64>) {
@@ -821,8 +1012,15 @@ impl Radio {
         }
     }
 
-    fn key_line_checked(&self, on: bool, max_seconds: f64, shift: i64, expected: Option<u64>, ticket: Option<u64>) -> bool {
+    fn key_line_checked(
+        &self, on: bool, max_seconds: f64, shift: i64, expected: Option<(u64, u64)>, ticket: Option<u64>, guard: Option<KeyGuard>,
+    ) -> bool {
         let simulated = self.simulated();
+        let (exact, beacon_dial) = match guard {
+            Some(KeyGuard::Exact(dial, latest)) => (Some((dial, latest)), None),
+            Some(KeyGuard::Beacon(dial)) => (None, Some(dial)),
+            None => (None, None),
+        };
         // State and command together under one lock, so two threads keying and unkeying at once
         // can't leave the radio keyed with no watchdog deadline.
         let generation = {
@@ -830,10 +1028,28 @@ impl Radio {
             // locks in connect's order, then release published before any I/O.
             // A release must always be allowed, even on a failed link.
             let state = on.then(|| self.inner.published());
-            if state.as_ref().is_some_and(|p| !p.status.connected || expected.is_some_and(|g| g != p.generation)) {
+            if state.as_ref().is_some_and(|p| !p.status.connected || expected.is_some_and(|(g, _)| g != p.generation)) {
                 return false;
             }
             let mut io = self.inner.io();
+            if on && (io.receive_only || expected.is_some_and(|(_, g)| io.tx_generation != g)) {
+                return false;
+            }
+            if let Some((dial, latest)) = exact {
+                if qso_common::now() > latest || !state.as_ref().is_some_and(|p| p.status.dial_hz == dial)
+                    || (!simulated && (ticket.is_none() || io.cat_mutations != 0 || io.dial_failed))
+                {
+                    if ticket == Some(io.check_id) && !io.line_keyed {
+                        io.cancel_check();
+                    }
+                    return false;
+                }
+            }
+            if let Some(dial) = beacon_dial {
+                if !io.beacon_ready() || state.as_ref().is_none_or(|p| p.status.dial_hz != dial) {
+                    return false;
+                }
+            }
             let generation = state.map(|p| p.generation);
             if on && !simulated && io.proto.is_none() {
                 return false;
@@ -843,7 +1059,9 @@ impl Radio {
                     return false;
                 }
                 if !io.checked.take().is_some_and(|(dial, offset, expires)| {
-                    dial == io.rx_dial && shift == offset && shift == io.split_shift && Instant::now() < expires
+                    (dial == io.rx_dial || simulated && beacon_dial == Some(dial))
+                        && beacon_dial.is_none_or(|want| want == dial)
+                        && shift == offset && shift == io.split_shift && Instant::now() < expires
                 }) {
                     io.cancel_check();
                     return false;
@@ -858,6 +1076,7 @@ impl Radio {
             }
             let was_keyed = io.line_keyed;
             io.line_keyed = on;
+            io.beacon_watch = beacon_dial.map(|dial| (dial, Instant::now() + Duration::from_secs(2)));
             io.line_deadline = on.then(|| Instant::now() + Duration::from_secs_f64(max_seconds.clamp(0.0, 3600.0)));
             if !on {
                 io.unkeyed_at = Some(Instant::now());
@@ -883,9 +1102,10 @@ impl Radio {
                         io.moved_at = Some(Instant::now());
                         io.restore_pending = false;
                     }
-                    if !io.ptt_locked(true) && ticket.is_some() {
+                    if !io.ptt_locked(true) && (ticket.is_some() || exact.is_some()) {
                         io.line_keyed = false;
                         io.line_deadline = None;
+                        io.beacon_watch = None;
                         io.unkey_locked(false);
                         return false;
                     }
@@ -928,7 +1148,7 @@ impl Radio {
         if !self.inner.is_connected() || self.simulated() {
             return;
         }
-        let _ = self.inner.cmd.send(Msg::AutoTune);
+        self.queue_mutation(Msg::AutoTune);
     }
 
     /// Polls every 0.25 s for a while (an antenna tuner retuning from memory can be done in
@@ -1207,7 +1427,7 @@ impl Cat {
             let Some(i) = due else { break };
             let (_, task) = self.tasks.remove(i);
             match task {
-                Task::CheckTx { id, dial, shift, expires } => self.check_tx(id, dial, shift, expires),
+                Task::CheckTx { id, dial, shift, expires, exact, beacon } => self.check_tx(id, dial, shift, expires, exact, beacon),
                 Task::RestoreDial(attempt) => self.restore_dial(attempt),
                 Task::VerifyMove(shift, attempt) => self.verify_move(shift, attempt),
             }
@@ -1234,8 +1454,14 @@ impl Cat {
                     let _ = done.send(());
                 }
             }
-            Msg::SetDial(hz) => self.set_dial(hz),
-            Msg::AutoTune => self.auto_tune(),
+            Msg::SetDial(hz) => {
+                self.set_dial(hz);
+                self.inner.io().cat_mutations -= 1;
+            }
+            Msg::AutoTune => {
+                self.auto_tune();
+                self.inner.io().cat_mutations -= 1;
+            }
             Msg::PollFaster(s) => self.poll_faster(s),
             Msg::At(at, task) => {
                 // A new plan supersedes any outstanding check. Keep the queue bounded
@@ -1372,6 +1598,7 @@ impl Cat {
         io.checked = None;
         io.line_keyed = false;
         io.line_deadline = None;
+        io.beacon_watch = None;
         // learnt again on the next connect
         io.rx_dial = 0;
         io.split_shift = 0;
@@ -1472,12 +1699,23 @@ impl Cat {
         std::fs::read_to_string(path).ok()?.trim().parse().ok()
     }
 
-    fn check_tx(&mut self, id: u64, dial: u64, shift: i64, expires: Instant) {
+    fn check_tx(&mut self, id: u64, dial: u64, shift: i64, expires: Instant, exact: bool, beacon: bool) {
         let valid = |io: &Io| {
-            io.check_id == id && io.rx_dial == dial && dial != 0 && !io.line_keyed && !io.dial_failed
+            !io.receive_only && io.check_id == id && io.rx_dial == dial && dial != 0 && !io.line_keyed && !io.dial_failed
                 && !io.own_tx && !io.restore_pending && Instant::now() < expires
+                && (!beacon || io.beacon_ready())
         };
-        if !valid(&self.inner.io()) || !self.with(|p, port| p.check_tx(port, dial)).unwrap_or(false) {
+        if !valid(&self.inner.io())
+            || (exact && self.read_freq() != Some(dial))
+            || !self.with(|p, port| {
+            if beacon && !p.is_fx4cr() {
+                (!p.reads_tuner() || p.read_tuner(port).is_some_and(|t| t != Tuner::Tuning))
+                    && (!p.reads_own_tx() || p.read_own_tx(port) == Some(false))
+                    && p.read_freq(port) == Some(dial)
+            } else {
+                p.check_tx(port, dial)
+            }
+        }).unwrap_or(false) {
             return;
         }
         if shift != 0 {
@@ -1620,10 +1858,13 @@ impl Cat {
         // PTT watchdog.
         let (expired, gen0, keyed, settled) = {
             let mut io = self.inner.io();
-            let expired = io.line_deadline.is_some_and(|d| Instant::now() > d);
+            let now = Instant::now();
+            let expired = io.line_deadline.is_some_and(|d| now >= d)
+                || io.beacon_watch.is_some_and(|(_, deadline)| now >= deadline);
             if expired {
                 io.line_keyed = false;
                 io.line_deadline = None;
+                io.beacon_watch = None;
                 io.unkey_locked(false);
             }
             // our own Tx has fully ended
@@ -1638,6 +1879,27 @@ impl Cat {
             });
         }
         let fa = self.read_freq();
+        let read_at = Instant::now();
+        let beacon_dial_lost = {
+            let mut io = self.inner.io();
+            // A fresh failed or mismatched read while continuously keyed
+            // revokes the beacon, even before the station sees the poll.
+            let lost = keyed && io.line_keyed && io.beacon_watch.is_some_and(|(want, _)| fa != Some(want));
+            if lost {
+                io.line_keyed = false;
+                io.line_deadline = None;
+                io.beacon_watch = None;
+                io.unkey_locked(false);
+            }
+            lost
+        };
+        if beacon_dial_lost {
+            self.inner.update(|p| {
+                let changed = p.status.transmitting;
+                p.status.transmitting = false;
+                changed
+            });
+        }
         // The receive dial: FA less any split move, and only if no move happened during the read.
         let saved = if n == 1 { self.saved_restore() } else { None };
         let dial = {
@@ -1667,11 +1929,13 @@ impl Cat {
         let reads_tuner = proto.as_ref().is_some_and(|p| p.reads_tuner());
         let reads_own_tx = proto.as_ref().is_some_and(|p| p.reads_own_tx());
         let mut tuner_now = false;
+        let mut tuner_idle = !reads_tuner;
         if reads_tuner && self.ac_misses < 3 {
             match self.with(|p, port| p.read_tuner(port)).flatten() {
                 Some(t) => {
                     self.ac_misses = 0;
                     tuner_now = t == Tuner::Tuning;
+                    tuner_idle = !tuner_now;
                 }
                 None if fa.is_some() => self.ac_misses += 1,
                 None => {}
@@ -1679,10 +1943,12 @@ impl Cat {
         }
         // Transmitting by itself (its tuner, MOX, the mic's PTT). Asked only when QSO Studio
         // hasn't keyed it lately, and believed on two polls in a row (or with the tuner tuning).
+        let mut own_rx = false;
         if reads_own_tx && !keyed && settled && self.tx_misses < 3 {
             match self.with(|p, port| p.read_own_tx(port)).flatten() {
                 Some(own) => {
                     self.tx_misses = 0;
+                    own_rx = !own;
                     self.own_streak = if own { self.own_streak + 1 } else { 0 };
                 }
                 None if fa.is_some() => self.tx_misses += 1,
@@ -1729,6 +1995,11 @@ impl Cat {
             if p.generation != gen {
                 return false;
             }
+            let io = self.inner.io();
+            p.receive = dial.filter(|hz| *hz > 0 && own_rx && tuner_idle && !io.line_keyed &&
+                io.shift_gen == gen0 && io.split_shift == 0 && !io.restore_pending)
+                .map(|hz| ReceiveReading { hz, generation: gen, at: read_at });
+            drop(io);
             let s = &mut p.status;
             let before = s.clone();
             if let Some(d) = dial {

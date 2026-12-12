@@ -80,9 +80,13 @@ impl Protocol for Yaesu {
         }
     }
 
-    /// "TX2;": transmitting with CAT Tx off (its tuner, MOX, the mic's PTT).
+    /// The worker asks while its own PTT is off. Either TX state means the radio is keyed.
     fn read_own_tx(&self, p: &mut dyn Port) -> Option<bool> {
-        read(p, "TX;", "TX").map(|r| cat::transmitting_by_itself(&r))
+        match read(p, "TX;", "TX")?.as_str() {
+            "TX0;" => Some(false),
+            "TX1;" | "TX2;" => Some(true),
+            _ => None,
+        }
     }
 
     fn reads_own_tx(&self) -> bool {
@@ -121,6 +125,15 @@ mod tests {
         assert_eq!(m.po, Some(80));
         assert_eq!(m.alc, Some(20));
         assert_eq!(y.read_own_tx(&mut p), Some(true));
+        for (answer, expected) in [
+            ("TX0;", Some(false)),
+            ("TX1;", Some(true)),
+            ("TX9;", None),
+            ("TX;", None),
+        ] {
+            let mut p = Scripted::new(move |_| answer.as_bytes().to_vec());
+            assert_eq!(y.read_own_tx(&mut p), expected);
+        }
         assert_eq!(y.set_freq(7_074_000), b"FA007074000;");
         assert_eq!(y.ptt(true), b"TX1;");
         assert_eq!(y.ptt(false), b"TX0;");

@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-pub const HEADER: &str = "QSO Studio log\n<adif_ver:5>3.1.4 <programid:10>QSO Studio <eoh>\n";
+pub const HEADER: &str = "QSO Studio log\n<adif_ver:5>3.1.7 <programid:10>QSO Studio <eoh>\n";
 
 pub fn record(fields: &[(&str, String)]) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -52,12 +52,33 @@ pub fn records(path: &Path) -> Vec<HashMap<String, String>> {
     }
 }
 
+/// ADIF describes some modes (for example FT4) using a parent mode and a submode.
+pub fn mode(record: &HashMap<String, String>) -> &str {
+    record.get("submode").filter(|s| !s.is_empty()).or_else(|| record.get("mode")).map(String::as_str).unwrap_or("")
+}
+
 pub fn parse(b: &[u8]) -> Vec<HashMap<String, String>> {
+    parse_bounded(b, false).0
+}
+
+/// Completed records with well-formed fields. A malformed, duplicate or incomplete
+/// field disqualifies its record from use as evidence.
+pub fn parse_strict(b: &[u8]) -> Vec<HashMap<String, String>> {
+    parse_bounded(b, true).0
+}
+
+/// Also report whether a separately parsed append can follow these bytes without
+/// joining an incomplete field or record across the boundary.
+pub fn parse_bounded(b: &[u8], strict: bool) -> (Vec<HashMap<String, String>>, bool) {
     let mut out = Vec::new();
     let mut rec: HashMap<String, String> = HashMap::new();
+    let mut valid = true;
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'<' {
+            if strict && !rec.is_empty() && !b[i].is_ascii_whitespace() {
+                valid = false;
+            }
             i += 1;
             continue;
         }
@@ -66,37 +87,147 @@ pub fn parse(b: &[u8]) -> Vec<HashMap<String, String>> {
         };
         let close = i + 1 + rel;
         if b[close] == b'<' {
+            if strict {
+                valid = false;
+            }
             i = close;
             continue;
         }
         let tag = &b[i + 1..close];
         let mut parts = tag.split(|&c| c == b':');
-        let name = parts.next().unwrap_or_default();
+        let name = String::from_utf8_lossy(parts.next().unwrap_or(&[])).to_lowercase();
+        let length = parts.next();
+        let len = length.and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.trim().parse::<usize>().ok());
         i = close + 1;
-        if let Some(length) = parts.next() {
-            let Some(len) = std::str::from_utf8(length).ok().and_then(|s| s.trim().parse::<usize>().ok()) else {
-                continue;
-            };
+        if let Some(len) = len {
             let Some(value) = b[i..].get(..len) else {
                 // Keep complete records before a truncated field.
-                break;
+                return (out, false);
             };
-            rec.insert(String::from_utf8_lossy(name).to_lowercase(), String::from_utf8_lossy(value).into_owned());
+            if strict
+                && (name.is_empty()
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || name == "eor"
+                    || name == "eoh"
+                    || length.is_some_and(|p| !p.iter().all(u8::is_ascii_digit))
+                    || parts.next().is_some_and(|p| p.len() != 1 || !p[0].is_ascii_alphabetic())
+                    || parts.next().is_some()
+                    || std::str::from_utf8(value).is_err()
+                    || rec.contains_key(&name))
+            {
+                valid = false;
+            }
+            rec.insert(name, String::from_utf8_lossy(value).into_owned());
             i += len;
-        } else if name.eq_ignore_ascii_case(b"eor") {
-            if !rec.is_empty() {
+        } else if name == "eor" && length.is_none() {
+            if valid && !rec.is_empty() {
                 out.push(std::mem::take(&mut rec));
             }
-        } else if name.eq_ignore_ascii_case(b"eoh") {
             rec.clear();
+            valid = true;
+        } else if name == "eoh" && length.is_none() {
+            rec.clear();
+            valid = true;
+        } else if strict {
+            valid = false;
         }
     }
-    out
+    (out, i == b.len() && rec.is_empty() && valid)
 }
 
+
+/// Parses a complete, headered ADIF report without attempting to recover truncated
+/// or malformed records. The visitor receives one record at a time.
+pub fn strict_report(
+    bytes: &[u8],
+    max_records: usize,
+    mut visit: impl FnMut(&HashMap<String, String>, HashMap<String, String>),
+) -> Result<HashMap<String, String>, &'static str> {
+    let mut pos = 0;
+    while pos < bytes.len() && bytes[pos] != b'<' {
+        pos += 1;
+    }
+    let mut fields = HashMap::new();
+    let mut header = None;
+    let mut count = 0;
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos == bytes.len() {
+            break;
+        }
+        if bytes[pos] != b'<' {
+            return Err("Unexpected text between ADIF fields.");
+        }
+        let tag_start = pos + 1;
+        let tag_end = tag_start + bytes[tag_start..].iter().take(128).position(|&b| b == b'>').ok_or("Invalid ADIF tag.")?;
+        let tag = std::str::from_utf8(&bytes[tag_start..tag_end]).map_err(|_| "Invalid ADIF tag.")?;
+        pos = tag_end + 1;
+        if tag.eq_ignore_ascii_case("eoh") && header.is_none() && !fields.is_empty() {
+            header = Some(std::mem::take(&mut fields));
+            continue;
+        }
+        if tag.eq_ignore_ascii_case("eor") {
+            let h = header.as_ref().ok_or("ADIF header is missing.")?;
+            if fields.is_empty() {
+                return Err("Empty ADIF record.");
+            }
+            count += 1;
+            if count > max_records {
+                return Err("ADIF record limit exceeded. Split this report into smaller imports.");
+            }
+            visit(h, std::mem::take(&mut fields));
+            continue;
+        }
+        let mut parts = tag.split(':');
+        let name = parts.next().unwrap_or_default().to_ascii_lowercase();
+        let length = parts.next().ok_or("ADIF field length is missing.")?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || matches!(name.as_str(), "eor" | "eoh")
+            || length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit())
+            || parts.next().is_some_and(|p| p.len() != 1 || !p.as_bytes()[0].is_ascii_alphabetic())
+            || parts.next().is_some() || fields.len() >= 256
+        {
+            return Err("Invalid ADIF field.");
+        }
+        let len = length.parse::<usize>().map_err(|_| "Invalid ADIF field length.")?;
+        if len > 65_536 || len > bytes.len() - pos {
+            return Err("ADIF field is too large or incomplete.");
+        }
+        let value = std::str::from_utf8(&bytes[pos..pos + len]).map_err(|_| "ADIF field is not valid UTF-8.")?;
+        if fields.insert(name, value.to_owned()).is_some() {
+            return Err("Duplicate ADIF field.");
+        }
+        pos += len;
+    }
+    if !fields.is_empty() {
+        return Err("ADIF record is missing its closing tag.");
+    }
+    let header = header.ok_or("ADIF header is missing.")?;
+    if let Some(declared) = header.get("app_lotw_numrec") {
+        if declared.trim().parse::<usize>().ok() != Some(count) {
+            return Err("LoTW record count does not match the report.");
+        }
+    }
+    Ok(header)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_records_keep_delimiters_in_field_values_and_skip_duplicates() {
+        let bytes = b"header <programid:4>Test <eoh>\n\
+            <call:5>K1ABC <comment:5><eor> <eor>\n\
+            <call:5>K1ABC <call:5>W2XYZ <eor>\n\
+            <call:5>K1ABC";
+        let strict = parse_strict(bytes);
+        assert_eq!(strict.len(), 1);
+        assert_eq!(strict[0]["comment"], "<eor>");
+        assert_eq!(parse(bytes)[1]["call"], "W2XYZ");
+    }
+
     #[test]
     fn oversized_field_keeps_complete_records() {
         let log = format!("<call:5>K1ABC<eor><comment:{}>partial", usize::MAX);

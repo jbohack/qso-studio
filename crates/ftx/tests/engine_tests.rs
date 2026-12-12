@@ -972,3 +972,112 @@ fn cq_word_must_be_sendable() {
     e.settings.dx_only = true;
     assert_eq!(e.cq_text(), "CQ DX KD0TST DM79");
 }
+
+#[test]
+fn hunt_goal_ordering_preserves_new_countries_and_stable_ties() {
+    for mode in FtxMode::ALL {
+        for (first_tier, second_tier, second_snr, matching_call, expected) in [
+            (0, 0, -3, None, "W9XYZ"),
+            (0, 0, -3, Some("K1ABC"), "K1ABC"),
+            (0, 1, -3, Some("K1ABC"), "K1ABC"),
+            (0, 2, -3, Some("K1ABC"), "K1ABC"),
+            (0, 3, -3, Some("K1ABC"), "W9XYZ"),
+            (3, 3, -3, Some("K1ABC"), "K1ABC"),
+            (0, 0, -17, None, "K1ABC"),
+            (0, 0, -17, Some("VE3ABC"), "K1ABC"),
+        ] {
+            let mut c = EngineContext::new("40m", 7_074_000, mode, 1500);
+            c.tier = Arc::new(move |call, _| if call == "K1ABC" { first_tier } else { second_tier });
+            c.goal_match = matching_call.map(|wanted| {
+                let matches: qso_ftx::engine::GoalMatchFn = Arc::new(move |decode, call, grid| {
+                    assert_eq!(decode.mode, mode);
+                    assert_eq!(decode.slot, 100);
+                    call == wanted && grid == Some("FN42")
+                });
+                matches
+            });
+            let mut e = engine(OpMode::Hunt);
+            let ev = e.process(
+                100,
+                &[
+                    Decode::new(100, mode, -17, 0.1, 1200, "CQ K1ABC FN42", c.dial_hz),
+                    Decode::new(100, mode, second_snr, 0.1, 1200, "CQ W9XYZ EN52", c.dial_hz),
+                ],
+                true,
+                &c,
+                T0 + mode.start_of_slot(100),
+            );
+            assert_eq!(e.plan().unwrap().call.as_deref(), Some(expected));
+            assert_eq!(
+                ev.contains(&Event::Info(format!("Goal match: calling {expected}"))),
+                matching_call == Some(expected)
+            );
+        }
+    }
+}
+
+#[test]
+fn hunt_goal_lookup_only_sees_eligible_cqs_after_callers() {
+    let mut c = ctx();
+    c.worked_on_band = Arc::new(|call| call == "JA1ABC");
+    c.is_dx = Arc::new(|call| call != "W9XYZ");
+    c.directed_for_me = Arc::new(|word, _| word != "AF");
+    c.goal_match = Some(Arc::new(|_, call, grid| {
+        assert_eq!(call, "VE3ABC/P", "only the eligible CQ reaches the lookup");
+        assert_eq!(grid, Some("FN03"));
+        true
+    }));
+    let mut e = engine(OpMode::Hunt);
+    e.settings.skip_worked = true;
+    e.settings.dx_only = true;
+    e.settings.min_snr = -20;
+    e.process(
+        100,
+        &[
+            d(98, "CQ EA8TL IL18"),
+            d(100, "CQ KD0TST DM79"),
+            ds(100, "CQ DL1ABC JN58", -21),
+            d(100, "CQ TEST LU1ABC GF05"),
+            d(100, "CQ AF VK2XYZ QF56"),
+            d(100, "CQ W9XYZ EN52"),
+            d(100, "CQ JA1ABC PM95"),
+            d(100, "CQ VE3ABC/P FN03"),
+        ],
+        true,
+        &c,
+        at(100),
+    );
+    assert_eq!(e.plan().unwrap().call.as_deref(), Some("VE3ABC/P"));
+
+    c.goal_match = Some(Arc::new(|_, _, _| panic!("caller takes precedence over any CQ")));
+    let mut e = engine(OpMode::Hunt);
+    e.process(
+        100,
+        &[d(100, "CQ VE3ABC FN03"), d(100, "KD0TST K1ABC FN42")],
+        true,
+        &c,
+        at(100),
+    );
+    assert_eq!(e.plan().unwrap().call.as_deref(), Some("K1ABC"));
+    assert_eq!(e.plan().unwrap().kind, TxKind::Report);
+}
+
+#[test]
+fn auto_run_and_manual_do_not_consult_the_hunt_goal_lookup() {
+    let mut c = ctx();
+    c.goal_match = Some(Arc::new(|_, _, _| panic!("only automatic Hunt consults goals")));
+    let cq = d(100, "CQ K1ABC FN42");
+    let mut auto = engine(OpMode::Auto);
+    auto.process(100, std::slice::from_ref(&cq), true, &c, at(100));
+    assert_eq!(auto.plan().unwrap().call.as_deref(), Some("K1ABC"));
+
+    let mut run = engine(OpMode::Run);
+    let cq_odd = d(101, "CQ K1ABC FN42");
+    run.process(101, &[cq_odd], true, &c, at(101));
+    assert_eq!(run.plan().unwrap().kind, TxKind::Cq);
+
+    let mut manual = bare();
+    manual.call_manually(&cq, &c, at(100), None);
+    assert_eq!(manual.plan().unwrap().call.as_deref(), Some("K1ABC"));
+    assert!(manual.is_one_shot());
+}

@@ -6,15 +6,17 @@
 use crate::diagnostics::{DiagnosticEvent, Diagnostics};
 use crate::files::{self, simulate};
 use crate::local_log::{LocalLog, Update as LogUpdate};
+use crate::log_views;
+use crate::receive::{Period, Receiver as ReceiveIdentity, Reception};
 use crate::settings::{Origin, Settings, OPERATING_KEYS};
 use crate::timer::{self, WorkItem};
-use crate::{fmt, sound};
-use qso_audio::{RxAudio, RxState, TxAudio};
+use crate::{fmt, sound, superhound};
+use qso_audio::{ExactPlayback, RxAudio, RxState, TxAudio};
 use qso_common::{adif, paths, Bands, Calls, Coord, CqInfo, FtxMode, Geo, Report};
 use qso_data::{CountryFile, LoTW, LogEntry, LogStats, PskContext, PskReporter, RegionLookup, SpaceWeather};
 use qso_ftx::{EngineContext, Event, OpMode, QSOEngine as QsoEngine, QSORecord as QsoRecord, Step, TxKind, TxPlan};
 use qso_ftx::{Decode, FtxDecoder, FtxEncoder, JT9Context as Jt9Context, JT9Decoder as Jt9Decoder};
-use qso_radio::{ports, Radio, RigKind, State as RadioState};
+use qso_radio::{ports, PttMethod, Radio, RigKind, State as RadioState};
 
 /// DX: a call from another country (DXCC entity) than `my_call`'s. A call whose country isn't
 /// known (a hashed `<...>`, a typo) isn't DX; with our own country unknown, every known one is.
@@ -214,6 +216,7 @@ struct PendingTx {
     off_at: f64,
     shift: i32,
     ticket: Option<u64>,
+    exact: Option<Arc<ExactPlayback>>,
     on: Arc<WorkItem>,
     off: Arc<WorkItem>,
 }
@@ -221,7 +224,10 @@ struct PendingTx {
 impl PendingTx {
     /// Cancels both jobs and returns whether the slot was far enough ahead to mark unsent.
     fn cancel(&self, now: f64, current: bool) -> bool {
-        let pending = self.ptt_at > now + if self.ticket.is_some() { 0.0 } else { 0.02 };
+        let pending = self.off_at > now && self.exact.as_ref().map_or_else(
+            || self.ptt_at > now + if self.ticket.is_some() { 0.0 } else { 0.02 },
+            |exact| exact.cancel_pending(),
+        );
         if pending || current {
             self.on.cancel();
             self.off.cancel();
@@ -257,19 +263,21 @@ impl LogScope {
 
 #[derive(Clone, Copy)]
 struct DecodeStamp {
-    slot: i64,
-    mode: FtxMode,
-    dial: u64,
-    connected: bool,
-    receive_epoch: u64,
+    period: Period,
     sequence_epoch: u64,
 }
 
 impl DecodeStamp {
     /// A later period may already have been processed, including one without a decode job.
     fn can_sequence(self, now: f64) -> bool {
-        now >= self.mode.start_of_slot(self.slot)
-            && now < self.mode.start_of_slot(self.slot + 1) + self.mode.decode_at()
+        let mode = self.period.receiver.mode;
+        let limit = if mode == FtxMode::Ft2 {
+            // An obsolete FT2 decode is still visible, but must not advance the contact.
+            mode.start_of_slot(self.period.slot + 1)
+        } else {
+            mode.start_of_slot(self.period.slot + 1) + mode.decode_at()
+        };
+        now >= mode.start_of_slot(self.period.slot) && now < limit
     }
 }
 
@@ -283,6 +291,7 @@ struct DecodeJob {
     dx_freq: Option<i32>,
     ctx: Jt9Context,
     use_jt9: bool,
+    sfrx_generation: Option<u64>,
 }
 
 /// Seconds since an arbitrary start, never jumping (unlike the wall clock).
@@ -292,6 +301,16 @@ fn uptime() -> f64 {
 }
 
 pub struct Inner {
+    ft2_active_dial: Option<u64>,
+    pub(crate) beacon: Option<crate::beacon::Beacon>,
+    pub(crate) beacon_cooldown: Option<Instant>,
+    pub(crate) wspr: Option<crate::wspr::WsprSession>,
+    pub(crate) wspr_decoder: Option<crate::wspr::Decoder>,
+    pub(crate) wspr_version: u64,
+    pub(crate) wspr_history: crate::wspr_history::History,
+    pub(crate) wspr_reports: crate::wspr_reports::Reports,
+    pub(crate) wspr_rows: VecDeque<crate::wspr::Received>,
+    pub(crate) external_rx: Option<crate::external_rx::ExternalRx>,
     diagnostics: Diagnostics,
     pub s: Settings,
     pub radio: Arc<Radio>,
@@ -303,11 +322,17 @@ pub struct Inner {
     pub space: Arc<SpaceWeather>,
     pub psk: Arc<PskReporter>,
     pub cty: Arc<CountryFile>,
+    pub(crate) goals: crate::goals::Goals,
+    pub(crate) awards: crate::awards::Awards,
+    pub(crate) history: crate::history::History,
+    pub(crate) scout: crate::scout::Scout,
+    pub(crate) pota: crate::pota::Pota,
+    pub(crate) catalog: Option<Arc<crate::catalog::Store>>,
     psk_ctx: Arc<Mutex<PskContext>>,
     jobs: Sender<Job>,
     decode_tx: SyncSender<DecodeJob>,
     /// Retunes and receive source changes invalidate even an empty decode batch.
-    receive_epoch: u64,
+    reception: Reception,
     /// Operator actions can invalidate sequencing while leaving received messages valid.
     sequence_epoch: u64,
 
@@ -345,6 +370,9 @@ pub struct Inner {
     pub tune_started: Option<f64>,
     pub wsjtx_dial_hz: u64,
     pub wsjtx_running: bool,
+    pub(crate) sfrx: Option<crate::sfrx::AudioRx>,
+    pub(crate) super_hound: Option<superhound::Session>,
+    pub(crate) superfox_rx: Option<crate::superfox::SuperFoxRx>,
     pub last_decode_ms: i64,
     pub notice: Option<String>,
     pub swr_alert: Option<SwrAlert>,
@@ -386,7 +414,8 @@ pub struct Inner {
     radio_was_connected: bool,
     radio_lost_at: Option<f64>,
     radio_retry_at: f64,
-    log_generation: u64,
+    pub(crate) log_generation: u64,
+    log_views: Option<log_views::Worker>,
     local_log: Option<LocalLog>,
     local_log_warning: Option<String>,
     settings_warning: Option<String>,
@@ -406,11 +435,21 @@ impl Inner {
         diagnostics.record(DiagnosticEvent::StationStarted);
         let radio = if simulate() {
             let mode = s.mode.parse().unwrap_or(FtxMode::Ft8);
-            Radio::new_simulated(Bands::dial(&s.manual_band, mode).unwrap_or(7_074_000))
+            Radio::new_simulated(s.dial(&s.manual_band, mode).unwrap_or(7_074_000))
         } else {
             Radio::new()
         };
         let mut me = Inner {
+            beacon: None,
+            beacon_cooldown: None,
+            ft2_active_dial: None,
+            wspr: None,
+            wspr_decoder: None,
+            wspr_version: 0,
+            wspr_history: crate::wspr_history::History::new(data.clone()),
+            wspr_reports: crate::wspr_reports::Reports::new(),
+            wspr_rows: VecDeque::new(),
+            external_rx: None,
             diagnostics,
             radio: Arc::new(radio),
             rx: Arc::new(RxAudio::new()),
@@ -420,11 +459,17 @@ impl Inner {
             regions: Arc::new(RegionLookup::open_default()),
             space: Arc::new(SpaceWeather::new()),
             psk: Arc::new(PskReporter::new(cty.clone())),
+            goals: crate::goals::Goals::open(&data, &s, &cty),
+            awards: crate::awards::Awards::open(&data),
+            history: crate::history::History::start(data.clone(), &s, cty.clone()),
+            scout: crate::scout::Scout::new(data.join("scout-recovery-v1.json")),
+            pota: crate::pota::Pota::recover_draft(),
+            catalog: None,
             cty,
             psk_ctx,
             jobs,
             decode_tx,
-            receive_epoch: 0,
+            reception: Reception::default(),
             sequence_epoch: 0,
             last_tx_at: None,
             settings_version: 0,
@@ -456,6 +501,9 @@ impl Inner {
             tune_started: None,
             wsjtx_dial_hz: 0,
             wsjtx_running: false,
+            sfrx: None,
+            superfox_rx: None,
+            super_hound: None,
             last_decode_ms: 0,
             notice: None,
             swr_alert: None,
@@ -491,6 +539,7 @@ impl Inner {
             radio_lost_at: None,
             radio_retry_at: 0.0,
             log_generation: 0,
+            log_views: None,
             local_log: None,
             local_log_warning: None,
             settings_warning: None,
@@ -542,6 +591,18 @@ impl Inner {
             me.log("Imported station, radio and audio settings from WSJT-X");
         }
         me.log("QSO Studio started");
+        if let Some(value) = std::env::var_os(crate::external_rx::PORT_ENV) {
+            match value.to_str().and_then(|v| v.parse::<u16>().ok()).filter(|port| *port != 0) {
+                Some(port) => match crate::external_rx::ExternalRx::bind(port) {
+                    Ok(receiver) => {
+                        me.log(format!("FT2 receive-only listener on 127.0.0.1:{port}"));
+                        me.external_rx = Some(receiver);
+                    }
+                    Err(e) => me.log(format!("FT2 receive-only listener couldn't bind to 127.0.0.1:{port} ({e})")),
+                },
+                None => me.log(format!("{} requires a UDP port from 1 to 65535", crate::external_rx::PORT_ENV)),
+            }
+        }
         if simulate() {
             me.log("DRY RUN: simulated radio, silent audio");
         }
@@ -552,7 +613,7 @@ impl Inner {
         me.reload_log();
         me.load_grid_history();
         me.load_lotw();
-        me.psk_context();
+        me.apply_field_battery_saver();
         if !simulate() {
             let ctx = me.psk_ctx.clone();
             me.psk.set_context(Arc::new(move || ctx.lock().unwrap().clone()));
@@ -566,12 +627,17 @@ impl Inner {
         me
     }
 
+    pub(crate) fn apply_field_battery_saver(&self) {
+        self.psk_context();
+        self.space.set_background_paused(self.s.field_battery_saver);
+    }
+
     fn psk_context(&self) {
         let call = Calls::clean(&self.s.my_call);
         let call = if call.len() >= 3 { call } else { String::new() };
-        let grid = self.s.my_grid.clone();
+        let grid = self.s.operating_grid().to_owned();
         let active = self.transmitted_lately();
-        *self.psk_ctx.lock().unwrap() = PskContext { call, grid, active };
+        *self.psk_ctx.lock().unwrap() = PskContext { call, grid, active, background_paused: self.s.field_battery_saver };
     }
 
     /// Transmitted in the last hour: PSK Reporter is asked about us only then (or while its page
@@ -624,16 +690,17 @@ impl Inner {
         }
     }
 
-    fn save_station_settings(&mut self) {
+    fn save_station_settings(&mut self) -> bool {
         // A file repaired in place belongs to the next startup, not these temporary settings.
         if self.settings_recovery && !Settings::path().symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            return;
+            return false;
         }
         let result = self.s.save().err().map(|e| format!(
             "Couldn't save settings to {}. Check the file and folder permissions and try saving again ({e}).",
             Settings::path().display()
         ));
-        if result.is_none() {
+        let saved = result.is_none();
+        if saved {
             self.settings_recovery = false;
         }
         if result != self.settings_warning {
@@ -645,12 +712,55 @@ impl Inner {
             }
             self.settings_warning = result;
         }
+        saved
+    }
+
+    pub(crate) fn save_history_settings(&mut self, enabled: bool, retention_days: u16) -> bool {
+        let previous = (self.s.record_listening_history, self.s.history_retention_days);
+        self.s.record_listening_history = enabled;
+        self.s.history_retention_days = retention_days;
+        if self.save_station_settings() {
+            self.settings_version += 1;
+            true
+        } else {
+            (self.s.record_listening_history, self.s.history_retention_days) = previous;
+            false
+        }
     }
 
     pub fn save(&mut self, key: &str) {
+        self.pota.discard_changed_station(&self.s);
+        self.sync_portable_grid();
         self.save_station_settings();
         if !OPERATING_KEYS.contains(&key) {
             self.settings_version += 1;
+        }
+    }
+
+    /// Keep the persisted station identity separate from the grid used on air.
+    /// The activation writer checks for idle operation again before installing a site.
+    pub(crate) fn sync_portable_grid(&mut self) {
+        let now = qso_common::now();
+        let grid = self.pota.effective_grid(&self.s, now);
+        let field = (!grid.eq_ignore_ascii_case(&self.s.my_grid))
+            .then(|| (grid.to_owned(), now as i64 / 86_400));
+        if field != self.s.field_grid {
+            // Also covers privacy mode, which can discard the site while operating.
+            if self.receiver_busy() || self.wspr.is_some() || self.scout.active() {
+                self.halt_tx();
+            }
+            self.s.field_grid = field;
+            self.reset_listening();
+            self.sync_engine();
+            self.settings_version += 1;
+        }
+    }
+
+    fn check_field_day(&mut self, now: f64) {
+        if self.s.field_grid.as_ref().is_some_and(|(_, day)| *day != now as i64 / 86_400) {
+            self.pota.expire_site();
+            self.sync_portable_grid();
+            self.notice = Some("Field day ended. Home grid restored. Confirm your site before operating again.".into());
         }
     }
 
@@ -714,6 +824,12 @@ impl Inner {
     }
 
     pub fn sync_engine(&mut self) {
+        if self.goals.change_station(&self.s) {
+            self.wspr_clear();
+            self.invalidate_receive();
+            self.scout.station_changed();
+            self.reload_log();
+        }
         // A manual Call CQ runs the engine in Run whatever the operating mode: a settings change
         // mustn't switch it to Hunt (and end it) halfway.
         let op = self.op_mode();
@@ -724,12 +840,13 @@ impl Inner {
             self.sequence_epoch += 1;
         }
         s.my_call = my_call;
-        s.my_grid = self.s.my_grid.to_uppercase();
+        s.my_grid = self.s.operating_grid().to_uppercase();
         s.mode = if one_shot && s.mode == OpMode::Run { OpMode::Run } else { op };
         s.cq_parity = if self.s.tx_first { 0 } else { 1 };
         s.cq_word = self.s.cq_word.clone();
         s.max_calls = self.s.max_calls.max(1) as i64;
         s.max_calls_ft4 = self.s.max_calls_ft4.max(1) as i64;
+        s.max_calls_ft2 = self.s.max_calls_ft2.max(1) as i64;
         s.skip_worked = self.s.skip_worked;
         s.dx_only = self.s.dx_only;
         s.watchdog_minutes = self.s.watchdog_minutes as i64;
@@ -737,8 +854,8 @@ impl Inner {
     }
 
     pub fn restart_audio(&mut self) {
+        self.invalidate_receive();
         if !simulate() {
-            self.receive_epoch += 1;
             self.rx.start(&self.s.audio_in, self.s.in_right);
         }
     }
@@ -791,12 +908,17 @@ impl Inner {
     /// The radio moved to another band by hand while operating: the station being worked isn't
     /// there, and the QSO would be logged on the new band. Stop; Start again to operate there.
     fn watch_band(&mut self) {
+        if self.ft2_active_dial.is_some_and(|hz| self.radio.dial_hz() != hz) {
+            self.halt_tx();
+            self.log("FT2 dial changed: stopped. Select a preset or verify the custom dial.");
+        }
         let b = self.band();
         if b == self.band_seen {
             return;
         }
         let was = std::mem::replace(&mut self.band_seen, b.clone());
-        self.receive_epoch += 1;
+        self.invalidate_receive();
+        self.goals.reset_preference();
         if b.is_empty() || was.is_empty() || !(self.running || self.tx_queued()) {
             return;
         }
@@ -810,9 +932,12 @@ impl Inner {
     fn watch_radio(&mut self) {
         let connected = self.radio_connected();
         let was = self.radio_was_connected;
+        if !connected {
+            self.goals.reset_preference();
+        }
         self.radio_was_connected = connected;
         if was != connected {
-            self.receive_epoch += 1;
+            self.invalidate_receive();
         }
         let now = uptime();
         if connected {
@@ -851,7 +976,7 @@ impl Inner {
         if !self.radio_reachable() || Radio::wsjtx_running() {
             return;
         }
-        self.receive_epoch += 1;
+        self.invalidate_receive();
         self.radio.connect(&self.s.rig_config());
     }
 
@@ -878,12 +1003,173 @@ impl Inner {
 
     fn shutdown(&mut self) -> Receiver<()> {
         self.shutting_down = true;
+        self.log_views = None;
+        self.invalidate_receive();
         self.halt_tx();
-        self.receive_epoch += 1;
+        self.wspr_decoder = None;
+        self.scout_stop("Station shut down before the return was verified.", false);
         let closed = self.radio.disconnect_with_completion();
         self.rx.stop();
         self.tx.close();
+        self.superfox_rx = None;
         closed
+    }
+
+    pub(crate) fn reset_listening(&mut self) {
+        self.goals.reset_preference();
+        self.rows.clear();
+        self.roster.clear();
+        self.last_decode_ms = 0;
+        self.invalidate_receive();
+    }
+
+    pub(crate) fn receiver_busy(&self) -> bool {
+        self.beacon.is_some() || self.super_hound.is_some() || self.running || self.engine.running() || self.engine.target().is_some() || self.engine.plan().is_some()
+            || self.tx_queued() || self.tx.is_playing() || self.radio.transmitting() || self.tuning || self.tuner_busy()
+            || self.tuner_requested_at.is_some() || self.swr_alert.is_some() || self.wsjtx_running
+    }
+
+    /// Checks both the station thread and asynchronous jobs before a survey can acquire the radio.
+    fn scout_issue(&self, require_audio: bool) -> Option<&'static str> {
+        if !self.radio_connected() {
+            Some("Connect the radio before scouting.")
+        } else if !simulate() && (self.wsjtx_running || Radio::wsjtx_running()) {
+            Some("WSJT-X owns the radio.")
+        } else if !simulate() && (self.s.rig_type == RigKind::Rigctld ||
+            (self.s.rig_type == RigKind::Hamlib &&
+                qso_radio::rig::hamlib::port_type(self.s.hamlib_model) != qso_radio::rig::hamlib::PortType::Serial))
+        {
+            Some("Band Scout requires a directly controlled serial receiver.")
+        } else if self.wspr_locked() {
+            Some("Stop WSPR before starting a survey.")
+        } else if self.receiver_busy() {
+            Some("Stop operation and resolve any pending transmission, tuning or SWR alert.")
+        } else if require_audio && !simulate() &&
+            (!matches!(self.rx.state(), RxState::Running(_)) || self.rx.status().all_zero)
+        {
+            Some("Start receiving radio audio before scouting.")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn scout_readiness(&self) -> Option<&'static str> {
+        if self.scout.locked() {
+            return Some("A survey or return verification is in progress.");
+        }
+        self.scout_issue(true).or_else(|| self.radio.receive_reading().is_none().then_some(
+            "Waiting for a supported receiver to report a readable dial and idle transmit state."
+        ))
+    }
+
+    pub(crate) fn scout_start(&mut self, input: &str) -> Result<(), &'static str> {
+        if let Some(issue) = self.scout_readiness() {
+            return Err(issue);
+        }
+        let Some(read) = self.radio.receive_reading() else { return Err("An idle receive dial could not be confirmed.") };
+        let mode = self.mode();
+        let goal = self.scout_goal();
+        let options = crate::scout::Start { simulated: simulate(), fx4cr: self.fx4cr_profile(), now: Instant::now(), goal };
+        self.scout.begin(input, mode, read, options, || self.radio.begin_receive_only())?;
+        self.reset_listening();
+        self.log("Band Scout started in receive-only mode");
+        Ok(())
+    }
+
+    pub(crate) fn scout_stop(&mut self, reason: &str, try_return: bool) {
+        let was_locked = self.scout.locked();
+        let before = self.scout.capture_context();
+        self.scout.stop(Instant::now(), reason, try_return);
+        if was_locked && !self.scout.locked() {
+            self.radio.end_receive_only();
+        }
+        if before != self.scout.capture_context() {
+            self.invalidate_receive();
+        }
+    }
+
+    fn scout_rig(&self) -> String {
+        let cfg = self.s.rig_config();
+        format!("{} / {} / {} / {} / {:?} / {}", self.radio.rig_id(), cfg.kind.name(), cfg.port,
+            cfg.baud, cfg.civ_address, cfg.hamlib_model)
+    }
+
+    pub(crate) fn scout_verify(&mut self) -> Result<(), &'static str> {
+        if let Some(issue) = self.scout_issue(false) {
+            return Err(issue);
+        }
+        let Some(mut read) = self.radio.receive_reading() else { return Err("Wait for a fresh idle dial reading.") };
+        if let Some(hz) = self.scout.simulated_return_target().filter(|hz| *hz != read.hz) {
+            if !self.radio.scout_simulate_dial(read.generation, hz) {
+                return Err("The simulated receiver could not return to its original dial.");
+            }
+            let Some(confirmed) = self.radio.receive_reading().filter(|r| r.hz == hz && r.generation == read.generation)
+            else { return Err("Could not confirm the simulated receiver's return dial.") };
+            read = confirmed;
+        }
+        let rig = self.scout_rig();
+        let was_locked = self.scout.locked();
+        self.scout.verify(Instant::now(), &rig, read)?;
+        if was_locked && !self.scout.locked() {
+            self.radio.end_receive_only();
+            self.invalidate_receive();
+        }
+        Ok(())
+    }
+
+    fn scout_tick(&mut self, utc: f64) {
+        if !self.scout.locked() {
+            return;
+        }
+        let before = self.scout.capture_context();
+        let read = self.radio.receive_reading();
+        let rig = self.scout_rig();
+        let safe = self.scout_issue(self.scout.active()).is_none();
+        self.scout.tick(crate::scout::Tick { mono: Instant::now(), utc, read, safe, rig: &rig },
+            |generation, hz| self.radio.scout_simulate_dial(generation, hz));
+        if !self.scout.locked() {
+            self.radio.end_receive_only();
+            self.log("Band Scout ended. Operating remains stopped.");
+        }
+        if before != self.scout.capture_context() || !self.scout.locked() {
+            self.invalidate_receive();
+        }
+    }
+
+    pub(crate) fn scout_capturing(&self) -> bool {
+        self.scout.locked()
+    }
+
+    pub(crate) fn scout_period_token(&self, slot: i64, mode: FtxMode) -> Option<(u64, usize)> {
+        self.scout.token(slot, mode)
+    }
+
+    pub(crate) fn scout_goal(&self) -> Option<(String, u128)> {
+        if self.s.privacy_mode {
+            return None;
+        }
+        self.goals.scout_goal(qso_common::now() as i64)
+    }
+
+    pub(crate) fn scout_period(&mut self, token: (u64, usize), slot: i64, mode: FtxMode, decodes: Option<&[Decode]>) -> bool {
+        if self.scout.token(slot, mode) != Some(token) {
+            return false;
+        }
+        let context = decodes.filter(|ds| !ds.is_empty()).map(|_| self.context());
+        let goal = self.scout_goal();
+        let now = qso_common::now() as i64;
+        let worked = &self.worked_entities;
+        let settings = &self.engine.settings;
+        let (cty, goals) = (&self.cty, &self.goals);
+        self.scout.period(token, slot, mode, decodes, &goal, |d, call| {
+            let entity = cty.entity(call).map(|e| e.name.clone());
+            let new_entity = entity.as_ref().is_some_and(|e| !worked.contains(e));
+            let eligible = context.as_ref().and_then(|ctx| qso_ftx::eligible_cq(d, settings, ctx));
+            let goal_match = goal.is_some() && eligible.as_ref().is_some_and(|cq| {
+                goals.scout_match(d, call, cq.grid.as_deref(), entity.as_deref(), now)
+            });
+            crate::scout::Heard { entity, eligible: eligible.is_some(), goal_match, new_entity }
+        })
     }
 
     // MARK: Derived
@@ -900,7 +1186,7 @@ impl Inner {
         if self.wsjtx_dial_hz > 0 {
             return self.wsjtx_dial_hz;
         }
-        Bands::dial(&self.s.manual_band, self.mode()).unwrap_or(14_074_000)
+        self.s.dial(&self.s.manual_band, self.mode()).unwrap_or(14_074_000)
     }
 
     pub fn band(&self) -> String {
@@ -1044,11 +1330,45 @@ impl Inner {
     }
 
     pub fn can_start(&self) -> bool {
-        self.radio_connected() && !self.s.my_call.is_empty() && self.s.my_grid.len() >= 4 && !self.tuning
+        self.beacon.is_none() && self.super_hound.is_none() && !self.wspr_locked() && !self.on_wspr_dial() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty()
+            && self.s.operating_grid().len() >= 4 && !self.tuning
+            && (self.mode() != FtxMode::Ft2 || (self.ft2_tx_dial_ready() && self.ft2_tx_delay_ready()))
+    }
+
+    pub(crate) fn ft2_tx_delay_ready(&self) -> bool {
+        self.s.tx_delay <= FtxMode::Ft2.tx_start() - 0.05
+    }
+
+    pub(crate) fn ft2_tx_dial_ready(&self) -> bool {
+        let hz = self.radio.dial_hz();
+        crate::settings::valid_ft2_dial(hz).is_some_and(|band| {
+            self.s.dial(band.name, FtxMode::Ft2) == Some(hz)
+                && (!self.fx4cr_profile() || qso_radio::rig::fx4cr::supports_tx(hz))
+        })
+    }
+
+    pub(crate) fn set_ft2_dial(&mut self, hz: u64) -> Result<(), &'static str> {
+        let band = crate::settings::valid_ft2_dial(hz).ok_or("Enter a dial in Hz within a supported band.")?;
+        if self.mode() != FtxMode::Ft2 || self.receiver_busy() || self.wspr_locked() || self.scout.locked() {
+            return Err("Select FT2 and stop operation before setting its dial.");
+        }
+        if self.fx4cr_profile() && !qso_radio::rig::fx4cr::supports_tx(hz) {
+            return Err("That dial is outside the FX-4CR transmit range.");
+        }
+        if crate::wspr::wspr_band(hz).is_some() { return Err("Choose an FT2 frequency outside WSPR presets."); }
+        self.s.ft2_dial_hz = Some(hz);
+        self.s.manual_band = band.name.into();
+        self.reset_listening();
+        self.goals.reset_preference();
+        self.save("ft2DialHz");
+        if self.radio_connected() {
+            self.radio.set_dial(hz);
+        }
+        Ok(())
     }
 
     pub fn home(&self) -> Option<Coord> {
-        Geo::coordinate(&self.s.my_grid)
+        Geo::coordinate(self.s.operating_grid())
     }
 
     /// Where a station is: its grid if it's been heard sending one (or is in the log), else its
@@ -1126,11 +1446,12 @@ impl Inner {
         if self.s.privacy_mode {
             "••••".into()
         } else {
-            self.s.my_grid.clone()
+            self.s.operating_grid().to_owned()
         }
     }
     pub fn qso_call(&self) -> String {
-        self.engine.target().map(|t| t.call.clone()).unwrap_or_default()
+        self.super_hound.as_ref().and_then(|s| s.contact.as_ref()).map(|c| c.target.call.clone())
+            .or_else(|| self.engine.target().map(|t| t.call.clone())).unwrap_or_default()
     }
     pub fn last_hour_qsos(&self) -> usize {
         let now = qso_common::now();
@@ -1164,16 +1485,37 @@ impl Inner {
     // MARK: Clock
 
     pub fn tick(&mut self) {
+        if let Some(receiver) = &mut self.external_rx {
+            receiver.poll(self.s.privacy_mode);
+        }
         let now = qso_common::now();
+        if self.woke_from_sleep {
+            self.beacon_stop();
+            self.wspr_stop();
+            self.invalidate_receive();
+        }
+        self.check_field_day(now);
+        self.goals.expire(now as i64);
+        if self.woke_from_sleep || self.wsjtx_running {
+            self.goals.reset_preference();
+        }
         // The computer slept (the clock jumped): what was scheduled is stale; never key late.
-        if std::mem::take(&mut self.woke_from_sleep) && (self.running || self.tuning || self.radio.transmitting() || self.tx_queued()) {
+        if std::mem::take(&mut self.woke_from_sleep) && (self.running || self.tuning || self.radio.transmitting() || self.tx_queued() || self.scout.active()) {
             self.halt_tx();
-            self.log("The computer was asleep: stopped transmitting");
+            self.scout_stop("Computer slept before the return was verified.", false);
+            self.log("The computer was asleep: stopped");
         }
         self.watch_swr();
         if !simulate() {
             self.check_tx_output();
         }
+        if self.on_wspr_dial() && (self.running || self.tx_queued()) && self.beacon.is_none() {
+            self.halt_tx();
+            self.log("QSO stopped after the radio moved to a WSPR preset.");
+        }
+        self.beacon_tick(qso_common::now());
+        self.scout_tick(now);
+        self.wspr_tick(now);
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;
@@ -1207,8 +1549,13 @@ impl Inner {
         self.watch_audio();
         self.watch_radio();
         self.watch_band();
+        let receiver = self.receive_identity();
+        let interrupted = self.beacon.is_some() || self.tuning || self.tuner_busy() || t || self.radio.transmitting_on_its_own();
+        self.reception.observe(receiver, now, interrupted);
+        self.super_hound_tick(now);
         // Keep "running" in step with the sequencer (it can stop by itself).
-        if self.running && !self.engine.running() && !self.tuning {
+        if self.super_hound.is_none() && self.running && !self.engine.running() && !self.tuning {
+            self.goals.reset_preference();
             self.running = false;
             let op = self.op_mode();
             self.engine.set_mode(op); // after a one-shot CQ
@@ -1217,17 +1564,23 @@ impl Inner {
             self.log(format!("Automation stopped: {p}"));
         }
         // Decode (or account for our own transmission) once per period.
-        if into >= m.decode_at() && !self.processed.contains(&slot) {
+        // Wait briefly for the last audio callback while idle or before an FT2 decode.
+        // FT2 rejects partial capture and still has a separate deadline to reply.
+        let awaiting_audio = (!self.running || self.super_hound.is_some() || m == FtxMode::Ft2) && !simulate() && into >= m.decode_at() && into < m.decode_at() + 0.2
+            && self.rx.newest_time() < m.start_of_slot(slot) + m.decode_at();
+        if into >= m.decode_at() && !awaiting_audio && !self.processed.contains(&slot) {
             self.processed.insert(slot);
             if self.processed.len() > 200 {
                 self.processed.retain(|s| *s > slot - 100);
             }
-            self.finish_slot(slot, m);
+            if self.beacon.is_none() && !self.wspr_locked() {
+                self.finish_slot(slot, m);
+            }
         }
         if now - self.last_follow > 3.0 {
             self.last_follow = now;
             self.follow_wsjtx();
-            if self.s.lotw_upload && !simulate() {
+            if self.beacon.is_none() && self.s.lotw_upload && !simulate() && !self.scout.locked() {
                 self.lotw.pump(&self.s.lotw_location, false);
             }
             if let Some(t) = self.tune_started {
@@ -1283,25 +1636,117 @@ impl Inner {
         }
     }
 
+    pub(crate) fn receive_epoch(&self) -> u64 {
+        self.reception.epoch()
+    }
+
+    fn invalidate_receive(&mut self) {
+        if self.super_hound.is_some() {
+            self.halt_tx();
+        }
+        self.reception.invalidate();
+    }
+
+    pub(crate) fn receive_identity(&self) -> ReceiveIdentity {
+        ReceiveIdentity {
+            mode: self.mode(),
+            dial: self.dial_hz(),
+            connected: self.radio_connected() && self.radio.dial_hz() != 0,
+            following: self.wsjtx_running,
+        }
+    }
+
+    /// Both the early return and the final decoder response pass through this gate.
+    /// A survey never enters the actionable roster, alerts or QSO sequencer.
+    fn publish_period(&mut self, period: Period, rows: &[Decode], fallback: bool) -> bool {
+        use crate::history::ReceiveSource;
+        let current = self.receive_identity();
+        if !self.reception.accept(&period, current) || self.scout_capturing() != period.scout.is_some() {
+            return false;
+        }
+        let mut result = period.excluded.map_or(Ok(rows), Err);
+        let source = if let Some(token) = period.scout {
+            if self.scout_period_token(period.slot, current.mode) != Some(token) {
+                return false;
+            }
+            if !self.radio.receive_reading().is_some_and(|r| self.scout.receiving(r)) {
+                result = Err("Dial readback unavailable");
+            }
+            if !self.scout_period(token, period.slot, current.mode, result.ok()) && result.is_ok() {
+                result = Err("Decode no longer belongs to this sample");
+            }
+            if result.is_ok() && !simulate() {
+                Self::write_received(rows);
+            }
+            ReceiveSource::Scout
+        } else {
+            ReceiveSource::Operator
+        };
+        if !simulate() {
+            self.observe_receive(current.mode, current.dial, period.slot, source, result, fallback);
+        }
+        period.scout.is_none()
+    }
+
     fn finish_slot(&mut self, slot: i64, m: FtxMode) {
+        let mut stamp = self.decode_stamp(slot, m);
+        let mut period = stamp.period;
+        let token = period.scout;
+        if self.scout_capturing() && token.is_none() {
+            return;
+        }
+        if token.is_some() && simulate() {
+            // Explicit synthetic empty periods exercise survey timing with no capture device.
+            self.publish_period(period, &[], false);
+            return;
+        }
+        let super_hound = self.super_hound.is_some() && m == FtxMode::Ft8 && slot % 2 == 0;
         let heard = !self.tx_slots.contains(&slot) && !self.tuning;
-        let audio_ok = matches!(self.rx.state(), RxState::Running(_)) && self.rx.newest_time() > m.start_of_slot(slot) + m.decode_at() - 0.3;
+        let audio_ok = (simulate() || matches!(self.rx.state(), RxState::Running(_)))
+            && self.rx.newest_time() > m.start_of_slot(slot) + m.decode_at() - 0.3;
+        if super_hound && (!heard || !audio_ok) {
+            return;
+        }
         if !heard || !audio_ok {
+            period.excluded = Some(if heard { "Audio unavailable" } else { "Transmitting or tuning" });
+            if !self.publish_period(period, &[], false) {
+                return;
+            }
             if !heard {
                 self.add_own_row(slot);
             }
             self.run_engine(slot, Vec::new(), false);
             return;
         }
-        let stamp = self.decode_stamp(slot, m);
-        let samples = self.rx.samples(m.start_of_slot(slot), (m.decode_at() * RxAudio::RATE) as usize);
+        let (samples, continuous) = self.rx.period_samples(m.start_of_slot(slot), (m.decode_at() * RxAudio::RATE) as usize);
+        if !continuous {
+            period.excluded = Some("Missing or silent audio");
+        }
+        if super_hound {
+            if self.superfox_permitted(period) {
+                if let Some(rx) = &mut self.sfrx {
+                    rx.submit(period, self.sequence_epoch, samples);
+                }
+            }
+            return;
+        }
+        if (token.is_some() || m == FtxMode::Ft2) && period.excluded.is_some() {
+            if self.publish_period(period, &[], false) && m == FtxMode::Ft2 {
+                self.run_engine(slot, Vec::new(), false);
+            }
+            return;
+        }
         // Deep decoding of a busy band can take most of a second; while transmitting, keep the
         // answer in time for the next period.
-        let depth = Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms);
+        let depth = if m == FtxMode::Ft2 && self.running {
+            self.s.depth.min(2)
+        } else {
+            Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms)
+        };
         let target = self.engine.target().cloned();
         let ctx = Jt9Context {
             my_call: self.s.my_call.clone(),
-            my_grid: self.s.my_grid.clone(),
+            my_grid: self.s.operating_grid().to_owned(),
             dx_call: target.as_ref().map(|t| t.call.clone()).unwrap_or_default(),
             dx_grid: target.as_ref().map(|t| t.grid.clone()).unwrap_or_default(),
             rx_freq: target.as_ref().map(|t| t.freq).unwrap_or(self.s.tx_freq),
@@ -1314,6 +1759,7 @@ impl Inner {
                 Some(Step::SeventyThree) => 5,
             },
         };
+        stamp.period = period;
         let job = DecodeJob {
             samples,
             stamp,
@@ -1323,40 +1769,34 @@ impl Inner {
             dx_freq: target.as_ref().map(|t| t.freq),
             ctx,
             use_jt9: self.use_jt9,
+            sfrx_generation: self.sfrx.as_ref().filter(|_| self.superfox_permitted(period)).map(|rx| rx.generation),
         };
         if self.decode_tx.try_send(job).is_err() {
             self.diagnostics.skipped(m);
-            // The decoder still has a period waiting. Account for this one as unheard without
-            // waiting on the station lock or letting the worker's backlog grow.
-            self.run_engine(slot, Vec::new(), false);
+            period.excluded = Some("Decoder unavailable");
+            if self.publish_period(period, &[], false) {
+                self.run_engine(slot, Vec::new(), false);
+            }
         }
     }
 
     fn decode_stamp(&self, slot: i64, mode: FtxMode) -> DecodeStamp {
-        DecodeStamp {
-            slot,
-            mode,
-            dial: self.dial_hz(),
-            connected: self.radio_connected(),
-            receive_epoch: self.receive_epoch,
-            sequence_epoch: self.sequence_epoch,
-        }
+        let token = self.scout_period_token(slot, mode);
+        let period = self.reception.period(self.receive_identity(), slot, token);
+        DecodeStamp { period, sequence_epoch: self.sequence_epoch }
     }
 
-    fn decoded(&mut self, stamp: DecodeStamp, mut decodes: Vec<Decode>, ms: i64, by: &str, now: f64) {
-        self.diagnostics.decoded(stamp.mode, ms.max(0) as u64, by == "own-late");
-        if stamp.receive_epoch != self.receive_epoch
-            || stamp.mode != self.mode()
-            || stamp.connected != self.radio_connected()
-            || Bands::name(stamp.dial) != self.band()
-        {
-            return;
-        }
+    fn decoded(&mut self, stamp: DecodeStamp, mut decodes: Vec<Decode>, ms: i64, by: &str, now: f64, samples: Option<(u64, Vec<f32>)>) {
+        let period = stamp.period;
+        self.diagnostics.decoded(period.receiver.mode, ms.max(0) as u64, by == "own-late");
         let same_sequence = stamp.sequence_epoch == self.sequence_epoch;
         if !same_sequence {
-            // Unaided messages still belong in Band Activity after an operator action. AP
-            // messages were decoded using assumptions about the previous call or contact.
+            // Unaided messages still belong in Band Activity after an operator action.
+            // Discard results based on assumptions about the previous contact.
             decodes.retain(|d| d.ap == 0);
+        }
+        if !self.publish_period(period, &decodes, by == "own-late") {
+            return;
         }
         self.last_decode_ms = ms;
         let name = match by {
@@ -1372,7 +1812,14 @@ impl Inner {
         }
         self.ingest(&decodes);
         if same_sequence && stamp.can_sequence(now) {
-            self.run_engine(stamp.slot, decodes, true);
+            self.run_engine(period.slot, decodes, true);
+        }
+        if same_sequence && self.superfox_permitted(period) {
+            if let (Some(rx), Some((generation, audio))) = (&mut self.sfrx, samples) {
+                if rx.generation == generation {
+                    rx.submit(period, self.sequence_epoch, audio);
+                }
+            }
         }
     }
 
@@ -1433,7 +1880,7 @@ impl Inner {
         r
     }
 
-    fn ingest(&mut self, decodes: &[Decode]) {
+    fn write_received(decodes: &[Decode]) {
         files::all_log(
             decodes
                 .iter()
@@ -1452,6 +1899,10 @@ impl Inner {
                 })
                 .collect(),
         );
+    }
+
+    fn ingest(&mut self, decodes: &[Decode]) {
+        Self::write_received(decodes);
         let mut sorted: Vec<&Decode> = decodes.iter().collect();
         sorted.sort_by_key(|d| d.freq);
         let new: Vec<DecodeRow> = sorted.into_iter().map(|d| self.classify(d)).collect();
@@ -1503,6 +1954,9 @@ impl Inner {
                 }
             }
             dict.insert(r.call.clone(), entry);
+            if r.kind == Kind::Cq && !self.s.privacy_mode && d.band() == r.band && d.mode == self.mode() {
+                self.goals.observe(&d, &r.call, &r.country, now);
+            }
 
             if r.kind == Kind::Cq && r.new_country && self.s.alert_new_country && now - self.last_alert.get(&r.country).copied().unwrap_or(0.0) > 600.0 {
                 self.last_alert.insert(r.country.clone(), now);
@@ -1570,7 +2024,7 @@ impl Inner {
     /// Today's QSOs (UTC), newest first.
     pub fn todays_contact_list(&self) -> Vec<LogEntry> {
         let d0 = fmt::utc_midnight(qso_common::now());
-        self.stats.entries.iter().take_while(|e| e.date >= d0).cloned().collect()
+        self.stats.entries.iter().take_while(|e| e.date >= d0).map(|entry| (**entry).clone()).collect()
     }
 
     pub fn todays_contacts(&self) -> Vec<ContactPin> {
@@ -1715,6 +2169,9 @@ impl Inner {
         let cty2 = self.cty.clone();
         let (b1, b2) = (b.clone(), b.clone());
         let mut c = EngineContext::new(&b, self.dial_hz(), self.mode(), self.s.tx_freq);
+        if self.op_mode() == OpMode::Hunt && !self.s.manual_control && !self.s.privacy_mode && !self.wsjtx_running && self.radio_connected() {
+            c.goal_match = self.goals.hunt(self.cty.clone(), b, self.mode(), qso_common::now());
+        }
         c.worked_on_band = Arc::new(move |call: &str| cb.contains(&format!("{call}|{b1}|{today}")));
         c.tier = Arc::new(move |call: &str, grid: Option<&str>| {
             if let Some(e) = cty.entity(call) {
@@ -1745,9 +2202,17 @@ impl Inner {
     }
 
     fn run_engine(&mut self, slot: i64, decodes: Vec<Decode>, heard: bool) {
+        if self.super_hound.is_some() {
+            return;
+        }
+        let now = qso_common::now();
+        if self.mode() == FtxMode::Ft2 && now > self.ft2_tx_times(slot + 1).2 {
+            self.diagnostics.skipped(FtxMode::Ft2);
+            return;
+        }
         let was_running = self.engine.running();
         let ctx = self.context();
-        let events = self.engine.process(slot, &decodes, heard, &ctx, qso_common::now());
+        let events = self.engine.process(slot, &decodes, heard, &ctx, now);
         self.handle(events);
         self.phase = self.engine.phase().to_string();
         if was_running && !self.engine.running() {
@@ -1782,6 +2247,233 @@ impl Inner {
         }
     }
 
+    // MARK: Super Hound
+
+    pub(crate) fn super_hound_available(&self) -> bool {
+        !self.shutting_down && !self.s.privacy_mode && self.beacon.is_none() && !self.wspr_locked() && !self.on_wspr_dial()
+            && self.s.tx_delay <= FtxMode::TX_START && self.mode() == FtxMode::Ft8
+            && !self.scout.locked() && !self.receiver_busy()
+            && self.receive_identity().connected && !self.band().is_empty() && self.s.ptt_method != PttMethod::Vox
+            && Calls::is_callsign(&self.s.my_call) && qso_common::Locator::is_grid(self.s.operating_grid())
+            && (simulate() || (self.sfrx.is_some() && matches!(self.rx.state(), RxState::Running(_))))
+    }
+
+    pub(crate) fn super_hound_enable(&mut self, dial: Option<u64>) -> Result<(), &'static str> {
+        if self.s.ptt_method == PttMethod::Vox {
+            return Err("Use CAT, RTS or DTR for Super Hound PTT.");
+        }
+        if !self.super_hound_available() || (!simulate() && Radio::wsjtx_running()) {
+            return Err("Super Hound needs an idle FT8 station with its own radio and receiver audio. Check the station call, grid and Privacy mode.");
+        }
+        let reading = self.radio.receive_reading().filter(|r| Some(r.hz) == dial)
+            .ok_or("Confirm the DXpedition's current receive dial.")?;
+        self.sequence_epoch += 1;
+        self.super_hound = Some(superhound::Session::new(self.receive_identity(), self.receive_epoch()));
+        self.radio.set_dial(reading.hz); // also sets DATA-USB, before any call can arm Tx
+        self.phase = "Listening for SuperFox".into();
+        self.notice = None;
+        self.log("Super Hound enabled. Waiting for local SuperFox decodes. Callsigns are unverified.");
+        Ok(())
+    }
+
+    fn super_hound_matches(&self, period: &Period) -> bool {
+        period.receiver == self.receive_identity() && period.epoch == self.receive_epoch()
+    }
+
+    pub(crate) fn super_hound_candidates(&self, now: f64) -> Vec<(String, String, Option<&'static str>)> {
+        self.super_hound.as_ref().filter(|s| s.contact.is_none()).into_iter()
+            .flat_map(|s| s.candidates.iter())
+            .filter(|c| c.fresh(now) && self.super_hound_matches(&c.period))
+            .map(|c| (c.id.to_string(), c.call.clone(), c.verification.as_ref().map(|v| v.label()))).collect()
+    }
+
+    pub(crate) fn verify_fox(&self, id: Option<u64>) -> Result<(), &'static str> {
+        if self.s.privacy_mode || self.shutting_down || simulate() {
+            return Err("DXVerify requires a live station outside Privacy mode.");
+        }
+        let now = qso_common::now();
+        self.super_hound.as_ref().filter(|s| s.contact.is_none())
+            .and_then(|s| s.candidates.iter().find(|c| Some(c.id) == id && c.fresh(now) && self.super_hound_matches(&c.period)))
+            .and_then(|c| c.verification.as_ref())
+            .ok_or("Choose a current, locally decoded SuperFox frame with a verification code.")?
+            .request()
+    }
+
+    pub(crate) fn super_hound_call(&mut self, id: Option<u64>, now: f64) -> Result<(), &'static str> {
+        let Some(session) = self.super_hound.as_ref().filter(|s| s.contact.is_none()) else {
+            return Err("Enable Super Hound first or finish the current contact.");
+        };
+        let Some(candidate) = session.candidates.iter().find(|c| Some(c.id) == id).cloned()
+            .filter(|c| c.fresh(now) && self.super_hound_matches(&c.period)) else {
+            return Err("Choose a fresh SuperFox decode from this station's radio on the current dial.");
+        };
+        if candidate.verification.as_ref().is_some_and(|v| matches!(v.label(), "invalid" | "checking")) {
+            return Err("Select a fresh frame or wait for DXVerify to finish.");
+        }
+        if Calls::same(&self.s.my_call, &candidate.call)
+            || !self.superfox_permitted(candidate.period)
+            || !self.radio.receive_reading().is_some_and(|r| r.hz == candidate.period.receiver.dial)
+            || (!simulate() && Radio::wsjtx_running())
+        {
+            return Err("Super Hound requires an idle radio on the decode's dial.");
+        }
+        let freq = self.s.tx_freq;
+        // The low end of tx_range is for automatic clear-spot selection.
+        // Super Hound uses the operator's explicit offset.
+        let (_, hi) = self.tx_range(false);
+        if !(200..=hi).contains(&freq) {
+            return Err("Set a transmit offset inside the station's usable audio passband.");
+        }
+        let slot = candidate.period.slot + 1;
+        let start = FtxMode::Ft8.start_of_slot(slot) + FtxMode::TX_START;
+        let ready = now <= start - PTT_LEAD.max(self.s.tx_delay) - 0.2;
+        let timeout = if self.s.watchdog_minutes > 0 {
+            f64::from(self.s.watchdog_minutes) * 60.0
+        } else {
+            superhound::WATCHDOG
+        };
+        let contact = superhound::Contact::new(candidate, Calls::clean(&self.s.my_call), self.s.operating_grid().to_owned(),
+            freq, now, timeout);
+        let plan = contact.plan(slot);
+        if !contact.can_send(slot, now) {
+            return Err("Check the transmit watchdog duration.");
+        }
+        // Verify both forms up front. A packing failure must never turn into truncated free text.
+        let probe = format!("{} {} R-10", contact.target.call, contact.call_sign);
+        for message in [&plan.message, &probe] {
+            let Some((_, packed)) = FtxEncoder::tones(message, FtxMode::Ft8) else {
+                return Err("This callsign pair cannot send the required FT8 messages.");
+            };
+            let tokens = Calls::tokens(&packed);
+            if !tokens.iter().map(|s| Calls::clean(s)).eq(Calls::tokens(message)) {
+                return Err("This callsign pair cannot send the required FT8 messages.");
+            }
+            if tokens.get(1) != Some(&contact.call_sign) || contact.call_sign.contains('/') {
+                return Err("Super Hound needs a callsign that SuperFox can address without a hash.");
+            }
+        }
+        if self.open_tx_audio().is_some() {
+            return Err("Check the station's transmit audio device.");
+        }
+        self.notice = None;
+        self.sequence_epoch += 1;
+        self.phase = if ready {
+            format!("Super Hound calling {}", contact.target.call)
+        } else {
+            format!("Waiting for the next local decode of {}", contact.target.call)
+        };
+        self.log(self.phase.clone());
+        self.super_hound.as_mut().unwrap().contact = Some(contact);
+        self.running = true;
+        if ready {
+            self.schedule_at(plan, now);
+            if !self.tx_slots.contains(&slot) {
+                self.halt_tx();
+                return Err("The Super Hound transmission could not be scheduled.");
+            }
+        }
+        Ok(())
+    }
+
+    fn super_hound_tick(&mut self, now: f64) {
+        let Some(session) = &self.super_hound else { return };
+        if session.receiver != self.receive_identity() || session.epoch != self.receive_epoch()
+            || session.contact.as_ref().is_some_and(|c| !c.alive(now))
+            || self.s.privacy_mode || self.tuner_busy() || self.swr_alert.is_some()
+            || self.wsjtx_running || (!simulate() && !matches!(self.rx.state(), RxState::Running(_)))
+        {
+            self.halt_tx();
+            self.log("Super Hound stopped. Listen for a fresh local decode before calling again.");
+        }
+    }
+
+    fn super_hound_sent(&mut self, sequence: u64, slot: i64, kind: TxKind) {
+        if sequence == self.sequence_epoch {
+            if let Some(contact) = self.super_hound.as_mut().and_then(|s| s.contact.as_mut()) {
+                contact.completed_tx(slot, kind);
+            }
+        }
+    }
+
+    fn superfox_permitted(&self, period: Period) -> bool {
+        !self.s.privacy_mode && !self.shutting_down
+            && !self.wspr_locked() && !self.scout.locked() && crate::sfrx::eligible(&period)
+            && (if self.super_hound.is_some() {
+                !self.tuning && !self.tuner_busy() && !self.radio.transmitting() && !self.tx_queued()
+                    && self.tuner_requested_at.is_none() && self.swr_alert.is_none() && !self.wsjtx_running
+            } else {
+                !self.receiver_busy()
+            })
+    }
+
+    pub(crate) fn superfox_decoded(&mut self, period: Period, sequence: u64, generation: u64, native: bool, output: Option<Vec<qso_ftx::Raw>>, verification: Option<(String, u32)>) {
+        let now = qso_common::now();
+        if simulate() || sequence != self.sequence_epoch || !self.superfox_permitted(period)
+            || !self.super_hound_matches(&period)
+            || !(FtxMode::Ft8.decode_at()..=30.0).contains(&(now - FtxMode::Ft8.start_of_slot(period.slot)))
+            || !self.radio.receive_reading().is_some_and(|r| r.hz == period.receiver.dial)
+            || !self.sfrx.as_ref().is_some_and(|rx| rx.generation == generation)
+        {
+            return;
+        }
+        let failed = output.is_none();
+        let rows: Vec<_> = output.into_iter().flatten()
+            .filter(|row| row.ap == 0 && !row.text.contains("$VERIFY$") && !row.text.ends_with(" verified"))
+            .collect();
+        let candidates = if native { self.super_hound_receive(period, &rows, now) } else { vec![None; rows.len()] };
+        if let (Some(session), Some((call, code))) = (&mut self.super_hound, verification.filter(|_| native)) {
+            if let Some(candidate) = session.candidates.iter_mut().rev().find(|c| {
+                candidates.contains(&Some(c.id)) && c.period.slot == period.slot && c.call == call
+            }) {
+                candidate.verification = crate::fox_verify::Verification::new(&call, period.slot, code);
+            }
+        }
+        if let Some(rx) = &mut self.sfrx {
+            let rows: Vec<_> = rows.into_iter().zip(candidates).collect();
+            rx.install(period, native, &rows, failed);
+        }
+    }
+
+    fn super_hound_receive(&mut self, period: Period, rows: &[qso_ftx::Raw], now: f64) -> Vec<Option<u64>> {
+        let mut ids = vec![None; rows.len()];
+        if !self.super_hound_matches(&period) || !crate::sfrx::eligible(&period) {
+            return ids;
+        }
+        let Some(session) = &mut self.super_hound else { return ids };
+        if let Some(contact) = session.contact.as_mut() {
+            match contact.receive(period.slot, rows, now) {
+                Some(superhound::Outcome::Complete(qso)) => {
+                    self.halt_tx();
+                    self.log_qso(qso);
+                }
+                Some(superhound::Outcome::Transmit(plan)) => {
+                    self.phase = if plan.kind == TxKind::RogerReport {
+                        format!("Super Hound acknowledging {}", contact.target.call)
+                    } else {
+                        format!("Super Hound calling {}", contact.target.call)
+                    };
+                    self.schedule_at(plan, now);
+                }
+                None => {}
+            }
+        } else {
+            session.candidates.retain(|c| c.fresh(now));
+            let mut listed = HashSet::new();
+            for (row, id) in rows.iter().zip(&mut ids) {
+                if let Some(c) = superhound::Candidate::new(next_id(), period, row)
+                    .filter(|c| !Calls::same(&c.call, &self.s.my_call) && listed.insert(c.call.clone()))
+                {
+                    *id = Some(c.id);
+                    session.candidates.push_back(c);
+                    if session.candidates.len() > 120 {
+                        session.candidates.pop_front();
+                    }
+                }
+            }
+        }
+        ids
+    }
+
     // MARK: Start / stop
 
     pub fn start(&mut self) {
@@ -1799,6 +2491,7 @@ impl Inner {
         self.engine.start(qso_common::now(), false);
         self.running = true;
         self.phase = self.engine.phase().to_string();
+        self.ft2_active_dial = (self.mode() == FtxMode::Ft2).then(|| self.dial_hz());
         self.radio.set_dial(self.dial_hz()); // also puts the radio in DATA-USB
         let (op, band, mode) = (self.op_mode().label(), self.band(), self.mode());
         self.log(format!("Started · {op} on {band} {mode}"));
@@ -1821,6 +2514,7 @@ impl Inner {
         self.engine.start(qso_common::now(), true);
         self.running = true;
         self.phase = self.engine.phase().to_string();
+        self.ft2_active_dial = (self.mode() == FtxMode::Ft2).then(|| self.dial_hz());
         self.radio.set_dial(self.dial_hz());
         self.log("Manual · calling CQ (stops after one QSO)");
     }
@@ -1828,7 +2522,17 @@ impl Inner {
     /// Stops the automation. A transmission already on the air finishes (as in WSJT-X); one that
     /// hasn't started yet is cancelled. Halt Tx stops the current one too.
     pub fn stop(&mut self) {
+        self.beacon_stop();
+        if self.super_hound.is_some() {
+            self.halt_tx();
+            self.log("Super Hound stopped.");
+            return;
+        }
         self.sequence_epoch += 1;
+        self.wspr_stop();
+        self.ft2_active_dial = None;
+        self.scout_stop("Survey stopped.", true);
+        self.goals.reset_preference();
         self.engine.stop("Stopped");
         let op = self.op_mode();
         self.engine.set_mode(op);
@@ -1839,7 +2543,7 @@ impl Inner {
     }
 
     /// A transmission is on the air or still to come.
-    fn tx_queued(&self) -> bool {
+    pub(crate) fn tx_queued(&self) -> bool {
         let now = qso_common::now();
         self.pending.iter().any(|p| !p.off.is_cancelled() && p.off_at > now)
     }
@@ -1877,7 +2581,15 @@ impl Inner {
 
     /// Stops transmitting now (and the automation).
     pub fn halt_tx(&mut self) {
+        self.beacon_stop();
+        if self.super_hound.take().is_some() {
+            self.running = false;
+            self.phase = "Stopped".into();
+        }
         self.sequence_epoch += 1;
+        self.wspr_stop();
+        self.ft2_active_dial = None;
+        self.goals.reset_preference();
         self.cancel_pending_tx(true);
         self.pending.clear();
         if self.tuning {
@@ -1890,6 +2602,7 @@ impl Inner {
             self.phase = "Stopped".into();
         }
         self.tx_text.clear();
+        self.scout_stop("Survey stopped with Halt Tx.", true);
     }
 
     /// Drops the station being worked now: the transmission to them stops, even mid-period.
@@ -1912,8 +2625,15 @@ impl Inner {
 
     /// A click on a decode or a roster entry: call that station.
     pub fn call(&mut self, d: Decode) {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+            return;
+        }
         if !self.can_start() {
-            self.notice = Some(if self.radio_connected() {
+            self.notice = Some(if self.mode() == FtxMode::Ft2 && !self.ft2_tx_dial_ready() {
+                "Select an FT2 preset or set a custom FT2 dial.".into()
+            } else if self.mode() == FtxMode::Ft2 && !self.ft2_tx_delay_ready() {
+                "Set Tx delay to 0.4 s or less for FT2.".into()
+            } else if self.radio_connected() {
                 "Set your callsign and grid in Settings first.".into()
             } else {
                 "Connect the radio (Settings › Radio) to call stations.".into()
@@ -1921,7 +2641,10 @@ impl Inner {
             return;
         }
         // A line from before a mode or band change: its period numbers and frequency don't apply.
-        if d.mode != self.mode() || (d.dial_hz != 0 && (d.dial_hz as i64 - self.dial_hz() as i64).abs() >= 500_000) {
+        if d.mode != self.mode()
+            || (d.mode == FtxMode::Ft2 && d.dial_hz != self.dial_hz())
+            || (d.dial_hz != 0 && d.dial_hz.abs_diff(self.dial_hz()) >= 500_000)
+        {
             self.notice = Some(format!("That line is from {} on another band or mode; pick one from now.", d.mode));
             return;
         }
@@ -1961,6 +2684,7 @@ impl Inner {
         self.notice = None;
         if !was_running {
             self.running = true;
+            self.ft2_active_dial = (self.mode() == FtxMode::Ft2).then(|| self.dial_hz());
             self.radio.set_dial(self.dial_hz());
             let c = self.qso_call();
             self.log(format!("Manual · calling {c} (stops after this QSO)"));
@@ -1974,10 +2698,10 @@ impl Inner {
 
     /// How late into a period a transmission may still start (the message start is cut).
     pub fn late_limit(m: FtxMode) -> f64 {
-        if m == FtxMode::Ft8 {
-            2.5
-        } else {
-            1.0
+        match m {
+            FtxMode::Ft8 => 2.5,
+            FtxMode::Ft4 => 1.0,
+            FtxMode::Ft2 => 0.0,
         }
     }
 
@@ -1986,19 +2710,42 @@ impl Inner {
         let m = self.mode();
         let now = qso_common::now();
         let s = m.slot(now);
-        if now > m.start_of_slot(s) + FtxMode::TX_START + Self::late_limit(m) {
+        if m == FtxMode::Ft2 {
+            return self.earliest_ft2_slot(now);
+        }
+        if now > m.start_of_slot(s) + m.tx_start() + Self::late_limit(m) {
             s + 1
         } else {
             s
         }
     }
 
+    fn earliest_ft2_slot(&self, now: f64) -> i64 {
+        let mode = FtxMode::Ft2;
+        let slot = mode.slot(now);
+        // The next slot's preflight deadline can precede the end of this slot.
+        // Leave a little time for the manual sequence and waveform preparation.
+        let missed = (now + 0.03 - self.ft2_tx_times(slot).2) / mode.period();
+        slot + missed.ceil().max(0.0) as i64
+    }
+
+    /// Full FT2 waveform, PTT lead, and enough time to hand the audio and CAT checks off.
+    fn ft2_tx_times(&self, slot: i64) -> (f64, f64, f64) {
+        let m = FtxMode::Ft2;
+        let start = m.start_of_slot(slot);
+        let play_at = start + m.tx_start();
+        let ptt_at = (play_at - PTT_LEAD.max(self.s.tx_delay)).max(start);
+        let deadline = (ptt_at - 0.15).min(play_at - self.tx.latency() - 0.05);
+        (play_at, ptt_at, deadline)
+    }
+
     pub fn set_band(&mut self, b: &str) {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+            return;
+        }
+        self.invalidate_receive();
         if self.radio_connected() {
-            if let Some(hz) = Bands::dial(b, self.mode()) {
-                if Bands::name(hz) != self.band() {
-                    self.receive_epoch += 1;
-                }
+            if let Some(hz) = self.s.dial(b, self.mode()) {
                 // Never retune while keyed or with a transmission queued for the old band.
                 if self.running || self.tuning || self.radio.transmitting() || self.tx_queued() {
                     self.halt_tx();
@@ -2008,34 +2755,40 @@ impl Inner {
                 return;
             }
         }
-        let before = self.band();
         self.s.manual_band = b.to_string();
-        if self.band() != before {
-            self.receive_epoch += 1;
-        }
         self.save("manualBand");
     }
 
     pub fn set_mode(&mut self, m: FtxMode) {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+            return;
+        }
         if m == self.mode() {
             return;
         }
-        self.receive_epoch += 1;
         self.s.mode = m.name().into();
+        self.invalidate_receive();
+        self.goals.reset_preference();
         self.save("mode");
         self.processed.clear();
         if self.running || self.tuning || self.radio.transmitting() || self.tx_queued() {
             self.halt_tx();
         }
+        self.tx_slots.clear();
+        self.sent_in_slot.clear();
         if self.radio_connected() {
-            if let Some(hz) = Bands::dial(&self.band(), m) {
+            if let Some(hz) = self.s.dial(&self.band(), m) {
                 self.radio.set_dial(hz);
             }
         }
     }
 
     pub fn set_op_mode(&mut self, m: OpMode) {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+            return;
+        }
         if self.op_mode() != m {
+            self.goals.reset_preference();
             self.sequence_epoch += 1;
         }
         self.s.op_mode = m.id().into();
@@ -2047,6 +2800,12 @@ impl Inner {
     /// Manual: nothing is called by itself; you pick a station (or Call CQ) and that one QSO is
     /// worked, then it waits for you again. Automatic: Start runs the strategy.
     pub fn set_manual_control(&mut self, on: bool) {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+            return;
+        }
+        if self.s.manual_control != on {
+            self.goals.reset_preference();
+        }
         self.s.manual_control = on;
         self.save("manualControl");
         if on && self.running && !self.engine.is_one_shot() {
@@ -2069,7 +2828,8 @@ impl Inner {
     /// A stream may fail between preparing the waveform and the PTT deadline,
     /// or disappear during a transmission. Reopening it must not resume the plan.
     fn check_tx_output(&mut self) {
-        if (self.tuning || self.tx_queued()) && !self.tx.is_open() {
+        let hound_armed = self.super_hound.as_ref().is_some_and(|s| s.contact.is_some());
+        if (self.tuning || self.tx_queued() || hound_armed) && !self.tx.is_open() {
             self.halt_tx();
             let message = "Tx audio output stopped. Check the device before restarting.";
             self.notice = Some(message.into());
@@ -2077,7 +2837,7 @@ impl Inner {
         }
     }
 
-    fn open_tx_audio(&mut self) -> Option<String> {
+    pub(crate) fn open_tx_audio(&mut self) -> Option<String> {
         if simulate() {
             return None;
         }
@@ -2100,12 +2860,25 @@ impl Inner {
         self.tx.open(&out).err()
     }
 
-    fn gain(&self) -> f32 {
+    pub(crate) fn gain(&self) -> f32 {
         TxAudio::gain_for_attenuation(self.s.attenuation)
     }
 
     fn schedule(&mut self, plan: TxPlan) {
+        self.schedule_at(plan, qso_common::now());
+    }
+
+    fn schedule_at(&mut self, plan: TxPlan, decision_at: f64) {
+        if self.on_wspr_dial() || self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+            return;
+        }
+        let m = self.mode();
         if !self.radio_connected() {
+            return;
+        }
+        if m == FtxMode::Ft2 && (!self.ft2_tx_dial_ready() || !self.ft2_tx_delay_ready()) {
+            self.halt_tx();
+            self.log("FT2 stopped: check the dial and Tx delay before operating.");
             return;
         }
         if !self.tx.is_open() {
@@ -2119,7 +2892,15 @@ impl Inner {
             }
         }
         let now = qso_common::now();
-        let fox = plan.call.as_deref().map(|c| self.engine.is_fox(c, now)).unwrap_or(false);
+        let hound = self.super_hound.as_ref().and_then(|s| s.contact.as_ref());
+        let hound_tx = hound.map(|c| (self.sequence_epoch, c.freq, c.target.period.receiver.dial));
+        if self.super_hound.is_some()
+            && !hound.is_some_and(|c| c.can_send(plan.slot, decision_at)
+                && self.super_hound_matches(&c.target.period) && plan == c.plan(plan.slot))
+        {
+            return;
+        }
+        let fox = hound_tx.is_none() && plan.call.as_deref().is_some_and(|c| self.engine.is_fox(c, now));
         if fox && plan.kind == TxKind::Grid && self.fox_noted != plan.call {
             self.fox_noted = plan.call.clone();
             let c = plan.call.clone().unwrap_or_default();
@@ -2128,7 +2909,7 @@ impl Inner {
         // Before a CQ or a call (Manual or Automatic), never mid-contact: once a station has
         // answered, it is listening for us where we were. Not while a transmission is on the air.
         let on_air = self.pending.iter().any(|p| p.ptt_at <= now && p.off_at > now);
-        if (plan.kind == TxKind::Cq || plan.kind == TxKind::Grid) && (self.s.auto_clear_freq || (fox && self.s.tx_freq < 1000)) && !on_air {
+        if hound_tx.is_none() && (plan.kind == TxKind::Cq || plan.kind == TxKind::Grid) && (self.s.auto_clear_freq || (fox && self.s.tx_freq < 1000)) && !on_air {
             let avoid = if plan.kind == TxKind::Grid {
                 self.engine.target().filter(|t| Calls::same(&t.call, plan.call.as_deref().unwrap_or(""))).map(|t| t.freq)
             } else {
@@ -2158,7 +2939,7 @@ impl Inner {
         }
         // Hound: the R+report goes out on the frequency the Fox called us on; if that try brings
         // no RR73, 300 Hz off it (kept under 900 Hz), as WSJT-X does.
-        let mut freq = self.s.tx_freq;
+        let mut freq = hound_tx.map_or(self.s.tx_freq, |(_, freq, _)| freq);
         if fox && plan.kind == TxKind::RogerReport {
             if let Some(t) = self.engine.target().filter(|t| Calls::same(&t.call, plan.call.as_deref().unwrap_or(""))) {
                 freq = if t.tries <= 1 {
@@ -2171,16 +2952,16 @@ impl Inner {
             }
         }
         let shift = if self.s.split_fake_it && self.radio.split_ready() { split_shift(freq) } else { 0 };
-        let m = self.mode();
         let Some((tones, text)) = FtxEncoder::tones(&plan.message, m) else {
-            self.log(format!("Can't send “{}” (not a valid FT8/FT4 message)", plan.message));
+            self.log(format!("Can't send “{}” (not a valid {} message)", plan.message, m));
             return;
         };
         let mut slot = plan.slot;
         let late_limit = Self::late_limit(m);
-        if now > m.start_of_slot(slot) + FtxMode::TX_START + late_limit {
+        if m != FtxMode::Ft2 && now > m.start_of_slot(slot) + m.tx_start() + late_limit {
+            if hound_tx.is_some() { return; }
             // Too late for that period: the next one of the same parity (computed, not stepped).
-            let behind = ((now - (m.start_of_slot(slot) + FtxMode::TX_START + late_limit)) / m.period()).ceil() as i64;
+            let behind = ((now - (m.start_of_slot(slot) + m.tx_start() + late_limit)) / m.period()).ceil() as i64;
             slot += behind + (behind & 1);
             if slot - plan.slot > 4 {
                 self.log("Transmission for an old period dropped");
@@ -2189,25 +2970,44 @@ impl Inner {
         }
         let sr = self.tx.sample_rate();
         let mut samples = FtxEncoder::audio(&tones, m, (freq - shift) as f64, sr);
-        // Key up well before the audio, as WSJT-X does: relays and the radio's own Tx delay never
-        // clip the first tones.
-        let lead = PTT_LEAD.max(self.s.tx_delay);
-        let mut play_at = m.start_of_slot(slot) + FtxMode::TX_START;
-        if now + lead + 0.05 > play_at {
-            // late: drop the part already gone
-            let skip = ((now + lead + 0.05 - play_at) * sr) as usize;
-            samples.drain(..skip.min(samples.len()));
-            play_at = now + lead + 0.05;
-            if plan.kind != TxKind::Cq || skip > 0 {
-                self.log(format!("Transmission started {:.1} s late (the start of the message is cut)", skip as f64 / sr));
+        // FT2 needs the entire waveform and enough lead for CAT and the audio buffer.
+        let (play_at, ptt_at) = if hound_tx.is_some() {
+            let play_at = m.start_of_slot(slot) + m.tx_start();
+            let ptt_at = play_at - PTT_LEAD.max(self.s.tx_delay);
+            if now > ptt_at - 0.15 || ptt_at < m.start_of_slot(slot) {
+                self.log("Super Hound waiting for another complete receive period.");
+                return;
             }
-        }
+            (play_at, ptt_at)
+        } else if m == FtxMode::Ft2 {
+            let (play_at, ptt_at, deadline) = self.ft2_tx_times(slot);
+            if qso_common::now() > deadline {
+                self.engine.ft2_tx_missed(slot);
+                self.log("FT2 transmission skipped: too late for a full frame.");
+                return;
+            }
+            (play_at, ptt_at)
+        } else {
+            // Preserve the late-start policy for longer modes.
+            let lead = PTT_LEAD.max(self.s.tx_delay);
+            let mut play_at = m.start_of_slot(slot) + m.tx_start();
+            if now + lead + 0.05 > play_at {
+                let skip = ((now + lead + 0.05 - play_at) * sr) as usize;
+                samples.drain(..skip.min(samples.len()));
+                play_at = now + lead + 0.05;
+                if plan.kind != TxKind::Cq || skip > 0 {
+                    self.log(format!("Transmission started {:.1} s late (the start of the message is cut)", skip as f64 / sr));
+                }
+            }
+            let mut ptt_at = m.start_of_slot(slot).max(play_at - lead);
+            if self.radio.is_fx4cr() {
+                ptt_at = ptt_at.max(qso_common::now() + 0.15);
+            }
+            (play_at, ptt_at)
+        };
         let duration = samples.len() as f64 / sr;
-        let mut ptt_at = m.start_of_slot(slot).max(play_at - lead);
-        if self.radio.is_fx4cr() {
-            // Even on a late start leave time for fresh CAT readback before keying.
-            ptt_at = ptt_at.max(qso_common::now() + 0.15);
-        }
+        let dry_run = simulate();
+        let exact = (m == FtxMode::Ft2 || hound_tx.is_some()).then(|| Arc::new(ExactPlayback::default()));
         // On the air with an earlier period's message, or a different split move: end it now.
         if self.pending.iter().any(|p| (p.slot != slot || p.shift != shift) && p.ptt_at <= now && p.off_at > now) {
             self.cancel_pending_tx(true);
@@ -2216,8 +3016,11 @@ impl Inner {
         self.cancel_pending_tx(false);
         // The timer thread may run immediately. Never arm it for a waveform
         // the output refused, or cancel its release after it has already keyed.
-        let dry_run = simulate();
-        if !dry_run && !self.tx.play(&samples, play_at, self.gain()) {
+        let queued = dry_run || match &exact {
+            Some(exact) => self.tx.play_exact(&samples, play_at, self.gain(), exact.clone()),
+            None => self.tx.play(&samples, play_at, self.gain()),
+        };
+        if !queued {
             self.halt_tx();
             self.log("Couldn't play the Tx audio. Stopped.");
             return;
@@ -2234,19 +3037,51 @@ impl Inner {
         // PTT runs on its own timing thread, so a busy station can't make it late; only the
         // display updates come back here.
         let radio = self.radio.clone();
-        let dial = self.dial_hz();
-        let ticket = radio.plan_key(dial, shift as i64, Duration::from_secs_f64((ptt_at - qso_common::now()).max(0.0)));
+        let tx_generation = radio.tx_generation();
+        let dial = hound_tx.map_or_else(|| self.dial_hz(), |(_, _, dial)| dial);
+        let until_key = Duration::from_secs_f64((ptt_at - qso_common::now()).max(0.0));
+        let ticket = if exact.is_some() {
+            radio.plan_exact_key(dial, shift as i64, until_key)
+        } else {
+            radio.plan_key(dial, shift as i64, until_key)
+        };
         let audio_hz = freq - shift;
         let jobs = self.jobs.clone();
+        let tx_delay = self.s.tx_delay;
+        let all_line = format!(
+            "{} {:9.3} Tx {:<4} {:6} {:4.1} {:4} {}",
+            files::all_stamp(m.start_of_slot(slot)), dial as f64 / 1e6, m.name(), 0, 0.0, freq, text,
+        );
+        let kind = plan.kind;
         let off = {
             let radio = radio.clone();
             let jobs = jobs.clone();
+            let exact = exact.clone();
+            let all_line = all_line.clone();
+            let tx = self.tx.clone();
             WorkItem::new(move || {
+                let completed = hound_tx.is_some() && exact.as_ref().is_some_and(|s| dry_run || s.started())
+                    && radio.transmitting() && (dry_run || tx.is_open());
                 radio.key_line(false, 0.0, 0);
+                let sent = dry_run || exact.as_ref().is_none_or(|state| state.started());
+                if sent && exact.is_some() {
+                    files::all_log(vec![all_line]);
+                }
                 let _ = jobs.send(Box::new(move |me: &mut Inner| {
                     me.transmitting = false;
-                    me.add_own_row(slot);
-                    me.note_tx_meters(audio_hz);
+                    if me.radio.tx_generation() == tx_generation && me.mode() == m {
+                        if sent {
+                            me.add_own_row(slot);
+                            me.note_tx_meters(audio_hz);
+                            if let Some((epoch, _, _)) = hound_tx.filter(|_| completed) {
+                                me.super_hound_sent(epoch, slot, kind);
+                            }
+                        } else {
+                            me.not_sent(slot);
+                            if m == FtxMode::Ft2 { me.engine.ft2_tx_missed(slot); }
+                            me.log(format!("{} transmission skipped: the full frame missed the audio deadline.", m.name()));
+                        }
+                    }
                 }));
             })
         };
@@ -2254,7 +3089,14 @@ impl Inner {
             let off = off.clone();
             let text = text.clone();
             let tx = self.tx.clone();
-            let key = radio.scheduled_key_with_check(duration + 1.5, shift as i64, ticket);
+            let exact = exact.clone();
+            let latest = (ptt_at + 0.05).min(play_at - tx_delay);
+            let key = if exact.is_some() {
+                Box::new(radio.scheduled_exact_key(duration + 1.5, shift as i64, ticket, dial, latest))
+                    as Box<dyn FnOnce() -> bool + Send>
+            } else {
+                Box::new(radio.scheduled_key_with_check(duration + 1.5, shift as i64, ticket))
+            };
             WorkItem::new(move || {
                 if !dry_run && !tx.is_open() {
                     radio.cancel_check(ticket);
@@ -2268,12 +3110,18 @@ impl Inner {
                     return;
                 }
                 // Late by more than a moment (the computer slept, say): the audio isn't there; don't key.
-                if qso_common::now() >= play_at + 0.5 {
+                let late = if let Some(state) = &exact {
+                    state.missed() || qso_common::now() > latest
+                } else {
+                    qso_common::now() >= play_at + 0.5
+                };
+                if late {
                     radio.cancel_check(ticket);
                     off.cancel(); // nothing was sent
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
                         me.not_sent(slot);
+                        if m == FtxMode::Ft2 { me.engine.ft2_tx_missed(slot); }
                         me.log(format!("Tx skipped: too late to start “{text}” this period"))
                     }));
                     return;
@@ -2286,44 +3134,79 @@ impl Inner {
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
                         me.not_sent(slot);
+                        if m == FtxMode::Ft2 { me.engine.ft2_tx_missed(slot); }
                         me.log(format!("Tx held: the radio is transmitting by itself (antenna tuner). “{text}” wasn't sent this period"))
                     }));
                     return;
                 }
+                if let Some(state) = &exact {
+                    if !state.claim_key() {
+                        radio.cancel_check(ticket);
+                        off.cancel();
+                        if state.missed() {
+                            tx.stop();
+                            let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                                me.not_sent(slot);
+                                if m == FtxMode::Ft2 { me.engine.ft2_tx_missed(slot); }
+                            }));
+                        }
+                        return;
+                    }
+                }
                 if !key() {
+                    radio.cancel_check(ticket);
                     off.cancel();
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                        if me.mode() != m {
+                            return;
+                        }
                         me.not_sent(slot);
-                        if ticket.is_some() {
+                        if m == FtxMode::Ft2 {
+                            me.stop();
+                            me.log("FT2 stopped: PTT deadline or radio dial verification failed.");
+                        } else if ticket.is_some() {
                             me.stop();
                             me.tx_check_failed();
                         } else {
-                            me.log("Tx skipped because the radio connection or split setting changed");
+                            if hound_tx.is_some() {
+                                me.halt_tx();
+                            }
+                            me.log("Tx skipped because the radio connection, dial or split setting changed");
                         }
                     }));
                     return;
                 }
+                if let Some(state) = &exact {
+                    if qso_common::now() <= play_at - tx_delay {
+                        state.authorize();
+                    }
+                    if state.missed() || qso_common::now() > play_at - tx_delay {
+                        radio.key_line(false, 0.0, 0);
+                        off.cancel();
+                        tx.stop();
+                        let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                            me.not_sent(slot);
+                            if m == FtxMode::Ft2 { me.engine.ft2_tx_missed(slot); }
+                            me.log(format!("{} transmission skipped: PTT preflight missed the audio deadline.", m.name()));
+                        }));
+                        return;
+                    }
+                } else {
+                    files::all_log(vec![all_line]);
+                }
                 timer::log_timing("PTT on", ptt_at);
-                files::all_log(vec![format!(
-                    "{} {:9.3} Tx {:<4} {:6} {:4.1} {:4} {}",
-                    files::all_stamp(m.start_of_slot(slot)),
-                    dial as f64 / 1e6,
-                    m.name(),
-                    0,
-                    0.0,
-                    freq,
-                    text
-                )]);
                 let _ = jobs.send(Box::new(move |me: &mut Inner| {
-                    me.last_tx_at = Some(qso_common::now());
-                    me.tx_text = text;
-                    me.transmitting = true;
+                    if me.radio.tx_generation() == tx_generation {
+                        me.last_tx_at = Some(qso_common::now());
+                        me.tx_text = text;
+                        me.transmitting = true;
+                    }
                 }));
             })
         };
         let off_at = play_at + duration + 0.12;
-        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, ticket, on: on.clone(), off: off.clone() });
+        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, ticket, exact, on: on.clone(), off: off.clone() });
         if self.pending.len() > 20 {
             let n = self.pending.len() - 20;
             self.pending.drain(..n);
@@ -2332,7 +3215,7 @@ impl Inner {
         timer::run_at(off_at, off.clone());
         self.tx_text = text.clone();
         if simulate() {
-            let late = play_at - (m.start_of_slot(slot) + FtxMode::TX_START);
+            let late = play_at - (m.start_of_slot(slot) + m.tx_start());
             self.log(format!(
                 "DRY RUN Tx slot {slot} ({}) “{text}” at {freq} Hz, PTT in {:.2} s{}",
                 if slot & 1 == 0 { "even" } else { "odd" },
@@ -2418,6 +3301,9 @@ impl Inner {
     }
 
     fn start_tune(&mut self) {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+            return;
+        }
         if !self.radio_connected() {
             return;
         }
@@ -2490,6 +3376,9 @@ impl Inner {
 
     /// The radio's automatic antenna tuner.
     pub fn auto_tune(&mut self) {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+            return;
+        }
         if !self.radio_connected() || self.tuning || self.tuner_busy() || self.tuner_requested_at.is_some() {
             return;
         }
@@ -2532,7 +3421,7 @@ impl Inner {
 
     /// Copies station, radio and audio settings from WSJT-X again.
     pub fn import_wsjtx(&mut self) -> bool {
-        if simulate() {
+        if simulate() || self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
             return false;
         }
         let Some(w) = qso_common::WsjtxSettings::load() else {
@@ -2540,6 +3429,7 @@ impl Inner {
             return false;
         };
         let before = self.s.rig_config();
+        self.goals.reset_preference();
         self.s.apply_wsjtx(&w);
         self.save("import");
         self.sync_engine();
@@ -2562,20 +3452,25 @@ impl Inner {
     // MARK: Radio
 
     pub fn connect_radio(&mut self) {
+        if self.beacon.is_some() || self.wspr_locked() || self.scout.active() {
+            return;
+        }
+        self.invalidate_receive();
+        self.goals.reset_preference();
         self.disconnected_by_hand = false;
-        self.receive_epoch += 1;
         self.radio.connect(&self.s.rig_config());
         if simulate() {
-            if let Some(dial) = Bands::dial(&self.s.manual_band, self.mode()) {
+            if let Some(dial) = self.s.dial(&self.s.manual_band, self.mode()) {
                 self.radio.set_dial(dial);
             }
         }
     }
 
     pub fn disconnect_radio(&mut self) {
+        self.invalidate_receive();
         self.disconnected_by_hand = true;
         self.halt_tx();
-        self.receive_epoch += 1;
+        self.scout_stop("Disconnected before the return was verified.", false);
         self.radio.disconnect();
         self.tx.close();
         self.log("Radio disconnected");
@@ -2614,6 +3509,9 @@ impl Inner {
 
     /// Device enumeration and playback must not hold the station lock.
     fn play_sound(&self, name: &str, alarm: Option<u64>) {
+        if alarm.is_none() && (self.beacon.is_some() || self.wspr_locked() || self.scout.active()) {
+            return;
+        }
         if simulate() {
             return;
         }
@@ -2636,20 +3534,27 @@ impl Inner {
         });
     }
 
+    pub(crate) fn pota_action(&mut self, action: &str, value: Option<&str>) -> crate::web::ActionResult {
+        let jobs = self.jobs.clone();
+        crate::pota::perform(self, action, value, &jobs)
+    }
+
     fn start_local_log(&mut self) {
         let jobs = self.jobs.clone();
         match LocalLog::start(files::log_path(), move |update| {
             let _ = jobs.send(Box::new(move |me: &mut Inner| match update {
-                LogUpdate::Saved { count, recovered } => {
+                LogUpdate::Saved { count, recovered, appends } => {
                     if recovered && count > 0 {
                         me.log(format!("Recovered and saved {count} pending QSO(s) to the local log"));
                     }
-                    if me.notice == me.local_log_warning {
-                        me.notice = None;
+                    if count > 0 || appends.is_empty() {
+                        if me.notice == me.local_log_warning {
+                            me.notice = None;
+                        }
+                        me.local_log_warning = None;
                     }
-                    me.local_log_warning = None;
-                    if count > 0 {
-                        me.reload_log();
+                    if count > 0 || !appends.is_empty() {
+                        me.refresh_log(appends, recovered);
                     }
                 }
                 LogUpdate::Warning(text) => {
@@ -2692,11 +3597,10 @@ impl Inner {
         }
         let freq = format!("{:.6}", (q.dial_hz + q.tx_freq.max(0) as u64) as f64 / 1e6);
         let mut fields: Vec<(&str, String)> = vec![("call", q.call.clone()), ("gridsquare", q.grid.clone())];
-        if q.mode == FtxMode::Ft4 {
-            fields.push(("mode", "MFSK".into()));
-            fields.push(("submode", "FT4".into()));
-        } else {
-            fields.push(("mode", "FT8".into()));
+        let (parent, submode) = q.mode.adif_parts();
+        fields.push(("mode", parent.into()));
+        if let Some(submode) = submode {
+            fields.push(("submode", submode.into()));
         }
         fields.extend([
             ("rst_sent", q.sent.clone()),
@@ -2708,23 +3612,41 @@ impl Inner {
             ("band", q.band.clone()),
             ("freq", freq),
             ("station_callsign", self.s.my_call.to_uppercase()),
-            ("my_gridsquare", self.s.my_grid.to_uppercase()),
+            ("my_gridsquare", self.s.operating_grid().to_uppercase()),
         ]);
         if let Some(p) = self.radio.power_w() {
             fields.push(("tx_pwr", format!("{}", p as i64)));
         }
         let record = adif::record(&fields);
-        if !self.local_log.as_ref().is_some_and(|log| log.append(record.clone())) {
+        // Keep park metadata in the station's own journal and log. Other configured
+        // destinations continue to receive the ordinary QSO record.
+        let attribution = self.pota.attribution(&self.s, &q);
+        let wsjtx_log = paths::wsjtx_log();
+        let mirror = (self.s.write_wsjtx_log && !simulate() && wsjtx_log.parent().is_some_and(|d| d.exists()))
+            .then(|| (wsjtx_log, record.clone()));
+        let queued = if let Some(log) = &self.local_log {
+            log.append_with_mirror(attribution.log_record(&record, &fields), mirror)
+        } else {
+            if let Some((path, record)) = mirror {
+                let _ = crate::local_log::append_mirror(&path, &record);
+            }
+            false
+        };
+        if queued {
+            self.pota.queued(attribution);
+            self.goals.pending(&q, &self.cty);
+        } else {
             let text = format!("Couldn't queue {} for the local log. Copy the contact from this session before closing QSO Studio.", q.call);
             self.log(text.clone());
             self.notice = Some(text);
         }
-        let wsjtx_log = paths::wsjtx_log();
-        if self.s.write_wsjtx_log && !simulate() && wsjtx_log.parent().is_some_and(|d| d.exists()) {
-            adif::append(&fields, &wsjtx_log);
-        }
         if self.s.lotw_upload && !simulate() {
-            self.lotw.add(&q.call, &record);
+            if self.s.field_grid.is_none() {
+                self.lotw.add(&q.call, &record);
+            } else {
+                // A saved TQSL station location can sign a field contact at the wrong QTH.
+                self.log("Field grid in use. Upload this contact with the correct LoTW station location.".to_string());
+            }
         }
         let country = self.cty.entity(&q.call).map(|e| e.name.clone());
         self.log(format!(
@@ -2769,27 +3691,55 @@ impl Inner {
         });
     }
 
-    /// Reads the logs again (in the background). Bumped per reload: an older one finishing last
-    /// would put back worked-before sets without the QSO just logged.
+    /// Explicit reloads cover station/ledger changes, imports and manual refresh.
     pub fn reload_log(&mut self) {
+        self.refresh_log(Vec::new(), true);
+    }
+
+    pub(crate) fn refresh_changed_logs(&mut self) {
+        self.refresh_log(Vec::new(), false);
+    }
+
+    fn refresh_log(&mut self, appends: Vec<files::LogAppend>, full: bool) {
+        if self.shutting_down {
+            return;
+        }
+        if self.log_views.is_none() {
+            match log_views::Worker::start(self.jobs.clone(), files::logs_read()) {
+                Ok(worker) => self.log_views = Some(worker),
+                Err(error) => {
+                    self.log(format!("Couldn't start log views ({error})"));
+                    return;
+                }
+            }
+        }
+        self.awards.invalidate();
+        self.awards.stamp = None;
+        let station = self.goals.log_station();
+        let load_goals = self.goals.log_loader(self.awards.ledger.clone());
         self.log_generation += 1;
         let gen = self.log_generation;
         let jobs = self.jobs.clone();
         let cty = self.cty.clone();
-        std::thread::spawn(move || {
-            let st = LogStats::load(&files::logs_read(), &cty);
+        self.log_views.as_ref().unwrap().refresh(appends, full, move |index, appends, full| {
+            let next = index.refresh(appends, full, &cty, &station, qso_common::now());
+            let progress = Arc::new(load_goals(next.goals));
+            let (rebuild, entries) = match next.worked {
+                log_views::Worked::Replace(entries) => (true, entries),
+                log_views::Worked::Append(entries) => (false, entries),
+            };
             let mut cb = HashSet::new();
             let mut calls = HashSet::new();
             let mut ents = HashSet::new();
             let mut eb = HashSet::new();
             let mut gb = HashSet::new();
             let mut grids: HashMap<String, String> = HashMap::new();
-            for e in &st.entries {
+            for e in entries {
                 cb.insert(format!("{}|{}|{}", e.call, e.band, files::utc_day(e.date)));
                 calls.insert(e.call.clone());
-                if let Some(n) = cty.entity(&e.call).map(|x| x.name.clone()) {
-                    eb.insert(format!("{n}|{}", e.band));
-                    ents.insert(n);
+                if let Some(entity) = &e.entity {
+                    eb.insert(format!("{}|{}", entity.name, e.band));
+                    ents.insert(entity.name.clone());
                 }
                 if e.grid.len() >= 4 {
                     gb.insert(format!("{}|{}", grid4(&e.grid), e.band));
@@ -2797,17 +3747,62 @@ impl Inner {
                 }
             }
             let _ = jobs.send(Box::new(move |me: &mut Inner| {
-                if gen != me.log_generation {
-                    return;
+                // The worker posts ordered replacements and deltas. Keep every
+                // worked-before delta even when a newer goal view was requested.
+                if rebuild {
+                    let old_worked = (
+                        std::mem::replace(&mut me.worked_call_band, cb),
+                        std::mem::replace(&mut me.worked_calls, calls),
+                        std::mem::replace(&mut me.worked_entities, ents),
+                        std::mem::replace(&mut me.worked_entity_band, eb),
+                        std::mem::replace(&mut me.worked_grid_band, gb),
+                    );
+                    if let Some(worker) = &me.log_views {
+                        worker.retire(old_worked);
+                    }
+                    // Retain this session's completed contacts, including pending writes.
+                    for q in &me.qsos {
+                        me.worked_call_band.insert(format!("{}|{}|{}", q.call, q.band, files::utc_day(q.start)));
+                        me.worked_calls.insert(q.call.clone());
+                        if let Some(entity) = me.cty.entity(&q.call) {
+                            me.worked_entity_band.insert(format!("{}|{}", entity.name, q.band));
+                            me.worked_entities.insert(entity.name);
+                        }
+                        if q.grid.len() >= 4 {
+                            me.worked_grid_band.insert(format!("{}|{}", grid4(&q.grid), q.band));
+                        }
+                    }
+                } else {
+                    me.worked_call_band.extend(cb);
+                    me.worked_calls.extend(calls);
+                    me.worked_entities.extend(ents);
+                    me.worked_entity_band.extend(eb);
+                    me.worked_grid_band.extend(gb);
                 }
-                me.stats = Arc::new(st);
-                me.worked_call_band = cb;
-                me.worked_calls = calls;
-                me.worked_entities = ents;
-                me.worked_entity_band = eb;
-                me.worked_grid_band = gb;
                 for (k, v) in grids {
                     me.grid_cache.entry(k).or_insert(v);
+                }
+                if gen != me.log_generation {
+                    if let Some(worker) = &me.log_views {
+                        worker.retire((next.stats, next.pota, progress));
+                    }
+                    return;
+                }
+                let old_stats = std::mem::replace(&mut me.stats, next.stats);
+                let old_pota = me.pota.install_log(next.pota);
+                let old_goals = match me.goals.install_log(progress) {
+                    Ok(old) => {
+                        me.awards.stamp = next.stamp.map(Arc::new);
+                        me.awards.invalidate();
+                        old
+                    }
+                    Err(stale) => {
+                        me.refresh_changed_logs();
+                        stale
+                    }
+                };
+                if let Some(worker) = &me.log_views {
+                    worker.retire((old_stats, old_pota, old_goals));
                 }
             }));
         });
@@ -2829,11 +3824,11 @@ impl Inner {
     pub fn log_entries(&self, scope: LogScope, search: &str) -> Vec<LogEntry> {
         let entries = &self.stats.entries;
         let all: Vec<LogEntry> = match scope {
-            LogScope::All => entries.clone(),
+            LogScope::All => entries.iter().map(|entry| (**entry).clone()).collect(),
             // Entries are newest first: read only as far back as the scope goes.
             LogScope::Today => {
                 let d0 = fmt::utc_midnight(qso_common::now());
-                entries.iter().take_while(|e| e.date >= d0).cloned().collect()
+                entries.iter().take_while(|e| e.date >= d0).map(|entry| (**entry).clone()).collect()
             }
             LogScope::Session => {
                 let calls: HashSet<String> = self.qsos.iter().map(|q| format!("{}|{}", q.call, (q.start / 60.0) as i64)).collect();
@@ -2845,7 +3840,7 @@ impl Inner {
                         .iter()
                         .take_while(|e| e.date >= since)
                         .filter(|e| (-2..=2).any(|d| calls.contains(&format!("{}|{}", e.call, (e.date / 60.0) as i64 + d))))
-                        .cloned()
+                        .map(|entry| (**entry).clone())
                         .collect()
                 }
             }
@@ -2914,7 +3909,15 @@ impl Station {
         let port = listener.local_addr()?.port();
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
         let (dec_tx, dec_rx) = mpsc::sync_channel::<DecodeJob>(1);
-        let inner = Arc::new(Mutex::new(Inner::new(settings, origin, jobs_tx.clone(), dec_tx)));
+        let superfox_rx = crate::superfox::SuperFoxRx::from_env(settings.privacy_mode);
+        let mut state = Inner::new(settings, origin, jobs_tx.clone(), dec_tx);
+        state.catalog = Some(Arc::new(crate::catalog::Store::open(files::support_dir())));
+        state.superfox_rx = superfox_rx;
+        match crate::sfrx::AudioRx::from_env(jobs_tx.clone()) {
+            Ok(rx) => state.sfrx = rx,
+            Err(error) => state.log(error),
+        }
+        let inner = Arc::new(Mutex::new(state));
         let diagnostics = inner.lock().unwrap().diagnostics.clone();
         let handler = Arc::new(crate::api::Api { inner: inner.clone(), diagnostics });
         let web = crate::web::WebServer::new(port, local_only, handler);
@@ -2953,7 +3956,11 @@ impl Station {
             crate::platform::on_will_sleep(move || {
                 if let Some(s) = weak.upgrade() {
                     let mut me = s.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if !me.shutting_down && (me.running || me.tuning || me.radio.transmitting() || me.tx_queued()) {
+                    if me.shutting_down {
+                        return;
+                    }
+                    me.wspr_stop();
+                    if me.beacon.is_some() || me.running || me.tuning || me.radio.transmitting() || me.tx_queued() {
                         me.halt_tx();
                         me.log("The computer is going to sleep: stopped transmitting");
                     }
@@ -2975,17 +3982,21 @@ impl Station {
     pub fn shutdown(&self) {
         // Concurrent exit paths wait for the first caller to finish closing the radio.
         let _shutdown = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (closed, local_log) = {
+        let (closed, local_log, history, sfrx) = {
             let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if me.shutting_down {
                 return;
             }
-            (me.shutdown(), me.local_log.clone())
+            (me.shutdown(), me.local_log.clone(), me.history.clone(), me.sfrx.take())
         };
         // Wait outside the station lock. The status flag clears before the CAT worker closes.
         let _ = closed.recv_timeout(Duration::from_secs(1));
         if let Some(log) = local_log {
             log.flush();
+        }
+        history.flush();
+        if let Some(rx) = sfrx {
+            rx.shutdown();
         }
     }
 }
@@ -3047,10 +4058,11 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
             for job in rx {
                 let stamp = job.stamp;
                 let t0 = Instant::now();
-                let m = stamp.mode;
+                let period = stamp.period;
+                let m = period.receiver.mode;
                 let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
                 dec.set_ap(&job.me, &job.dx, job.dx_freq);
-                let (raw, by) = if let Some(j) = jt9.as_ref().filter(|_| job.use_jt9) {
+                let (raw, by) = if let Some(j) = jt9.as_ref().filter(|_| job.use_jt9 && m != FtxMode::Ft2) {
                     let (raw, completed) = j.decode_period(dec, &job.samples, job.depth, &job.ctx);
                     (raw, if completed { "jt9" } else { "own-late" })
                 } else {
@@ -3060,12 +4072,13 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
                 let decodes: Vec<Decode> = raw
                     .iter()
                     .map(|r| {
-                        let mut d = Decode::new(stamp.slot, m, r.snr, r.dt, r.freq, r.text.clone(), stamp.dial);
+                        let mut d = Decode::new(period.slot, m, r.snr, r.dt, r.freq, r.text.clone(), period.receiver.dial);
                         d.ap = r.ap;
                         d
                     })
                     .collect();
-                let _ = jobs.send(Box::new(move |me: &mut Inner| me.decoded(stamp, decodes, ms, by, qso_common::now())));
+                let audio = job.sfrx_generation.map(|generation| (generation, job.samples));
+                let _ = jobs.send(Box::new(move |me: &mut Inner| me.decoded(stamp, decodes, ms, by, qso_common::now(), audio)));
             }
         })
         .expect("decode thread");
@@ -3082,7 +4095,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("qso-{name}-{}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
+                .args(["--exact", test, "--nocapture", "--include-ignored"])
                 .env(CHILD, "1")
                 .env("QSOSTUDIO_SIMULATE", "1")
                 .env("QSO_STUDIO_DATA", &dir)
@@ -3107,7 +4120,7 @@ mod tests {
         if !in_simulated_child("core::tests::dry_run_isolates_station_controls") {
             return;
         }
-        let (jobs, _jobs_rx) = mpsc::channel();
+        let (jobs, jobs_rx) = mpsc::channel();
         let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
         let (settings, origin) = Settings::load();
         let mut station = Inner::new(settings, origin, jobs, decode_tx);
@@ -3203,7 +4216,13 @@ mod tests {
         assert!(phone["audio"]["in"].is_null() && phone["audio"]["out"].is_null());
         assert!(phone["audio"]["sounds"].is_null());
         assert_eq!(phone["log"]["path"], "");
+        exercise_external_rx(&api);
+        exercise_scout(&api);
+        exercise_retired_ft2_controls(&api);
+        exercise_goals(&api, &jobs_rx);
+        exercise_awards(&api, &jobs_rx);
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
+        assert!(api.api("goals", &HashMap::new(), false).is_none());
         assert!(!api.perform("set", Some("depth=1"), false).ok);
         assert!(api.api("settings", &HashMap::new(), false).is_none());
         assert!(api.perform("connect", None, true).ok);
@@ -3222,6 +4241,10 @@ mod tests {
         // The closing station must reject a request arriving before the caller has finished shutdown.
         assert!(!api.perform("connect", None, true).ok);
         assert!(!api.perform("tune", Some("1"), true).ok);
+        for action in ["superHoundDisable", "scoutStop", "goalSave", "historyClear", "potaEnd", "awardPreview"] {
+            let result = api.perform(action, None, true);
+            assert!(!result.ok && result.message.contains("shutting down"), "{action}");
+        }
         assert!(!api.perform("testSound", None, true).ok);
         assert!(!api.perform("set", Some("soundOutput=Simulated speakers"), true).ok);
         assert!(on.is_cancelled() && off.is_cancelled());
@@ -3234,6 +4257,487 @@ mod tests {
         assert!(!api.inner.lock().unwrap().radio.transmitting());
         drop(api); // Join the radio worker before checking the listener.
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    fn exercise_scout(api: &crate::api::Api) {
+        use crate::web::Handler;
+        use serde_json::{json, Value};
+        assert!(api.perform("disconnect", None, true).ok);
+        assert!(api.perform("set", Some("rigType=fx4cr"), true).ok);
+        assert!(api.perform("connect", None, true).ok);
+        let initial: Value = serde_json::from_slice(&api.api("scout", &HashMap::new(), false).unwrap()).unwrap();
+        let bands = initial["bands"].as_array().unwrap();
+        assert!(bands.iter().any(|b| b["band"] == "40m"));
+        assert!(!bands.iter().any(|b| b["band"] == "160m" || b["band"] == "2m"));
+        assert!(initial["readiness"].is_null(), "{initial}");
+        let request = json!({
+            "mode": initial["mode"], "dialHz": initial["dialHz"], "bands": ["40m"], "preset": "quick",
+        }).to_string();
+        let bad_request = json!({"mode":"FT8", "dialHz":13900000, "bands":["20m","20m"], "preset":"quick"}).to_string();
+        assert!(!api.perform("scoutStart", Some(&bad_request), true).ok);
+        let unsupported = request.replace("40m", "160m");
+        let result = api.perform("scoutStart", Some(&unsupported), true);
+        assert!(!result.ok && result.message.contains("FX-4CR"));
+        let stale_key = api.inner.lock().unwrap().radio.scheduled_key(1.0, 0);
+        assert!(!api.perform("scoutStart", Some(&request), false).ok);
+        assert!(api.perform("scoutStart", Some(&request), true).ok);
+        assert!(!api.perform("scoutStart", Some(&request), true).ok);
+        assert!(!api.perform("testSound", None, true).ok);
+        assert!(!api.perform("set", Some("soundOutput="), true).ok);
+        for (action, value) in [("start", None), ("call", Some("1")), ("callStation", Some("K1ABC")),
+            ("callCQ", None), ("tune", Some("1")), ("autotune", None), ("band", Some("40m")),
+            ("mode", Some("FT4")), ("set", Some("depth=2")), ("txFreq", Some("1500"))]
+        {
+            assert!(!api.perform(action, value, false).ok, "{action} bypassed the Scout lock");
+        }
+        {
+            let station = api.inner.lock().unwrap();
+            assert!(!station.radio.scheduled_key(1.0, 0)());
+            station.radio.key_line(true, 1.0, 0);
+            assert!(!station.radio.transmitting());
+            assert!(!station.tx.is_playing());
+            assert!(!station.tx_queued());
+            assert!(!station.running && !station.tuning && station.qsos.is_empty());
+            assert!(station.roster.is_empty() && station.rows.is_empty());
+        }
+        assert!(api.perform("scoutStop", None, false).ok);
+        assert!(api.perform("scoutStop", None, false).ok);
+        let scout: Value = serde_json::from_slice(&api.api("scout", &HashMap::new(), true).unwrap()).unwrap();
+        assert_eq!(scout["survey"]["phase"], "stopped");
+        assert_eq!(scout["dialHz"], initial["dialHz"]);
+        assert!(scout["readiness"].is_null());
+        {
+            let station = api.inner.lock().unwrap();
+            assert!(!stale_key());
+            assert!(!station.radio.transmitting());
+        }
+
+        assert!(api.perform("scoutStart", Some(&request), true).ok);
+        {
+            let mut station = api.inner.lock().unwrap();
+            for _ in 0..20 {
+                station.scout_tick(qso_common::now());
+                if station.radio.dial_hz() != initial["dialHz"].as_u64().unwrap() {
+                    break;
+                }
+            }
+            assert_ne!(station.radio.dial_hz(), initial["dialHz"].as_u64().unwrap());
+        }
+        assert!(api.perform("disconnect", None, true).ok);
+        assert!(api.perform("connect", None, true).ok);
+        assert!(!api.perform("scoutVerify", None, false).ok);
+        assert!(api.perform("scoutVerify", None, true).ok);
+        let scout: Value = serde_json::from_slice(&api.api("scout", &HashMap::new(), true).unwrap()).unwrap();
+        assert_eq!(scout["dialHz"], initial["dialHz"]);
+        assert!(scout["readiness"].is_null());
+    }
+
+    #[test]
+    fn wspr_session_captures_exact_utc_periods_and_enforces_receiver_ownership() {
+        const TEST: &str = "core::tests::wspr_session_captures_exact_utc_periods_and_enforces_receiver_ownership";
+        if !in_simulated_child(TEST) {
+            return;
+        }
+        use crate::web::Handler;
+        use serde_json::{json, Value};
+
+        let (jobs, _jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (settings, origin) = Settings::load();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        let dial = 14_095_600;
+        let start = (qso_common::now() as i64 / 120 + 2) * 120;
+        let end = start + 240;
+        let request = json!({"dialHz": dial, "start": start, "end": end, "upload": false}).to_string();
+        let expected = Arc::new(Mutex::new(None::<Vec<f32>>));
+        let expected_at_rx = Arc::clone(&expected);
+        station.wspr_decoder = Some(crate::wspr::Decoder::with_decode(&station.rx, move |samples| {
+            assert_eq!(samples.len(), 120 * 12_000);
+            if let Some(expected) = expected_at_rx.lock().unwrap().take() {
+                assert!(samples == expected, "captured audio moved across a UTC boundary");
+            }
+            vec![qso_ftx::wspr::Spot {
+                call: "K1ABC".into(), grid: "FN42".into(), dbm: 23, snr: -18, dt: 0.2, hz: 1500.5, drift: 0,
+            }]
+        }).unwrap());
+        let diagnostics = station.diagnostics.clone();
+        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)), diagnostics };
+        let snapshot = || -> Value {
+            serde_json::from_slice(&api.api("wspr", &HashMap::new(), true).unwrap()).unwrap()
+        };
+        assert!(api.perform("set", Some("webEnabled=1"), true).ok);
+        let phone: Value = serde_json::from_slice(&api.api("wspr", &HashMap::new(), false).unwrap()).unwrap();
+        assert_eq!(phone["local"], false);
+        assert!(phone["call"].is_null() && phone["reports"].is_null());
+        assert!(!api.perform("wsprStart", Some(&request), false).ok);
+        assert!(!api.perform("wsprStart", Some(&request), true).ok);
+        let from = api.inner.lock().unwrap().radio.dial_hz();
+        let select = json!({"fromHz":from, "dialHz":dial}).to_string();
+        assert!(!api.perform("wsprDial", Some(&select), false).ok);
+        assert!(!api.perform("wsprDial", Some(&json!({"fromHz":from,"dialHz":1234}).to_string()), true).ok);
+        assert!(api.perform("wsprDial", Some(&select), true).ok);
+        assert!(!api.perform("wsprDial", Some(&select), true).ok, "stale readback");
+        assert!(!api.perform("start", None, true).ok);
+        assert!(!api.perform("wsprReports", Some("K1ABC"), true).ok);
+        let too_short = json!({"dialHz": dial, "start": start, "end": start + 119, "upload": false}).to_string();
+        assert!(!api.perform("wsprStart", Some(&too_short), true).ok);
+        assert!(!api.perform("wsprStart", Some("[]"), true).ok);
+        assert!(snapshot()["ready"].as_bool().unwrap());
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        assert_eq!(snapshot()["active"]["phase"], "scheduled");
+        assert_eq!(snapshot()["active"]["periodStart"], start);
+        assert!(!api.perform("wsprStop", Some("unexpected"), true).ok);
+        assert!(api.perform("wsprStop", None, false).ok);
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        for cmd in ["start", "callCQ", "tune", "autotune", "band", "mode", "scoutStart", "testSound"] {
+            assert!(!api.perform(cmd, None, true).ok, "{cmd}");
+        }
+        {
+            let mut station = api.inner.lock().unwrap();
+            assert!(!station.can_start());
+            station.radio.ptt(true, 0.1, 0);
+            assert!(!station.radio.transmitting());
+            // Nonzero samples just before the slot and after the end distinguish exact cuts.
+            station.rx.inject(12_000, (start - 1) as f64, &[0.25; 12_000]);
+            station.rx.inject(12_000, start as f64, &vec![0.125; 120 * 12_000]);
+            station.rx.inject(12_000, (start + 120) as f64, &[0.25; 12_000]);
+            *expected.lock().unwrap() = Some(station.rx.samples(start as f64, 120 * 12_000));
+            let mut now = qso_common::now();
+            while now < (start + 120) as f64 {
+                now = (now + 2.0).min((start + 120) as f64);
+                station.wspr_tick(now);
+            }
+            assert_eq!(station.wspr_state(now, true)["phase"], "decoding");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while station.wspr_rows.is_empty() {
+                assert!(Instant::now() < deadline, "decoder did not return a row");
+                std::thread::sleep(Duration::from_millis(5));
+                station.wspr_tick(now);
+            }
+            // The second slot resumes after a gap. It must never reach the decoder.
+            station.rx.inject(12_000, (start + 122) as f64, &vec![0.125; 118 * 12_000]);
+            while now < end as f64 + 0.6 {
+                now = (now + 2.0).min(end as f64 + 0.6);
+                station.wspr_tick(now);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while station.wspr_locked() {
+                assert!(Instant::now() < deadline, "schedule did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+                station.wspr_tick(now);
+            }
+            assert_eq!(station.wspr_rows.len(), 1);
+        }
+        let rows = snapshot()["rows"].as_array().unwrap().clone();
+        assert_eq!(rows[0]["utc"], start);
+        assert_eq!(rows[0]["band"], "20m");
+        assert_eq!(rows[0]["dialHz"], dial);
+        assert_eq!(rows[0]["hz"], 14_097_100.5);
+        assert_eq!(rows[0]["call"], "K1ABC");
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(snapshot()["rows"].as_array().unwrap().is_empty());
+        assert!(!api.perform("wsprStart", Some(&request), true).ok);
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        assert!(api.perform("halt", None, false).ok);
+        assert!(snapshot()["active"].is_null());
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        {
+            let mut station = api.inner.lock().unwrap();
+            let read = station.radio.receive_reading().unwrap();
+            assert!(station.radio.scout_simulate_dial(read.generation, dial + 20));
+            station.wspr_tick(qso_common::now());
+            assert!(!station.wspr_locked());
+            station.radio.set_dial(dial);
+        }
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        {
+            let mut station = api.inner.lock().unwrap();
+            station.woke_from_sleep = true;
+            station.tick();
+            assert!(!station.wspr_locked());
+        }
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        assert!(api.perform("disconnect", None, true).ok);
+        assert!(snapshot()["active"].is_null());
+    }
+
+    fn exercise_retired_ft2_controls(api: &crate::api::Api) {
+        use crate::web::Handler;
+        let dial = api.inner.lock().unwrap().radio.dial_hz();
+        let hz = dial.to_string();
+        // A stale browser must not create a hidden session or change the active mode.
+        for local in [true, false] {
+            assert!(!api.perform("ft2Start", Some(&hz), local).ok);
+            assert!(!api.perform("ft2Stop", None, local).ok);
+            assert!(!api.perform("mode", Some("ft2rx"), local).ok);
+        }
+        let station = api.inner.lock().unwrap();
+        assert_eq!(station.radio.dial_hz(), dial);
+        assert!(!station.running && !station.tx_queued() && !station.radio.transmitting());
+    }
+
+    fn exercise_external_rx(api: &crate::api::Api) {
+        use crate::external_rx::{tests::FT2_DECODE, ExternalRx};
+        use crate::web::Handler;
+        use std::net::{Ipv4Addr, UdpSocket};
+
+        let get = |name| -> serde_json::Value {
+            serde_json::from_slice(&api.api(name, &HashMap::new(), true).unwrap()).unwrap()
+        };
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        let original_mode = get("state")["mode"].clone();
+        let receiver = ExternalRx::bind(0).unwrap();
+        let port = receiver.port;
+        api.inner.lock().unwrap().external_rx = Some(receiver);
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.send_to(FT2_DECODE, (Ipv4Addr::LOCALHOST, port)).unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            api.inner.lock().unwrap().tick();
+            if get("state")["versions"]["externalDecodes"] == 1 || Instant::now() >= until {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let snapshot = get("externalDecodes");
+        assert_eq!(snapshot["port"], port);
+        assert_eq!(snapshot["rows"][0]["mode"], "FT2");
+        assert_eq!(snapshot["rows"][0]["offAir"], true);
+        assert_eq!(snapshot["rows"][0]["message"], "CQ K1ABC FN42");
+        assert!(get("decodes")["rows"].as_array().unwrap().is_empty());
+        let state = get("state");
+        assert_eq!(state["mode"], original_mode);
+        assert_eq!(state["running"], false);
+        assert_eq!(state["transmitting"], false);
+
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(get("externalDecodes")["rows"].as_array().unwrap().is_empty());
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        assert!(get("externalDecodes")["rows"].as_array().unwrap().is_empty());
+    }
+
+    // Run inside the existing isolated child, using its real logger, simulated rig and API.
+    fn exercise_goals(api: &crate::api::Api, jobs: &Receiver<Job>) {
+        use crate::web::Handler;
+        use serde_json::{json, Value};
+        let get = |name: &str| -> Value {
+            serde_json::from_slice(&api.api(name, &HashMap::new(), true).unwrap()).unwrap()
+        };
+        let post = |name: &str, payload: &Value, local| api.perform(name, Some(&payload.to_string()), local);
+        for setting in ["privacyMode=0", "myCall=K1ABC", "myGrid=FN42"] {
+            assert!(api.perform("set", Some(setting), true).ok);
+        }
+        assert!(api.perform("connect", None, true).ok);
+        let d = {
+            let mut me = api.inner.lock().unwrap();
+            me.set_manual_control(false);
+            me.set_op_mode(OpMode::Hunt);
+            let mode = me.mode();
+            let d = Decode::new(mode.slot(qso_common::now()), mode, -17, 0., 1234, "CQ JA1ABC PM95", me.dial_hz());
+            me.ingest(std::slice::from_ref(&d));
+            d
+        };
+        let mut draft = json!({
+            "expectedRevision": get("goals")["revision"], "id": null, "label":"Tokyo test", "kind":"grid",
+            "targets":["pm95aa"], "count":1, "bands":[d.band()], "modes":[d.mode.name()],
+            "completion":"watch", "notify":true, "expiresUtc": null
+        });
+        let preview = post("goalPreview", &draft, true);
+        assert!(preview.ok && preview.message.contains("1 matching"), "{}", preview.message);
+        assert!(get("goals")["items"].as_array().unwrap().is_empty());
+        assert!(!post("goalSave", &draft, false).ok);
+        assert!(post("goalSave", &draft, true).ok);
+        assert!(!post("goalSave", &draft, true).ok);
+        assert_eq!(get("state")["cqs"][0]["goalReason"], "Watching · PM95");
+        assert_eq!(get("roster")["entries"][0]["goalGrid"], "PM95");
+        assert_eq!(get("map")["heard"][0]["goalReason"], "Watching · PM95");
+        let choice = || json!({"id": "g1", "expectedRevision": get("goals")["revision"]});
+        let prefer = || {
+            let mut p = choice();
+            p["enabled"] = true.into();
+            assert!(!post("goalPreference", &p, false).ok);
+            let result = post("goalPreference", &p, true);
+            assert!(result.ok, "{}", result.message);
+        };
+        assert!(api.inner.lock().unwrap().context().goal_match.is_none());
+        prefer();
+        {
+            let mut me = api.inner.lock().unwrap();
+            assert!(!me.running && !me.tx_queued() && !me.radio.transmitting());
+            let matches = me.context().goal_match.unwrap();
+            assert!(matches(&d, "JA1ABC", Some("PM95")));
+            assert!(!matches(&Decode { ap: 1, ..d.clone() }, "JA1ABC", Some("PM95")));
+            me.stop();
+            assert!(me.context().goal_match.is_none());
+        }
+        prefer();
+        assert!(post("goalPause", &choice(), false).ok);
+        assert!(get("state")["goal"].is_null());
+        assert!(post("goalActivate", &choice(), false).ok);
+        assert_eq!(get("goals")["prefer"], false);
+        prefer();
+        {
+            let mut me = api.inner.lock().unwrap();
+            me.goals = crate::goals::Goals::open(&files::support_dir(), &me.s, &me.cty);
+        }
+        assert_eq!(get("goals")["prefer"], false);
+        assert_eq!(get("goals")["selectedId"], "g1");
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(get("goals")["items"].as_array().unwrap().is_empty());
+        assert!(get("state")["goal"].is_null());
+        assert_eq!(get("roster")["entries"][0]["goalReason"], "");
+        assert!(!post("goalDelete", &choice(), true).ok);
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        let stale = choice();
+        assert!(api.perform("set", Some("myGrid=FN43"), true).ok);
+        assert!(!post("goalActivate", &stale, true).ok);
+        assert_eq!(get("state")["goal"]["available"], false);
+        assert!(api.perform("set", Some("myGrid=FN42"), true).ok);
+        draft["expectedRevision"] = get("goals")["revision"].clone();
+        draft["id"] = "g1".into();
+        draft["completion"] = "worked".into();
+        assert!(post("goalSave", &draft, true).ok);
+        let wait_for = |key: &str| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while get("state")["goal"][key] != true {
+                let job = jobs.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap();
+                job(&mut api.inner.lock().unwrap());
+            }
+        };
+        wait_for("available");
+        prefer();
+        let now = qso_common::now();
+        api.inner.lock().unwrap().log_qso(QsoRecord {
+            call: "JA1ABC".into(), grid: "PM95".into(), sent: "-17".into(), rcvd: "-10".into(),
+            start: now - 60., end: now, band: d.band(), mode: d.mode, dial_hz: d.dial_hz,
+            tx_freq: 1000, manual: true, answered_cq: false,
+        });
+        assert_eq!(get("state")["goal"]["status"], "Logged · Saving");
+        wait_for("complete");
+        assert_eq!(get("goals")["prefer"], false);
+        assert_eq!(get("state")["goal"]["notice"], "Goal complete");
+        assert_eq!(get("roster")["entries"][0]["goalReason"], "");
+        assert!(!post("goalDelete", &choice(), false).ok);
+        assert!(post("goalDelete", &choice(), true).ok);
+        assert!(get("goals")["items"].as_array().unwrap().is_empty());
+    }
+
+    fn exercise_awards(api: &crate::api::Api, jobs: &Receiver<Job>) {
+        use crate::web::Handler;
+        use qso_common::adif;
+        use serde_json::{json, Value};
+        let get = |name: &str, pairs: &[(&str, &str)], local| -> Value {
+            let q = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            serde_json::from_slice(&api.api(name, &q, local).unwrap()).unwrap()
+        };
+        let awards = || get("awards", &[], true);
+        let wait = |check: &dyn Fn() -> bool| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !check() {
+                let job = jobs.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap();
+                job(&mut api.inner.lock().unwrap());
+            }
+        };
+
+        let local_log = files::log_path();
+        let bits = std::fs::read(&local_log).unwrap();
+        let upload_queue = files::support_dir().join("lotw_queue.json");
+        std::fs::write(&upload_queue, b"[]").unwrap();
+        let upload_bits = std::fs::read(&upload_queue).unwrap();
+        let imports = files::support_dir().join("imports");
+        std::fs::create_dir_all(&imports).unwrap();
+        let path = imports.join("lotw.adi");
+        let qso = adif::parse_strict(&bits).pop().unwrap();
+        let mut fields: Vec<_> = qso.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
+        fields.retain(|(key, _)| *key != "lotw_qsl_rcvd" && *key != "qsl_rcvd");
+        fields.push(("qsl_rcvd", "Y".into()));
+        let report = format!("<programid:4>LoTW <app_lotw_numrec:1>1 <eoh>\n{}", adif::record(&fields));
+        std::fs::write(&path, &report).unwrap();
+        assert!(!api.perform("awardPreviewImport", None, false).ok);
+        assert!(!api.perform("awardDownload", Some("{}"), true).ok);
+        assert_eq!(awards()["downloadEnabled"], false);
+
+        let preview = || {
+            let result = api.perform("awardPreviewImport", None, true);
+            assert!(result.ok, "{}", result.message);
+            let p = awards()["preview"].clone();
+            assert!(p["id"].is_string());
+            assert!(get("awards", &[], false)["preview"].is_null());
+            p
+        };
+        let apply = |p: &Value, local| {
+            api.perform("awardApplyImport", Some(&json!({"id": p["id"], "revision": p["revision"]}).to_string()), local)
+        };
+        let stale = preview();
+        assert_eq!(stale["matched"], 1);
+        assert!(!apply(&stale, false).ok);
+        std::fs::write(&path, format!("{report}\n")).unwrap();
+        assert!(!apply(&stale, true).ok, "a changed import file invalidates the preview");
+        assert!(!files::support_dir().join("confirmations-v1.json").exists());
+
+        let current = preview();
+        let draft = json!({
+            "expectedRevision":get("goals", &[], true)["revision"], "id":null, "label":"Tokyo confirmations",
+            "kind":"grid", "targets":["PM95"], "count":1, "bands":[qso["band"]], "modes":[qso["mode"]],
+            "completion":"confirmed", "notify":true, "expiresUtc":null,
+        });
+        let saved = api.perform("goalSave", Some(&draft.to_string()), true);
+        assert!(saved.ok, "{}", saved.message);
+        let applied = apply(&current, true);
+        assert!(applied.ok, "{}", applied.message);
+        assert!(!apply(&current, true).ok);
+        wait(&|| awards()["hasConfirmations"] == true && get("state", &[], true)["goal"]["complete"] == true);
+        let details = get("awards", &[("program", "grid"), ("unit", "PM95")], true);
+        assert_eq!(details["contacts"][0]["confirmed"], true);
+        assert_eq!(details["contacts"][0]["confirmationSources"], json!(["LoTW report"]));
+        assert_eq!(get("log", &[("scope", "all")], true)["entries"][0]["confirmed"], true);
+        assert_eq!(preview()["unchanged"], 1);
+        assert_eq!(std::fs::read(&local_log).unwrap(), bits);
+        assert_eq!(std::fs::read(&upload_queue).unwrap(), upload_bits);
+
+        {
+            let mut me = api.inner.lock().unwrap();
+            me.awards = crate::awards::Awards::open(&files::support_dir());
+            me.reload_log();
+        }
+        wait(&|| api.inner.lock().unwrap().awards.stamp.is_some());
+        assert_eq!(get("awards", &[("program", "grid"), ("unit", "PM95")], true)["contacts"][0]["confirmed"], true);
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert_eq!(awards()["hidden"], true);
+        assert!(get("awards", &[("program", "grid"), ("unit", "PM95")], false)["contacts"].as_array().unwrap().is_empty());
+        assert!(get("log", &[("scope", "all")], true)["entries"][0]["confirmed"].is_null());
+        assert!(!api.perform("awardPreviewImport", None, true).ok);
+    }
+    #[test]
+    fn catalog_actions_and_results_are_local_and_respect_privacy() {
+        if !in_simulated_child("core::tests::catalog_actions_and_results_are_local_and_respect_privacy") {
+            return;
+        }
+        use crate::web::Handler;
+        let (jobs, _jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.web_enabled = true;
+        settings.privacy_mode = false;
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        station.catalog = Some(Arc::new(crate::catalog::Store::open(files::support_dir())));
+        let connected = station.radio_connected();
+        let diagnostics = station.diagnostics.clone();
+        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)), diagnostics };
+        let query = HashMap::new();
+        let input = r#"{"program":"sota","reference":"W1/HA-001","latitude":45.5,"longitude":-70.0}"#;
+        assert!(api.api("catalog", &query, false).is_none());
+        assert!(!api.perform("catalogSave", Some(input), false).ok);
+        assert!(api.perform("catalogSave", Some(input), true).ok);
+        let view: serde_json::Value = serde_json::from_slice(&api.api("catalog", &query, true).unwrap()).unwrap();
+        assert_eq!(view["items"][0]["reference"], "W1/HA-001");
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(api.api("catalog", &query, true).is_none());
+        assert!(!api.perform("catalogSave", Some(input), true).ok);
+        let station = api.inner.lock().unwrap();
+        assert_eq!(station.radio_connected(), connected);
+        assert!(!station.tx_queued());
     }
 
     #[test]
@@ -3261,6 +4765,135 @@ mod tests {
         }
         assert!(!station.is_tx_slot(slot));
         assert!(station.last_tx_at.is_none());
+    }
+
+    #[test]
+    fn beacon_requires_local_confirmation_and_halts_on_station_interlocks() {
+        if !in_simulated_child("core::tests::beacon_requires_local_confirmation_and_halts_on_station_interlocks") {
+            return;
+        }
+        use crate::web::Handler;
+        let (jobs, _jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42ab".into();
+        settings.web_enabled = true;
+        settings.privacy_mode = false;
+        let station = Inner::new(settings, origin, jobs, decode_tx);
+        let dial = 14_095_600;
+        station.radio.set_dial(dial);
+        let diagnostics = station.diagnostics.clone();
+        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)), diagnostics };
+        let request = r#"{"dialHz":14095600,"call":"K1ABC","grid":"FN42","hz":1500,"dbm":20,"percent":25,"periods":2}"#;
+        assert!(!api.perform("beaconStart", Some(request), false).ok);
+        let wrong_dial = request.replace("14095600", "14095601");
+        assert!(!api.perform("beaconStart", Some(&wrong_dial), true).ok);
+        let wrong_call = request.replace("K1ABC", "K9ABC");
+        assert!(!api.perform("beaconStart", Some(&wrong_call), true).ok);
+        let wrong_grid = request.replace("FN42", "FN43");
+        assert!(!api.perform("beaconStart", Some(&wrong_grid), true).ok);
+        let start = || {
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                let result = api.perform("beaconStart", Some(request), true);
+                if result.ok || !result.message.contains("completing earlier work") || Instant::now() >= until {
+                    assert!(result.ok, "{}", result.message);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        start();
+        assert!(!api.perform("beaconStart", Some(request), true).ok);
+        for action in ["start", "callCQ", "callStation", "tune", "autotune", "mode", "scoutStart", "band", "testSound", "connect"] {
+            assert!(!api.perform(action, None, true).ok, "{action}");
+        }
+        assert!(!api.perform("set", Some("txDelay=0.1"), true).ok);
+        assert!(api.perform("halt", None, false).ok);
+        assert!(api.inner.lock().unwrap().beacon.is_none());
+
+        start();
+        assert!(!api.perform("beaconStop", Some("bad value"), false).ok);
+        assert!(api.perform("beaconStop", None, false).ok);
+
+        // Drive only the receive side with synthetic UTC. Never arm a PTT timer.
+        start();
+        {
+            let mut station = api.inner.lock().unwrap();
+            let start = station.beacon_state()["start"].as_i64().unwrap();
+            let mut now = qso_common::now();
+            let wave = qso_ftx::wspr::encode("W9XYZ", "EN50", 23, 1490.0, 12_000.0).unwrap();
+            let mut samples = vec![0.0; 120 * 12_000];
+            samples[12_000..12_000 + wave.len()].copy_from_slice(&wave);
+            for utc in [start, start + 120] {
+                station.rx.inject(12_000, utc as f64, &samples);
+                while now < (utc + 120) as f64 {
+                    now = (now + 2.0).min((utc + 120) as f64);
+                    station.wspr_tick(now);
+                }
+                if utc == start {
+                    assert!(station.wspr_rows.is_empty());
+                    assert!(station.beacon.is_some());
+                }
+            }
+            // Flush the resampler past the last slot and advance through the input grace period.
+            station.rx.inject(12_000, (start + 240) as f64, &[0.001; 12_000]);
+            now += 0.6;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while station.beacon.is_some() {
+                assert!(Instant::now() < deadline, "last receive period did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+                station.wspr_tick(now);
+            }
+            assert!(station.wspr.is_none());
+            assert_eq!(station.wspr_rows.len(), 1);
+            assert_eq!(station.wspr_rows[0].utc, start + 120);
+            assert_eq!(station.wspr_rows[0].call, "W9XYZ");
+            assert!(station.qsos.is_empty());
+        }
+
+        for interlock in ["dial", "reconnect", "sleep", "swr", "disconnect", "stop", "privacy"] {
+            start();
+            match interlock {
+                "dial" => {
+                    let mut station = api.inner.lock().unwrap();
+                    station.radio.set_dial(dial + 1);
+                    station.beacon_tick(qso_common::now());
+                    station.radio.set_dial(dial);
+                }
+                "reconnect" => {
+                    let mut station = api.inner.lock().unwrap();
+                    station.radio.disconnect();
+                    station.radio.connect(&station.s.rig_config());
+                    station.radio.set_dial(dial);
+                    station.beacon_tick(qso_common::now());
+                }
+                "sleep" => {
+                    let mut station = api.inner.lock().unwrap();
+                    station.woke_from_sleep = true;
+                    station.tick();
+                }
+                "swr" => {
+                    let mut station = api.inner.lock().unwrap();
+                    station.trip_swr(6.0, 3.0);
+                    station.swr_alert = None;
+                }
+                "disconnect" => {
+                    assert!(api.perform("disconnect", None, true).ok);
+                    let mut station = api.inner.lock().unwrap();
+                    station.connect_radio();
+                    station.radio.set_dial(dial);
+                }
+                "stop" => assert!(api.perform("beaconStop", None, true).ok),
+                "privacy" => assert!(api.perform("set", Some("privacyMode=1"), true).ok),
+                _ => unreachable!(),
+            }
+            let station = api.inner.lock().unwrap();
+            assert!(station.beacon.is_none());
+            assert!(!station.radio.transmitting() && !station.tx_queued());
+            assert!(station.rows.is_empty() && station.qsos.is_empty());
+        }
     }
 
     #[test]
@@ -3302,6 +4935,140 @@ mod tests {
     }
 
     #[test]
+    fn super_hound_completes_one_ft8_contact_on_the_original_offset() {
+        if !in_simulated_child("core::tests::super_hound_completes_one_ft8_contact_on_the_original_offset") {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        settings.mode = "FT8".into();
+        settings.tx_freq = 700;
+        settings.auto_clear_freq = true;
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        let dial = station.dial_hz();
+        assert!(station.super_hound_enable(Some(dial + 1)).is_err());
+        assert!(station.super_hound_enable(Some(dial)).is_ok());
+        assert!(!station.web_perform("start", None).ok);
+        assert!(!station.web_perform("callCQ", None).ok);
+        assert!(!station.web_perform("txFreq", Some("1600")).ok);
+        assert!(station.super_hound_call(Some(12345), qso_common::now()).is_err());
+
+        let mode = FtxMode::Ft8;
+        // Put the slots ahead of wall clock time. Drive the existing timing work items
+        // explicitly on the simulated radio and use a slot-relative receive clock.
+        let base = (mode.slot(qso_common::now()) + 4) & !1;
+        let period = |slot| Period {
+            receiver: station.receive_identity(), epoch: station.receive_epoch(),
+            slot, excluded: None, scout: None,
+        };
+        let (cq, unrelated, report, early, wrong, ack) = (
+            period(base), period(base + 2), period(base + 4), period(base + 6),
+            period(base + 8), period(base + 10),
+        );
+        let at = |slot| mode.start_of_slot(slot) + 14.0;
+        let raw = |text: &str| qso_ftx::Raw { text: text.into(), snr: -11, dt: 0.1, freq: 750, ap: 0 };
+        assert_eq!(station.super_hound_receive(cq, &[raw("TXT CQ K8R AP09")], at(cq.slot)), vec![None]);
+        assert_eq!(station.super_hound_receive(cq, &[raw("<...> K8R -05")], at(cq.slot)), vec![None]);
+        let wrong_dial = Period { receiver: ReceiveIdentity { dial: dial + 1, ..cq.receiver }, ..cq };
+        assert_eq!(station.super_hound_receive(wrong_dial, &[raw("CQ K8R AP09")], at(cq.slot)), vec![None]);
+        let id = station.super_hound_receive(cq, &[raw("CQ K8R AP09")], at(cq.slot))[0].unwrap();
+        assert!(station.super_hound_call(Some(id), at(cq.slot) + 50.0).is_err());
+        // A late click is deliberate but cannot start a transmission from the old slot.
+        assert!(station.super_hound_call(Some(id), at(cq.slot) + 9.0).is_ok());
+        assert!(station.pending.is_empty());
+
+        let run_tx = |me: &mut Inner, slot, message| {
+            assert_eq!(me.sent_in_slot.get(&slot), Some(&(String::from(message), 700)));
+            assert_eq!(slot % 2, 1);
+            let pending = me.pending.last().unwrap();
+            let (on, off) = (pending.on.clone(), pending.off.clone());
+            on.perform();
+            assert!(me.radio.transmitting());
+            off.perform();
+            assert!(!me.radio.transmitting());
+            while let Ok(job) = jobs_rx.try_recv() {
+                job(me);
+            }
+        };
+
+        station.super_hound_receive(unrelated, &[raw("K1ABC K9ABC -04")], at(unrelated.slot));
+        assert!(station.pending.is_empty());
+        station.super_hound_receive(report, &[raw("CQ K8R AP09")], at(report.slot));
+        run_tx(&mut station, report.slot + 1, "K8R K1ABC FN42");
+
+        // Ordinary FT8, ALL.TXT and UDP activity do not enter the local SuperFox decoder path.
+        // Even a matching ordinary FT8 report must not advance this contact.
+        let forged = Decode::new(early.slot, mode, -10, 0.1, 750, "K1ABC K8R -06", dial);
+        station.run_engine(early.slot, vec![forged], true);
+        assert!(!station.sent_in_slot.contains_key(&(early.slot + 1)));
+        station.super_hound_receive(early, &[
+            raw("K1ABC K8R RR73"), raw("K2ABC K8R -07"), raw("K1ABC K8R -05"),
+        ], at(early.slot));
+        assert!(station.qsos.is_empty());
+        run_tx(&mut station, early.slot + 1, "K8R K1ABC R-11");
+
+        station.super_hound_receive(wrong, &[
+            raw("K1ABC K8R/P RR73"), raw("K2ABC K8R RR73"),
+        ], at(wrong.slot));
+        assert!(station.qsos.is_empty());
+        station.super_hound_receive(ack, &[raw("K1ABC K8R RR73")], at(ack.slot));
+        station.super_hound_receive(ack, &[raw("K1ABC K8R RR73")], at(ack.slot));
+        assert!(!station.running && station.super_hound.is_none());
+        assert_eq!(station.qsos.len(), 1);
+        let q = &station.qsos[0];
+        assert_eq!((q.call.as_str(), q.grid.as_str(), q.sent.as_str(), q.rcvd.as_str()), ("K8R", "AP09", "-11", "-05"));
+        assert_eq!((q.mode, q.dial_hz, q.tx_freq), (mode, dial, 700));
+        assert!(q.manual && q.answered_cq);
+        station.local_log.as_ref().unwrap().flush();
+        let records = adif::parse(&std::fs::read(files::log_path()).unwrap());
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!((&record["call"][..], &record["mode"][..], &record["rst_sent"][..],
+            &record["rst_rcvd"][..]), ("K8R", "FT8", "-11", "-05"));
+        assert_eq!(record["freq"], format!("{:.6}", (dial + 700) as f64 / 1e6));
+    }
+
+    #[test]
+    fn super_hound_halts_on_a_dial_change_before_keying() {
+        if !in_simulated_child("core::tests::super_hound_halts_on_a_dial_change_before_keying") {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        settings.mode = "FT8".into();
+        settings.tx_freq = 1_300;
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        let dial = station.dial_hz();
+        assert!(station.super_hound_enable(Some(dial)).is_ok());
+        let mode = FtxMode::Ft8;
+        let slot = (mode.slot(qso_common::now()) + 4) & !1;
+        let period = Period { receiver: station.receive_identity(), epoch: station.receive_epoch(),
+            slot, excluded: None, scout: None };
+        let now = mode.start_of_slot(slot) + 14.0;
+        let row = qso_ftx::Raw { text: "CQ K8R AP09".into(), snr: -12, dt: 0.1, freq: 750, ap: 0 };
+        let id = station.super_hound_receive(period, &[row], now)[0].unwrap();
+        assert!(station.super_hound_call(Some(id), now).is_ok());
+        let pending = station.pending.last().unwrap();
+        let (on, off) = (pending.on.clone(), pending.off.clone());
+        station.radio.set_dial(dial + 100);
+        on.perform();
+        assert!(!station.radio.transmitting());
+        assert!(off.is_cancelled());
+        while let Ok(job) = jobs_rx.try_recv() {
+            job(&mut station);
+        }
+        assert!(station.super_hound.is_none());
+        assert!(!station.is_tx_slot(slot + 1));
+        assert!(station.super_hound_call(Some(id), now).is_err());
+    }
+
+    #[test]
     fn stale_decoder_batches_leave_the_current_sequence_alone() {
         if !in_simulated_child("core::tests::stale_decoder_batches_leave_the_current_sequence_alone") {
             return;
@@ -3316,28 +5083,28 @@ mod tests {
         let slot = 1200;
         let at = mode.start_of_slot(slot) + mode.decode_at();
         let add_cq = |stamp: DecodeStamp, message: &str| {
-            Decode::new(stamp.slot, stamp.mode, -10, 0.1, 1200, message, stamp.dial)
+            Decode::new(stamp.period.slot, stamp.period.receiver.mode, -10, 0.1, 1200, message, stamp.period.receiver.dial)
         };
 
         let stamp = station.decode_stamp(slot, mode);
         station.set_band("40m");
         assert_eq!(station.band(), "40m");
-        station.decoded(stamp, Vec::new(), 1, "own", at);
+        station.decoded(stamp, Vec::new(), 1, "own", at, None);
         assert_eq!(station.last_decode_ms, 0);
         station.set_band("20m");
-        station.decoded(stamp, vec![add_cq(stamp, "CQ W1AAA FN31")], 1, "own", at);
+        station.decoded(stamp, vec![add_cq(stamp, "CQ W1AAA FN31")], 1, "own", at, None);
         assert!(station.rows.is_empty());
 
         let stamp = station.decode_stamp(slot, mode);
         station.set_mode(FtxMode::Ft4);
         station.set_mode(mode);
-        station.decoded(stamp, Vec::new(), 1, "own", at);
+        station.decoded(stamp, Vec::new(), 1, "own", at, None);
         assert_eq!(station.last_decode_ms, 0);
 
         let stamp = station.decode_stamp(slot, mode);
         station.disconnect_radio();
         station.connect_radio();
-        station.decoded(stamp, Vec::new(), 1, "own", at);
+        station.decoded(stamp, Vec::new(), 1, "own", at, None);
         assert_eq!(station.last_decode_ms, 0);
 
         station.set_op_mode(OpMode::Hunt);
@@ -3347,30 +5114,334 @@ mod tests {
         let cq = add_cq(stamp, "CQ W1AAA FN31");
         let mut ap = add_cq(stamp, "K1ABC W1BBB -08");
         ap.ap = 1;
-        station.decoded(stamp, vec![cq.clone(), ap], 1, "own", at);
+        station.decoded(stamp, vec![cq.clone(), ap], 1, "own", at, None);
         assert_eq!(station.rows.len(), 1);
         assert_eq!(station.rows[0].message, cq.message);
         assert!(station.engine.target().is_none());
         assert!(station.engine.plan().is_none());
 
-        let stamp = station.decode_stamp(slot, mode);
-        let late = mode.start_of_slot(slot + 1) + mode.decode_at();
-        station.decoded(stamp, vec![cq.clone()], 2, "own", late);
+        // A duplicate completion from the same period cannot re-enter the engine.
+        station.decoded(stamp, vec![cq], 2, "own", at, None);
+        assert_eq!(station.rows.len(), 1);
+        assert!(station.engine.target().is_none());
+        let stamp = station.decode_stamp(slot + 1, mode);
+        let late = mode.start_of_slot(slot + 2) + mode.decode_at();
+        station.decoded(stamp, vec![add_cq(stamp, "CQ W1AAA FN31")], 2, "own", late, None);
         assert_eq!(station.rows.len(), 2);
         assert!(station.engine.target().is_none());
 
         // A fresh callback can still reach the sequencer. Keep the station out of the
         // scheduling branch because this synthetic period is unrelated to the wall clock.
         station.running = false;
-        station.decoded(stamp, vec![cq], 3, "own", at);
+        let stamp = station.decode_stamp(slot + 2, mode);
+        station.decoded(stamp, vec![add_cq(stamp, "CQ W1AAA FN31")], 3, "own", late, None);
         assert_eq!(station.qso_call(), "W1AAA");
 
-        let stamp = station.decode_stamp(slot + 1, mode);
+        let stamp = station.decode_stamp(slot + 3, mode);
         station.skip();
         let cq = add_cq(stamp, "CQ W1BBB FN32");
-        station.decoded(stamp, vec![cq], 4, "own", at + mode.period());
+        station.decoded(stamp, vec![cq], 4, "own", late + mode.period(), None);
         assert!(station.engine.target().is_none());
         assert!(station.engine.plan().is_none());
+    }
+
+    #[test]
+    fn ft2_decodes_native_audio_while_stopped_and_waits_for_a_call() {
+        if !in_simulated_child("core::tests::ft2_decodes_native_audio_while_stopped_and_waits_for_a_call") {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, decode_rx) = mpsc::sync_channel(1);
+        spawn_decoder(jobs.clone(), decode_rx);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        assert!(station.web_perform("mode", Some("FT2")).ok);
+        let mode = FtxMode::Ft2;
+        let preset = 14_084_000;
+        assert_eq!(station.dial_hz(), preset);
+        assert!(!station.web_perform("ft2Dial", Some("5357000")).ok);
+        let custom = 14_085_000;
+        assert!(station.web_perform("ft2Dial", Some("14085000")).ok);
+        assert_eq!(station.dial_hz(), custom);
+        assert!(station.can_start());
+        let slot = mode.slot(qso_common::now()) - 2;
+        let at = mode.start_of_slot(slot);
+        let (tones, message) = FtxEncoder::tones("CQ DL1XYZ JO31", mode).unwrap();
+        let waveform = FtxEncoder::audio(&tones, mode, 1234.0, RxAudio::RATE);
+        let mut audio = vec![0.; ((mode.decode_at() + 0.1) * RxAudio::RATE) as usize];
+        let offset = (mode.tx_start() * RxAudio::RATE).round() as usize;
+        audio[offset..offset + waveform.len()].copy_from_slice(&waveform);
+        station.rx.inject(12_000, at, &audio);
+        station.reception.observe(station.receive_identity(), at, false);
+        station.finish_slot(slot, mode);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !station.rows.iter().any(|r| r.message == message) {
+            let job = jobs_rx.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap();
+            job(&mut station);
+        }
+        assert_eq!(station.decoder_in_use, "QSO Studio");
+        let row = station.rows.iter().find(|r| r.message == message).unwrap();
+        let heard = row.decode.clone().unwrap();
+        assert_eq!(heard.mode, mode);
+        assert_eq!(heard.dial_hz, custom);
+        assert!((heard.freq - 1234).abs() <= 5);
+        assert!(station.engine.plan().is_none(), "the stale slot cannot plan a transmission");
+
+        assert!(station.can_start());
+        assert!(!station.running && !station.tx_queued() && !station.radio.transmitting());
+
+        // Preflight for the upcoming slot closes before the preceding slot ends.
+        let upcoming = slot + 1;
+        let cutoff = station.ft2_tx_times(upcoming).2;
+        assert_eq!(station.earliest_ft2_slot(cutoff - 0.1), upcoming);
+        assert_eq!(station.earliest_ft2_slot(cutoff + 0.01), upcoming + 1);
+
+        // An operator click on the CQ schedules a future slot of the opposite parity.
+        station.call(heard);
+        let pending = station.pending.last().unwrap();
+        assert_eq!(pending.slot & 1, (slot + 1) & 1);
+        assert_eq!(pending.ptt_at, station.ft2_tx_times(pending.slot).1);
+        assert!(pending.off_at < mode.start_of_slot(pending.slot + 1));
+        let (on, off) = (pending.on.clone(), pending.off.clone());
+        station.halt_tx();
+        assert!(on.is_cancelled() && off.is_cancelled());
+        assert!(!station.tx_queued() && !station.radio.transmitting());
+
+        let late = mode.slot(qso_common::now()) - 1;
+        station.schedule(TxPlan { slot: late, message: "CQ K1ABC FN42".into(), kind: TxKind::Cq, call: None });
+        assert!(!station.tx_queued() && !station.is_tx_slot(late));
+        assert!(station.events.iter().any(|e| e.text.contains("too late for a full frame")));
+
+        station.radio.set_dial(14_074_000);
+        assert!(!station.can_start());
+        station.start();
+        assert!(!station.running);
+    }
+
+    #[test]
+    #[ignore = "uses timed 3.75-second slots through the dry-run station"]
+    fn ft2_timed_station_contact_with_native_peer() {
+        const NAME: &str = "core::tests::ft2_timed_station_contact_with_native_peer";
+        if !in_simulated_child(NAME) {
+            return;
+        }
+        let mode = FtxMode::Ft2;
+        let dial = 14_084_000;
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, decode_rx) = mpsc::sync_channel(1);
+        spawn_decoder(jobs.clone(), decode_rx);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        settings.op_mode = OpMode::Hunt.id().into();
+        settings.manual_control = false;
+        settings.mode = mode.name().into();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        station.start();
+
+        let now = qso_common::now();
+        let first = mode.slot(now) + 1;
+        let mut peer = QsoEngine::new(now);
+        peer.settings.my_call = "DL1XYZ".into();
+        peer.settings.my_grid = "JO31".into();
+        peer.settings.mode = OpMode::Run;
+        peer.settings.cq_parity = (first + 1) & 1;
+        peer.start(now, false);
+        let ctx = EngineContext::new("20m", dial, mode, 1700);
+        let mut peer_decoder = FtxDecoder::new(mode);
+        let mut peer_log = Vec::new();
+        let mut capture_slot = first - 1;
+        let mut peer_slot = first - 1;
+
+        let audio = |message: Option<(&str, i32)>| {
+            let mut samples = vec![0.00001; (mode.period() * RxAudio::RATE) as usize];
+            if let Some((message, hz)) = message {
+                let (tones, _) = FtxEncoder::tones(message, mode).unwrap();
+                let offset = (mode.tx_start() * RxAudio::RATE).round() as usize;
+                let frame = FtxEncoder::audio(&tones, mode, f64::from(hz), RxAudio::RATE);
+                samples[offset..offset + frame.len()].copy_from_slice(&frame);
+            }
+            samples
+        };
+
+        let deadline = mode.start_of_slot(first + 14);
+        while qso_common::now() < deadline && (peer_log.is_empty() || station.qsos.is_empty()) {
+            let now = qso_common::now();
+            let slot = mode.slot(now);
+            let start = mode.start_of_slot(slot);
+            let peer_plan = peer.plan().filter(|plan| plan.slot == slot);
+            if slot > capture_slot {
+                let remote = peer_plan.map(|plan| (plan.message.as_str(), ctx.tx_freq));
+                station.rx.inject(12_000, start, &audio(remote));
+                capture_slot = slot;
+            }
+            while let Ok(job) = jobs_rx.try_recv() {
+                job(&mut station);
+            }
+            station.tick();
+            if slot > peer_slot && now >= start + mode.decode_at() {
+                let heard = peer_plan.is_none();
+                let mut rows = Vec::new();
+                // Only feed transmissions that went through the timing thread and
+                // completed on the simulated radio. No plan text goes directly to the peer.
+                if heard {
+                    let sent = station.rows.iter().find(|r| r.kind == Kind::Mine && r.slot == slot);
+                    if let Some(row) = sent {
+                        let capture = audio(Some((&row.message, row.freq)));
+                        for raw in peer_decoder.decode(&capture[..38_400], 2) {
+                            let mut row = Decode::new(slot, mode, raw.snr, raw.dt, raw.freq, raw.text, dial);
+                            row.ap = raw.ap;
+                            rows.push(row);
+                        }
+                    }
+                }
+                peer_log.extend(peer.process(slot, &rows, heard, &ctx, now).into_iter().filter_map(|e| match e {
+                    Event::Logged(qso) => Some(qso),
+                    _ => None,
+                }));
+                peer_slot = slot;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        station.halt_tx();
+        assert_eq!(station.qsos.len(), 1);
+        assert_eq!(peer_log.len(), 1);
+        let worked = &station.qsos[0];
+        let remote = &peer_log[0];
+        assert_eq!(worked.call, "DL1XYZ");
+        assert_eq!(remote.call, "K1ABC");
+        assert_eq!(worked.sent, remote.rcvd);
+        assert_eq!(worked.rcvd, remote.sent);
+        assert_eq!(worked.mode, mode);
+        assert_eq!(remote.mode, mode);
+        station.local_log.as_ref().unwrap().flush();
+    }
+
+    #[test]
+    fn portable_site_controls_only_the_confirmed_day_and_local_log() {
+        use serde_json::json;
+        if !in_simulated_child("core::tests::portable_site_controls_only_the_confirmed_day_and_local_log") {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        settings.lotw_upload = false;
+        let mut me = Inner::new(settings, origin, jobs, decode_tx);
+        let day = files::utc_day(qso_common::now());
+        let form = json!({
+            "station":{"call":"K1ABC","grid":"FN42"}, "date":day, "grid":"CN89AB",
+            "parks":[{"park":"CA-1234","location":"CA-BC"},{"park":"CA-1235","location":"CA-BC"}],
+            "summit":"VE7/SL-001"
+        }).to_string();
+        assert!(me.pota_action("potaStart", Some(&form)).ok);
+        assert!(!me.pota_action("potaStart", Some(&form)).ok);
+        let until = Instant::now() + Duration::from_secs(10);
+        let step = |me: &mut Inner| jobs_rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap()(me);
+        while me.s.field_grid.is_none() {
+            step(&mut me);
+        }
+        assert!(!me.running && !me.tx_queued() && !me.radio.transmitting());
+        assert_eq!(me.engine.settings.my_grid, "CN89AB");
+        assert_eq!(me.shown_grid(), "CN89AB");
+        let saved = serde_json::to_value(&me.s).unwrap();
+        assert_eq!(saved["myGrid"], "FN42");
+        assert!(saved.get("fieldGrid").is_none());
+        assert!(me.pota.state(&me.s, qso_common::now(), false).is_null());
+        me.running = true;
+        assert!(!me.pota_action("potaEnd", None).ok);
+        me.running = false;
+        let partner = json!({
+            "station":{"call":"K1ABC","grid":"CN89AB"}, "call":"DL1XYZ",
+            "band":me.band(), "mode":me.mode().name(), "summit":"DM/BM-001","parks":["DE-1234"]
+        }).to_string();
+        assert!(me.pota_action("potaConfirmPartner", Some(&partner)).ok);
+        let now = qso_common::now();
+        me.log_qso(QsoRecord {
+            call: "DL1XYZ".into(), grid: "JO31".into(), sent: "-09".into(), rcvd: "+02".into(),
+            start: now, end: now, band: me.band().to_string(), mode: me.mode(), dial_hz: me.dial_hz(),
+            tx_freq: 1500, manual: true, answered_cq: true,
+        });
+        loop {
+            let records = adif::records(&files::log_path());
+            if let Some(record) = records.first() {
+                assert_eq!(records.len(), 1);
+                assert_eq!(record["my_gridsquare"], "CN89AB");
+                assert_eq!(record["my_sota_ref"], "VE7/SL-001");
+                assert!(record["my_pota_ref"].contains("CA-1234") && record["my_pota_ref"].contains("CA-1235"));
+                assert_eq!(record["sota_ref"], "DM/BM-001");
+                assert!(record["pota_ref"].contains("DE-1234"));
+                break;
+            }
+            step(&mut me);
+        }
+        // Exercise state serialization without opening a listener.
+        assert!(!me.pota_action("potaShareProgress", Some("1")).ok);
+        me.s.web_enabled = true;
+        assert!(!me.pota_action("potaShareProgress", Some("yes")).ok);
+        assert!(me.pota_action("potaShareProgress", Some("1")).ok);
+        let shared = me.pota.state(&me.s, now, false);
+        assert_eq!(shared["countsOnly"], true);
+        assert_eq!(shared["parks"].as_array().unwrap().len(), 2);
+        assert_eq!(shared["summit"]["target"], 4);
+        for private in ["CN89", "K1ABC", "DL1XYZ", "CA-", "VE7", "DM/", "DE-", "draft", "lastQso"] {
+            assert!(!shared.to_string().contains(private));
+        }
+        me.s.privacy_mode = true;
+        assert!(me.pota.state(&me.s, now, false).is_null());
+        me.s.privacy_mode = false;
+        me.check_field_day(now + 86_400.);
+        assert!(me.pota.state(&me.s, now + 86_400., false).is_null());
+        assert_eq!(me.engine.settings.my_grid, "FN42");
+        assert!(!me.tx_queued());
+        let recovered = crate::pota::Pota::recover_draft();
+        assert_eq!(recovered.effective_grid(&me.s, now), "FN42");
+        assert!(recovered.state(&me.s, now, true)["draft"].is_object());
+        if let Some(log) = &me.local_log {
+            log.flush();
+        }
+    }
+
+    #[test]
+    fn ft2_contact_round_trips_through_the_local_adif_log() {
+        if !in_simulated_child("core::tests::ft2_contact_round_trips_through_the_local_adif_log") {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        let now = qso_common::now();
+        station.log_qso(QsoRecord {
+            call: "DL1XYZ".into(), grid: "JO31".into(), sent: "-09".into(), rcvd: "+02".into(),
+            start: now - 15., end: now, band: "20m".into(), mode: FtxMode::Ft2, dial_hz: 14_084_000,
+            tx_freq: 1500, manual: true, answered_cq: true,
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let records = adif::records(&files::log_path());
+            if let Some(record) = records.first() {
+                assert_eq!(records.len(), 1);
+                assert_eq!(record["mode"], "MFSK");
+                assert_eq!(record["submode"], "FT2");
+                assert_eq!(adif::mode(record), "FT2");
+                assert_eq!(record["freq"], "14.085500");
+                assert_eq!(record["call"], "DL1XYZ");
+                break;
+            }
+            let job = jobs_rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+            job(&mut station);
+        }
+        if let Some(log) = &station.local_log {
+            log.flush();
+        }
     }
 
     #[test]
@@ -3383,6 +5454,7 @@ mod tests {
                 off_at: now + 2.0,
                 shift: 0,
                 ticket: None,
+                exact: None,
                 on: WorkItem::new(|| panic!("cancelled key job ran")),
                 off: WorkItem::new(|| panic!("cancelled unkey job ran")),
             };

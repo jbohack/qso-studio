@@ -117,6 +117,7 @@ pub struct QSORecord {
 
 pub type WorkedOnBandFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type TierFn = Arc<dyn Fn(&str, Option<&str>) -> i32 + Send + Sync>;
+pub type GoalMatchFn = Arc<dyn Fn(&Decode, &str, Option<&str>) -> bool + Send + Sync>;
 pub type DirectedForMeFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 pub type IsDxFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
@@ -139,6 +140,8 @@ pub struct EngineContext {
     /// Hunting priority: 3 new country, 2 new country on this band, 1 new grid on this band, 0 other.
     /// Arguments: call, grid.
     pub tier: TierFn,
+    /// An explicitly enabled Hunt preference. Arguments: decode, cleaned call, grid.
+    pub goal_match: Option<GoalMatchFn>,
     /// Whether a directed CQ ("CQ DX", "CQ EU", "CQ POTA"...) is for us. Arguments: word, caller.
     pub directed_for_me: DirectedForMeFn,
     /// A call in another country than ours (DX only). Argument: call.
@@ -154,10 +157,28 @@ impl Default for EngineContext {
             tx_freq: 1500,
             worked_on_band: Arc::new(|_| false),
             tier: Arc::new(|_, _| 0),
+            goal_match: None,
             directed_for_me: Arc::new(|_, _| false),
             is_dx: Arc::new(|_| true),
         }
     }
+}
+
+/// Classify a CQ against the station's Hunt rules. Live sequencing also
+/// considers the period and temporarily skipped or ignored calls.
+pub fn eligible_cq(d: &Decode, settings: &EngineSettings, ctx: &EngineContext) -> Option<CqInfo> {
+    let cq = CqInfo::parse(&d.message)?;
+    let call = Calls::clean(&cq.call);
+    if Calls::same(&call, &settings.my_call) || d.snr < settings.min_snr {
+        return None;
+    }
+    if cq.directed.as_ref().is_some_and(|word| CqInfo::is_contest_word(word) || !(ctx.directed_for_me)(word, &call)) {
+        return None;
+    }
+    if (settings.dx_only && !(ctx.is_dx)(&call)) || (settings.skip_worked && (ctx.worked_on_band)(&call)) {
+        return None;
+    }
+    Some(cq)
 }
 
 impl EngineContext {
@@ -195,6 +216,7 @@ pub struct EngineSettings {
     /// Tx1 calls / repeats before giving up (FT8): a 3rd call rarely gets an answer
     pub max_calls: i64,
     pub max_calls_ft4: i64,
+    pub max_calls_ft2: i64,
     /// No repeat QSOs: skip stations already worked on this band today (UTC)
     pub skip_worked: bool,
     /// Auto: periods with nothing to answer before calling CQ
@@ -219,6 +241,7 @@ impl Default for EngineSettings {
             cq_word: String::new(),
             max_calls: 2,
             max_calls_ft4: 2,
+            max_calls_ft2: 2,
             skip_worked: true,
             auto_quiet_slots: 4,
             auto_cq_cycles: 3,
@@ -234,10 +257,10 @@ impl EngineSettings {
         self.my_grid.chars().take(4).collect()
     }
     pub fn limit(&self, m: FtxMode) -> i64 {
-        if m == FtxMode::Ft4 {
-            self.max_calls_ft4
-        } else {
-            self.max_calls
+        match m {
+            FtxMode::Ft8 => self.max_calls,
+            FtxMode::Ft4 => self.max_calls_ft4,
+            FtxMode::Ft2 => self.max_calls_ft2,
         }
     }
 }
@@ -467,6 +490,18 @@ impl QSOEngine {
     }
     pub fn plan(&self) -> Option<&TxPlan> {
         self.plan.as_ref()
+    }
+
+    /// An FT2 frame was rejected before transmission, so it didn't use a retry.
+    pub fn ft2_tx_missed(&mut self, slot: i64) {
+        let Some(plan) = self.plan.take_if(|p| p.slot == slot) else { return };
+        if let Some(target) = &mut self.target {
+            if plan.call.as_deref().is_some_and(|c| Calls::same(c, &target.call)) {
+                target.tries = (target.tries - 1).max(0);
+            }
+        } else if plan.kind == TxKind::Cq && self.settings.mode == OpMode::Auto {
+            self.cq_left += 1;
+        }
     }
     pub fn phase(&self) -> &str {
         &self.phase
@@ -1319,37 +1354,35 @@ impl QSOEngine {
         if self.settings.mode == OpMode::Run {
             return;
         }
-        let mut cqs: Vec<(&Decode, CqInfo, i32)> = decodes
+        let goal_match = ctx
+            .goal_match
+            .as_ref()
+            .filter(|_| self.settings.mode == OpMode::Hunt);
+        let mut cqs: Vec<_> = decodes
             .iter()
             .filter_map(|d| {
                 if d.slot != slot {
                     return None;
                 }
-                let cq = CqInfo::parse(&d.message)?;
+                let cq = eligible_cq(d, &self.settings, ctx)?;
                 let call = Calls::clean(&cq.call);
-                if Calls::same(&call, &self.settings.my_call)
-                    || self.skip_until.contains_key(&call)
-                    || self.ignore_until.contains_key(&call)
-                    || d.snr < self.settings.min_snr
-                {
-                    return None;
-                }
-                if let Some(w) = &cq.directed {
-                    if CqInfo::is_contest_word(w) || !(ctx.directed_for_me)(w, &call) {
-                        return None;
-                    }
-                }
-                if self.settings.dx_only && !(ctx.is_dx)(&call) {
+                if self.skip_until.contains_key(&call) || self.ignore_until.contains_key(&call) {
                     return None;
                 }
                 let tier = (ctx.tier)(&call, cq.grid.as_deref());
-                if self.settings.skip_worked && (ctx.worked_on_band)(&call) {
-                    return None;
-                }
-                Some((d, cq, tier))
+                let matched =
+                    goal_match.is_some_and(|matches| matches(d, &call, cq.grid.as_deref()));
+                Some((d, cq, tier, matched))
             })
             .collect();
-        cqs.sort_by_key(|x| std::cmp::Reverse(x.2 * 100 + x.0.snr));
+        // Keep the original score as the only sort key when the preference is disabled.
+        cqs.sort_by_key(|(d, _, tier, matched)| {
+            std::cmp::Reverse((
+                goal_match.is_some() && *tier >= 3,
+                *matched,
+                tier * 100 + d.snr,
+            ))
+        });
 
         if self.settings.mode == OpMode::Auto {
             if cqs.is_empty() {
@@ -1372,7 +1405,7 @@ impl QSOEngine {
             }
             self.quiet_slots = 0;
         }
-        let Some((d, cq, tier)) = cqs.into_iter().next() else {
+        let Some((d, cq, tier, matched)) = cqs.into_iter().next() else {
             return;
         };
         let t = Target::new(
@@ -1393,6 +1426,9 @@ impl QSOEngine {
         events.push(Event::Started(call.clone()));
         if tier >= 2 {
             events.push(Event::Info(format!("New country: calling {}", call)));
+        }
+        if matched {
+            events.push(Event::Info(format!("Goal match: calling {}", call)));
         }
     }
 

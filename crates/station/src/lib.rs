@@ -3,16 +3,35 @@
 //! page's API and server.
 
 pub mod api;
+mod awards;
+mod beacon;
+mod catalog;
 pub mod core;
 mod diagnostics;
+mod external_rx;
 pub mod files;
 pub mod fmt;
+mod goals;
+pub(crate) mod history;
 mod local_log;
+mod log_views;
+mod lotw_download;
 pub mod platform;
+mod receive;
+mod scout;
+mod pota;
+mod pota_spots;
 pub mod settings;
 pub mod sound;
+mod sfrx;
+mod superfox;
+mod superhound;
+mod fox_verify;
 pub mod timer;
 pub mod web;
+pub(crate) mod wspr;
+mod wspr_history;
+mod wspr_reports;
 
 pub use crate::core::Station;
 

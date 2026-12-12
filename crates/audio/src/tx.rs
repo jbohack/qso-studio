@@ -16,7 +16,7 @@
 //! The real-time callback never blocks: it takes a newly scheduled transmission with `try_lock`
 //! and learns of `stop` from an atomic counter.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -57,11 +57,59 @@ pub struct TxStatus {
     pub last_play: Option<PlayReport>,
 }
 
+/// Coordination between the PTT timer and the first output buffer of an intact frame.
+#[derive(Default)]
+pub struct ExactPlayback(AtomicU8);
+
+impl ExactPlayback {
+    const WAITING: u8 = 0;
+    const KEYING: u8 = 1;
+    const KEYED: u8 = 2;
+    const STARTED: u8 = 3;
+    const MISSED: u8 = 4;
+    const CANCELED: u8 = 5;
+
+    pub fn claim_key(&self) -> bool {
+        self.0.compare_exchange(Self::WAITING, Self::KEYING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    /// Cancel a frame whose PTT request hasn't begun.
+    pub fn cancel_pending(&self) -> bool {
+        self.0.compare_exchange(Self::WAITING, Self::CANCELED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    /// Authorize playback after the radio accepted key-up.
+    pub fn authorize(&self) {
+        let _ = self.0.compare_exchange(Self::KEYING, Self::KEYED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub fn missed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::MISSED
+    }
+
+    pub fn started(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::STARTED
+    }
+
+    fn start(&self, lateness: f64) -> bool {
+        // A small timestamp error is normal. Play the whole frame within that slack.
+        if lateness <= 0.010
+            && self.0.compare_exchange(Self::KEYED, Self::STARTED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        {
+            return true;
+        }
+        self.0.store(Self::MISSED, Ordering::Release);
+        false
+    }
+}
+
 /// A transmission waiting for, or being played by, the callback.
 pub(crate) struct Scheduled {
     pub(crate) seq: u64,
-    pub(crate) samples: Vec<f32>,
+    pub(crate) samples: Arc<Vec<f32>>,
     pub(crate) at: f64,
+    exact: Option<Arc<ExactPlayback>>,
+    permit: Option<Arc<AtomicBool>>,
 }
 
 struct Playing {
@@ -99,12 +147,32 @@ impl Player {
         let n = out.len();
         let mut report = None;
         let mut o = 0usize;
+        if let Some(permit) = &c.s.permit {
+            if let Some(pos) = c.pos {
+                // A WSPR frame must stay on the original UTC clock and behind
+                // live authorization to transmit.
+                if !permit.load(Ordering::Acquire) || (utc0 - (c.s.at + pos as f64 / sr)).abs() > 0.25 {
+                    self.current = None;
+                    return None;
+                }
+            }
+        }
         if c.pos.is_none() {
             let offset = ((c.s.at - utc0) * sr).round() as i64;
             if offset >= n as i64 {
                 return None; // not yet
             }
-            let (start_frame, skip) = if offset >= 0 {
+            if c.s.permit.as_ref().is_some_and(|permit| offset < 0 || !permit.load(Ordering::Acquire)) {
+                self.current = None;
+                return None;
+            }
+            let (start_frame, skip) = if let Some(exact) = &c.s.exact {
+                if !exact.start((-offset).max(0) as f64 / sr) {
+                    self.current = None;
+                    return None;
+                }
+                (offset.max(0) as usize, 0)
+            } else if offset >= 0 {
                 (offset as usize, 0)
             } else {
                 (0, usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX))
@@ -220,7 +288,10 @@ impl Shared {
         self.playing.store(false, Ordering::SeqCst);
     }
 
-    fn schedule(&self, gen: u64, previous_seq: u64, samples: Vec<f32>, at: f64) -> bool {
+    fn schedule(
+        &self, gen: u64, previous_seq: u64, samples: Arc<Vec<f32>>, at: f64, exact: Option<Arc<ExactPlayback>>,
+        permit: Option<Arc<AtomicBool>>,
+    ) -> bool {
         let d = lock(&self.data);
         if gen != self.gen.load(Ordering::SeqCst) || !self.is_open_locked(&d) {
             return false;
@@ -230,7 +301,7 @@ impl Shared {
             return false;
         }
         let seq = self.stop_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        *pending = Some(Scheduled { seq, samples, at });
+        *pending = Some(Scheduled { seq, samples, at, exact, permit });
         true
     }
 
@@ -366,7 +437,9 @@ impl TxAudio {
 
     /// Whether a transmission is scheduled or playing.
     pub fn is_playing(&self) -> bool {
-        self.shared.playing.load(Ordering::Relaxed) || lock(&self.shared.pending).is_some()
+        // The callback publishes the hand-off from pending to playing under this lock.
+        let pending = lock(&self.shared.pending);
+        pending.is_some() || self.shared.playing.load(Ordering::Relaxed)
     }
 
     /// How the last transmission started.
@@ -417,6 +490,15 @@ impl TxAudio {
     /// Plays `samples` (at `sample_rate`) starting at UTC time `at`, scaled by `gain` (0...1).
     /// Replaces anything scheduled or playing. False when the output isn't open.
     pub fn play(&self, samples: &[f32], at: f64, gain: f32) -> bool {
+        self.play_with_policy(samples, at, gain, None)
+    }
+
+    /// Plays a whole frame after PTT authorizes it. A late or unkeyed frame is dropped.
+    pub fn play_exact(&self, samples: &[f32], at: f64, gain: f32, exact: Arc<ExactPlayback>) -> bool {
+        self.play_with_policy(samples, at, gain, Some(exact))
+    }
+
+    fn play_with_policy(&self, samples: &[f32], at: f64, gain: f32, exact: Option<Arc<ExactPlayback>>) -> bool {
         let gen = self.shared.gen.load(Ordering::SeqCst);
         let previous_seq = self.shared.stop_seq.load(Ordering::SeqCst);
         if !self.is_open() {
@@ -424,7 +506,15 @@ impl TxAudio {
         }
         let g = gain.clamp(0.0, 1.0);
         let scaled = samples.iter().map(|v| v * g).collect();
-        self.shared.schedule(gen, previous_seq, scaled, at)
+        self.shared.schedule(gen, previous_seq, Arc::new(scaled), at, exact, None)
+    }
+
+    /// Queue a pre-scaled complete frame. If key-up isn't authorized when the
+    /// first audio buffer is due, or the start is already past, discard it.
+    pub fn play_complete(&self, samples: Arc<Vec<f32>>, at: f64, permit: Arc<AtomicBool>) -> bool {
+        let gen = self.shared.gen.load(Ordering::SeqCst);
+        let previous_seq = self.shared.stop_seq.load(Ordering::SeqCst);
+        self.shared.schedule(gen, previous_seq, samples, at, None, Some(permit))
     }
 
     /// Stops what's playing (and what's scheduled).
@@ -613,15 +703,19 @@ where
             let latency = ts.playback.duration_since(ts.callback).as_secs_f64();
             s.latency_bits.store(latency.to_bits(), Ordering::Relaxed);
             let utc0 = qso_common::now() + latency;
-            let new = s.pending.try_lock().ok().and_then(|mut p| {
-                if s.gen.load(Ordering::SeqCst) == gen {
-                    p.take()
-                } else {
-                    None
+            let seq;
+            if let Ok(mut pending) = s.pending.try_lock() {
+                if s.gen.load(Ordering::SeqCst) != gen {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
                 }
-            });
-            let seq = s.stop_seq.load(Ordering::SeqCst);
-            player.update(new, seq);
+                seq = s.stop_seq.load(Ordering::SeqCst);
+                player.update(pending.take(), seq);
+                s.playing.store(player.is_playing(), Ordering::Relaxed);
+            } else {
+                seq = s.stop_seq.load(Ordering::SeqCst);
+                player.update(None, seq);
+            }
             let frames = data.len() / chans;
             mono.clear();
             mono.resize(frames, 0.0);
@@ -635,7 +729,6 @@ where
                     *r = Some(rep);
                 }
             }
-            s.playing.store(player.is_playing(), Ordering::Relaxed);
             // Mono to every channel.
             for (frame, v) in data.chunks_mut(chans).zip(&mono) {
                 let x = T::from_sample(*v);
@@ -643,6 +736,7 @@ where
                     *o = x;
                 }
             }
+            s.playing.store(player.is_playing(), Ordering::Relaxed);
         },
         move |e| err_shared.stream_error(gen, e),
         Some(Duration::from_secs(5)),
@@ -654,7 +748,7 @@ mod tests {
     use super::*;
 
     fn sched(seq: u64, n: usize, at: f64) -> Scheduled {
-        Scheduled { seq, samples: (1..=n).map(|i| i as f32).collect(), at }
+        Scheduled { seq, samples: Arc::new((1..=n).map(|i| i as f32).collect()), at, exact: None, permit: None }
     }
 
     /// Runs the player over buffers of `frames` starting at `utc0`, returning the whole output.
@@ -692,6 +786,40 @@ mod tests {
     }
 
     #[test]
+    fn beacon_audio_requires_a_live_permit_and_a_complete_start() {
+        let permit = Arc::new(AtomicBool::new(false));
+        let complete_frame = || {
+            let mut frame = sched(1, 500, 101.0);
+            frame.permit = Some(permit.clone());
+            frame
+        };
+        let mut player = Player::default();
+        player.update(Some(complete_frame()), 1);
+        let (out, reports) = run(&mut player, 100.995, 12_000.0, 50, 1);
+        assert!(out.iter().all(|v| *v == 0.0) && reports.is_empty());
+        assert!(player.is_playing());
+        let (out, reports) = run(&mut player, 101.0, 12_000.0, 50, 1);
+        assert!(out.iter().all(|v| *v == 0.0) && reports.is_empty());
+        assert!(!player.is_playing());
+
+        permit.store(true, Ordering::Release);
+        player.update(Some(complete_frame()), 1);
+        let (out, reports) = run(&mut player, 101.1, 12_000.0, 100, 1);
+        assert!(out.iter().all(|v| *v == 0.0) && reports.is_empty());
+        assert!(!player.is_playing());
+
+        player.update(Some(complete_frame()), 1);
+        let (out, reports) = run(&mut player, 100.995, 12_000.0, 100, 1);
+        assert_eq!(&out[58..63], &[0.0, 0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(reports[0].started, 101.0);
+        assert_eq!(reports[0].skipped_samples, 0);
+        permit.store(false, Ordering::Release);
+        let (out, reports) = run(&mut player, 101.0 + 40.0 / 12_000.0, 12_000.0, 100, 1);
+        assert!(out.iter().all(|v| *v == 0.0) && reports.is_empty());
+        assert!(!player.is_playing());
+    }
+
+    #[test]
     fn late_start_skips_what_is_gone() {
         let sr = 12_000.0;
         let t0 = 1_765_000_020.0;
@@ -702,6 +830,35 @@ mod tests {
         assert_eq!(out[0], 1201.0, "1200 samples (0.1 s) skipped: still on time");
         assert_eq!(reps[0].skipped_samples, 1200);
         assert_eq!(out.iter().filter(|v| **v != 0.0).count(), 1200);
+    }
+
+    #[test]
+    fn exact_playback_requires_key_and_keeps_or_drops_the_whole_frame() {
+        let mut player = Player::default();
+        for (late, key, played) in [(0.0, true, true), (0.005, true, true), (0.02, true, false), (0.0, false, false)] {
+            let exact = Arc::new(ExactPlayback::default());
+            if key {
+                assert!(exact.claim_key());
+                exact.authorize();
+            }
+            let mut frame = sched(1, 10, 100.0);
+            frame.exact = Some(exact.clone());
+            player.update(Some(frame), 1);
+            let (out, report) = run(&mut player, 100.0 + late, 48_000.0, 64, 1);
+            assert_eq!(report.len(), usize::from(played));
+            if played {
+                assert_eq!(report[0].skipped_samples, 0);
+                assert_eq!(&out[..10], &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10.]);
+                assert!(exact.started());
+            } else {
+                assert!(out.iter().all(|&sample| sample == 0.0));
+                assert!(exact.missed());
+                assert!(!exact.claim_key());
+            }
+        }
+        let cancelled = ExactPlayback::default();
+        assert!(cancelled.cancel_pending());
+        assert!(!cancelled.claim_key());
     }
 
     #[test]
@@ -768,11 +925,11 @@ mod tests {
         let gen = tx.shared.gen.load(Ordering::SeqCst);
         let seq = tx.shared.stop_seq.load(Ordering::SeqCst);
         tx.stop();
-        assert!(!tx.shared.schedule(gen, seq, vec![0.5; 10], 101.0));
+        assert!(!tx.shared.schedule(gen, seq, Arc::new(vec![0.5; 10]), 101.0, None, None));
         reset(&tx.shared);
         initialize_output();
         let seq = tx.shared.stop_seq.load(Ordering::SeqCst);
-        assert!(!tx.shared.schedule(gen, seq, vec![0.5; 10], 101.0));
+        assert!(!tx.shared.schedule(gen, seq, Arc::new(vec![0.5; 10]), 101.0, None, None));
         tx.shared.stream_error(gen, cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
         assert!(tx.is_open());
         assert!(tx.play(&[0.5; 10], 101.0, 1.0));

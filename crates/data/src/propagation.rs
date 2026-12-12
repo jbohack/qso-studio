@@ -151,6 +151,7 @@ pub struct SpaceWeather {
     state: Mutex<SpaceWeatherSnapshot>,
     version: AtomicU64,
     started: AtomicBool,
+    background_paused: AtomicBool,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -160,6 +161,7 @@ impl Default for SpaceWeather {
             state: Mutex::new(SpaceWeatherSnapshot::default()),
             version: AtomicU64::new(0),
             started: AtomicBool::new(false),
+            background_paused: AtomicBool::new(false),
             on_change: Mutex::new(None),
         }
     }
@@ -197,6 +199,10 @@ impl SpaceWeather {
         self.changed();
     }
 
+    pub fn set_background_paused(&self, paused: bool) {
+        self.background_paused.store(paused, Ordering::SeqCst);
+    }
+
     /// Starts fetching (now, then every 15 minutes). Safe to call more than once.
     pub fn start(self: &Arc<Self>) {
         if self.started.swap(true, Ordering::SeqCst) {
@@ -207,7 +213,11 @@ impl SpaceWeather {
             .name("space-weather".into())
             .spawn(move || loop {
                 match weak.upgrade() {
-                    Some(s) => s.refresh(),
+                    Some(s) => {
+                        if !s.background_paused.load(Ordering::SeqCst) {
+                            s.refresh();
+                        }
+                    },
                     None => return,
                 }
                 std::thread::sleep(REFRESH);

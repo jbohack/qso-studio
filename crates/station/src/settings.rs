@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 pub struct Settings {
     pub my_call: String,
     pub my_grid: String,
+    /// A confirmed field location is scoped to a single UTC day, never to settings.json.
+    #[serde(skip)]
+    pub(crate) field_grid: Option<(String, i64)>,
     pub audio_in: String,
     pub audio_out: String,
     /// Exact notification output name. Empty follows the system default.
@@ -35,7 +38,7 @@ pub struct Settings {
     /// dB below full scale.
     pub attenuation: f64,
     pub tx_delay: f64,
-    /// "FT8" / "FT4".
+    /// "FT8", "FT4" or "FT2".
     pub mode: String,
     /// OpMode's raw value ("auto", "hunt", "run").
     pub op_mode: String,
@@ -45,6 +48,10 @@ pub struct Settings {
     pub max_calls: i32,
     #[serde(rename = "maxCallsFT4")]
     pub max_calls_ft4: i32,
+    #[serde(rename = "maxCallsFT2")]
+    pub max_calls_ft2: i32,
+    #[serde(rename = "ft2DialHz")]
+    pub ft2_dial_hz: Option<u64>,
     pub skip_worked: bool,
     /// Only DX (another country): the lists show only DX, and Hunt and Auto answer only DX.
     pub dx_only: bool,
@@ -64,7 +71,10 @@ pub struct Settings {
     pub manual_band: String,
     pub web_enabled: bool,
     pub privacy_mode: bool,
+    pub field_battery_saver: bool,
     pub roster_minutes: i32,
+    pub record_listening_history: bool,
+    pub history_retention_days: u16,
     pub lotw_upload: bool,
     pub lotw_location: String,
     pub connect_at_launch: bool,
@@ -80,6 +90,7 @@ impl Default for Settings {
         Settings {
             my_call: String::new(),
             my_grid: String::new(),
+            field_grid: None,
             audio_in: "USB Audio CODEC".into(),
             audio_out: "USB Audio CODEC".into(),
             sound_output: String::new(),
@@ -103,6 +114,8 @@ impl Default for Settings {
             tx_first: true,
             max_calls: 2,
             max_calls_ft4: 2,
+            max_calls_ft2: 2,
+            ft2_dial_hz: None,
             skip_worked: true,
             dx_only: false,
             watchdog_minutes: 20,
@@ -118,7 +131,10 @@ impl Default for Settings {
             manual_band: "20m".into(),
             web_enabled: false,
             privacy_mode: false,
+            field_battery_saver: false,
             roster_minutes: 3,
+            record_listening_history: false,
+            history_retention_days: 90,
             lotw_upload: true,
             lotw_location: String::new(),
             connect_at_launch: true,
@@ -147,7 +163,26 @@ pub enum Origin {
     Unreadable(String),
 }
 
+/// Keep the entire audio passband clear of band edges.
+pub(crate) fn valid_ft2_dial(hz: u64) -> Option<&'static qso_common::Band> {
+    let band = Bands::band(hz)?;
+    (band.name != "60m" && hz.checked_add(3_100).and_then(Bands::band) == Some(band)).then_some(band)
+}
+
 impl Settings {
+    pub(crate) fn operating_grid(&self) -> &str {
+        self.field_grid.as_ref().map_or(&self.my_grid, |(grid, _)| grid)
+    }
+
+    pub(crate) fn dial(&self, band: &str, mode: qso_common::FtxMode) -> Option<u64> {
+        if mode == qso_common::FtxMode::Ft2 {
+            if let Some(hz) = self.ft2_dial_hz.filter(|&hz| valid_ft2_dial(hz).is_some_and(|b| b.name == band)) {
+                return Some(hz);
+            }
+        }
+        Bands::dial(band, mode)
+    }
+
     pub fn path() -> PathBuf {
         paths::data_dir().join("settings.json")
     }
@@ -172,7 +207,7 @@ impl Settings {
             if s.manual_band.is_empty() || Bands::dial(&s.manual_band, qso_common::FtxMode::Ft8).is_none() {
                 s.manual_band = "20m".into();
             }
-            s.mode = if w.mode == "FT4" { "FT4".into() } else { "FT8".into() };
+            s.mode = w.mode.parse::<qso_common::FtxMode>().unwrap_or_default().name().into();
             return (s.clamped(), Origin::Wsjtx);
         }
         (Settings::default(), Origin::Defaults)
@@ -239,6 +274,7 @@ impl Settings {
         self.tx_max_hz = self.tx_max_hz.clamp(1000, 3000);
         self.depth = self.depth.clamp(1, 3);
         self.roster_minutes = self.roster_minutes.clamp(1, 15);
+        self.history_retention_days = self.history_retention_days.clamp(1, 90);
         self.tx_freq = self.tx_freq.clamp(200, 2900);
         self.rx_freq = self.rx_freq.clamp(200, 2900);
         if !crate::sound::names(&self.sound_output).contains(&self.log_sound.as_str()) {
@@ -287,6 +323,15 @@ mod tests {
             assert_eq!(s.web_enabled, enabled);
             assert_eq!(serde_json::to_value(s).unwrap()["webEnabled"], enabled);
         }
+    }
+
+    #[test]
+    fn field_battery_saver_is_opt_in_and_round_trips() {
+        let missing: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!missing.field_battery_saver);
+        let enabled: Settings = serde_json::from_str(r#"{"fieldBatterySaver":true}"#).unwrap();
+        assert!(enabled.field_battery_saver);
+        assert_eq!(serde_json::to_value(enabled).unwrap()["fieldBatterySaver"], true);
     }
 
     #[test]

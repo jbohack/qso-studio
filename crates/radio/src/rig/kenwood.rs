@@ -142,7 +142,11 @@ impl Protocol for Kenwood {
     /// "IF;" has the transmit state at [28] (0 receiving, 1 transmitting).
     fn read_own_tx(&self, p: &mut dyn Port) -> Option<bool> {
         let r = read(p, "IF;", "IF")?;
-        r.as_bytes().get(28).map(|&b| b == b'1')
+        match r.as_bytes().get(28)? {
+            b'0' => Some(false),
+            b'1' => Some(true),
+            _ => None,
+        }
     }
 
     fn reads_own_tx(&self) -> bool {

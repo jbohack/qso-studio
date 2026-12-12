@@ -1,19 +1,19 @@
-use crate::files::replace_file;
+use crate::files::{replace_file, FileStamp, LogAppend};
 use qso_common::adif::HEADER;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 pub(crate) enum Update {
-    Saved { count: usize, recovered: bool },
+    Saved { count: usize, recovered: bool, appends: Vec<LogAppend> },
     Warning(String),
 }
 
 enum Job {
-    Append(String),
+    Append(String, Option<(PathBuf, String)>),
     Flush(Sender<()>),
 }
 
@@ -32,19 +32,25 @@ impl LocalLog {
                 let mut log = Log::new(path);
                 let mut previous_error = None;
                 let mut ack: Option<Sender<()>> = None;
+                let mut mirror_append = None;
                 loop {
                     let recovering = log.in_memory.is_empty() || previous_error.is_some();
                     match log.retry() {
                         Ok(count) => {
                             let cleared_warning = previous_error.take().is_some();
-                            if count > 0 || cleared_warning {
-                                notify(Update::Saved {
-                                    count,
-                                    recovered: recovering,
-                                });
+                            let mut appends = Vec::new();
+                            if let Some(append) = log.append.take() {
+                                appends.push(append);
+                            }
+                            appends.extend(mirror_append.take());
+                            if count > 0 || cleared_warning || !appends.is_empty() {
+                                notify(Update::Saved { count, recovered: recovering, appends });
                             }
                         }
                         Err(message) => {
+                            if let Some(append) = mirror_append.take() {
+                                notify(Update::Saved { count: 0, recovered: false, appends: vec![append] });
+                            }
                             if previous_error.as_ref() != Some(&message) {
                                 notify(Update::Warning(message.clone()));
                                 previous_error = Some(message);
@@ -60,7 +66,10 @@ impl LocalLog {
                         rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
                     };
                     match job {
-                        Ok(Job::Append(record)) => log.in_memory.push(record),
+                        Ok(Job::Append(record, mirror)) => {
+                            log.in_memory.push(record);
+                            mirror_append = mirror.and_then(|(path, record)| append_mirror(&path, &record).ok());
+                        }
                         Ok(Job::Flush(reply)) => ack = Some(reply),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -70,8 +79,22 @@ impl LocalLog {
         Ok(Self(tx))
     }
 
+    #[cfg(test)]
     pub(crate) fn append(&self, record: String) -> bool {
-        self.0.send(Job::Append(record)).is_ok()
+        self.append_with_mirror(record, None)
+    }
+
+    pub(crate) fn append_with_mirror(&self, record: String, mirror: Option<(PathBuf, String)>) -> bool {
+        match self.0.send(Job::Append(record, mirror)) {
+            Ok(()) => true,
+            Err(mpsc::SendError(Job::Append(_, mirror))) => {
+                if let Some((path, record)) = mirror {
+                    let _ = append_mirror(&path, &record);
+                }
+                false
+            }
+            Err(_) => unreachable!("only append is sent here"),
+        }
     }
 
     /// Allow queued writes to finish on exit, with a bound for unavailable storage.
@@ -83,10 +106,41 @@ impl LocalLog {
     }
 }
 
+/// Write the optional WSJT-X copy once for a live contact. Journal recovery
+/// affects only the local log. Neither destination is replayed through LoTW.
+pub(crate) fn append_mirror(path: &Path, record: &str) -> io::Result<LogAppend> {
+    let before = FileStamp::read(path);
+    let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+    let offset = file.seek(SeekFrom::End(0))?;
+    let prefix = append_prefix(&mut file, offset)?;
+    let expected = format!("{prefix}{record}");
+    let tracked = before.as_ref().is_ok_and(|stamp| FileStamp::matches_open(&file, stamp));
+    file.write_all(expected.as_bytes())?;
+    file.flush()?;
+    // Close the writer before reading modified time, including on Windows.
+    drop(file);
+    let before = before?;
+    if !tracked {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "mirror changed during append"));
+    }
+    LogAppend::verify(path, before, expected)
+}
+
+fn append_prefix(file: &mut File, offset: u64) -> io::Result<&'static str> {
+    if offset == 0 {
+        return Ok(HEADER);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(if last[0] == b'\n' { "" } else { "\n" })
+}
+
 struct Log {
     path: PathBuf,
     journal: PathBuf,
     in_memory: Vec<String>,
+    append: Option<LogAppend>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -111,6 +165,7 @@ impl Log {
             path,
             journal,
             in_memory: Vec::new(),
+            append: None,
         }
     }
 
@@ -130,6 +185,7 @@ impl Log {
     }
 
     fn flush(&mut self) -> io::Result<usize> {
+        self.append = None;
         if self.in_memory.is_empty()
             && self
                 .journal
@@ -151,6 +207,7 @@ impl Log {
             .open(lock_path)?;
         lock.try_lock().map_err(io::Error::from)?;
 
+        let mut fresh = false;
         let mut journal = match fs::read(&self.journal) {
             Ok(bytes) => serde_json::from_slice::<Journal>(&bytes)?,
             Err(e)
@@ -160,6 +217,7 @@ impl Log {
                         .symlink_metadata()
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
             {
+                fresh = true;
                 Journal::default()
             }
             Err(e) => return Err(e),
@@ -185,6 +243,7 @@ impl Log {
             // A nonzero append offset requires the original log. Leave its
             // path free for restoration instead of creating a blank log.
             let needs_original = journal.attempt.as_ref().is_some_and(|a| a.offset > 0);
+            let before = fresh.then(|| FileStamp::read(&self.path).ok()).flatten();
             let opened = OpenOptions::new()
                 .read(true)
                 .append(true)
@@ -201,18 +260,7 @@ impl Log {
             };
             if journal.attempt.is_none() {
                 let offset = log.seek(SeekFrom::End(0))?;
-                let prefix = if offset == 0 {
-                    HEADER
-                } else {
-                    log.seek(SeekFrom::End(-1))?;
-                    let mut last = [0];
-                    log.read_exact(&mut last)?;
-                    if last[0] == b'\n' {
-                        ""
-                    } else {
-                        "\n"
-                    }
-                };
+                let prefix = append_prefix(&mut log, offset)?;
                 journal.attempt = Some(Attempt {
                     offset,
                     prefix: prefix.into(),
@@ -226,11 +274,18 @@ impl Log {
             for record in records {
                 expected.push_str(record);
             }
+            let before = before.filter(|stamp| {
+                stamp.as_ref().map_or(0, |stamp| stamp.len) == attempt.offset && FileStamp::matches_open(&log, stamp)
+            });
             Self::finish_append(&mut log, attempt.offset, expected.as_bytes())?;
+            drop(log);
             journal.records.drain(..attempt.count);
             saved += attempt.count;
             if journal.records.is_empty() {
                 fs::remove_file(&self.journal)?;
+                if let Some(before) = before {
+                    self.append = LogAppend::verify(&self.path, before, expected).ok();
+                }
             } else {
                 self.write_journal(&journal)?;
             }
@@ -279,6 +334,25 @@ mod tests {
     }
 
     #[test]
+    fn mirror_writes_one_header_for_new_and_existing_empty_files() {
+        let dir = fixture("mirror-header");
+        let first = record("K1ABC");
+        let second = record("W9XYZ");
+        let empty = dir.join("empty.adi");
+        fs::File::create(&empty).unwrap();
+
+        for path in [dir.join("new.adi"), empty] {
+            let initial = append_mirror(&path, &first).unwrap();
+            let next = append_mirror(&path, &second).unwrap();
+            assert_eq!(initial.bytes, format!("{HEADER}{first}"), "{}", path.display());
+            assert_eq!(next.bytes, second);
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{HEADER}{first}{second}"));
+            assert_eq!(qso_common::adif::records(&path).len(), 2);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn failed_append_survives_restart() {
         let dir = fixture("restart");
         let path = dir.join("log.adi");
@@ -299,7 +373,7 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             Update::Saved {
                 count: 1,
-                recovered: true
+                recovered: true, ..
             }
         ));
         restarted.flush();
@@ -457,7 +531,7 @@ mod tests {
             next(),
             Update::Saved {
                 count: 2,
-                recovered: true
+                recovered: true, ..
             }
         ));
         assert_eq!(

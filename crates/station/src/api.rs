@@ -39,17 +39,107 @@ impl Handler for Api {
         if !local && !me.s.web_enabled {
             return None;
         }
-        let v = match name {
-            "state" => me.web_state(local),
-            "decodes" => me.web_decodes(),
-            "roster" => me.web_roster(),
-            "map" => me.web_map(q.get("all").map(String::as_str) == Some("1")),
-            "waterfall" => me.rx.web_waterfall(q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0)),
-            "log" => me.web_log(
+        // Recheck access after building a potentially large report off the station lock.
+        let private = me.s.privacy_mode;
+        if name == "catalog" {
+            if !local || private {
+                return None;
+            }
+            let catalog = me.catalog.as_ref()?.clone();
+            drop(me);
+            let bytes = serde_json::to_vec(&catalog.search(q)).ok()?;
+            let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            return (!me.shutting_down && !me.s.privacy_mode).then_some(bytes);
+        }
+        let generation = me.log_generation;
+        let report = |bytes: Vec<u8>| {
+            let current = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            ((local || current.s.web_enabled) && private == current.s.privacy_mode && generation == current.log_generation)
+                .then_some(bytes)
+        };
+        if matches!(name, "pota" | "pota-export") {
+            if !local || private {
+                return None;
+            }
+            let (pota, settings) = (me.pota.clone(), me.s.clone());
+            drop(me);
+            return report(if name == "pota-export" {
+                pota.export(&settings, q)?
+            } else {
+                serde_json::to_vec(&pota.view(&settings, qso_common::now())).ok()?
+            });
+        }
+        if name == "awards" {
+            let view = crate::awards::View::capture(&me, local);
+            drop(me);
+            return report(serde_json::to_vec(&view.json(q)).ok()?);
+        }
+        if name == "log" {
+            let stats = me.stats.clone();
+            let session = me.session_info();
+            let (evidence, _) = me.goals.evidence();
+            let evidence = if me.s.privacy_mode { None } else { evidence };
+            drop(me);
+            let value = qso_data::stats::log_json_with_evidence(
+                &stats,
                 q.get("scope").map(String::as_str).unwrap_or("today"),
                 q.get("q").map(String::as_str).unwrap_or(""),
                 q.get("sort").map(String::as_str).unwrap_or(""),
-            ),
+                &session,
+                qso_common::now(),
+                evidence.as_deref(),
+            );
+            return report(serde_json::to_vec(&value).ok()?);
+        }
+        if name == "activation-outlook" {
+            if !local || private {
+                return None;
+            }
+            let stamp = me.activation_outlook_stamp();
+            let request = me.activation_outlook(q.get("grid").map_or("", String::as_str));
+            drop(me);
+            let value = match request {
+                Ok(request) => request.json(),
+                Err(status) => json!({"status": status}),
+            };
+            let body = serde_json::to_vec(&value).ok()?;
+            let current = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            return if current.s.privacy_mode {
+                None
+            } else if current.activation_outlook_stamp() != stamp {
+                Some(br#"{"status":"stale"}"#.to_vec())
+            } else {
+                Some(body)
+            };
+        }
+        if name == "paths" {
+            let stamp = me.path_stamp();
+            let request = me.path_request(q);
+            drop(me);
+            let value = request.map_or_else(|| json!({"private": true}), |request| request.json());
+            let body = serde_json::to_vec(&value).ok();
+            let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !local && !me.s.web_enabled {
+                return None;
+            }
+            return if me.s.privacy_mode {
+                Some(br#"{"private":true}"#.to_vec())
+            } else if me.path_stamp() != stamp {
+                Some(br#"{"stale":true}"#.to_vec())
+            } else {
+                body
+            };
+        }
+        let v = match name {
+            "state" => me.web_state(local),
+            "goals" => me.web_goals(local),
+            "scout" => me.web_scout(local),
+            "wspr" => me.web_wspr(local),
+            "decodes" => me.web_decodes(),
+            "externalDecodes" => me.web_external_decodes(),
+            "roster" => me.web_roster(),
+            "map" => me.web_map(q.get("all").map(String::as_str) == Some("1")),
+            "waterfall" => me.rx.web_waterfall(q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0)),
             "stats" => me.web_stats(),
             "propagation" => me.web_propagation(),
             "psk" => me.web_psk(q.get("window").and_then(|s| s.parse().ok()).unwrap_or(3600.0), q.get("all").map(String::as_str) == Some("1")),
@@ -65,57 +155,160 @@ impl Handler for Api {
         let selection = value.and_then(|v| v.strip_prefix("soundOutput=")).filter(|_| local && action == "set");
         let outputs = selection.map(|_| outputs_for_settings());
         let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // This gate precedes all feature handlers, including local actions
+        // which drop the station lock for file I/O.
+        if me.shutting_down {
+            return ActionResult::fail("QSO Studio is shutting down");
+        }
         if !local && (!me.s.web_enabled || !remote_control(action, value)) {
             return ActionResult::fail("Use QSO Studio on the station computer to change this");
         }
-        // Apply the same shutdown guard to requests that release the lock for audio I/O.
-        if me.shutting_down {
-            return me.web_perform(action, value);
-        }
-        if let (Some(output), Some(devices)) = (selection, outputs) {
-            return me.set_sound_output(output, &devices);
-        }
-        if action == "testSound" {
-            if files::simulate() {
-                return ActionResult::ok_with("Audio is silent in a dry run");
+        if matches!(action, "catalogImport" | "catalogSave" | "catalogPin") {
+            if !local || me.s.privacy_mode {
+                return ActionResult::fail("The catalogue is available on the station computer with privacy mode off.");
             }
-            let (name, output, radio) = (me.s.log_sound.clone(), me.s.sound_output.clone(), me.s.audio_out.clone());
-            drop(me);
-            return match sound::play(&name, &output, &radio) {
-                Ok(_) => ActionResult::ok(),
-                Err(reason) if local => ActionResult::fail(reason),
-                Err(_) => ActionResult::fail("Check the application sound output on the station computer"),
+            let Some(catalog) = me.catalog.clone() else {
+                return ActionResult::fail("The catalogue is unavailable.");
             };
+            drop(me);
+            return match value {
+                Some(value) => match catalog.action(action, value) {
+                    Ok(message) => ActionResult::ok_with(message),
+                    Err(message) => ActionResult::fail(message),
+                },
+                None => ActionResult::fail("Catalogue action requires a value."),
+            };
+        }
+        if me.beacon.is_some() && !beacon_action_allowed(action, value) {
+            return ActionResult::fail("Stop the WSPR beacon before changing station controls.");
+        }
+        if me.wspr_blocks(action, value) {
+            return ActionResult::fail("Stop WSPR before changing station controls.");
+        }
+        match action {
+            "beaconStart" if local => return me.beacon_start(value),
+            "beaconStop" if value.is_none() => {
+                me.beacon_stop();
+                return ActionResult::ok();
+            }
+            "wsprDial" => return me.wspr_dial(value),
+            "wsprReports" => return me.wspr_lookup(value),
+            "wsprStart" => return me.wspr_start(value),
+            "wsprStop" if value.is_none() => {
+                me.wspr_stop();
+                return ActionResult::ok();
+            }
+            "verifyFox" => return match me.verify_fox(value.and_then(|v| v.parse().ok())) {
+                Ok(()) => ActionResult::ok(),
+                Err(reason) => ActionResult::fail(reason),
+            },
+            "superHoundEnable" => return match me.super_hound_enable(value.and_then(|v| v.parse().ok())) {
+                Ok(()) => ActionResult::ok(),
+                Err(reason) => ActionResult::fail(reason),
+            },
+            "superHoundCall" => return match me.super_hound_call(value.and_then(|v| v.parse().ok()), qso_common::now()) {
+                Ok(()) => ActionResult::ok(),
+                Err(reason) => ActionResult::fail(reason),
+            },
+            "superHoundDisable" if value.is_none() => {
+                if me.super_hound.is_some() {
+                    me.stop();
+                }
+                return ActionResult::ok();
+            }
+            "scoutStart" => return match me.scout_start(value.unwrap_or("")) {
+                Ok(()) => ActionResult::ok(),
+                Err(reason) => ActionResult::fail(reason),
+            },
+            "scoutStop" => {
+                me.scout_stop("Survey stopped.", true);
+                return ActionResult::ok();
+            }
+            "scoutVerify" => return match me.scout_verify() {
+                Ok(()) => ActionResult::ok(),
+                Err(reason) => ActionResult::fail(reason),
+            },
+            _ => {}
+        }
+        if action.starts_with("award") {
+            return crate::awards::perform(&self.inner, me, action, value);
+        }
+        if action.starts_with("pota") {
+            return me.pota_action(action, value);
+        }
+        if action.starts_with("goal") {
+            return crate::goals::perform(&self.inner, me, action, value);
+        }
+        if matches!(action, "historySet" | "historyClear") {
+            return me.history_action(action, value);
+        }
+        // During receive-only operation, let web_perform reject audio controls
+        // under the same lock as the other station controls.
+        if !me.scout.locked() {
+            if let (Some(output), Some(devices)) = (selection, outputs) {
+                return me.set_sound_output(output, &devices);
+            }
+            if action == "testSound" {
+                if files::simulate() {
+                    return ActionResult::ok_with("Audio is silent in a dry run");
+                }
+                let (name, output, radio) = (me.s.log_sound.clone(), me.s.sound_output.clone(), me.s.audio_out.clone());
+                drop(me);
+                return match sound::play(&name, &output, &radio) {
+                    Ok(_) => ActionResult::ok(),
+                    Err(reason) if local => ActionResult::fail(reason),
+                    Err(_) => ActionResult::fail("Check the application sound output on the station computer"),
+                };
+            }
         }
         me.web_perform(action, value)
     }
+}
+
+/// The immediate stop controls and privacy activation remain available at all times.
+fn beacon_action_allowed(action: &str, value: Option<&str>) -> bool {
+    matches!(action, "beaconStop" | "halt" | "stop" | "disconnect" | "dismissNotice" | "dismissSwr")
+        || (action == "set" && value == Some("privacyMode=1"))
 }
 
 /// The phone can operate a configured station. New actions and settings stay local
 /// until explicitly reviewed for use from the network.
 fn remote_control(action: &str, value: Option<&str>) -> bool {
     match action {
+        "wsprStop" | "beaconStop" if value.is_none() => true,
+        "goalActivate" | "goalPause" | "scoutStop" => true,
         "set" => matches!(value.and_then(|s| s.split_once('=')).map(|(key, _)| key),
-            Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "watchdogMinutes" | "rosterMinutes"
+            Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "maxCallsFT2" | "watchdogMinutes" | "rosterMinutes"
                 | "txMaxHz" | "depth" | "attenuation" | "txDelay" | "skipWorked" | "dxOnly" | "autoClearFreq"
                 | "splitFakeIt" | "alertNewCountry" | "soundOnLog" | "logSound")),
         "start" | "callCQ" | "stop" | "halt" | "skip" | "manual" | "strategy" | "mode" | "band"
         | "txFreq" | "rxFreq" | "clearSpot" | "call" | "callStation" | "tune" | "autotune"
         | "dismissNotice" | "dismissSwr" | "refreshPropagation" | "testSound" => true,
+        "refreshPSK" => value.is_none(),
         _ => false,
     }
 }
 
 #[test]
 fn remote_controls_preserve_operating_access_and_protect_setup() {
-    for action in ["start", "stop", "halt", "call", "tune", "band"] {
+    for action in ["start", "stop", "halt", "call", "tune", "band", "goalActivate", "goalPause"] {
         assert!(remote_control(action, None), "{action}");
     }
     assert!(remote_control("set", Some("depth=2")));
-    for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "soundOutput", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
+    assert!(remote_control("refreshPSK", None));
+    assert!(!remote_control("refreshPSK", Some("K1ABC")));
+    for action in ["goalSave", "goalSaveList", "goalPin", "goalPreview", "goalDelete", "goalRestart", "goalPreference", "historySet", "historyClear"] {
+        assert!(!remote_control(action, None), "{action}");
+    }
+    for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "soundOutput", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "fieldBatterySaver", "future"] {
         assert!(!remote_control("set", Some(&format!("{key}=1"))), "{key}");
     }
-    for action in ["connect", "importWSJTX", "openLogFolder", "reloadLog", "lotwUploadLog", "future"] {
+    for action in ["potaStart", "potaEnd", "potaConfirmPartner", "potaClearPartner", "potaRefreshSpots", "potaRefreshSummitSpots",
+        "potaResume", "potaClearDraft", "potaShareProgress"] {
+        assert!(!remote_control(action, None), "{action}");
+    }
+    for action in ["verifyFox", "superHoundEnable", "superHoundCall", "superHoundDisable",
+        "connect", "importWSJTX", "openLogFolder", "reloadLog", "lotwUploadLog", "future"] {
         assert!(!remote_control(action, None), "{action}");
     }
 }
@@ -130,9 +323,30 @@ fn host_name() -> &'static str {
 }
 
 impl Inner {
+    fn web_scout(&self, local: bool) -> Value {
+        let mode = self.mode();
+        let fx4cr = self.fx4cr_profile();
+        let bands = Bands::all().iter().filter_map(|b| Bands::dial(b.name, mode)
+            .filter(|&hz| !fx4cr || qso_radio::rig::fx4cr::supports_tx(hz))
+            .map(|hz| json!({"band": b.name, "dialHz": hz}))).collect::<Vec<_>>();
+        let mut survey = self.scout.snapshot(&self.scout_goal());
+        if let Some(object) = survey.as_object_mut() {
+            let rows = self.scout.preview().iter().filter(|_| !self.s.privacy_mode).map(|d| json!({
+                "utc": d.utc(), "band": d.band(), "freq": d.freq, "snr": d.snr,
+                "message": self.redact(&d.message),
+            })).collect();
+            object.insert("preview".into(), Value::Array(rows));
+        }
+        json!({
+            "mode": mode.name(), "dialHz": self.radio.receive_reading().map(|r| r.hz),
+            "readiness": self.scout_readiness(), "simulated": files::simulate(), "local": local,
+            "bands": bands, "survey": survey,
+        })
+    }
+
     // MARK: State (the Dashboard, every second)
 
-    fn fx4cr_profile(&self) -> bool {
+    pub(crate) fn fx4cr_profile(&self) -> bool {
         self.s.rig_type == RigKind::Fx4cr || self.radio.is_fx4cr()
     }
 
@@ -141,12 +355,20 @@ impl Inner {
         let m = self.mode();
         let slot = m.slot(now);
         let t = self.engine.target().cloned();
-        let contact_call = t.as_ref().map(|t| t.call.clone()).or_else(|| self.qsos.first().map(|q| q.call.clone())).unwrap_or_default();
+        let super_contact = self.super_hound.as_ref().and_then(|s| s.contact.as_ref());
+        let working = t.is_some() || super_contact.is_some();
+        let contact_call = super_contact.map(|c| c.target.call.clone())
+            .or_else(|| t.as_ref().map(|t| t.call.clone()))
+            .or_else(|| self.qsos.first().map(|q| q.call.clone())).unwrap_or_default();
         let band = self.band();
         let dial = self.dial_hz();
         let fx4cr = self.fx4cr_profile();
         let bands: Vec<_> = Bands::all().iter()
-            .filter(|b| !fx4cr || qso_radio::rig::fx4cr::supports_tx(b.ft8))
+            .filter(|b| if m == FtxMode::Ft2 {
+                self.s.dial(b.name, m).is_some_and(|hz| !fx4cr || qso_radio::rig::fx4cr::supports_tx(hz))
+            } else {
+                !fx4cr || qso_radio::rig::fx4cr::supports_tx(b.ft8)
+            })
             .map(|b| b.name).collect();
 
         let (radio_state, radio_text) = match self.radio.state() {
@@ -203,7 +425,7 @@ impl Inner {
 
         let headline = if self.tuner_started.is_some() {
             if self.radio.tuner_tuning() { "Antenna tuner tuning…".to_string() } else { "Radio transmitting by itself".into() }
-        } else if self.running {
+        } else if self.running || self.super_hound.is_some() {
             self.redact(&self.phase)
         } else if !self.radio_connected() {
             self.source_line()
@@ -237,8 +459,8 @@ impl Inner {
         }
 
         let mut contact = json!({
-            "title": if t.is_some() { "Working" } else if contact_call.is_empty() { "Contact" } else { "Last contact" },
-            "call": contact_call, "working": t.is_some(),
+            "title": if working { "Working" } else if contact_call.is_empty() { "Contact" } else { "Last contact" },
+            "call": contact_call, "working": working,
         });
         if !contact_call.is_empty() {
             contact["country"] = self.cty.entity(&contact_call).map(|e| e.name.clone()).unwrap_or_default().into();
@@ -253,6 +475,11 @@ impl Inner {
             contact["tries"] = t.tries.into();
             contact["freq"] = t.freq.into();
         }
+        if let Some(c) = super_contact {
+            contact["step"] = self.phase.clone().into();
+            contact["manual"] = true.into();
+            contact["freq"] = c.freq.into();
+        }
         let exchange: Vec<Value> = if contact_call.is_empty() {
             vec![]
         } else {
@@ -266,13 +493,35 @@ impl Inner {
         let tb = self.tuner_busy();
         let stats = &self.stats;
         let clock = self.clock_dt().map(|(dt, count)| json!({"dt": dt, "count": count})).unwrap_or(Value::Null);
-        let psk_version = self.psk.last_fetch().unwrap_or(0.0);
+        let psk_version = if self.s.field_battery_saver {
+            self.psk.version() as f64
+        } else {
+            self.psk.last_fetch().unwrap_or(0.0)
+        };
         json!({
             "now": now, "local": local, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
+            "fieldBatterySaver": self.s.field_battery_saver,
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
+            "goal": self.web_goal(),
+            "receiveDialHz": self.radio.dial_hz(),
+            "superHound": {
+                "enabled": self.super_hound.is_some(), "available": local && self.super_hound_available(),
+                "candidates": if local { self.super_hound_candidates(now) } else { vec![] },
+                "working": super_contact.is_some(),
+            },
+            "scout": self.scout.summary(files::simulate()),
+            "wspr": self.wspr_state(now, local),
+            "pota": self.pota.state(&self.s, now, local),
             "versions": {
+                "goals": self.goal_version(), "awards": self.awards.revision(),
+                "paths": self.history.version(now, self.receive_epoch()),
+                "scout": self.scout.version,
+                "wspr": if !self.s.privacy_mode { self.wspr_version.wrapping_add(self.wspr_history.version()).wrapping_add(self.wspr_reports.version()) } else { 0 },
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
-                "log": format!("{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0)),
+                "externalDecodes": self.external_rx.as_ref().map_or(0, |rx| rx.version)
+                    .wrapping_add(self.superfox_rx.as_ref().map_or(0, |rx| rx.version()))
+                    .wrapping_add(self.sfrx.as_ref().map_or(0, |rx| rx.version)),
+                "log": format!("{}|{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0), self.goals.evidence_version()),
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
                 "settings": if local { self.settings_version.wrapping_add(self.lotw.version()) } else { self.settings_version },
                 "psk": psk_version,
@@ -284,7 +533,12 @@ impl Inner {
             "running": self.running, "manual": self.s.manual_control, "opMode": self.op_mode().id(),
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
-            "startWhy": if self.can_start() { "" } else if self.radio_connected() { "Set your callsign and grid in Settings" } else { "Connect the radio to transmit" },
+            "beacon": self.beacon_state(),
+            "startWhy": if self.can_start() { "" } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT" } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity" } else if self.wspr_locked() { "Stop WSPR before operating" } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial" }
+                else if !self.radio_connected() { "Connect the radio to transmit" }
+                else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial" }
+                else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2" }
+                else { "Set your callsign and grid in Settings" },
             "headline": headline, "subline": sub.join(" · "),
             "txText": self.redact(&self.tx_text), "transmitting": self.transmitting, "tuning": self.tuning, "tuneLeft": tune_left,
             "tuner": {
@@ -296,8 +550,9 @@ impl Inner {
                 "resultSWR": recent.and_then(|r| r.swr).unwrap_or(-1.0),
                 "resultWarn": recent.and_then(|r| r.swr).unwrap_or(0.0) > 2.0,
             },
-            "mode": {"name": m.name(), "period": m.period(), "txStart": FtxMode::TX_START, "txDuration": m.tx_duration(),
+            "mode": {"name": m.name(), "period": m.period(), "txStart": m.tx_start(), "txDuration": m.tx_duration(),
                      "decodeAt": m.decode_at(), "bandwidth": m.bandwidth()},
+            "ft2DialReady": m == FtxMode::Ft2 && self.ft2_tx_dial_ready(),
             "modes": FtxMode::ALL.iter().map(|m| m.name()).collect::<Vec<_>>(),
             "slot": slot, "txSlots": (-1..=2).map(|d| self.is_tx_slot(slot + d)).collect::<Vec<_>>(),
             "band": band, "bands": bands, "bandKnown": bands.contains(&band.as_str()),
@@ -325,7 +580,9 @@ impl Inner {
 
     /// A line in Calling You / CQs Now.
     fn web_row(&self, r: &DecodeRow) -> Value {
+        let (reason, grid, lists) = self.goal_row(r.decode.as_ref(), &r.call, &r.country);
         json!({
+            "goalReason": reason, "goalGrid": grid, "watchlists": lists,
             "id": r.id.to_string(), "call": r.call, "snr": opt(r.snr), "country": r.country, "dx": self.is_dx(&r.call),
             "region": self.region(&r.call, false).unwrap_or_default(), "workedBand": r.worked_band,
             "badge": if r.new_country { "NEW" } else if r.new_country_band { "BAND" } else if r.new_grid { "GRID" } else { "" },
@@ -336,6 +593,18 @@ impl Inner {
     }
 
     // MARK: Band Activity
+
+    fn web_external_decodes(&self) -> Value {
+        let rx = self.external_rx.as_ref();
+        let mut rows = Vec::new();
+        if !self.s.privacy_mode {
+            rows.extend(rx.iter().flat_map(|rx| rx.rows.iter()).map(|row| json!(row)));
+            rows.extend(self.superfox_rx.iter().flat_map(|rx| rx.rows()).map(|row| json!(row)));
+            rows.extend(self.sfrx.iter().flat_map(|rx| rx.rows.iter().cloned()));
+        }
+        json!({"port": rx.map(|rx| rx.port), "superFoxRxEnabled": self.superfox_rx.is_some(),
+            "sfrxEnabled": self.sfrx.is_some(), "sfrxFailed": self.sfrx.as_ref().is_some_and(|rx| rx.failed), "rows": rows})
+    }
 
     fn web_decodes(&self) -> Value {
         let rx = self.s.rx_freq;
@@ -365,15 +634,18 @@ impl Inner {
     fn web_roster(&self) -> Value {
         json!({
             "minutes": self.s.roster_minutes, "band": self.band(), "mode": self.mode().name(),
-            "entries": self.roster.iter().map(|e| json!({
+            "entries": self.roster.iter().map(|e| {
+                let (reason, grid, lists) = self.goal_row(Some(&e.decode), &e.call, &e.country);
+                json!({
+                "goalReason": reason, "goalGrid": grid, "watchlists": lists,
                 "call": e.call, "kind": e.kind.name(), "tag": e.tag().unwrap_or(""), "newCountry": e.new_country,
                 "newCountryBand": e.new_country_band, "newGrid": e.new_grid, "country": e.country, "dx": self.is_dx(&e.call),
                 "region": self.region(&e.call, false).unwrap_or_default(),
                 "grid": e.grid, "dist": e.km.map(fmt::distance).unwrap_or_default(),
                 "heading": e.bearing.map(|b| format!("{}° {}", b.round() as i64, Geo::compass(b))).unwrap_or_default(),
                 "snr": e.snr, "freq": e.freq, "lotw": e.lotw, "message": self.redact(&e.message), "workedBand": e.worked_band,
-                "workedAny": e.worked_any, "heard": fmt::local(e.last_heard, "%H:%M:%S"),
-            })).collect::<Vec<_>>(),
+                "workedAny": e.worked_any, "heardAt": e.last_heard, "heard": fmt::local(e.last_heard, "%H:%M:%S"),
+            })}).collect::<Vec<_>>(),
         })
     }
 
@@ -398,6 +670,7 @@ impl Inner {
             .iter()
             .filter_map(|s| {
                 let p = Geo::place(&s.call, &s.grid)?;
+                let (reason, grid, lists) = self.goal_row(Some(&s.decode), &s.call, &s.country);
                 let is_target = Calls::same(&s.call, &target);
                 let mut info = format!("{}{} · {} dB", s.call, if s.country.is_empty() { String::new() } else { format!(" · {}", s.country) }, s.snr);
                 if let Some(km) = s.km {
@@ -411,6 +684,7 @@ impl Inner {
                 }
                 Some(json!({
                     "call": s.call, "at": ll(p), "kind": s.kind.name(), "workedBand": s.worked_band,
+                    "goalReason": reason, "goalGrid": grid, "watchlists": lists,
                     "ringed": s.tag().is_some(), "isTarget": is_target, "dx": self.is_dx(&s.call),
                     "labelled": is_target || s.kind == Kind::ToMe || s.new_country || s.new_country_band,
                     "info": info, "message": self.redact(&s.message),
@@ -450,10 +724,6 @@ impl Inner {
 
     // MARK: Log, statistics, propagation, PSK Reporter
 
-    fn web_log(&self, scope: &str, search: &str, sort: &str) -> Value {
-        qso_data::log_json(&self.stats, scope, search, sort, &self.session_info(), qso_common::now())
-    }
-
     fn web_stats(&self) -> Value {
         qso_data::stats_json(&self.stats, &self.session_info(), qso_common::now())
     }
@@ -471,7 +741,7 @@ impl Inner {
     }
 
     fn web_propagation(&self) -> Value {
-        if files::simulate() {
+        if files::simulate() || self.s.field_battery_saver {
             qso_data::propagation_json_from(&self.space.snapshot(), self.home(), &self.band(), qso_common::now())
         } else {
             qso_data::propagation_json(&self.space, self.home(), &self.band())
@@ -489,6 +759,8 @@ impl Inner {
         let st = qso_data::PskStation { my_call: &self.s.my_call, band: &band, rows: &rows, last_tx_at: self.last_tx_at };
         if files::simulate() {
             qso_data::psk_json_from(&self.psk.snapshot(), &st, window, all_bands, self.home(), &self.shown_call(), qso_common::now())
+        } else if self.s.field_battery_saver {
+            qso_data::psk_json_from(&self.psk.snapshot_for(&self.s.my_call), &st, window, all_bands, self.home(), &self.shown_call(), qso_common::now())
         } else {
             qso_data::psk_json(&self.psk, &st, window, all_bands, self.home(), &self.shown_call())
         }
@@ -593,6 +865,7 @@ impl Inner {
         };
         json!({
             "hostName": host_name(), "local": local,
+            "history": local.then(|| self.history.web_summary(self.s.privacy_mode)),
             "wsjtxFound": local && !simulated && qso_common::paths::wsjtx_ini().exists(),
             "station": {"call": if self.s.privacy_mode { self.shown_call() } else { self.s.my_call.clone() },
                         "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
@@ -600,7 +873,7 @@ impl Inner {
             "audio": {"in": local.then_some(&self.s.audio_in), "right": self.s.in_right, "out": local.then_some(&self.s.audio_out), "attenuation": self.s.attenuation,
                       "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs,
                       "sounds": local.then(|| sound_settings(devices, &self.s.sound_output, &self.s.audio_out))},
-            "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4,
+            "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4, "maxCallsFT2": self.s.max_calls_ft2,
                           "skipWorked": self.s.skip_worked, "dxOnly": self.s.dx_only, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
                           "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
                           "depth": self.s.depth, "decoder": decoder},
@@ -613,6 +886,7 @@ impl Inner {
                         .collect::<Vec<_>>()})),
             "alerts": {"alertNewCountry": self.s.alert_new_country, "privacyMode": self.s.privacy_mode},
             "web": {"urls": self.web_urls, "enabled": self.s.web_enabled},
+            "fieldBatterySaver": self.s.field_battery_saver,
         })
     }
 
@@ -622,21 +896,55 @@ impl Inner {
         if self.shutting_down {
             return ActionResult::fail("QSO Studio is shutting down");
         }
+        if self.beacon.is_some() && !beacon_action_allowed(action, value) {
+            return ActionResult::fail("Stop the WSPR beacon before changing station controls.");
+        }
+        if self.wspr_blocks(action, value) {
+            return ActionResult::fail("Stop WSPR before changing station controls.");
+        }
+        if self.super_hound.is_some() && matches!(action, "start" | "callCQ" | "call" | "callStation"
+            | "tune" | "autotune" | "connect" | "mode" | "band" | "txFreq" | "clearSpot" | "strategy"
+            | "manual" | "importWSJTX" | "set") && !(action == "set" && value == Some("privacyMode=1"))
+        {
+            return ActionResult::fail("Stop Super Hound before changing station controls.");
+        }
+        if self.super_hound.is_some() && action == "skip" {
+            let call = self.qso_call();
+            if !call.is_empty() && value.is_none_or(|target| Calls::clean(target) == call) {
+                self.halt_tx();
+            }
+            return ActionResult::ok();
+        }
+        if (self.scout.locked() && matches!(action,
+            "start" | "callCQ" | "call" | "callStation" | "tune" | "autotune" | "mode" | "band" | "ft2Dial" |
+            "set" | "manual" | "strategy" | "importWSJTX" | "testSound" | "txFreq" | "rxFreq" | "clearSpot" |
+            "lotwRetry" | "lotwUploadLog"))
+            || (self.scout.active() && action == "connect")
+        {
+            return ActionResult::fail("Finish Band Scout or verify the return dial first.");
+        }
         if files::simulate() {
             match action {
                 "lotwRetry" | "lotwUploadLog" => return ActionResult::fail("LoTW uploads are disabled in a dry run"),
                 "importWSJTX" => return ActionResult::fail("WSJT-X import is disabled in a dry run"),
                 "refreshPropagation" => return ActionResult::fail("Space weather refresh is disabled in a dry run"),
+                "refreshPSK" => return ActionResult::fail("PSK Reporter refresh is disabled in a dry run"),
                 _ => {}
             }
         }
         let not_connected = "The radio isn't connected";
-        let cant_start = if !self.radio_connected() {
+        let cant_start = if self.on_wspr_dial() {
+            "Choose a QSO frequency before operating. The radio is on a WSPR dial."
+        } else if !self.radio_connected() {
             not_connected
         } else if self.tuning {
             "Tuning: stop it first"
         } else if self.tuner_busy() {
             "The antenna tuner is tuning"
+        } else if self.mode() == FtxMode::Ft2 && !self.ft2_tx_dial_ready() {
+            "Select an FT2 preset or set a custom FT2 dial"
+        } else if self.mode() == FtxMode::Ft2 && !self.ft2_tx_delay_ready() {
+            "Set Tx delay to 0.4 s or less for FT2"
         } else {
             "Set your call and grid first"
         };
@@ -685,17 +993,24 @@ impl Inner {
                 let Some(m) = value.and_then(OpMode::from_id) else { return ActionResult::fail("Unknown strategy") };
                 self.set_op_mode(m);
             }
-            "mode" | "band" if following => return ActionResult::fail("Following WSJT-X: change it there"),
+            "mode" | "band" | "ft2Dial" if following => return ActionResult::fail("Following WSJT-X: change it there"),
             "mode" => {
                 let Some(m) = value.and_then(|v| v.parse::<FtxMode>().ok()) else { return ActionResult::fail("Unknown mode") };
                 self.set_mode(m);
             }
             "band" => {
-                let Some(v) = value.filter(|v| Bands::dial(v, self.mode()).is_some()) else { return ActionResult::fail("Unknown band") };
-                if self.fx4cr_profile() && !Bands::dial(v, self.mode()).is_some_and(qso_radio::rig::fx4cr::supports_tx) {
+                let Some(v) = value else { return ActionResult::fail("Unknown band") };
+                let Some(hz) = self.s.dial(v, self.mode()) else { return ActionResult::fail("Unknown band") };
+                if self.fx4cr_profile() && !qso_radio::rig::fx4cr::supports_tx(hz) {
                     return ActionResult::fail("Choose an FX-4CR band from 80 m through 6 m");
                 }
                 self.set_band(v);
+            }
+            "ft2Dial" => {
+                let Some(hz) = value.and_then(|v| v.parse::<u64>().ok()) else { return ActionResult::fail("Enter an FT2 dial in Hz") };
+                if let Err(reason) = self.set_ft2_dial(hz) {
+                    return ActionResult::fail(reason);
+                }
             }
             "txFreq" | "rxFreq" => {
                 let Some(f) = value.and_then(|v| v.parse::<i32>().ok()).filter(|f| (200..=2900).contains(f)) else {
@@ -775,6 +1090,7 @@ impl Inner {
                 self.disconnect_radio();
             }
             "refreshPropagation" => self.space.refresh(),
+            "refreshPSK" if value.is_none() => self.psk.refresh(),
             "importWSJTX" => {
                 if self.running || self.tuning || self.radio.transmitting() {
                     return ActionResult::fail("Stop operating first");
@@ -847,6 +1163,11 @@ impl Inner {
                 self.s.max_calls_ft4 = n;
                 sync = true;
             }
+            "maxCallsFT2" => {
+                let Some(n) = int(1, 30) else { return bad() };
+                self.s.max_calls_ft2 = n;
+                sync = true;
+            }
             "watchdogMinutes" => {
                 let Some(n) = int(0, 60) else { return bad() };
                 self.s.watchdog_minutes = n;
@@ -898,7 +1219,32 @@ impl Inner {
             }
             "lotwUpload" => self.s.lotw_upload = on,
             "alertNewCountry" => self.s.alert_new_country = on,
-            "privacyMode" => self.s.privacy_mode = on,
+            "privacyMode" => {
+                if on {
+                    if self.super_hound.is_some() {
+                        self.halt_tx();
+                    }
+                    self.beacon_stop();
+                    self.wspr_clear();
+                    if let Some(rx) = &mut self.sfrx { rx.clear(); }
+                }
+                self.s.privacy_mode = on;
+                self.goals.privacy_changed();
+                self.awards.invalidate();
+                if let Some(rx) = self.external_rx.as_mut().filter(|_| on) {
+                    rx.clear_rows();
+                }
+                if let Some(rx) = &self.superfox_rx {
+                    rx.set_privacy(on);
+                }
+            }
+            "fieldBatterySaver" => {
+                if !matches!(v, "0" | "1" | "false" | "true") {
+                    return ActionResult::fail("Choose on or off");
+                }
+                self.s.field_battery_saver = on;
+                self.apply_field_battery_saver();
+            }
             "connectAtLaunch" => self.s.connect_at_launch = on,
             "webEnabled" => {
                 self.s.web_enabled = on;
@@ -1020,7 +1366,7 @@ fn sound_settings(devices: &[DeviceInfo], selected: &str, radio: &str) -> Value 
 }
 
 /// Shows `file` in the system's file manager, on this computer (selected, where the system can).
-fn open_folder(file: &std::path::Path) -> bool {
+pub(crate) fn open_folder(file: &std::path::Path) -> bool {
     let dir = file.parent().unwrap_or(file);
     let mut c = if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("/usr/bin/open");

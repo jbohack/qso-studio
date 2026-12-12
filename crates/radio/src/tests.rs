@@ -64,6 +64,90 @@ fn index_of(cmds: &[String], c: &str) -> usize {
 }
 
 #[test]
+fn receive_only_lease_observes_the_dial_without_writing_or_keying() {
+    let r = ready();
+    wait_for("an idle physical readback", 3.0, || r.radio.receive_reading().is_some());
+    let start = r.radio.receive_reading().unwrap();
+    let during = r.radio.scheduled_key(1.0, 0);
+    let after = r.radio.scheduled_key(1.0, 0);
+    assert!(r.radio.begin_receive_only());
+    assert!(!r.radio.begin_receive_only());
+    r.mock.clear_log();
+    r.radio.set_dial(7_074_000);
+    r.radio.auto_tune();
+    r.radio.key_line(true, 1.0, 0);
+    assert!(!during());
+    assert!(!r.radio.scout_simulate_dial(start.generation, 7_074_000));
+    r.mock.state().dial = 7_075_123;
+    wait_for("operator's new dial", 3.0, || {
+        r.radio.receive_reading().is_some_and(|reading| {
+            reading.hz == 7_075_123 && reading.generation == start.generation && reading.at > start.at
+        })
+    });
+    assert!(r.mock.sets().is_empty(), "{:?}", r.mock.sets());
+    r.mock.state().own_tx = true;
+    wait_for("idle readback withheld during external transmission", 3.0, || r.radio.receive_reading().is_none());
+    let while_locked = r.radio.scheduled_key(1.0, 0);
+    r.radio.end_receive_only();
+    assert!(!after());
+    assert!(!while_locked());
+    assert!(!r.mock.state().cat_tx);
+}
+
+#[test]
+fn beacon_requires_fresh_simplex_readback_and_unkeys_if_the_dial_moves() {
+    let r = ready();
+    let dial = r.radio.dial_hz();
+    r.mock.clear_log();
+    let ticket = r.radio.plan_beacon_key(dial, Duration::from_millis(650)).unwrap();
+    let key = r.radio.scheduled_beacon_key(dial, 112.0, ticket);
+    wait_for("beacon CAT preflight", 1.0, || r.mock.commands().iter().any(|c| c == "FA;"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(key());
+    assert!(r.mock.state().cat_tx);
+    assert!(r.radio.refresh_beacon_watchdog(dial));
+    r.mock.state().dial = dial + 100;
+    wait_for("unkey on a mismatched readback", 1.8, || !r.mock.state().cat_tx && !r.radio.transmitting());
+    assert!(!r.radio.refresh_beacon_watchdog(dial));
+    assert!(!r.mock.sets().iter().any(|c| c.starts_with("FA") || c.starts_with("MD")), "{:?}", r.mock.sets());
+}
+
+#[test]
+fn cancelled_beacon_and_external_ptt_cannot_key() {
+    let r = ready();
+    let dial = r.radio.dial_hz();
+    let ticket = r.radio.plan_beacon_key(dial, Duration::from_millis(650)).unwrap();
+    let key = r.radio.scheduled_beacon_key(dial, 112.0, ticket);
+    r.radio.cancel_check(Some(ticket));
+    assert!(!key());
+
+    r.mock.clear_log();
+    r.mock.state().own_tx = true;
+    let ticket = r.radio.plan_beacon_key(dial, Duration::from_millis(650)).unwrap();
+    let key = r.radio.scheduled_beacon_key(dial, 112.0, ticket);
+    wait_for("beacon querying external PTT", 1.0, || r.mock.commands().iter().any(|c| c == "TX;"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!key());
+    assert!(!r.mock.state().cat_tx);
+    assert!(!r.mock.sets().iter().any(|c| c == "TX1;"));
+}
+
+#[test]
+fn beacon_watchdog_releases_ptt_when_the_station_stops_confirming_it() {
+    let r = ready();
+    let dial = r.radio.dial_hz();
+    r.mock.clear_log();
+    let ticket = r.radio.plan_beacon_key(dial, Duration::from_millis(650)).unwrap();
+    let key = r.radio.scheduled_beacon_key(dial, 112.0, ticket);
+    wait_for("beacon CAT preflight", 1.0, || r.mock.commands().iter().any(|c| c == "FA;"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(key());
+    assert!(r.mock.state().cat_tx);
+    wait_for("beacon heartbeat watchdog", 3.5, || !r.mock.state().cat_tx && !r.radio.transmitting());
+    assert!(!r.radio.refresh_beacon_watchdog(dial));
+}
+
+#[test]
 fn connects_and_polls() {
     let r = rig();
     let v0 = r.radio.version();
@@ -488,23 +572,48 @@ fn radio_is_send_and_sync() {
 
 #[test]
 fn dropping_the_radio_unkeys_and_stops() {
-    let mock;
-    {
-        let r = ready();
-        r.radio.key_line(true, 16.0, 1000);
-        assert!(r.mock.state().cat_tx);
-        mock = r.mock.clone();
-        // The last Arc<Radio> goes here, even with a callback holding a Weak.
-        let w = Arc::downgrade(&r.radio);
-        r.radio.set_on_change(Some(Arc::new(move || {
-            let _ = w.upgrade().map(|radio| radio.status());
-        })));
-    }
-    assert!(!mock.state().cat_tx);
-    assert_eq!(mock.state().dial, 14_074_000);
-    let n = mock.commands().len();
+    let r = ready();
+    r.radio.key_line(true, 16.0, 1000);
+    assert!(r.mock.state().cat_tx);
+    drop(r.radio);
+    assert!(!r.mock.state().cat_tx);
+    assert_eq!(r.mock.state().dial, 14_074_000);
+    let n = r.mock.commands().len();
     std::thread::sleep(Duration::from_millis(1300));
-    assert_eq!(mock.commands().len(), n);
+    assert_eq!(r.mock.commands().len(), n);
+}
+
+#[test]
+fn dropping_the_last_radio_in_a_callback_unkeys_and_restores_split() {
+    use std::sync::mpsc::channel;
+
+    let r = ready();
+    let weak = Arc::downgrade(&r.radio);
+    let timeout = Duration::from_secs(2);
+    let (held, acquired) = channel();
+    r.radio.set_on_change(Some(Arc::new(move || {
+        let Some(radio) = weak.upgrade() else { return };
+        if !radio.transmitting() {
+            return;
+        }
+        // Force the callback to own the last reference before running Radio::drop.
+        let (release, resume) = channel();
+        let (finished, done) = channel();
+        held.send((release, done)).unwrap();
+        resume.recv_timeout(timeout).unwrap();
+        drop(radio);
+        finished.send(()).unwrap();
+    })));
+
+    r.radio.key_line(true, 16.0, 1000);
+    let (release, done) = acquired.recv_timeout(timeout).expect("callback to hold the radio");
+    assert!(r.mock.state().cat_tx);
+    assert_eq!(r.mock.state().dial, 14_075_000);
+    drop(r.radio);
+    release.send(()).unwrap();
+    done.recv_timeout(timeout).expect("shutdown to finish on the events thread");
+    assert!(!r.mock.state().cat_tx);
+    assert_eq!(r.mock.state().dial, 14_074_000);
 }
 
 // MARK: Other protocols, end to end (connect, poll, dial, PTT, split, unkey)
@@ -720,6 +829,56 @@ mod protocols {
         let w = rig.written();
         assert_eq!(w.iter().filter(|c| *c == b"TX1;").count(), 1);
         assert!(!w.iter().any(|c| c.starts_with(b"AC")));
+    }
+
+    #[test]
+    fn exact_frame_requires_current_readback_and_rejects_a_late_key() {
+        let dial = 14_084_000;
+        for (refuse_move, late) in [(true, false), (false, true), (false, false)] {
+            let sim = Arc::new(Mutex::new(Sim { dial, data: true, tx: false }));
+            let rig = fx4cr(sim.clone(), refuse_move);
+            let r = radio();
+            r.connect_link_as(RigKind::Fx4cr, "COM7", 115_200, rig.link());
+            connected(&r, &sim);
+            let ticket = r.plan_exact_key(dial, 500, Duration::from_millis(150));
+            assert!(ticket.is_some());
+            if refuse_move {
+                wait_for("split disabled after readback", 1.0, || !r.split_ready());
+            } else {
+                wait_for("split readback", 1.0, || sim.lock().unwrap().dial == dial + 500);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let latest = qso_common::now() + if late { -0.01 } else { 0.1 };
+            assert_eq!(r.scheduled_exact_key(1.0, 500, ticket, dial, latest)(), !refuse_move && !late);
+            assert_eq!(sim.lock().unwrap().tx, !refuse_move && !late);
+            r.disconnect_with_completion().recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(!sim.lock().unwrap().tx);
+            assert_eq!(sim.lock().unwrap().dial, dial);
+            assert_eq!(rig.written().iter().filter(|c| *c == b"TX1;").count(), usize::from(!refuse_move && !late));
+        }
+    }
+
+    #[test]
+    fn fx4cr_receive_only_cancels_pending_dial_checks() {
+        let dial = 14_074_000;
+        let sim = Arc::new(Mutex::new(Sim { dial, data: true, tx: false }));
+        let rig = fx4cr(sim.clone(), false);
+        let r = radio();
+        r.connect_link_as(RigKind::Fx4cr, "COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        let pending = r.plan_key(dial, 500, Duration::from_millis(400));
+        assert!(pending.is_some());
+        let key = r.scheduled_key_with_check(1.0, 500, pending);
+        assert!(r.begin_receive_only());
+        assert!(r.plan_key(dial, 500, Duration::ZERO).is_none());
+        // The pending check would normally move the dial 150 ms before key-up.
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(sim.lock().unwrap().dial, dial);
+        r.end_receive_only();
+        assert!(!key());
+        assert!(!r.scheduled_key_with_check(1.0, 500, pending)());
+        assert!(!rig.written().iter().any(|c| c == b"TX1;" || c == b"FA00014074500;"));
+        assert!(!r.transmitting());
     }
 
     #[test]

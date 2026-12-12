@@ -103,6 +103,7 @@ impl JT9Decoder {
         match mode {
             FtxMode::Ft8 => 1.1,
             FtxMode::Ft4 => 0.75,
+            FtxMode::Ft2 => 0.0,
         }
     }
 
@@ -128,6 +129,9 @@ impl JT9Decoder {
         ctx: &JT9Context,
     ) -> (Vec<Raw>, bool) {
         let mode = own.mode();
+        if mode == FtxMode::Ft2 {
+            return (own.decode(samples, local_depth.clamp(1, 3)), false);
+        }
         thread::scope(|scope| {
             let jt9 = scope.spawn(|| self.decode(samples, mode, depth, ctx, Self::period_timeout(mode)));
             let local = own.decode(samples, local_depth.clamp(1, 3));
@@ -163,6 +167,9 @@ impl JT9Decoder {
         timeout: f64,
         earlier: Option<&[f32]>,
     ) -> Option<Vec<Raw>> {
+        if mode == FtxMode::Ft2 {
+            return None;
+        }
         let exe = Self::executable()?;
         let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         let full = (mode.period() * 12_000.0) as usize;
@@ -227,44 +234,7 @@ impl JT9Decoder {
         }
         args.push(format!("{current}.wav"));
 
-        let mut cmd = Command::new(&exe);
-        cmd.args(&args)
-            .current_dir(&self.dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().ok()?;
-        // The reader runs beside the wait, so a full pipe never stalls jt9.
-        let mut out = child.stdout.take()?;
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut data = Vec::new();
-            let ok = out.read_to_end(&mut data).is_ok();
-            let _ = tx.send(ok.then_some(data));
-        });
-        let status = match wait_timeout(&mut child, Duration::from_secs_f64(timeout.max(0.0))) {
-            Some(s) => s,
-            None => {
-                terminate(&mut child);
-                // One that ignores SIGTERM mustn't run on beside the next (same folder, same files).
-                if wait_timeout(&mut child, Duration::from_millis(200)).is_none() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                return None;
-            }
-        };
-        let data = rx.recv_timeout(Duration::from_millis(500)).ok()??;
-        if !status.success() {
-            return None;
-        }
-        let text = String::from_utf8(data).ok()?;
+        let text = run_decoder(Command::new(&exe).args(&args), &self.dir, timeout)?;
         Some(
             text.lines()
                 .filter(|line| earlier.is_none() || line.split_whitespace().next() == Some(current))
@@ -426,7 +396,48 @@ fn prefix4(s: &str) -> String {
     s.chars().take(4).collect()
 }
 
-fn is_executable(p: &Path) -> bool {
+/// Both WSJT-X command line decoders run with bounded output and a deadline.
+pub(crate) fn run_decoder(cmd: &mut Command, dir: &Path, timeout: f64) -> Option<String> {
+    cmd.current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
+    // The reader runs beside the wait, so a full pipe never stalls the decoder.
+    let out = child.stdout.take()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut data = Vec::new();
+        const LIMIT: usize = 1024 * 1024;
+        let ok = out.take((LIMIT + 1) as u64).read_to_end(&mut data).is_ok() && data.len() <= LIMIT;
+        let _ = tx.send(ok.then_some(data));
+    });
+    let status = match wait_timeout(&mut child, Duration::from_secs_f64(timeout.max(0.0))) {
+        Some(s) => s,
+        None => {
+            terminate(&mut child);
+            // One that ignores SIGTERM mustn't run on beside the next (same folder, same files).
+            if wait_timeout(&mut child, Duration::from_millis(200)).is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return None;
+        }
+    };
+    let data = rx.recv_timeout(Duration::from_millis(500)).ok()??;
+    if !status.success() {
+        return None;
+    }
+    String::from_utf8(data).ok()
+}
+
+pub(crate) fn is_executable(p: &Path) -> bool {
     let Ok(m) = fs::metadata(p) else { return false };
     #[cfg(unix)]
     {
