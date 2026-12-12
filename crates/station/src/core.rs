@@ -265,6 +265,7 @@ struct DecodeJob {
     dx_freq: Option<i32>,
     ctx: Jt9Context,
     use_jt9: bool,
+    sfrx_generation: Option<u64>,
 }
 
 /// Seconds since an arbitrary start, never jumping (unlike the wall clock).
@@ -332,6 +333,7 @@ pub struct Inner {
     pub tune_started: Option<f64>,
     pub wsjtx_dial_hz: u64,
     pub wsjtx_running: bool,
+    pub(crate) sfrx: Option<crate::sfrx::AudioRx>,
     pub(crate) superfox_rx: Option<crate::superfox::SuperFoxRx>,
     pub last_decode_ms: i64,
     pub notice: Option<String>,
@@ -450,6 +452,7 @@ impl Inner {
             tune_started: None,
             wsjtx_dial_hz: 0,
             wsjtx_running: false,
+            sfrx: None,
             superfox_rx: None,
             last_decode_ms: 0,
             notice: None,
@@ -1494,7 +1497,7 @@ impl Inner {
         self.reception.invalidate();
     }
 
-    fn receive_identity(&self) -> ReceiveIdentity {
+    pub(crate) fn receive_identity(&self) -> ReceiveIdentity {
         ReceiveIdentity {
             mode: self.mode(),
             dial: self.dial_hz(),
@@ -1594,6 +1597,9 @@ impl Inner {
             dx_freq: target.as_ref().map(|t| t.freq),
             ctx,
             use_jt9: self.use_jt9,
+            sfrx_generation: self.sfrx.as_ref().filter(|_| {
+                !self.s.privacy_mode && !self.receiver_busy() && crate::sfrx::eligible(&period)
+            }).map(|rx| rx.generation),
         });
         if sent.is_err() {
             period.excluded = Some("Decoder unavailable");
@@ -1601,7 +1607,7 @@ impl Inner {
         }
     }
 
-    fn decoded(&mut self, period: Period, decodes: Vec<Decode>, ms: i64, by: &str) {
+    fn decoded(&mut self, period: Period, decodes: Vec<Decode>, ms: i64, by: &str, samples: Option<(u64, Vec<f32>)>) {
         if !self.publish_period(period, &decodes, by == "own-late") {
             return;
         }
@@ -1619,6 +1625,13 @@ impl Inner {
         }
         self.ingest(&decodes);
         self.run_engine(period.slot, decodes, true);
+        if !self.s.privacy_mode && !self.receiver_busy() {
+            if let (Some(rx), Some((generation, audio))) = (&mut self.sfrx, samples) {
+                if rx.generation == generation {
+                    rx.submit(period, audio);
+                }
+            }
+        }
     }
 
     // MARK: Decodes, roster, alerts
@@ -3144,6 +3157,10 @@ impl Station {
         let superfox_rx = crate::superfox::SuperFoxRx::from_env(settings.privacy_mode);
         let mut state = Inner::new(settings, origin, jobs_tx.clone(), dec_tx);
         state.superfox_rx = superfox_rx;
+        match crate::sfrx::AudioRx::from_env(jobs_tx.clone()) {
+            Ok(rx) => state.sfrx = rx,
+            Err(error) => state.log(error),
+        }
         let inner = Arc::new(Mutex::new(state));
         let diagnostics = inner.lock().unwrap().diagnostics.clone();
         let handler = Arc::new(crate::api::Api { inner: inner.clone(), diagnostics });
@@ -3203,9 +3220,9 @@ impl Station {
 
     /// Stops transmitting and lets go of the radio (closing the window, Ctrl-C, shutdown).
     pub fn shutdown(&self) {
-        let (closed, local_log, history) = {
+        let (closed, local_log, history, sfrx) = {
             let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (me.shutdown(), me.local_log.clone(), me.history.clone())
+            (me.shutdown(), me.local_log.clone(), me.history.clone(), me.sfrx.take())
         };
         // Wait outside the station lock. The status flag clears before the CAT worker closes.
         let _ = closed.recv_timeout(Duration::from_secs(1));
@@ -3213,6 +3230,9 @@ impl Station {
             log.flush();
         }
         history.flush();
+        if let Some(rx) = sfrx {
+            rx.shutdown();
+        }
     }
 }
 
@@ -3291,7 +3311,8 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
                         d
                     })
                     .collect();
-                let _ = jobs.send(Box::new(move |me: &mut Inner| me.decoded(period, decodes, ms, by)));
+                let audio = job.sfrx_generation.map(|generation| (generation, job.samples));
+                let _ = jobs.send(Box::new(move |me: &mut Inner| me.decoded(period, decodes, ms, by, audio)));
             }
         })
         .expect("decode thread");

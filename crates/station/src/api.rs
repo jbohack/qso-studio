@@ -356,7 +356,8 @@ impl Inner {
                 "scout": self.scout.version,
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
                 "externalDecodes": self.external_rx.as_ref().map_or(0, |rx| rx.version)
-                    .wrapping_add(self.superfox_rx.as_ref().map_or(0, |rx| rx.version())).wrapping_add(self.ft2_version),
+                    .wrapping_add(self.superfox_rx.as_ref().map_or(0, |rx| rx.version())).wrapping_add(self.ft2_version)
+                    .wrapping_add(self.sfrx.as_ref().map_or(0, |rx| rx.version)),
                 "log": format!("{}|{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0), self.goals.evidence_version()),
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
                 "settings": self.settings_version, "psk": psk_version,
@@ -429,9 +430,11 @@ impl Inner {
         if !self.s.privacy_mode {
             rows.extend(rx.iter().flat_map(|rx| rx.rows.iter()).map(|row| json!(row)));
             rows.extend(self.superfox_rx.iter().flat_map(|rx| rx.rows()).map(|row| json!(row)));
+            rows.extend(self.sfrx.iter().flat_map(|rx| rx.rows.iter().cloned()));
             rows.extend(self.ft2.iter().flat_map(|rx| rx.rows.iter().cloned()));
         }
-        json!({"port": rx.map(|rx| rx.port), "superFoxRxEnabled": self.superfox_rx.is_some(), "rows": rows})
+        json!({"port": rx.map(|rx| rx.port), "superFoxRxEnabled": self.superfox_rx.is_some(),
+            "sfrxEnabled": self.sfrx.is_some(), "sfrxFailed": self.sfrx.as_ref().is_some_and(|rx| rx.failed), "rows": rows})
     }
 
     fn web_decodes(&self) -> Value {
@@ -987,7 +990,10 @@ impl Inner {
             "lotwUpload" => self.s.lotw_upload = on,
             "alertNewCountry" => self.s.alert_new_country = on,
             "privacyMode" => {
-                if on { self.ft2_stop(); }
+                if on {
+                    self.ft2_stop();
+                    if let Some(rx) = &mut self.sfrx { rx.clear(); }
+                }
                 self.s.privacy_mode = on;
                 self.goals.privacy_changed();
                 self.awards.invalidate();

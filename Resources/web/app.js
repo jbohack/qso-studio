@@ -1423,14 +1423,16 @@ function renderExternalDecodes() {
     : !data ? "Loading receiver status…"
       : data.port ? `In WS or WSJT-X Improved, set the UDP server to 127.0.0.1:${data.port} and select FT2.`
         : "Optional external receivers use QSOSTUDIO_WSJTX_UDP_PORT for FT2 and QSOSTUDIO_SUPERFOX_ALL for WSJT-X SuperFox.";
-  $("externalDecodeHint").textContent = !S.privacy && data?.superFoxRxEnabled
-    ? hint + " SuperFox reads frame decodes from the configured WSJT-X ALL.TXT."
-    : hint;
+  const sfAudio = !S.privacy && data?.sfrxEnabled
+    ? data.sfrxFailed ? "Local SuperFox decoder unavailable or timed out. Check sfrx."
+      : "Local SuperFox · Listening during even idle FT8 periods near 750 Hz." : "";
+  $("externalDecodeHint").textContent = join(sfAudio, !S.privacy && data?.superFoxRxEnabled ? "SuperFox from WSJT-X ALL.TXT." : "",
+    !S.privacy && !data?.port && (data?.superFoxRxEnabled || data?.sfrxEnabled) ? "" : hint);
   const rows = data?.rows || [];
   const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
   const sig = JSON.stringify([S.versions.externalDecodes, rows.length, rows.at(-1), S.privacy, data?.port, data?.superFoxRxEnabled, !!rx]);
   if (fill(el, sig, () => {
-    if (!rows.length) return !S.privacy && (rx || data?.port || data?.superFoxRxEnabled)
+    if (!rows.length) return !S.privacy && (rx || data?.port || data?.superFoxRxEnabled || data?.sfrxEnabled)
       ? h("div", { class: "empty", text: rx?.simulated ? "Simulated radio · No live audio" : "Waiting for decodes." }) : [];
     const out = [];
     let last = "";

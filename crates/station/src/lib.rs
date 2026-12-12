@@ -21,6 +21,7 @@ mod pota;
 mod pota_spots;
 pub mod settings;
 pub mod sound;
+mod sfrx;
 mod superfox;
 pub mod timer;
 pub mod web;

@@ -243,6 +243,12 @@ You can also set these optional environment variables before launch.
   Improved, configure the [UDP server](https://wsjt-x-improved.sourceforge.io/ws-main_en.html#_udp_server)
   for that port on `127.0.0.1`. New [FT2 Decode messages](https://sourceforge.net/p/wsjt-x-improved/mailman/message/59300908/)
   appear with their sender and playback flag.
+- `QSOSTUDIO_SFRX` selects an absolute path to a trusted, separately built WSJT-X
+  [sfrx executable](https://github.com/WSJTX/wsjtx/blob/master/lib/superfox/sfrx.f90).
+  While connected and idle in FT8, QSO Studio submits complete local audio from even
+  periods with a 750 Hz sync frequency and 50 Hz tolerance. The helper runs off the
+  operating thread with a four-second timeout. A temporary WAV in the station data
+  directory is removed after each attempt. This option is off in simulation.
 - `QSOSTUDIO_SUPERFOX_ALL` selects the absolute path of a WSJT-X `ALL.TXT`. Enable logging
   and [Super Hound reception](https://wsjt.sourceforge.io/SuperFox_User_Guide.pdf) there.
   QSO Studio follows newly appended `Rx FT8_SH` lines from 00 and 30 seconds UTC. Change

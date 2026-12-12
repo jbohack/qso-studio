@@ -6,6 +6,7 @@ pub mod fast;
 mod ffi;
 pub mod ftx;
 pub mod jt9;
+pub mod sfrx;
 
 pub use engine::{
     eligible_cq,
