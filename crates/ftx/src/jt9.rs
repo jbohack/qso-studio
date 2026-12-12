@@ -115,10 +115,22 @@ impl JT9Decoder {
         depth: i32,
         ctx: &JT9Context,
     ) -> (Vec<Raw>, bool) {
+        self.decode_period_with_depths(own, samples, depth, depth.min(2), ctx)
+    }
+
+    /// Use the same timing and merge path for offline comparisons of independent depths.
+    pub fn decode_period_with_depths(
+        &self,
+        own: &mut FtxDecoder,
+        samples: &[f32],
+        depth: i32,
+        local_depth: i32,
+        ctx: &JT9Context,
+    ) -> (Vec<Raw>, bool) {
         let mode = own.mode();
         thread::scope(|scope| {
             let jt9 = scope.spawn(|| self.decode(samples, mode, depth, ctx, Self::period_timeout(mode)));
-            let local = own.decode(samples, depth.min(2));
+            let local = own.decode(samples, local_depth.clamp(1, 3));
             match jt9.join().ok().flatten() {
                 Some(rows) => (Self::merge(&rows, &local), true),
                 None => (local, false),
@@ -188,6 +200,14 @@ impl JT9Decoder {
         #[cfg(windows)]
         if timeout <= Self::period_timeout(mode) {
             args.extend(["-w".into(), "0".into()]);
+        }
+        // Opt in only with a jt9 build that supports the multithreaded FT8
+        // decoder. The simulated peer and offline history use standard decoding.
+        if mode == FtxMode::Ft8 && depth >= 2 && earlier.is_none()
+            && timeout == Self::period_timeout(mode)
+            && std::env::var("QSO_STUDIO_JT9_MT").as_deref() == Ok("1")
+        {
+            args.extend(["-M", "-C", "1", "-N", "4", "-U", "-E", "2"].map(String::from));
         }
         if Calls::is_callsign(&c.my_call) {
             args.extend(["-c".into(), c.my_call.to_uppercase()]);

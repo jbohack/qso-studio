@@ -294,7 +294,7 @@ fn hash_resolution_requires_consistent_calls_in_the_same_positions() {
     ] {
         assert_eq!(
             JT9Decoder::resolve_hashes(std::slice::from_ref(&unknown), &candidates),
-            [unknown.clone()]
+            std::slice::from_ref(&unknown)
         );
     }
     let merged = JT9Decoder::merge(std::slice::from_ref(&first), std::slice::from_ref(&other));

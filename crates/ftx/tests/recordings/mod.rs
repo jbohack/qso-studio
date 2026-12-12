@@ -42,7 +42,15 @@ pub fn fixtures() -> Vec<(PathBuf, Vec<Raw>)> {
     v.into_iter()
         .map(|w| {
             let txt = std::fs::read_to_string(w.with_extension("txt")).unwrap();
-            let refs: Vec<Raw> = txt.lines().filter_map(JT9Decoder::parse).collect();
+            let refs: Vec<Raw> = txt.lines().filter_map(|line| {
+                // In these WSJT-X exports the country starts in column 44.
+                // A directed CQ can leave only two spaces before it.
+                let message = match line.get(..43) {
+                    Some(prefix) if prefix.contains("~  CQ ") && prefix.ends_with("  ") => prefix,
+                    _ => line,
+                };
+                JT9Decoder::parse(message)
+            }).collect();
             assert_eq!(
                 refs.len(),
                 txt.lines().filter(|l| !l.trim().is_empty()).count(),
