@@ -452,12 +452,17 @@ the app if it was running.
 
 ### Testing
 
+[GitHub Actions](.github/workflows/ci.yml) runs the first three checks on Linux, macOS and Windows
+for pull requests and pushes to `main`. Use stable Rust with Clippy and a C compiler.
+
 ```sh
-cargo test --workspace --release
-cargo clippy --workspace --release --all-targets -- -D warnings
-cargo build --release -p qso-studio --no-default-features
-# Optional synthetic loopback (requires jt9)
-cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
+cargo test --locked --workspace --release
+cargo clippy --locked --workspace --release --all-targets -- -D warnings
+cargo build --locked --release -p qso-studio --no-default-features
+
+# Optional synthetic loopback and timed FT8 replay (require jt9)
+cargo test --locked --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
+cargo test --locked --release -p qso-ftx --test ft8_replay -- --ignored --nocapture
 ```
 
 - **Engine and sequencing tests** (`crates/ftx/tests`) run the sequencer through each scenario:
@@ -472,6 +477,10 @@ cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
      The summary reports elapsed time and how often the built-in decoder took over.
   3. At the DX end, `jt9` decodes each transmission. For compound calls, it first hears the
      earlier CQ recording so it can resolve a hashed callsign. Only the current reply counts.
+- **Timed FT8 replay** (`crates/ftx/tests/ft8_replay.rs`) runs nine recordings three times
+  and reports decode times, fallbacks and matches against WSJT-X reference messages.
+  Set `QSO_STUDIO_REPLAY_PASSES` to change the run length or `QSO_STUDIO_REPLAY_DEPTH`
+  to request depth 1, 2 or 3.
 
 ### Dry run
 
