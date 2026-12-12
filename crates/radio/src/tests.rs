@@ -68,14 +68,15 @@ fn receive_only_lease_observes_the_dial_without_writing_or_keying() {
     let r = ready();
     wait_for("an idle physical readback", 3.0, || r.radio.receive_reading().is_some());
     let start = r.radio.receive_reading().unwrap();
-    let tx_generation = r.radio.tx_generation();
+    let during = r.radio.scheduled_key(1.0, 0);
+    let after = r.radio.scheduled_key(1.0, 0);
     assert!(r.radio.begin_receive_only());
     assert!(!r.radio.begin_receive_only());
     r.mock.clear_log();
     r.radio.set_dial(7_074_000);
     r.radio.auto_tune();
     r.radio.key_line(true, 1.0, 0);
-    assert!(!r.radio.key_scheduled(tx_generation, 1.0, 0));
+    assert!(!during());
     assert!(!r.radio.scout_simulate_dial(start.generation, 7_074_000));
     r.mock.state().dial = 7_075_123;
     wait_for("operator's new dial", 3.0, || {
@@ -86,8 +87,10 @@ fn receive_only_lease_observes_the_dial_without_writing_or_keying() {
     assert!(r.mock.sets().is_empty(), "{:?}", r.mock.sets());
     r.mock.state().own_tx = true;
     wait_for("idle readback withheld during external transmission", 3.0, || r.radio.receive_reading().is_none());
+    let while_locked = r.radio.scheduled_key(1.0, 0);
     r.radio.end_receive_only();
-    assert!(!r.radio.key_scheduled(tx_generation, 1.0, 0));
+    assert!(!after());
+    assert!(!while_locked());
     assert!(!r.mock.state().cat_tx);
 }
 
@@ -346,6 +349,22 @@ fn late_timer_cannot_key_after_disconnect() {
     assert_eq!(r.mock.commands(), before);
     assert!(!r.radio.transmitting());
     assert_eq!(r.radio.state(), State::Disconnected);
+}
+
+#[test]
+fn delayed_key_belongs_only_to_the_original_link() {
+    let r = ready();
+    let old = r.radio.scheduled_key(16.0, 1000);
+    r.radio.disconnect_with_completion().recv_timeout(Duration::from_secs(2)).unwrap();
+    let replacement = MockRadio::new();
+    r.radio.connect_link("replacement", 38_400, replacement.link());
+    wait_for("replacement", 2.0, || r.radio.is_connected() && r.radio.split_ready());
+    assert!(!old());
+    assert!(!r.radio.transmitting());
+    assert!(!replacement.commands().iter().any(|c| c == "TX1;" || c.starts_with("FA0")));
+    assert!(r.radio.scheduled_key(16.0, 0)());
+    assert!(r.radio.transmitting());
+    r.radio.key_line(false, 0.0, 0);
 }
 
 #[test]

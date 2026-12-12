@@ -27,7 +27,7 @@ pub fn dx(cty: &CountryFile, my_call: &str, call: &str) -> bool {
 }
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -255,10 +255,25 @@ impl LogScope {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DecodeStamp {
+    period: Period,
+    sequence_epoch: u64,
+}
+
+impl DecodeStamp {
+    /// A later period may already have been processed, including one without a decode job.
+    fn can_sequence(self, now: f64) -> bool {
+        let mode = self.period.receiver.mode;
+        now >= mode.start_of_slot(self.period.slot)
+            && now < mode.start_of_slot(self.period.slot + 1) + mode.decode_at()
+    }
+}
+
 /// What the decode worker is asked to decode.
 struct DecodeJob {
     samples: Vec<f32>,
-    period: Period,
+    stamp: DecodeStamp,
     depth: i32,
     me: String,
     dx: String,
@@ -296,8 +311,11 @@ pub struct Inner {
     pub(crate) pota: crate::pota::Pota,
     psk_ctx: Arc<Mutex<PskContext>>,
     jobs: Sender<Job>,
-    decode_tx: Sender<DecodeJob>,
+    decode_tx: SyncSender<DecodeJob>,
+    /// Retunes and receive source changes invalidate even an empty decode batch.
     reception: Reception,
+    /// Operator actions can invalidate sequencing while leaving received messages valid.
+    sequence_epoch: u64,
 
     /// The last time the radio was keyed for a transmission (not Tune).
     pub last_tx_at: Option<f64>,
@@ -368,6 +386,7 @@ pub struct Inner {
     last_alert: HashMap<String, f64>,
     /// Set by the main loop when the computer has just woken: what was scheduled is stale.
     woke_from_sleep: bool,
+    pub(crate) shutting_down: bool,
 
     audio_retry_at: f64,
     audio_lost_at: Option<f64>,
@@ -386,7 +405,7 @@ pub struct Inner {
 impl Inner {
     // MARK: Setup
 
-    fn new(s: Settings, origin: Origin, jobs: Sender<Job>, decode_tx: Sender<DecodeJob>) -> Inner {
+    fn new(s: Settings, origin: Origin, jobs: Sender<Job>, decode_tx: SyncSender<DecodeJob>) -> Inner {
         let resources = crate::resources_dir();
         let cty = Arc::new(CountryFile::open_default(Some(&resources)));
         let psk_ctx = Arc::new(Mutex::new(PskContext::default()));
@@ -422,6 +441,7 @@ impl Inner {
             jobs,
             decode_tx,
             reception: Reception::default(),
+            sequence_epoch: 0,
             last_tx_at: None,
             settings_version: 0,
             tuner_started: None,
@@ -481,6 +501,7 @@ impl Inner {
             disconnected_by_hand: false,
             last_alert: HashMap::new(),
             woke_from_sleep: false,
+            shutting_down: false,
             audio_retry_at: 0.0,
             audio_lost_at: None,
             band_seen: String::new(),
@@ -751,7 +772,11 @@ impl Inner {
         let op = self.op_mode();
         let one_shot = self.engine.is_one_shot();
         let s = &mut self.engine.settings;
-        s.my_call = self.s.my_call.to_uppercase();
+        let my_call = self.s.my_call.to_uppercase();
+        if s.my_call != my_call {
+            self.sequence_epoch += 1;
+        }
+        s.my_call = my_call;
         s.my_grid = self.s.my_grid.to_uppercase();
         s.mode = if one_shot && s.mode == OpMode::Run { OpMode::Run } else { op };
         s.cq_parity = if self.s.tx_first { 0 } else { 1 };
@@ -824,6 +849,7 @@ impl Inner {
             return;
         }
         let was = std::mem::replace(&mut self.band_seen, b.clone());
+        self.invalidate_receive();
         self.goals.reset_preference();
         if b.is_empty() || was.is_empty() || !(self.running || self.tx_queued()) {
             return;
@@ -842,6 +868,9 @@ impl Inner {
             self.goals.reset_preference();
         }
         self.radio_was_connected = connected;
+        if was != connected {
+            self.invalidate_receive();
+        }
         let now = uptime();
         if connected {
             if !was {
@@ -879,6 +908,7 @@ impl Inner {
         if !self.radio_reachable() || Radio::wsjtx_running() {
             return;
         }
+        self.invalidate_receive();
         self.radio.connect(&self.s.rig_config());
     }
 
@@ -904,6 +934,7 @@ impl Inner {
     }
 
     fn shutdown(&mut self) -> Receiver<()> {
+        self.shutting_down = true;
         self.invalidate_receive();
         self.halt_tx();
         self.scout_stop("Station shut down before the return was verified.", false);
@@ -1368,6 +1399,9 @@ impl Inner {
             self.log("The computer was asleep: stopped");
         }
         self.watch_swr();
+        if !simulate() {
+            self.check_tx_output();
+        }
         self.scout_tick(now);
         self.ft2_tick(now);
         if let Some(at) = self.auto_connect_at {
@@ -1539,11 +1573,12 @@ impl Inner {
     }
 
     fn finish_slot(&mut self, slot: i64, m: FtxMode) {
-        let token = self.scout_period_token(slot, m);
+        let mut stamp = self.decode_stamp(slot, m);
+        let mut period = stamp.period;
+        let token = period.scout;
         if self.scout_capturing() && token.is_none() {
             return;
         }
-        let mut period = self.reception.period(self.receive_identity(), slot, token);
         if token.is_some() && simulate() {
             // Explicit synthetic empty periods exercise survey timing with no capture device.
             self.publish_period(period, &[], false);
@@ -1589,8 +1624,10 @@ impl Inner {
                 Some(Step::SeventyThree) => 5,
             },
         };
-        let sent = self.decode_tx.send(DecodeJob {
-            samples, period,
+        stamp.period = period;
+        let job = DecodeJob {
+            samples,
+            stamp,
             depth,
             me: self.s.my_call.clone(),
             dx: target.as_ref().map(|t| t.call.clone()).unwrap_or_default(),
@@ -1600,14 +1637,31 @@ impl Inner {
             sfrx_generation: self.sfrx.as_ref().filter(|_| {
                 !self.s.privacy_mode && !self.receiver_busy() && crate::sfrx::eligible(&period)
             }).map(|rx| rx.generation),
-        });
-        if sent.is_err() {
+        };
+        if self.decode_tx.try_send(job).is_err() {
+            self.diagnostics.skipped(m);
             period.excluded = Some("Decoder unavailable");
-            self.publish_period(period, &[], false);
+            if self.publish_period(period, &[], false) {
+                self.run_engine(slot, Vec::new(), false);
+            }
         }
     }
 
-    fn decoded(&mut self, period: Period, decodes: Vec<Decode>, ms: i64, by: &str, samples: Option<(u64, Vec<f32>)>) {
+    fn decode_stamp(&self, slot: i64, mode: FtxMode) -> DecodeStamp {
+        let token = self.scout_period_token(slot, mode);
+        let period = self.reception.period(self.receive_identity(), slot, token);
+        DecodeStamp { period, sequence_epoch: self.sequence_epoch }
+    }
+
+    fn decoded(&mut self, stamp: DecodeStamp, mut decodes: Vec<Decode>, ms: i64, by: &str, now: f64, samples: Option<(u64, Vec<f32>)>) {
+        let period = stamp.period;
+        self.diagnostics.decoded(period.receiver.mode, ms.max(0) as u64, by == "own-late");
+        let same_sequence = stamp.sequence_epoch == self.sequence_epoch;
+        if !same_sequence {
+            // Unaided messages still belong in Band Activity after an operator action.
+            // Discard results based on assumptions about the previous contact.
+            decodes.retain(|d| d.ap == 0);
+        }
         if !self.publish_period(period, &decodes, by == "own-late") {
             return;
         }
@@ -1624,7 +1678,9 @@ impl Inner {
             self.decoder_in_use = name.into();
         }
         self.ingest(&decodes);
-        self.run_engine(period.slot, decodes, true);
+        if same_sequence && stamp.can_sequence(now) {
+            self.run_engine(period.slot, decodes, true);
+        }
         if !self.s.privacy_mode && !self.receiver_busy() {
             if let (Some(rx), Some((generation, audio))) = (&mut self.sfrx, samples) {
                 if rx.generation == generation {
@@ -1657,7 +1713,7 @@ impl Inner {
         if let Some(g) = grid {
             self.grid_cache.insert(call.clone(), g.chars().take(4).collect());
         }
-        let b = self.band();
+        let b = d.band();
         let mut r = DecodeRow {
             id: next_id(),
             decode: Some(d.clone()),
@@ -2065,6 +2121,7 @@ impl Inner {
         }
         self.notice = None;
         self.sync_engine();
+        self.sequence_epoch += 1;
         self.engine.start(qso_common::now(), false);
         self.running = true;
         self.phase = self.engine.phase().to_string();
@@ -2086,6 +2143,7 @@ impl Inner {
         self.notice = None;
         self.sync_engine();
         self.engine.set_mode(OpMode::Run);
+        self.sequence_epoch += 1;
         self.engine.start(qso_common::now(), true);
         self.running = true;
         self.phase = self.engine.phase().to_string();
@@ -2096,6 +2154,7 @@ impl Inner {
     /// Stops the automation. A transmission already on the air finishes (as in WSJT-X); one that
     /// hasn't started yet is cancelled. Halt Tx stops the current one too.
     pub fn stop(&mut self) {
+        self.sequence_epoch += 1;
         self.ft2_stop();
         self.scout_stop("Survey stopped.", true);
         self.goals.reset_preference();
@@ -2146,6 +2205,7 @@ impl Inner {
 
     /// Stops transmitting now (and the automation).
     pub fn halt_tx(&mut self) {
+        self.sequence_epoch += 1;
         self.ft2_stop();
         self.goals.reset_preference();
         self.cancel_pending_tx(true);
@@ -2167,6 +2227,7 @@ impl Inner {
     pub fn skip(&mut self) {
         let call = self.qso_call();
         if let Some(e) = self.engine.skip(qso_common::now()) {
+            self.sequence_epoch += 1;
             self.handle(vec![e]);
         }
         let to_them = !call.is_empty() && Calls::tokens(&self.tx_text).first().is_some_and(|f| Calls::same(f, &call));
@@ -2217,6 +2278,9 @@ impl Inner {
             }
         }
         let started = events.iter().any(|e| matches!(e, Event::Started(_)));
+        if started {
+            self.sequence_epoch += 1;
+        }
         if !started || !self.engine.running() || self.engine.target().is_none() {
             // Nothing to answer in that message (or no sensible reply): stay as we were.
             self.handle(events);
@@ -2311,6 +2375,7 @@ impl Inner {
         }
         if self.op_mode() != m {
             self.goals.reset_preference();
+            self.sequence_epoch += 1;
         }
         self.s.op_mode = m.id().into();
         self.save("opMode");
@@ -2335,6 +2400,7 @@ impl Inner {
             if self.engine.running() {
                 self.log(format!("Manual: finishing the contact with {c}, then waiting for you"));
             } else {
+                self.sequence_epoch += 1;
                 self.log("Manual: automation stopped");
                 self.cancel_pending_tx(false);
                 self.running = false;
@@ -2344,6 +2410,17 @@ impl Inner {
     }
 
     // MARK: Transmit
+
+    /// A stream may fail between preparing the waveform and the PTT deadline,
+    /// or disappear during a transmission. Reopening it must not resume the plan.
+    fn check_tx_output(&mut self) {
+        if (self.tuning || self.tx_queued()) && !self.tx.is_open() {
+            self.halt_tx();
+            let message = "Tx audio output stopped. Check the device before restarting.";
+            self.notice = Some(message.into());
+            self.log(message);
+        }
+    }
 
     fn open_tx_audio(&mut self) -> Option<String> {
         if simulate() {
@@ -2481,6 +2558,14 @@ impl Inner {
         }
         // A new plan replaces any transmission that hasn't started yet.
         self.cancel_pending_tx(false);
+        // The timer thread may run immediately. Never arm it for a waveform
+        // the output refused, or cancel its release after it has already keyed.
+        let dry_run = simulate();
+        if !dry_run && !self.tx.play(&samples, play_at, self.gain()) {
+            self.halt_tx();
+            self.log("Couldn't play the Tx audio. Stopped.");
+            return;
+        }
         self.tx_slots.insert(slot);
         self.sent_in_slot.insert(slot, (text.clone(), freq));
         if self.sent_in_slot.len() > 100 {
@@ -2515,7 +2600,18 @@ impl Inner {
             let off = off.clone();
             let text = text.clone();
             let tx = self.tx.clone();
+            let key = radio.scheduled_key(duration + 1.5, shift as i64);
             WorkItem::new(move || {
+                if !dry_run && !tx.is_open() {
+                    off.cancel();
+                    tx.stop();
+                    let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                        me.not_sent(slot);
+                        me.halt_tx();
+                        me.log("Tx skipped because the audio output stopped");
+                    }));
+                    return;
+                }
                 // Late by more than a moment (the computer slept, say): the audio isn't there; don't key.
                 if qso_common::now() >= play_at + 0.5 {
                     off.cancel(); // nothing was sent
@@ -2537,10 +2633,13 @@ impl Inner {
                     }));
                     return;
                 }
-                if !radio.key_scheduled(tx_generation, duration + 1.5, shift as i64) {
+                if !key() {
                     off.cancel();
                     tx.stop();
-                    let _ = jobs.send(Box::new(move |me: &mut Inner| me.not_sent(slot)));
+                    let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                        me.not_sent(slot);
+                        me.log("Tx skipped because the radio connection or split setting changed");
+                    }));
                     return;
                 }
                 timer::log_timing("PTT on", ptt_at);
@@ -2571,14 +2670,6 @@ impl Inner {
         }
         timer::run_at(ptt_at, on.clone());
         timer::run_at(off_at, off.clone());
-        if !simulate() && !self.tx.play(&samples, play_at, self.gain()) {
-            on.cancel();
-            off.cancel();
-            self.tx_slots.remove(&slot);
-            self.sent_in_slot.remove(&slot);
-            self.log("Couldn't play the Tx audio; nothing sent");
-            return;
-        }
         self.tx_text = text.clone();
         if simulate() {
             let late = play_at - (m.start_of_slot(slot) + FtxMode::TX_START);
@@ -2698,8 +2789,10 @@ impl Inner {
         self.tune_started = Some(qso_common::now());
         self.radio.poll_faster(TUNE_LIMIT + 2.0); // live SWR and power while tuning
         self.radio.ptt(true, TUNE_LIMIT + 2.0, shift as i64);
-        if !simulate() {
-            let _ = self.tx.play(&tone, qso_common::now() + self.s.tx_delay.max(0.05), self.gain());
+        if !simulate() && !self.tx.play(&tone, qso_common::now() + self.s.tx_delay.max(0.05), self.gain()) {
+            self.stop_tune();
+            self.notice = Some("Couldn't play the tuning tone. Check the audio output.".into());
+            return;
         }
         let f = self.s.tx_freq;
         self.log(format!("Tune: steady tone at {f} Hz"));
@@ -3142,6 +3235,7 @@ pub fn clear_spot(signals: &[i32], from: i32, bw: i32, range: (i32, i32)) -> Opt
 pub struct Station {
     pub inner: Arc<Mutex<Inner>>,
     _awake: Option<keepawake::KeepAwake>,
+    shutdown_lock: Mutex<()>,
     port: u16,
 }
 
@@ -3153,7 +3247,7 @@ impl Station {
         let listener = crate::web::bind(port, local_only)?;
         let port = listener.local_addr()?.port();
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
-        let (dec_tx, dec_rx) = mpsc::channel::<DecodeJob>();
+        let (dec_tx, dec_rx) = mpsc::sync_channel::<DecodeJob>(1);
         let superfox_rx = crate::superfox::SuperFoxRx::from_env(settings.privacy_mode);
         let mut state = Inner::new(settings, origin, jobs_tx.clone(), dec_tx);
         state.superfox_rx = superfox_rx;
@@ -3182,7 +3276,7 @@ impl Station {
         crate::platform::latency_critical();
         spawn_main_loop(inner.clone(), jobs_rx);
         spawn_decoder(jobs_tx, dec_rx);
-        let st = Arc::new(Station { inner, _awake: awake, port });
+        let st = Arc::new(Station { inner, _awake: awake, port, shutdown_lock: Mutex::new(()) });
         web.start(listener);
         {
             // Windows logging off or shutting down under the app: after the radio's raw unkey,
@@ -3200,7 +3294,7 @@ impl Station {
             crate::platform::on_will_sleep(move || {
                 if let Some(s) = weak.upgrade() {
                     let mut me = s.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if me.running || me.tuning || me.radio.transmitting() || me.tx_queued() {
+                    if !me.shutting_down && (me.running || me.tuning || me.radio.transmitting() || me.tx_queued()) {
                         me.halt_tx();
                         me.log("The computer is going to sleep: stopped transmitting");
                     }
@@ -3220,8 +3314,13 @@ impl Station {
 
     /// Stops transmitting and lets go of the radio (closing the window, Ctrl-C, shutdown).
     pub fn shutdown(&self) {
+        // Concurrent exit paths wait for the first caller to finish closing the radio.
+        let _shutdown = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (closed, local_log, history, sfrx) = {
             let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if me.shutting_down {
+                return;
+            }
             (me.shutdown(), me.local_log.clone(), me.history.clone(), me.sfrx.take())
         };
         // Wait outside the station lock. The status flag clears before the CAT worker closes.
@@ -3249,12 +3348,13 @@ fn spawn_main_loop(inner: Arc<Mutex<Inner>>, jobs: Receiver<Job>) {
                 let idle_from = qso_common::now();
                 let got = jobs.recv_timeout(wait);
                 let slept = qso_common::now() - idle_from > 5.0;
-                if slept {
-                    inner.lock().unwrap_or_else(|e| e.into_inner()).woke_from_sleep = true;
+                let mut me = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if me.shutting_down {
+                    return;
                 }
+                me.woke_from_sleep |= slept;
                 match got {
                     Ok(job) => {
-                        let mut me = inner.lock().unwrap_or_else(|e| e.into_inner());
                         if me.woke_from_sleep {
                             me.tick(); // stop a stale transmission before anything else runs
                         }
@@ -3266,7 +3366,6 @@ fn spawn_main_loop(inner: Arc<Mutex<Inner>>, jobs: Receiver<Job>) {
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         next_tick = Instant::now() + Duration::from_millis(50);
-                        let mut me = inner.lock().unwrap_or_else(|e| e.into_inner());
                         me.tick();
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -3291,8 +3390,9 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
             let mut decoders: HashMap<FtxMode, FtxDecoder> = HashMap::new();
             let jt9 = Jt9Decoder::new();
             for job in rx {
+                let stamp = job.stamp;
                 let t0 = Instant::now();
-                let period = job.period;
+                let period = stamp.period;
                 let m = period.receiver.mode;
                 let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
                 dec.set_ap(&job.me, &job.dx, job.dx_freq);
@@ -3312,7 +3412,7 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
                     })
                     .collect();
                 let audio = job.sfrx_generation.map(|generation| (generation, job.samples));
-                let _ = jobs.send(Box::new(move |me: &mut Inner| me.decoded(period, decodes, ms, by, audio)));
+                let _ = jobs.send(Box::new(move |me: &mut Inner| me.decoded(stamp, decodes, ms, by, qso_common::now(), audio)));
             }
         })
         .expect("decode thread");
@@ -3321,15 +3421,15 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn dry_run_isolates_station_controls() {
+    fn in_simulated_child(test: &str) -> bool {
         // Run in a child so simulation and data overrides never affect concurrent tests.
         const CHILD: &str = "QSOSTUDIO_DRY_RUN_TEST";
         if std::env::var_os(CHILD).is_none() {
-            let dir = std::env::temp_dir().join(format!("qso-dry-test-{}", std::process::id()));
+            let name = test.rsplit("::").next().unwrap();
+            let dir = std::env::temp_dir().join(format!("qso-{name}-{}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "core::tests::dry_run_isolates_station_controls", "--nocapture"])
+                .args(["--exact", test, "--nocapture"])
                 .env(CHILD, "1")
                 .env("QSOSTUDIO_SIMULATE", "1")
                 .env("QSO_STUDIO_DATA", &dir)
@@ -3338,12 +3438,24 @@ mod tests {
                 .output()
                 .unwrap();
             std::fs::remove_dir_all(dir).unwrap();
-            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn dry_run_isolates_station_controls() {
+        if !in_simulated_child("core::tests::dry_run_isolates_station_controls") {
             return;
         }
-
         let (jobs, jobs_rx) = mpsc::channel();
-        let (decode_tx, _decode_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
         let (settings, origin) = Settings::load();
         let mut station = Inner::new(settings, origin, jobs, decode_tx);
         assert!(station.radio_connected());
@@ -3414,6 +3526,34 @@ mod tests {
         assert!(api.api("goals", &HashMap::new(), false).is_none());
         assert!(!api.perform("set", Some("depth=1"), false).ok);
         assert!(api.api("settings", &HashMap::new(), false).is_none());
+        assert!(api.perform("connect", None, true).ok);
+        let (jobs, jobs_rx) = mpsc::channel::<Job>();
+        let (would_run, ran) = mpsc::channel();
+        jobs.send(Box::new(move |_: &mut Inner| would_run.send(()).unwrap())).unwrap();
+        let (on, off, closed) = {
+            let mut station = api.inner.lock().unwrap();
+            station.schedule(TxPlan { slot, message: "CQ K1ABC FN42".into(), kind: TxKind::Cq, call: None });
+            let pending = station.pending.last().unwrap();
+            let (on, off) = (pending.on.clone(), pending.off.clone());
+            station.radio.ptt(true, 10.0, 0);
+            assert!(station.radio.transmitting());
+            (on, off, station.shutdown())
+        };
+        // The closing station must reject a request arriving before the caller has finished shutdown.
+        assert!(!api.perform("connect", None, true).ok);
+        assert!(!api.perform("tune", Some("1"), true).ok);
+        for action in ["ft2Stop", "scoutStop", "goalSave", "historyClear", "potaEnd", "awardPreview"] {
+            let result = api.perform(action, None, true);
+            assert!(!result.ok && result.message.contains("shutting down"), "{action}");
+        }
+        assert!(on.is_cancelled() && off.is_cancelled());
+        on.perform();
+        off.perform();
+        closed.recv_timeout(Duration::from_secs(1)).unwrap();
+        spawn_main_loop(api.inner.clone(), jobs_rx);
+        assert_eq!(ran.recv_timeout(Duration::from_secs(1)), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert!(!api.inner.lock().unwrap().radio_connected());
+        assert!(!api.inner.lock().unwrap().radio.transmitting());
         drop(api); // Join the radio worker before checking the listener.
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
@@ -3429,6 +3569,7 @@ mod tests {
         }).to_string();
         let bad_request = json!({"mode":"FT8", "dialHz":13900000, "bands":["20m","20m"], "preset":"quick"}).to_string();
         assert!(!api.perform("scoutStart", Some(&bad_request), true).ok);
+        let stale_key = api.inner.lock().unwrap().radio.scheduled_key(1.0, 0);
         assert!(!api.perform("scoutStart", Some(&request), false).ok);
         assert!(api.perform("scoutStart", Some(&request), true).ok);
         assert!(!api.perform("scoutStart", Some(&request), true).ok);
@@ -3440,8 +3581,7 @@ mod tests {
         }
         {
             let station = api.inner.lock().unwrap();
-            let old_generation = station.radio.tx_generation().wrapping_sub(1);
-            assert!(!station.radio.key_scheduled(old_generation, 1.0, 0));
+            assert!(!station.radio.scheduled_key(1.0, 0)());
             station.radio.key_line(true, 1.0, 0);
             assert!(!station.radio.transmitting());
             assert!(!station.tx.is_playing());
@@ -3457,7 +3597,7 @@ mod tests {
         assert!(scout["readiness"].is_null());
         {
             let station = api.inner.lock().unwrap();
-            assert!(!station.radio.key_scheduled(station.radio.tx_generation().wrapping_sub(1), 1.0, 0));
+            assert!(!stale_key());
             assert!(!station.radio.transmitting());
         }
 
@@ -3738,6 +3878,148 @@ mod tests {
         assert!(get("log", &[("scope", "all")], true)["entries"][0]["confirmed"].is_null());
         assert!(!api.perform("awardPreviewImport", None, true).ok);
     }
+    #[test]
+    fn pending_key_cannot_cross_a_radio_reconnect() {
+        if !in_simulated_child("core::tests::pending_key_cannot_cross_a_radio_reconnect") {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (settings, origin) = Settings::load();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        let slot = station.mode().slot(qso_common::now()) + 2;
+        station.schedule(TxPlan { slot, message: "CQ K1ABC FN42".into(), kind: TxKind::Cq, call: None });
+        let pending = station.pending.last().unwrap();
+        let (on, off) = (pending.on.clone(), pending.off.clone());
+        // The CAT worker can change the link before the station's next tick.
+        station.radio.disconnect();
+        station.radio.connect(&station.s.rig_config());
+        assert!(station.radio_connected());
+        on.perform();
+        assert!(!station.radio.transmitting());
+        assert!(off.is_cancelled());
+        while let Ok(job) = jobs_rx.try_recv() {
+            job(&mut station);
+        }
+        assert!(!station.is_tx_slot(slot));
+        assert!(station.last_tx_at.is_none());
+    }
+
+    #[test]
+    fn output_loss_and_sleep_cancel_pending_transmissions() {
+        if !in_simulated_child("core::tests::output_loss_and_sleep_cancel_pending_transmissions") {
+            return;
+        }
+        let (jobs, _jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (settings, origin) = Settings::load();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        for slept in [false, true] {
+            let slot = station.mode().slot(qso_common::now()) + 2;
+            station.schedule(TxPlan { slot, message: "CQ K1ABC FN42".into(), kind: TxKind::Cq, call: None });
+            let pending = station.pending.last().unwrap();
+            let (on, off) = (pending.on.clone(), pending.off.clone());
+            if slept {
+                station.woke_from_sleep = true;
+                station.tick();
+            } else {
+                // The dry run's closed output stands in for a removed USB device.
+                station.check_tx_output();
+            }
+            assert!(on.is_cancelled() && off.is_cancelled());
+            on.perform();
+            assert!(!station.radio.transmitting());
+            assert!(!station.tx_queued());
+            assert!(!station.is_tx_slot(slot));
+        }
+        // Wait for both queued releases before starting the next simulated operation.
+        let (done, released) = mpsc::channel();
+        timer::run_soon(move || done.send(()).unwrap());
+        released.recv_timeout(Duration::from_secs(2)).unwrap();
+        station.start_tune();
+        assert!(station.radio.transmitting());
+        station.check_tx_output();
+        assert!(!station.tuning && !station.radio.transmitting());
+        assert!(station.notice.as_deref().unwrap().contains("Tx audio output"));
+    }
+
+    #[test]
+    fn stale_decoder_batches_leave_the_current_sequence_alone() {
+        if !in_simulated_child("core::tests::stale_decoder_batches_leave_the_current_sequence_alone") {
+            return;
+        }
+        let (jobs, _jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        let mode = station.mode();
+        let slot = 1200;
+        let at = mode.start_of_slot(slot) + mode.decode_at();
+        let add_cq = |stamp: DecodeStamp, message: &str| {
+            Decode::new(stamp.period.slot, stamp.period.receiver.mode, -10, 0.1, 1200, message, stamp.period.receiver.dial)
+        };
+
+        let stamp = station.decode_stamp(slot, mode);
+        station.set_band("40m");
+        assert_eq!(station.band(), "40m");
+        station.decoded(stamp, Vec::new(), 1, "own", at, None);
+        assert_eq!(station.last_decode_ms, 0);
+        station.set_band("20m");
+        station.decoded(stamp, vec![add_cq(stamp, "CQ W1AAA FN31")], 1, "own", at, None);
+        assert!(station.rows.is_empty());
+
+        let stamp = station.decode_stamp(slot, mode);
+        station.set_mode(FtxMode::Ft4);
+        station.set_mode(mode);
+        station.decoded(stamp, Vec::new(), 1, "own", at, None);
+        assert_eq!(station.last_decode_ms, 0);
+
+        let stamp = station.decode_stamp(slot, mode);
+        station.disconnect_radio();
+        station.connect_radio();
+        station.decoded(stamp, Vec::new(), 1, "own", at, None);
+        assert_eq!(station.last_decode_ms, 0);
+
+        station.set_op_mode(OpMode::Hunt);
+        let stamp = station.decode_stamp(slot, mode);
+        station.halt_tx();
+        station.start();
+        let cq = add_cq(stamp, "CQ W1AAA FN31");
+        let mut ap = add_cq(stamp, "K1ABC W1BBB -08");
+        ap.ap = 1;
+        station.decoded(stamp, vec![cq.clone(), ap], 1, "own", at, None);
+        assert_eq!(station.rows.len(), 1);
+        assert_eq!(station.rows[0].message, cq.message);
+        assert!(station.engine.target().is_none());
+        assert!(station.engine.plan().is_none());
+
+        // A duplicate completion from the same period cannot re-enter the engine.
+        station.decoded(stamp, vec![cq], 2, "own", at, None);
+        assert_eq!(station.rows.len(), 1);
+        assert!(station.engine.target().is_none());
+        let stamp = station.decode_stamp(slot + 1, mode);
+        let late = mode.start_of_slot(slot + 2) + mode.decode_at();
+        station.decoded(stamp, vec![add_cq(stamp, "CQ W1AAA FN31")], 2, "own", late, None);
+        assert_eq!(station.rows.len(), 2);
+        assert!(station.engine.target().is_none());
+
+        // A fresh callback can still reach the sequencer. Keep the station out of the
+        // scheduling branch because this synthetic period is unrelated to the wall clock.
+        station.running = false;
+        let stamp = station.decode_stamp(slot + 2, mode);
+        station.decoded(stamp, vec![add_cq(stamp, "CQ W1AAA FN31")], 3, "own", late, None);
+        assert_eq!(station.qso_call(), "W1AAA");
+
+        let stamp = station.decode_stamp(slot + 3, mode);
+        station.skip();
+        let cq = add_cq(stamp, "CQ W1BBB FN32");
+        station.decoded(stamp, vec![cq], 4, "own", late + mode.period(), None);
+        assert!(station.engine.target().is_none());
+        assert!(station.engine.plan().is_none());
+    }
+
     #[test]
     fn halt_cancels_both_timer_jobs_even_near_the_ptt_deadline() {
         let now = 100.0;

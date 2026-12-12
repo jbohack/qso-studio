@@ -393,11 +393,14 @@ What each type reads besides the dial:
 - **The computer stays awake** while QSO Studio is open (the display can still turn off), and on
   macOS starting QSO Studio wakes it fully. Sleep suspends USB, which stops the radio's audio.
   Closing a laptop's lid still sleeps it (on a Mac, unless it's on power with an external display).
-- **Audio watchdog:** if the radio's audio stops (the radio power-cycled, USB reset, the computer
-  woke from sleep), QSO Studio reopens it every 10 s until it's back, and says so in Activity.
+- **Audio watchdog:** if receive audio stops, QSO Studio tries to reopen it every 10 s and
+  reports recovery in Activity. If the transmit output disappears while a transmission is
+  queued or active, QSO Studio cancels playback and attempts to release PTT. Check the selected
+  output before pressing Start again. A reopened stream discards the old audio.
 - **Radio reconnect:** if the radio stops answering on CAT (turned off, USB reset), operating stops
   and QSO Studio connects again every 10 s until it's back. Press Start to carry on. Moving the
   radio to another band by hand while operating also stops, so a QSO isn't logged on the wrong band.
+  A scheduled PTT request belongs to its original radio connection.
 - **Tx watchdog:** stops after 20 minutes of transmitting with no answers. Time spent only
   listening doesn't count.
 
@@ -471,12 +474,28 @@ Every decode and transmission is also written to `ALL.TXT` in WSJT-X's format, f
 `jt9` is found next to QSO Studio (including local Mac builds that bundle it), in WSJT-X's install, or where
 `QSO_STUDIO_JT9` points.
 
+After a band or mode change or a reconnect, old decode results are discarded. If you stop
+or switch contacts while decoding, messages decoded without a-priori assistance can still
+appear in Band Activity, but the old batch cannot advance the new contact.
+
+**Experimental FT8 option.** With a compatible `jt9` (tested with WSJT-X 3.0.2 on Windows),
+set `QSO_STUDIO_JT9_MT=1` before launch to try one multithreaded cycle with four workers
+at Normal or Deep depth. It can recover different signals and use more CPU. Fast, FT4,
+the reply deadlines and the built-in fallback are unchanged. Compare the timed replay
+below on your machine before using it. Unset the variable and restart to restore the default.
+
 ## LoTW
 
 With uploads enabled, QSO Studio uses TQSL to sign and upload each logged contact. If TQSL or the internet is
 unavailable, uploads are queued, survive restarts, and are retried every 5 minutes. Pick the TQSL
 station location in **Settings › LoTW**, where Upload Whole Log sends everything (TQSL skips what's
 already there).
+
+If the upload queue cannot be read, QSO Studio leaves the file intact. If a queue update
+cannot be saved, new uploads may be only in memory. Keep the app open, back up and repair
+`lotw_queue.json` or restore write access, then select **Settings › LoTW › Retry Now**.
+With automatic uploads enabled, storage is also retried every five minutes. After an
+interrupted queue update, TQSL may see a previously uploaded contact again.
 
 ## State and region names
 
@@ -562,8 +581,9 @@ settings. Back up and repair the file or move it aside before restarting.
 include your operating system, QSO Studio version, radio model and steps to reproduce.
 
 For troubleshooting, open **Activity › Copy support report** on the station computer. Review
-the JSON before sharing it. The report uses diagnostic event categories and excludes contact
-details, device names and file paths.
+the JSON before sharing it. The report includes diagnostic event categories and session
+counts for FT8 and FT4, including decoder fallbacks, skipped periods and last and maximum
+decode times in milliseconds. It excludes contact details, device names and file paths.
 
 QSO Studio is free. If it's useful to you, you can support its development on
 [Ko-fi](https://ko-fi.com/jbohack). The same link is at the end of Settings.
@@ -625,7 +645,19 @@ cargo test --locked --release -p qso-ftx --test ft8_replay -- --ignored --nocapt
 - **Timed FT8 replay** (`crates/ftx/tests/ft8_replay.rs`) runs nine recordings three times
   and reports decode times, fallbacks and matches against WSJT-X reference messages.
   Set `QSO_STUDIO_REPLAY_PASSES` to change the run length or `QSO_STUDIO_REPLAY_DEPTH`
-  to request depth 1, 2 or 3.
+  to request depth 1, 2 or 3. For replay only, `QSO_STUDIO_REPLAY_LOCAL_DEPTH` overrides
+  the built-in depth independently. The first pass lists missed and additional messages.
+  Check individual signals as well as totals. Additional messages may be genuine signals
+  absent from the reference.
+
+On Windows, use the [station soak test](Tests/Windows-StationSoak.ps1) after building
+the release executable. It uses temporary settings, a simulated station and a free loopback
+port. It checks the idle station APIs and reports timing, memory, threads and handles.
+It stops its own test process when finished. It does not exercise physical audio or RF.
+
+```powershell
+.\Tests\Windows-StationSoak.ps1 -DurationSeconds 600 -IntervalSeconds 2
+```
 
 ### Dry run
 

@@ -80,19 +80,28 @@ fn parse_records(b: &[u8], strict: bool) -> Vec<HashMap<String, String>> {
             i += 1;
             continue;
         }
-        let Some(rel) = b[i..].iter().position(|&c| c == b'>') else {
-            i += 1;
-            continue;
+        let Some(rel) = b[i + 1..].iter().position(|&c| c == b'>' || c == b'<') else {
+            break;
         };
-        let close = i + rel;
+        let close = i + 1 + rel;
+        if b[close] == b'<' {
+            if strict {
+                valid = false;
+            }
+            i = close;
+            continue;
+        }
         let tag = &b[i + 1..close];
         let mut parts = tag.split(|&c| c == b':');
         let name = String::from_utf8_lossy(parts.next().unwrap_or(&[])).to_lowercase();
         let length = parts.next();
         let len = length.and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.trim().parse::<usize>().ok());
-        let mut next = close + 1;
+        i = close + 1;
         if let Some(len) = len {
-            let end = next.saturating_add(len).min(b.len());
+            let Some(value) = b[i..].get(..len) else {
+                // Keep complete records before a truncated field.
+                break;
+            };
             if strict
                 && (name.is_empty()
                     || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -101,26 +110,25 @@ fn parse_records(b: &[u8], strict: bool) -> Vec<HashMap<String, String>> {
                     || length.is_some_and(|p| !p.iter().all(u8::is_ascii_digit))
                     || parts.next().is_some_and(|p| p.len() != 1 || !p[0].is_ascii_alphabetic())
                     || parts.next().is_some()
-                    || std::str::from_utf8(&b[next..end]).is_err()
+                    || std::str::from_utf8(value).is_err()
                     || rec.contains_key(&name))
             {
                 valid = false;
             }
-            rec.insert(name, String::from_utf8_lossy(&b[next..end]).into_owned());
-            next = end;
-        } else if name == "eor" && (!strict || length.is_none()) {
+            rec.insert(name, String::from_utf8_lossy(value).into_owned());
+            i += len;
+        } else if name == "eor" && length.is_none() {
             if valid && !rec.is_empty() {
                 out.push(std::mem::take(&mut rec));
             }
             rec.clear();
             valid = true;
-        } else if name == "eoh" && (!strict || length.is_none()) {
+        } else if name == "eoh" && length.is_none() {
             rec.clear();
             valid = true;
         } else if strict {
             valid = false;
         }
-        i = next;
     }
     out
 }
@@ -216,6 +224,39 @@ mod tests {
         assert_eq!(strict.len(), 1);
         assert_eq!(strict[0]["comment"], "<eor>");
         assert_eq!(parse(bytes)[1]["call"], "W2XYZ");
+    }
+
+    #[test]
+    fn oversized_field_keeps_complete_records() {
+        let log = format!("<call:5>K1ABC<eor><comment:{}>partial", usize::MAX);
+        let records = parse(log.as_bytes());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["call"], "K1ABC");
+    }
+
+    #[test]
+    fn unfinished_tag_does_not_consume_next_valid_tag() {
+        let records = parse(b"<unfinished <CALL:5>K1ABC<EOR><");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["call"], "K1ABC");
+    }
+
+    #[test]
+    fn malformed_control_tags_do_not_change_record_boundaries() {
+        let records = parse(b"<call:5>K1ABC<eor:invalid><eoh:invalid><band:3>20m<eor>");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["call"], "K1ABC");
+        assert_eq!(records[0]["band"], "20m");
+    }
+
+    #[test]
+    fn utf8_and_literal_tags_round_trip() {
+        let comment = "S\u{00e3}o Paulo <eor>";
+        let log = record(&[("comment", comment.into()), ("call", "K1ABC".into())]);
+        let records = parse(log.as_bytes());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["comment"], comment);
+        assert_eq!(records[0]["call"], "K1ABC");
     }
 
     #[test]

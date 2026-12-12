@@ -750,7 +750,12 @@ impl Radio {
     }
 
     pub fn end_receive_only(&self) {
-        self.inner.io().receive_only = false;
+        let mut io = self.inner.io();
+        if io.receive_only {
+            // A request captured during listening must also stay invalid after release.
+            io.tx_generation = io.tx_generation.wrapping_add(1);
+            io.receive_only = false;
+        }
     }
 
     pub fn tx_generation(&self) -> u64 {
@@ -837,15 +842,23 @@ impl Radio {
     /// With `split_shift` (split, Fake It), the dial is moved by that many Hz before keying, as
     /// WSJT-X does, and back after unkeying.
     pub fn key_line(&self, on: bool, max_seconds: f64, split_shift: i64) {
-        self.key_line_inner(on, max_seconds, split_shift, None);
+        self.key_line_checked(on, max_seconds, split_shift, None);
     }
 
-    /// Reject a timing job queued before the station acquired a receive-only lease.
-    pub fn key_scheduled(&self, generation: u64, max_seconds: f64, split_shift: i64) -> bool {
-        self.key_line_inner(true, max_seconds, split_shift, Some(generation))
+    /// Prepare a one-shot key request for this connection only. A true result
+    /// means the software accepted the request, not that RF was measured.
+    pub fn scheduled_key(self: &Arc<Self>, max_seconds: f64, split_shift: i64) -> impl FnOnce() -> bool + Send + 'static {
+        let radio = self.clone();
+        // Capture both the connection and the receive-only lease generation.
+        // A job issued before a survey must not key even after it ends.
+        let expected = {
+            let state = self.inner.published();
+            (state.generation, self.tx_generation())
+        };
+        move || radio.key_line_checked(true, max_seconds, split_shift, Some(expected))
     }
 
-    fn key_line_inner(&self, on: bool, max_seconds: f64, split_shift: i64, tx_generation: Option<u64>) -> bool {
+    fn key_line_checked(&self, on: bool, max_seconds: f64, split_shift: i64, expected: Option<(u64, u64)>) -> bool {
         let shift = split_shift;
         let simulated = self.simulated();
         // State and command together under one lock, so two threads keying and unkeying at once
@@ -855,11 +868,11 @@ impl Radio {
             // locks in connect's order, then release published before any I/O.
             // A release must always be allowed, even on a failed link.
             let state = on.then(|| self.inner.published());
-            if state.as_ref().is_some_and(|p| !p.status.connected) {
+            if state.as_ref().is_some_and(|p| !p.status.connected || expected.is_some_and(|(g, _)| g != p.generation)) {
                 return false;
             }
             let mut io = self.inner.io();
-            if on && (io.receive_only || tx_generation.is_some_and(|g| io.tx_generation != g)) {
+            if on && (io.receive_only || expected.is_some_and(|(_, g)| io.tx_generation != g)) {
                 return false;
             }
             let generation = state.map(|p| p.generation);
@@ -914,10 +927,12 @@ impl Radio {
             }
             generation
         };
+        let mut accepted = false;
         self.inner.update(|p| {
             if generation.is_some_and(|g| !p.status.connected || p.generation != g) {
                 return false;
             }
+            accepted = true;
             let mut ch = false;
             if on && !p.status.transmitting {
                 p.status.tx_peaks = TxPeaks::default();
@@ -930,7 +945,7 @@ impl Radio {
             }
             ch
         });
-        true
+        accepted
     }
 
     /// Starts the radio's automatic antenna tuner (it transmits briefly to tune).

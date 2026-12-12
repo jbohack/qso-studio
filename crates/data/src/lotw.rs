@@ -4,6 +4,8 @@
 use crate::util::{self, plural};
 use qso_common::{adif, paths};
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +37,9 @@ mod since_2001 {
 
 struct State {
     queue: Vec<Pending>,
+    queue_needs_load: bool,
+    queue_needs_save: bool,
+    queue_error: Option<String>,
     busy: bool,
     last_result: String,
     last_upload: Option<f64>,
@@ -70,12 +75,18 @@ impl LoTW {
     /// The queue is `dir/lotw_queue.json`; upload files go in `dir/LoTW`.
     pub fn new(dir: &Path) -> LoTW {
         let queue_path = dir.join("lotw_queue.json");
-        let queue = std::fs::read(&queue_path).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        let (queue, queue_error) = match Self::load(&queue_path) {
+            Ok(queue) => (queue, None),
+            Err(error) => (Vec::new(), Some(format!("couldn't read the LoTW queue ({error})"))),
+        };
         LoTW {
             queue_path,
             work_dir: dir.join("LoTW"),
             state: Mutex::new(State {
                 queue,
+                queue_needs_load: queue_error.is_some(),
+                queue_needs_save: false,
+                queue_error,
                 busy: false,
                 last_result: String::new(),
                 last_upload: None,
@@ -112,6 +123,12 @@ impl LoTW {
         self.state.lock().unwrap().queue.len()
     }
 
+    /// An unreadable file or a failed final dequeue can require a retry even
+    /// when no contacts are visible in the in-memory queue.
+    pub fn storage_failed(&self) -> bool {
+        self.state.lock().unwrap().queue_error.is_some()
+    }
+
     pub fn queue(&self) -> Vec<Pending> {
         self.state.lock().unwrap().queue.clone()
     }
@@ -121,7 +138,8 @@ impl LoTW {
     }
 
     pub fn last_result(&self) -> String {
-        self.state.lock().unwrap().last_result.clone()
+        let st = self.state.lock().unwrap();
+        st.queue_error.as_ref().unwrap_or(&st.last_result).clone()
     }
 
     pub fn last_upload(&self) -> Option<f64> {
@@ -201,13 +219,15 @@ impl LoTW {
     // MARK: Queue
 
     pub fn add(&self, call: &str, record: &str) {
+        let mut notes = Notes::default();
         {
             let mut st = self.state.lock().unwrap();
             st.queue.push(Pending { call: call.into(), record: record.into(), since: qso_common::now() });
-            self.save(&st.queue);
+            st.queue_needs_save = true;
             st.retry_at = f64::NEG_INFINITY;
+            self.persist_queue(&mut st, &mut notes);
         }
-        self.emit(Notes::default(), true);
+        self.emit(notes, true);
     }
 
     /// Sends what's waiting. Call it often: after a failure it waits 5 minutes (unless forced).
@@ -217,7 +237,14 @@ impl LoTW {
         let tqsl;
         {
             let mut st = self.state.lock().unwrap();
-            if st.busy || st.queue.is_empty() || !(force || qso_common::now() >= st.retry_at) {
+            if st.busy || (st.queue.is_empty() && st.queue_error.is_none()) || !(force || qso_common::now() >= st.retry_at) {
+                return;
+            }
+            let recovering = st.queue_error.is_some();
+            if !self.persist_queue(&mut st, &mut notes) || st.queue.is_empty() {
+                let changed = !notes.reports.is_empty() || (recovering && st.queue_error.is_none());
+                drop(st);
+                self.emit(notes, changed);
                 return;
             }
             let found = Self::find_tqsl();
@@ -242,28 +269,34 @@ impl LoTW {
         let spawned = std::thread::Builder::new().name("lotw".into()).spawn(move || {
             let records: Vec<String> = batch.iter().map(|p| p.record.clone()).collect();
             let (ok, message) = run_tqsl(&records, &tqsl, &location, &this.work_dir);
-            let mut notes = Notes::default();
-            {
-                let mut st = this.state.lock().unwrap();
-                st.busy = false;
-                if ok {
-                    st.queue.retain(|p| !batch.contains(p));
-                    this.save(&st.queue);
-                    st.last_upload = Some(qso_common::now());
-                    st.last_failure.clear();
-                    st.last_result = message.clone();
-                    let calls: Vec<&str> = batch.iter().map(|p| p.call.as_str()).collect();
-                    notes.reports.push(format!("LoTW: {message} ({})", calls.join(", ")));
-                } else {
-                    Self::fail(&mut st, &message, &mut notes);
-                }
-            }
-            this.emit(notes, true);
+            this.finish_batch(&batch, ok, &message);
         });
         if spawned.is_err() {
             self.state.lock().unwrap().busy = false;
             self.emit(Notes::default(), true);
         }
+    }
+
+    fn finish_batch(&self, batch: &[Pending], ok: bool, message: &str) {
+        let mut notes = Notes::default();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.busy = false;
+            if ok {
+                // The batch is a snapshot of the queue before any concurrent additions.
+                st.queue.drain(..batch.len());
+                st.last_upload = Some(qso_common::now());
+                st.last_failure.clear();
+                st.last_result = message.to_string();
+                let calls: Vec<&str> = batch.iter().map(|p| p.call.as_str()).collect();
+                notes.reports.push(format!("LoTW: {message} ({})", calls.join(", ")));
+                st.queue_needs_save = true;
+                self.persist_queue(&mut st, &mut notes);
+            } else {
+                Self::fail(&mut st, message, &mut notes);
+            }
+        }
+        self.emit(notes, true);
     }
 
     /// Sends a whole log. TQSL skips every QSO it has already uploaded.
@@ -339,17 +372,63 @@ impl LoTW {
         }
     }
 
-    fn save(&self, queue: &[Pending]) {
-        if let Some(dir) = self.queue_path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    fn load(path: &Path) -> io::Result<Vec<Pending>> {
+        match fs::read(path) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
         }
-        if let Ok(data) = serde_json::to_vec(queue) {
-            // Atomically: a new file, then renamed over the old one.
-            let tmp = self.queue_path.with_extension("json.tmp");
-            if std::fs::write(&tmp, data).is_ok() && std::fs::rename(&tmp, &self.queue_path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn persist_queue(&self, st: &mut State, notes: &mut Notes) -> bool {
+        let result = (|| {
+            if st.queue_needs_load {
+                let mut saved = Self::load(&self.queue_path)
+                    .map_err(|error| format!("couldn't read the LoTW queue ({error})"))?;
+                saved.append(&mut st.queue);
+                st.queue = saved;
+                st.queue_needs_load = false;
+            }
+            if st.queue_needs_save {
+                self.save(&st.queue).map_err(|error| format!("couldn't save the LoTW queue ({error})"))?;
+                st.queue_needs_save = false;
+            }
+            Ok::<(), String>(())
+        })();
+        match result {
+            Ok(()) => {
+                if st.queue_error.take().is_some() {
+                    st.retry_at = f64::NEG_INFINITY;
+                }
+                true
+            }
+            Err(mut message) => {
+                if st.queue_needs_save && !st.queue.is_empty() {
+                    message.push_str(". New uploads may be only in memory. Keep QSO Studio open until the queue is saved");
+                }
+                st.retry_at = qso_common::now() + 300.0;
+                if st.queue_error.as_ref() != Some(&message) {
+                    notes.reports.push(format!("LoTW: {message}. Queue storage will be retried in 5 minutes"));
+                    st.queue_error = Some(message);
+                }
+                false
             }
         }
+    }
+
+    fn save(&self, queue: &[Pending]) -> io::Result<()> {
+        if let Some(dir) = self.queue_path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let data = serde_json::to_vec(queue)?;
+        // Replace only after a complete write. The caller can hold the station
+        // lock, so keep the existing atomic rename without a blocking disk sync.
+        let tmp = self.queue_path.with_extension("json.tmp");
+        let result = fs::write(&tmp, data).and_then(|()| fs::rename(&tmp, &self.queue_path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// Shown in Settings and sent to the web page on every refresh.
@@ -360,8 +439,12 @@ impl LoTW {
         }
         if !st.queue.is_empty() {
             let n = st.queue.len();
-            let extra = if st.last_result.is_empty() { String::new() } else { format!(" · {}", st.last_result) };
+            let result = st.queue_error.as_ref().unwrap_or(&st.last_result);
+            let extra = if result.is_empty() { String::new() } else { format!(" · {result}") };
             return format!("{n} QSO{} waiting{extra}", plural(n));
+        }
+        if let Some(error) = &st.queue_error {
+            return error.clone();
         }
         if let Some(t) = st.last_upload {
             let extra = if st.last_result.is_empty() { String::new() } else { format!(", {}", st.last_result) };
@@ -567,6 +650,92 @@ mod tests {
         let q: Vec<Pending> =
             serde_json::from_str(r#"[{"call":"K1ABC","record":"<call:5>K1ABC <eor>\n","since":786000000.5}]"#).unwrap();
         assert_eq!(q[0].since, 786_000_000.5 + 978_307_200.0);
+    }
+
+    #[test]
+    fn corrupt_queue_is_preserved_until_it_can_be_reloaded() {
+        let dir = temp("corrupt-queue");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lotw_queue.json");
+        let damaged = br#"[{"call":"K1ABC""#;
+        fs::write(&path, damaged).unwrap();
+        let l = Arc::new(LoTW::new(&dir));
+        assert!(l.status().contains("couldn't read the LoTW queue"));
+        assert!(l.storage_failed());
+        assert_eq!(l.queued(), 0);
+        l.add("W9XYZ", "<call:5>W9XYZ <eor>\n");
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+        assert_eq!(l.queued(), 1);
+        assert!(l.status().contains("couldn't read the LoTW queue"));
+        assert!(l.status().contains("only in memory"));
+
+        fs::write(&path, br#"[{"call":"K1ABC","record":"<call:5>K1ABC <eor>\n","since":786000000.5}]"#).unwrap();
+        l.pump("", true);
+        let queue = LoTW::new(&dir).queue();
+        assert_eq!(queue.iter().map(|q| q.call.as_str()).collect::<Vec<_>>(), ["K1ABC", "W9XYZ"]);
+        assert_eq!(queue[0].since, 786_000_000.5 + 978_307_200.0);
+        assert!(!l.status().contains("couldn't read the LoTW queue"));
+        assert!(!l.storage_failed());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_enqueue_write_preserves_previous_queue_and_retries() {
+        let dir = temp("failed-enqueue");
+        let l = Arc::new(LoTW::new(&dir));
+        l.add("K1ABC", "<call:5>K1ABC <eor>\n");
+        let tmp = l.queue_path.with_extension("json.tmp");
+        fs::create_dir(&tmp).unwrap();
+        l.add("W9XYZ", "<call:5>W9XYZ <eor>\n");
+        assert_eq!(l.queued(), 2);
+        assert!(l.status().contains("couldn't save the LoTW queue"));
+        assert_eq!(LoTW::new(&dir).queued(), 1);
+        fs::remove_dir(&tmp).unwrap();
+        l.pump("", true);
+        assert_eq!(LoTW::new(&dir).queued(), 2);
+        assert!(!l.status().contains("couldn't save the LoTW queue"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_dequeue_write_retries_even_with_empty_queue() {
+        let dir = temp("failed-dequeue");
+        let l = Arc::new(LoTW::new(&dir));
+        l.add("K1ABC", "<call:5>K1ABC <eor>\n");
+        let batch = l.queue();
+        l.finish_batch(&batch, false, "couldn't reach LoTW");
+        assert_eq!(LoTW::new(&dir).queue(), batch);
+        assert_eq!(l.queue(), batch);
+
+        let tmp = l.queue_path.with_extension("json.tmp");
+        fs::create_dir(&tmp).unwrap();
+        l.finish_batch(&batch, true, "uploaded 1 QSO");
+        assert_eq!(l.queued(), 0);
+        assert_eq!(LoTW::new(&dir).queued(), 1);
+        assert!(l.storage_failed());
+        assert!(l.status().contains("couldn't save the LoTW queue"));
+        fs::remove_dir(&tmp).unwrap();
+        l.pump("", false);
+        assert_eq!(LoTW::new(&dir).queued(), 1);
+        l.state.lock().unwrap().retry_at = f64::NEG_INFINITY;
+        l.pump("", false);
+        assert_eq!(LoTW::new(&dir).queued(), 0);
+        assert!(!l.storage_failed());
+        assert!(l.status().starts_with("Up to date"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn completed_batch_preserves_identical_entry_added_during_upload() {
+        let dir = temp("identical-entry");
+        let l = LoTW::new(&dir);
+        l.add("K1ABC", "<call:5>K1ABC <eor>\n");
+        let batch = l.queue();
+        l.state.lock().unwrap().queue.push(batch[0].clone());
+        l.finish_batch(&batch, true, "uploaded 1 QSO");
+        assert_eq!(l.queue(), batch);
+        assert_eq!(LoTW::new(&dir).queue(), batch);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -282,6 +282,26 @@ fn jt9_merge() {
 }
 
 #[test]
+fn hash_resolution_requires_consistent_calls_in_the_same_positions() {
+    let raw = |text: &str| Raw { text: text.into(), freq: 1150, dt: 0.1, snr: -12, ap: 0 };
+    let unknown = raw("<...> KD0TST DM79");
+    let first = raw("<W1AW/4> KD0TST DM79");
+    let other = raw("<W1AW/3> KD0TST DM79");
+    for candidates in [
+        vec![raw("KD0TST <W1AW/4> DM79")],
+        vec![first.clone(), other.clone()],
+        vec![other.clone(), first.clone()],
+    ] {
+        assert_eq!(
+            JT9Decoder::resolve_hashes(std::slice::from_ref(&unknown), &candidates),
+            std::slice::from_ref(&unknown)
+        );
+    }
+    let merged = JT9Decoder::merge(std::slice::from_ref(&first), std::slice::from_ref(&other));
+    assert_eq!(merged, [first, other]);
+}
+
+#[test]
 fn jt9_wav_format() {
     let dir = std::env::temp_dir().join(format!("qso-ftx-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

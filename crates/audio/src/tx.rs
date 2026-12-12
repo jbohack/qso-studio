@@ -104,13 +104,21 @@ impl Player {
             if offset >= n as i64 {
                 return None; // not yet
             }
-            let (start_frame, skip) = if offset >= 0 { (offset as usize, 0) } else { (0, (-offset) as usize) };
+            let (start_frame, skip) = if offset >= 0 {
+                (offset as usize, 0)
+            } else {
+                (0, usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX))
+            };
+            if skip >= c.s.samples.len() {
+                self.current = None;
+                return None;
+            }
             c.pos = Some(skip);
             o = start_frame;
             report = Some(PlayReport {
                 requested: c.s.at,
                 started: utc0 + start_frame as f64 / sr,
-                skipped_samples: skip.min(c.s.samples.len()),
+                skipped_samples: skip,
                 latency,
             });
         }
@@ -190,7 +198,10 @@ impl Shared {
 
     /// Open, running, and still playing to the device it was opened on.
     fn is_open(&self) -> bool {
-        let d = lock(&self.data);
+        self.is_open_locked(&lock(&self.data))
+    }
+
+    fn is_open_locked(&self, d: &TxData) -> bool {
         if !d.open || d.stale {
             return false;
         }
@@ -202,13 +213,31 @@ impl Shared {
         }
     }
 
+    fn cancel_playback(&self) {
+        let mut pending = lock(&self.pending);
+        self.stop_seq.fetch_add(1, Ordering::SeqCst);
+        *pending = None;
+        self.playing.store(false, Ordering::SeqCst);
+    }
+
+    fn schedule(&self, gen: u64, previous_seq: u64, samples: Vec<f32>, at: f64) -> bool {
+        let d = lock(&self.data);
+        if gen != self.gen.load(Ordering::SeqCst) || !self.is_open_locked(&d) {
+            return false;
+        }
+        let mut pending = lock(&self.pending);
+        if self.stop_seq.load(Ordering::SeqCst) != previous_seq {
+            return false;
+        }
+        let seq = self.stop_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        *pending = Some(Scheduled { seq, samples, at });
+        true
+    }
+
     /// The stream's error callback. A configuration change is reported whenever an output
     /// isn't the system's default (macOS did it right after every start), with nothing actually
     /// wrong: only a real change counts (the stream stopped, or moved to another device).
     fn stream_error(&self, gen: u64, err: cpal::Error) {
-        if gen != self.gen.load(Ordering::SeqCst) {
-            return;
-        }
         let kind = err.kind();
         let real = matches!(
             kind,
@@ -217,10 +246,14 @@ impl Shared {
         let msg = err.to_string();
         let name = {
             let mut d = lock(&self.data);
+            if gen != self.gen.load(Ordering::SeqCst) {
+                return;
+            }
             d.last_error = Some(msg.clone());
             if real {
                 d.stale = true;
                 d.moved |= kind == cpal::ErrorKind::DeviceChanged;
+                self.cancel_playback();
             }
             d.device_name.clone()
         };
@@ -386,20 +419,19 @@ impl TxAudio {
     /// Plays `samples` (at `sample_rate`) starting at UTC time `at`, scaled by `gain` (0...1).
     /// Replaces anything scheduled or playing. False when the output isn't open.
     pub fn play(&self, samples: &[f32], at: f64, gain: f32) -> bool {
+        let gen = self.shared.gen.load(Ordering::SeqCst);
+        let previous_seq = self.shared.stop_seq.load(Ordering::SeqCst);
         if !self.is_open() {
             return false;
         }
         let g = gain.clamp(0.0, 1.0);
-        let scaled: Vec<f32> = samples.iter().map(|v| v * g).collect();
-        let seq = self.shared.stop_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        *lock(&self.shared.pending) = Some(Scheduled { seq, samples: scaled, at });
-        true
+        let scaled = samples.iter().map(|v| v * g).collect();
+        self.shared.schedule(gen, previous_seq, scaled, at)
     }
 
     /// Stops what's playing (and what's scheduled).
     pub fn stop(&self) {
-        self.shared.stop_seq.fetch_add(1, Ordering::SeqCst);
-        *lock(&self.shared.pending) = None;
+        self.shared.cancel_playback();
     }
 
     pub fn status(&self) -> TxStatus {
@@ -438,10 +470,10 @@ impl Drop for TxAudio {
 }
 
 fn reset(shared: &Shared) {
+    let mut d = lock(&shared.data);
     shared.gen.fetch_add(1, Ordering::SeqCst);
     shared.heartbeat.store(0, Ordering::SeqCst);
-    shared.playing.store(false, Ordering::SeqCst);
-    let mut d = lock(&shared.data);
+    shared.cancel_playback();
     d.open = false;
     d.stale = false;
     d.moved = false;
@@ -458,13 +490,13 @@ fn owner_loop(shared: Arc<Shared>, cmds: mpsc::Receiver<Cmd>) {
         match cmds.recv_timeout(Duration::from_secs(5)) {
             Ok(Cmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(Cmd::Close { reply }) => {
-                drop(stream.take());
                 reset(&shared);
+                drop(stream.take());
                 let _ = reply.send(());
             }
             Ok(Cmd::Open { device, reply }) => {
-                drop(stream.take());
                 reset(&shared);
+                drop(stream.take());
                 let r = match open_output(&shared, &device) {
                     Ok(s) => {
                         stream = Some(s);
@@ -481,6 +513,7 @@ fn owner_loop(shared: Arc<Shared>, cmds: mpsc::Receiver<Cmd>) {
             }
         }
     }
+    reset(&shared);
     drop(stream);
 }
 
@@ -498,7 +531,11 @@ fn watch(shared: &Shared) {
     let silent = opened_at.is_some_and(|t| t.elapsed().as_secs_f64() > 2.0 * DEAD_AFTER)
         && !matches!(shared.since_callback(), Some(s) if s <= 2.0 * DEAD_AFTER);
     if gone || silent {
-        lock(&shared.data).stale = true;
+        {
+            let mut d = lock(&shared.data);
+            d.stale = true;
+            shared.cancel_playback();
+        }
         shared.changed();
         shared.log(&if gone {
             format!("Tx audio: {name} was disconnected")
@@ -578,16 +615,28 @@ where
             let latency = ts.playback.duration_since(ts.callback).as_secs_f64();
             s.latency_bits.store(latency.to_bits(), Ordering::Relaxed);
             let utc0 = qso_common::now() + latency;
+            let seq;
             if let Ok(mut pending) = s.pending.try_lock() {
-                player.update(pending.take(), s.stop_seq.load(Ordering::SeqCst));
+                if s.gen.load(Ordering::SeqCst) != gen {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
+                }
+                seq = s.stop_seq.load(Ordering::SeqCst);
+                player.update(pending.take(), seq);
                 s.playing.store(player.is_playing(), Ordering::Relaxed);
             } else {
-                player.update(None, s.stop_seq.load(Ordering::SeqCst));
+                seq = s.stop_seq.load(Ordering::SeqCst);
+                player.update(None, seq);
             }
             let frames = data.len() / chans;
             mono.clear();
             mono.resize(frames, 0.0);
-            if let Some(rep) = player.render(&mut mono, utc0, sr, latency) {
+            let report = player.render(&mut mono, utc0, sr, latency);
+            if s.gen.load(Ordering::SeqCst) != gen || s.stop_seq.load(Ordering::SeqCst) != seq {
+                data.fill(T::EQUILIBRIUM);
+                return;
+            }
+            if let Some(rep) = report {
                 if let Ok(mut r) = s.report.try_lock() {
                     *r = Some(rep);
                 }
@@ -686,6 +735,56 @@ mod tests {
     }
 
     #[test]
+    fn completely_expired_playback_returns_silence() {
+        let mut player = Player::default();
+        player.update(Some(sched(1, 10, 100.0)), 1);
+        let (out, reports) = run(&mut player, 101.0, 48_000.0, 64, 1);
+        assert_eq!(out, vec![0.0; 64]);
+        assert!(reports.is_empty());
+        assert!(!player.is_playing());
+    }
+
+    #[test]
+    fn replacing_output_discards_waveform_queued_for_old_stream() {
+        let tx = TxAudio::new();
+        {
+            let mut d = lock(&tx.shared.data);
+            d.open = true;
+            d.opened_at = Some(Instant::now());
+        }
+        assert!(tx.play(&[0.5; 10], 101.0, 1.0));
+        reset(&tx.shared);
+        let mut replacement = Player::default();
+        let pending = lock(&tx.shared.pending).take();
+        replacement.update(pending, tx.shared.stop_seq.load(Ordering::SeqCst));
+        let (out, _) = run(&mut replacement, 101.0, 48_000.0, 64, 1);
+        assert_eq!(out, vec![0.0; 64]);
+        assert!(!replacement.is_playing());
+    }
+
+    #[test]
+    fn stop_and_reopen_reject_audio_prepared_before_the_change() {
+        let tx = TxAudio::new();
+        let initialize_output = || {
+            let mut d = lock(&tx.shared.data);
+            d.open = true;
+            d.opened_at = Some(Instant::now());
+        };
+        initialize_output();
+        let gen = tx.shared.gen.load(Ordering::SeqCst);
+        let seq = tx.shared.stop_seq.load(Ordering::SeqCst);
+        tx.stop();
+        assert!(!tx.shared.schedule(gen, seq, vec![0.5; 10], 101.0));
+        reset(&tx.shared);
+        initialize_output();
+        let seq = tx.shared.stop_seq.load(Ordering::SeqCst);
+        assert!(!tx.shared.schedule(gen, seq, vec![0.5; 10], 101.0));
+        tx.shared.stream_error(gen, cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(tx.is_open());
+        assert!(tx.play(&[0.5; 10], 101.0, 1.0));
+    }
+
+    #[test]
     fn closed_output_refuses_to_play() {
         let tx = TxAudio::new();
         assert!(!tx.is_open());
@@ -718,9 +817,14 @@ mod tests {
         tx.shared.heartbeat.store(tx.shared.base.elapsed().as_nanos() as u64 + 1, Ordering::SeqCst);
         assert!(tx.is_open());
         let gen = tx.shared.gen.load(Ordering::SeqCst);
-        // An underrun isn't a reason to reopen.
+        // An underrun isn't a reason to reopen or cancel queued audio.
+        assert!(tx.play(&[0.5; 10], 101.0, 1.0));
         tx.shared.stream_error(gen, cpal::Error::new(cpal::ErrorKind::Xrun));
         assert!(tx.is_open());
+        let mut player = Player::default();
+        let pending = lock(&tx.shared.pending).take().expect("waveform survived underrun");
+        player.update(Some(pending), tx.shared.stop_seq.load(Ordering::SeqCst));
+        assert!(player.is_playing());
         // An old stream's error is ignored.
         tx.shared.stream_error(gen - 1, cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
         assert!(tx.is_open());
@@ -731,6 +835,8 @@ mod tests {
         tx.shared.stream_error(gen, cpal::Error::new(cpal::ErrorKind::DeviceChanged));
         assert!(!tx.is_open());
         assert!(tx.status().stale);
+        player.update(None, tx.shared.stop_seq.load(Ordering::SeqCst));
+        assert!(!player.is_playing());
         assert_eq!(logs.lock().unwrap().len(), 1);
     }
 }
