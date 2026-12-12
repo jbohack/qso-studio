@@ -33,8 +33,8 @@ auto-sequencer and GridTracker in one window, and the same pages work on a phone
   radio, and on a phone showing the page.
 - **Logging and LoTW**: ADIF log, an optional sound for each logged contact, and each contact
   is uploaded through TQSL as soon as it's logged.
-- **Phone and tablet**: the same pages and controls in a web page on your network, laid out for a
-  small screen. It can be added to the Home Screen.
+- **Phone and tablet** access is optional. Enable it on a trusted network to operate the station
+  from a small screen or add it to the Home Screen.
 - **Standalone**: WSJT-X doesn't need to be running. If it is, QSO Studio listens alongside it.
 
 ## Requirements
@@ -68,9 +68,13 @@ cargo build --release -p qso-studio
 packaging/package.sh                    # a .zip (Windows) or .tar.gz (Linux) in dist/
 ```
 
-- **Windows:** unzip anywhere and run `qso-studio.exe`. On a Yaesu with two ports, CAT is the
-  CP210x **Enhanced** COM port. Keep the clock synced (`w32tm /resync`). See
-  `packaging/windows/README.txt`.
+- **Windows** users can run the per-user setup EXE or extract the portable ZIP and launch
+  `QSO Studio.exe`. For packaging, use Git Bash with 7-Zip on PATH. To build both the ZIP and
+  installer, set `QSO_STUDIO_ISCC` to the path of Inno Setup 6's `ISCC.exe` before running
+  `packaging/package.sh`. Packaging replaces `dist/`.
+  On a Yaesu with two ports, CAT is the CP210x **Enhanced** COM port. If multiple audio devices
+  match, give the intended endpoints distinct names in Windows and select them in Settings › Audio.
+  See [Windows setup notes](packaging/windows/README.txt).
 - **Linux:** run `./install.sh` from the unpacked folder for a menu entry and icon (`--remove`
   takes it out). Add yourself to the `dialout` group for the serial port. See
   `packaging/linux/INSTALL.txt`.
@@ -203,36 +207,30 @@ CQs Now, Band Activity and the Call Roster share a call sign filter: type any pa
 
 ### Phone and tablet
 
-The window shows a web page, and QSO Studio serves the same page on your network, at port 8075
-(Settings › Web page shows the address). Open it on the phone, then use Share › Add to Home Screen
-to run it as an app.
+New installations listen only on this computer. Existing installations keep their saved sharing
+preference. To share, open **Settings › Web page** on the station computer, enable local network
+access and confirm. Open the displayed address on the phone or tablet, then use Share › Add to
+Home Screen. On a headless computer you can reach the local page through an SSH tunnel such as
+`ssh -L 8075:127.0.0.1:8075 user@station`, then open `http://127.0.0.1:8075/`.
 
-- **Phone:** the pages stack, with tabs along the bottom (Dashboard, Band, Roster, Log, More).
-- **Tablet:** a sidebar. From about 1000 px wide, the Dashboard is laid out as in the window.
-- **Same controls:**
-  - Start, Stop and Halt Tx;
-  - Automatic or Manual, and the Run, Hunt or Auto strategy;
-  - mode, band, and Tx and Rx frequencies (tap or drag on the waterfall: Tap: Rx / Tx chooses which; with a mouse, Shift sets Tx and Ctrl/Cmd sets both);
-  - Answer and Call (tap any station on a list or the map);
-  - Tune and the antenna tuner;
-  - most settings.
-  Your call, grid, serial port and audio devices are set on the computer running QSO Studio.
-- **No password:** anyone on your network can use it, controls included. Turn it off in
-  Settings › Web page on a network you don't trust (the window keeps working). Other web sites
-  open in a browser can't use it: it answers only to the computer's own addresses, and takes
-  controls only from its own page.
+- **Only share on a trusted network.** Anyone who can reach the service can view the log and
+  operate the station, including starting transmissions, without a password. Disable sharing to
+  return to local access. The desktop window keeps working.
+- **Phone and tablet** controls include Start, Stop, Halt Tx, Tune, mode, band, frequency, calling
+  stations and operating settings. The phone stacks pages with tabs along the bottom. Tablets
+  use a sidebar.
+- **On the station computer**, use the local page for station identity, connection, radio and
+  audio devices, SWR limit, LoTW, file access, privacy, support reports and network sharing.
 - The maps load tiles from Esri. Everything else comes from the computer running QSO Studio.
 
 ## Radio and safety
 
 - **Connecting only reads the radio.** Nothing is transmitted until you press Start or Call.
   Operating never starts by itself.
-- **The radio is unkeyed** on:
-  - Halt Tx;
-  - quit, log off or shut down;
-  - the computer going to sleep (macOS and Windows; Linux stops when it wakes);
-  - a crash or kill (signal handlers send `TX0;`; on Windows, a crash handler);
-  - a transmission that runs past its time (a watchdog in the CAT poll).
+- QSO Studio attempts to release PTT on Halt Tx, quit, log off, shutdown, sleep (on Linux,
+  on wake), a handled crash or a watchdog timeout. Forced termination, power loss and failed
+  connections can prevent release. See the [Windows shutdown audit](docs/windows-shutdown-audit.md)
+  for the tested paths and remaining hardware checks.
 - **Antenna tuner:** when the radio's tuner tunes (started from QSO Studio, from the radio's
   TUNE button, or on its own), the Dashboard and the web page show it, with the SWR as it tunes
   and the result after. The web page also shows live SWR during Tune, for tuning by hand away
@@ -269,8 +267,8 @@ to run it as an app.
   - **Split safety:** every dial move is read back. The dial goes back 0.1 s after unkeying, since
     the FT-991 can miss a change sent right after TX0. If the radio doesn't follow a move, that
     transmission is stopped rather than sent off frequency, and split stays off until the radio
-    reconnects. The receive dial is also restored if QSO Studio quits or crashes mid-transmission,
-    and on the next connect if it was killed.
+    reconnects. QSO Studio attempts to restore the receive dial on exit and can retry
+    on reconnect if it saved the recovery information before an interruption.
 - **Moving off busy Tx frequencies (QSO Studio's own; WSJT-X has no automatic move):** before a CQ or
   a call to a station, in Manual and Automatic, a busy Tx frequency moves to the nearest clear gap.
   Busy means a signal in the same half of the cycle you're about to transmit in (signals in the
@@ -335,9 +333,10 @@ grid square and kept in `regions.json`. Only the grid square's coordinates are s
 
 - `qso-studio --headless` runs only the web page, for a radio computer with no screen.
 - `--browser` opens the page in the default browser instead of a window.
-- `--port` sets the port (default 8075).
+- `--port N` sets the port (default 8075). Use `--port 0` to let the system pick a free port.
 
-Starting QSO Studio a second time brings the first one forward.
+A second launch can open an existing QSO Studio session on the same port and in the same mode
+(live or simulated). If another service owns the port, choose another port or close that service.
 
 ## Files
 
@@ -355,6 +354,18 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `ALL.TXT` | Every decode and transmission |
 | `lotw_queue.json` | Contacts waiting to upload |
 | `regions.json` | States and regions already looked up, by grid |
+| `qsostudio_log.pending.json` | Pending local ADIF writes. Keep this file during recovery. |
+| `qsostudio_log.lock` | Coordinates log updates across instances |
+| `diagnostics-v1.json` | Up to 128 recent diagnostic events |
+
+If a log write fails, QSO Studio retries after 15 seconds and checks pending writes on startup.
+If the warning says contacts are only in memory, keep the app open and restore write access.
+If settings are unreadable, QSO Studio leaves the original file intact and starts with temporary
+settings. Back up and repair the file or move it aside before restarting.
+
+For troubleshooting, open **Activity › Copy support report** on the station computer. Review
+the JSON before sharing it. The report uses diagnostic event categories and excludes contact
+details, device names and file paths.
 
 ## Development
 
@@ -376,8 +387,10 @@ cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
   2. that audio goes through the app's decode path into the engine;
   3. each transmission is decoded by `jt9` at the DX end, and the DX answers as a WSJT-X
      operator would.
-- **Dry run:** a simulated radio and silent audio, with a separate log. It never touches the
-  serial port or the audio output:
+- **Dry run** uses a simulated radio and silent audio. It skips physical devices, WSJT-X
+  imports and LoTW uploads. By default it keeps its data under `simulation/` in the data folder.
+  Explicit `QSO_STUDIO_DATA`, `QSOSTUDIO_SIM_LOG` and `QSOSTUDIO_SIM_ALL` paths are honored,
+  so choose separate test paths. `QSOSTUDIO_SIM_OUT` no longer opens a physical output.
 
   ```sh
   QSOSTUDIO_SIMULATE=1 QSO_STUDIO_DATA=/tmp/qso-dry QSOSTUDIO_SIM_LOG=/tmp/qso-dry/dry.adi \
@@ -388,9 +401,11 @@ cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
 - **Web page:** `Resources/web` (plain HTML, CSS and JavaScript; no build step; built into the
   app). With `QSOSTUDIO_WEB_DIR=$PWD/Resources/web`, the app serves the files from there, so a
   page reload picks up edits. The data comes from `/api/<name>` (`crates/station/src/api.rs`).
-- **Releases:** `.github/workflows/build.yml` runs only on a version tag. It tests and packages
-  Windows, macOS and Linux (x86-64 and ARM64), then publishes a GitHub Release with the four
-  packages. To release, set `version` in Cargo.toml, commit, then
+- **Windows CI** runs the release tests, Clippy, a headless build and a C decoder recording
+  check on branch pushes and pull requests.
+- **Releases** run through `.github/workflows/build.yml` on version tags. The workflow tests
+  and packages Windows (ZIP and installer), macOS and Linux (x86-64 and ARM64), then publishes
+  a GitHub Release. To release, set `version` in Cargo.toml, commit, then
   `git tag v<version> && git push origin v<version>` (a tag that doesn't match the version stops
   before anything builds).
 
