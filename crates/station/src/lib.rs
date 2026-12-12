@@ -25,6 +25,9 @@ mod sfrx;
 mod superfox;
 pub mod timer;
 pub mod web;
+pub(crate) mod wspr;
+mod wspr_history;
+mod wspr_reports;
 
 pub use crate::core::Station;
 

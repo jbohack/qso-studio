@@ -36,6 +36,7 @@
         <button class="btn small" id="topSkip" hidden></button>
         <button class="btn small toggle" id="topZoom" hidden title="The map follows the action. Moving the map turns this off.">Auto Zoom</button>
         <button class="btn small danger-outline" id="topScoutStop" hidden>Stop scout</button>
+        <button class="btn small danger-outline" id="topWsprStop" hidden>Stop WSPR</button>
         <button class="btn small danger-outline" id="topHalt" hidden>Halt Tx</button>
         <span class="txbadge" id="txBadge"></span>
       </div>
@@ -47,6 +48,7 @@
       <section class="page" id="p-dash">
         <div class="notices" id="dNotices"></div>
         <button class="btn small" type="button" id="ft2Dash" hidden>FT2 · View decodes or stop listening</button>
+        <button type="button" class="btn small wspr-dash" id="wsprDash">WSPR</button>
         <button type="button" class="btn small pota-dash" id="potaDash" hidden></button>
         <div class="card controls" id="controls">
           <div class="status-row">
@@ -279,6 +281,141 @@
         <div id="propBody" hidden></div>
       </section>
 
+      <!-- WSPR -->
+      <section class="page" id="p-wspr">
+        <div class="wspr-layout">
+          <section class="card wspr-radio" aria-labelledby="wsprRadioTitle">
+            <div class="wspr-heading">
+              <div>
+                <h2 id="wsprRadioTitle">WSPR monitor</h2>
+                <div class="hint" id="wsprDialStatus"></div>
+              </div>
+              <span class="wspr-state" id="wsprPhase" role="status">Loading…</span>
+            </div>
+            <div class="wspr-slot" id="wsprSlot" hidden>
+              <div class="wspr-heading">
+                <span id="wsprSlotLabel"></span>
+                <span class="mono-digits" id="wsprCountdown"></span>
+              </div>
+              <progress id="wsprProgress" aria-label="WSPR slot progress"></progress>
+            </div>
+            <div class="wspr-heading wspr-tuning" id="wsprTuning">
+              <label class="wspr-field">Receive dial preset
+                <select class="select" id="wsprPreset" disabled></select>
+              </label>
+              <button class="btn" type="button" id="wsprSetDial" hidden>Set dial</button>
+              <button class="btn primary" type="button" id="wsprListen" disabled>Start listening</button>
+              <button class="btn danger-outline" type="button" id="wsprStop" hidden>Stop WSPR</button>
+            </div>
+            <div class="hint" id="wsprGuidance"></div>
+            <details id="wsprOptions">
+              <summary>Schedule and upload</summary>
+              <fieldset class="wspr-config" id="wsprRxConfig" disabled>
+                <div class="wspr-fields">
+                  <label class="wspr-field">Start
+                    <select class="select" id="wsprStartKind">
+                      <option value="next">Next complete slot</option>
+                      <option value="later">Scheduled</option>
+                    </select>
+                  </label>
+                  <label class="wspr-field" id="wsprStartField" hidden>Start (local time)
+                    <input class="search" type="datetime-local" id="wsprStartAt">
+                  </label>
+                  <label class="wspr-field">Stop
+                    <select class="select" id="wsprStopKind">
+                      <option value="manual">When stopped</option>
+                      <option value="later">Scheduled</option>
+                    </select>
+                  </label>
+                  <label class="wspr-field" id="wsprStopField" hidden>Stop (local time)
+                    <input class="search" type="datetime-local" id="wsprStopAt">
+                  </label>
+                </div>
+                <label class="wspr-check">
+                  <input type="checkbox" id="wsprUpload"> Upload spots to WSPRnet for this session
+                </label>
+                <div class="hint">Uploading sends your callsign, grid and decoded spots to WSPRnet.</div>
+              </fieldset>
+            </details>
+          </section>
+          <section class="card wspr-beacon" aria-labelledby="wsprBeaconTitle">
+            <div class="wspr-heading">
+              <h2 id="wsprBeaconTitle">Beacon</h2>
+              <span class="wspr-state" id="wsprBeaconState" role="status">Off</span>
+            </div>
+            <div class="hint" id="wsprBeaconGuidance"></div>
+            <div class="hint" id="wsprBeaconPlan"></div>
+            <details id="wsprBeaconOptions">
+              <summary>Configure a beacon session</summary>
+              <form id="wsprBeaconForm">
+                <fieldset class="wspr-config" id="wsprTxConfig" disabled>
+                  <div class="wspr-fields">
+                    <label class="wspr-field">Audio offset (Hz)
+                      <input class="search mono-digits" type="number" id="wsprBeaconHz" min="1410" max="1590" value="1500" required>
+                    </label>
+                    <label class="wspr-field">Power on radio (dBm)
+                      <select class="select" id="wsprBeaconPower" required></select>
+                    </label>
+                    <label class="wspr-field">Transmit cadence
+                      <select class="select" id="wsprBeaconPercent">
+                        <option value="10">Every 10 slots (10%)</option>
+                        <option value="20">Every 5 slots (20%)</option>
+                        <option value="25">Every 4 slots (25%)</option>
+                      </select>
+                    </label>
+                    <label class="wspr-field">Session length (slots)
+                      <input class="search mono-digits" type="number" id="wsprBeaconPeriods" min="1" max="30" value="10" required>
+                    </label>
+                  </div>
+                  <div class="hint">Each slot lasts 2 minutes. The first is reserved for transmission.</div>
+                  <div class="wspr-actions">
+                    <button class="btn" type="submit">Review beacon</button>
+                  </div>
+                </fieldset>
+              </form>
+            </details>
+            <div class="wspr-actions" id="wsprBeaconStopRow" hidden>
+              <button class="btn danger-outline" type="button" id="wsprBeaconStop">Stop beacon</button>
+            </div>
+          </section>
+          <section class="card wspr-history" aria-labelledby="wsprHistoryTitle">
+            <div class="wspr-heading">
+              <h2 id="wsprHistoryTitle">Listening history</h2>
+              <span class="hint">UTC</span>
+            </div>
+            <div id="wsprHistory"></div>
+          </section>
+          <section class="card wspr-map-card" aria-labelledby="wsprMapTitle">
+            <div class="wspr-heading">
+              <h2 id="wsprMapTitle">Reception map</h2>
+              <button type="button" id="wsprFit" class="btn small" hidden>Fit stations</button>
+            </div>
+            <div class="map wspr-map" id="wsprMap" aria-label="WSPR reception map"></div>
+            <div class="wspr-key">
+              <span><i class="wspr-local-dot"></i>Decoded here</span>
+              <span><i class="wspr-report-dot"></i>Reported via WSPR.live</span>
+            </div>
+            <div class="hint" id="wsprMapStatus"></div>
+          </section>
+          <section class="card wspr-decoded" aria-labelledby="wsprDecodeTitle">
+            <div class="wspr-heading">
+              <h2 id="wsprDecodeTitle">Decoded stations</h2>
+              <span class="hint" id="wsprDecodeCount"></span>
+            </div>
+            <div id="wsprDecodedRows"></div>
+          </section>
+          <section class="card wspr-reports" aria-labelledby="wsprReportTitle">
+            <div class="wspr-heading">
+              <h2 id="wsprReportTitle">Reception reports</h2>
+            </div>
+            <div class="hint" id="wsprReportStatus" role="status"></div>
+            <div class="wspr-actions">
+              <button class="btn" type="button" id="wsprReportLookup" disabled>Look up who heard me</button>
+            </div>
+            <div id="wsprReportRows"></div>
+          </section>
+        </div>
+      </section>
       <!-- PSK Reporter -->
       <section class="page" id="p-psk">
         <div class="ctl-row psk-ctl"><div class="seg seg-small" id="pskWindow"></div><div class="seg seg-small" id="pskScope"></div></div>

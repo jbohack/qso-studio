@@ -119,6 +119,10 @@ async function act(action, value = null, confirm = null, report = toast) {
     report("Finish Band Scout and verify the return dial to use this control.", false);
     return false;
   }
+  if (wsprLocked() && scoutBlockedActions.has(action) && !(action === "set" && value === "privacyMode=1")) {
+    report("Stop WSPR to use this control.", false);
+    return false;
+  }
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), action === "awardDownload" ? 35000 : 8000);
   try {
@@ -237,6 +241,7 @@ const PAGES = [
   { id: "map", title: "Map", icon: "map" },
   { id: "pota", title: "Parks on the Air", icon: "map" },
   { id: "prop", title: "Propagation", icon: "prop" },
+  { id: "wspr", title: "WSPR", icon: "antenna" },
   { id: "psk", title: "PSK Reporter", icon: "psk" },
   { id: "log", title: "Log", icon: "log", tab: "Log" },
   { id: "stats", title: "Statistics", icon: "stats" },
@@ -267,6 +272,7 @@ function setPage(id) {
   }
   if (page !== id) invalidateAwardView();
   if (page === "prop" && id !== page) leavePropagation();
+  if (page === "wspr" && id !== page) leaveWspr();
   page = id; setPref("page", id);
   for (const p of PAGES) $("p-" + p.id).classList.toggle("on", p.id === id);
   const inMore = !PAGES.find((p) => p.id === id).tab;
@@ -303,6 +309,7 @@ async function refreshState() {
       clearPrivateAwardState();
       clearPrivatePathState();
       clearExternalDecodes();
+      clearWsprData();
     }
     if (newGoalNotice && !s.privacy && !s.swrAlert && !s.notice && $("toast").hidden) toast(s.goal.notice);
     setOffline(false);
@@ -333,7 +340,9 @@ function setOffline(off) {
   if (page === "goals") renderGoals();
   if (page === "prop" && propView === "scout") renderScout();
   if (page === "prop" && propView === "station") renderPaths();
+  if (page === "wspr") renderWspr();
   $("topScoutStop").disabled = off;
+  $("topWsprStop").disabled = off || wsprPending;
   if (page === "pota") renderPota();
 }
 
@@ -393,6 +402,7 @@ function render() {
   if (page === "roster") renderRoster();
   if (page === "dash") renderDash();
   if (page === "band") renderBand();
+  if (page === "wspr") renderWspr();
   if (isPropView("station")) renderPaths();
   if (isPropView("scout")) renderScout();
   fetchForPage();
@@ -415,6 +425,7 @@ function fetchForPage(force = false) {
     if (awardSubview === "awards" && changed("awards", awardKey())) loadAwards();
   }
   if (page === "activity" && changed("events", v.events)) loadEvents();
+  if (page === "wspr" && changed("wspr", wsprStateKey())) loadWspr();
   if (page === "prop") {
     if (propView === "weather" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
     if (propView === "station" && changed("paths", pathKey())) loadPaths();
@@ -425,7 +436,7 @@ function fetchForPage(force = false) {
   // Also every 3 s while open (as on the Mac): a radio or sound device plugged in shows up, and
   // the radio and LoTW lines stay current. Not while a control here is in use.
   const idle = !$("setBody").contains(document.activeElement);
-  const settingsKey = JSON.stringify([v.settings, !!S.ft2, S.scout?.locked, S.scout?.phase === "checkDial"]);
+  const settingsKey = JSON.stringify([v.settings, !!S.ft2, S.scout?.locked, S.scout?.phase === "checkDial", wsprLocked()]);
   if (page === "settings" && (changed("settings", settingsKey) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
   if (page === "settings" && changed("awards", awardKey())) loadAwards();
   if (page === "settings") renderAwardSettings();
@@ -436,6 +447,10 @@ function onPageShown() {
   if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
   if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
   if (page === "prop") renderPropagation();
+  if (page === "wspr") {
+    delete seen.wspr;
+    if (wsprMap) requestAnimationFrame(() => { if (page === "wspr") wsprMap.invalidateSize(); });
+  }
   if (S) render();
 }
 
@@ -446,7 +461,7 @@ function renderShell() {
   // DX only: the buttons, and the lists again when it changed (here or on another device).
   const dx = dxOn();
   for (const b of document.querySelectorAll(".dx-toggle")) {
-    b.disabled = !!s.scout?.locked;
+    b.disabled = !!s.scout?.locked || wsprLocked();
     b.classList.toggle("on", dx);
     b.title = `Show and hunt only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
@@ -462,6 +477,8 @@ function renderShell() {
   else if (s.tuner.starting) { cls = "atu"; text = "Tuner starting"; }
   else if (s.transmitting) { cls = "tx"; text = s.tuning ? "Tuning" : "Transmitting"; }
   else if (s.running) { cls = "on"; text = "Tx Enabled"; }
+  else if (s.beacon) { cls = "on"; text = "Beacon enabled"; }
+  else if (s.wspr) text = "WSPR RX";
   else if (s.ft2) text = "FT2 RX";
   else if (s.scout?.locked) text = s.scout.phase === "checkDial" ? "Check dial" : "Receive only";
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
@@ -471,10 +488,14 @@ function renderShell() {
   // ones); on a computer, Auto Zoom there too.
   const onDash = page === "dash" && !desk();
   $("top").classList.toggle("scout-active", !!s.scout?.locked);
+  $("top").classList.toggle("wspr-active", wsprLocked());
   $("topScoutStop").hidden = !canStopScout(s.scout?.phase);
   $("topScoutStop").disabled = scoutPending || !propagationOnline();
-  $("topHalt").hidden = onDash && !s.scout?.locked;
-  $("topZoom").hidden = !(desk() && page === "dash") || !!s.scout?.locked;
+  $("topWsprStop").hidden = !wsprLocked();
+  $("topWsprStop").disabled = wsprPending || !propagationOnline();
+  setText($("topWsprStop"), s.beacon ? "Stop beacon" : "Stop WSPR");
+  $("topHalt").hidden = onDash && !s.scout?.locked && !wsprLocked();
+  $("topZoom").hidden = !(desk() && page === "dash") || !!s.scout?.locked || wsprLocked();
   $("topZoom").classList.toggle("on", pref("autoZoom", true));
   $("topHalt").disabled = !s.connected;
   const sk = $("topSkip"), skip = s.running && s.contact.working && s.qsoCall;
@@ -483,7 +504,7 @@ function renderShell() {
   // As in the Mac sidebar: the radio and the audio, each with a dot, and Connect when it isn't.
   const r = s.radio, au = s.audio;
   const radioLine = r.state === "connected" ? `CAT · ${r.port}` : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
-  const canConnect = s.local && (!s.scout?.locked || s.scout.phase === "checkDial");
+  const canConnect = s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial");
   fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, !!s.ft2, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
       h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
@@ -526,7 +547,7 @@ function renderNotices(el) {
     h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss")));
   if (!s.audio.ok && (s.audio.title === "Microphone access is off" || s.audio.title === "No sound from the radio")) out.push(notice("red", ICON.micOff, s.audio.title, s.audio.detail));
   if (s.radio.state === "failed") out.push(notice("red", ICON.cable, "Radio", s.radio.text,
-    s.local && (!s.scout?.locked || s.scout.phase === "checkDial") ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
+    s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial") ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
   fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio, s.scout?.phase]), () => out);
 }
 
@@ -547,8 +568,11 @@ function segment(el, items, current, onPick, disabled) {
 }
 
 function renderDash() {
-  const s = S, can = !s.scout?.locked && !s.ft2;
+  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !s.ft2 && !wspr;
   renderNotices($("dNotices"));
+  $("wsprDash").classList.toggle("wspr-active", wspr);
+  setText($("wsprDash"), s.beacon ? "WSPR · Beacon session" : s.wspr ? "WSPR · Monitor session" : "WSPR");
+  $("pCanvas").closest(".periodbar").hidden = wspr;
 
   // Status
   const icon = $("stIcon");
@@ -559,7 +583,7 @@ function renderDash() {
   }
   const head = $("stHead");
   $("ft2Dash").hidden = !s.ft2;
-  head.textContent = can || s.swrAlert || s.notice ? s.headline : s.ft2 ? "Listening for FT2" : "Band Scout";
+  head.textContent = can || s.swrAlert || s.notice ? s.headline : s.beacon ? "WSPR beacon" : s.wspr ? "WSPR monitor" : s.ft2 ? "Listening for FT2" : "Band Scout";
   head.className = "headline" + (s.tuner.busy ? " atu" : "");
   const sub = $("stSub");
   if (s.tuner.busy) {
@@ -571,6 +595,9 @@ function renderDash() {
       h("span", { class: "sending" + (s.transmitting ? " tx" : ""), text: s.txText })]);
   } else if (s.ft2) {
     fill(sub, "ft2" + s.ft2.periods, () => [join("Receive only", dialLabel(s.ft2.dialHz), plural(s.ft2.periods, "period"))]);
+  } else if (wspr) {
+    const detail = join(wsprPhase(), dialLabel((s.beacon || s.wspr).dialHz), "QSO controls paused");
+    fill(sub, "wspr" + detail, () => [detail]);
   } else if (!can && !s.swrAlert && !s.notice) {
     const progress = s.scout.legCount > 0 && s.scout.legIndex != null ? `Band ${s.scout.legIndex + 1} of ${s.scout.legCount}` : "";
     const status = join(s.scout.phase === "checkDial" ? "Check dial" : "Receive only", s.scout.band, progress, scoutPhase(s.scout.phase, s.scout.simulated));
@@ -627,6 +654,7 @@ function renderDash() {
   $("autoZoom").classList.toggle("on", pref("autoZoom", true));
 }
 $("dashGoal").addEventListener("click", () => setPage("goals"));
+$("wsprDash").addEventListener("click", () => setPage("wspr"));
 
 function bandSelect(sel, disabled) {
   const s = S;
@@ -681,13 +709,16 @@ function renderContact() {
     h("button", { class: "btn small", onclick: () => act("skip", who) }, "Skip"),
   ] : []);
   const locked = !!s.scout?.locked;
-  const goal = !s.privacy && !locked && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
-  fill($("cBody"), JSON.stringify([c, s.manual, goal, locked]), () => {
+  const wspr = wsprLocked();
+  const goal = !s.privacy && !locked && !wspr && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
+  fill($("cBody"), JSON.stringify([c, s.manual, goal, locked, wspr]), () => {
     if (goal) return h("div", { class: "contact-goal" },
       h("div", null, h("b", { text: goal.label }), h("div", { class: "hint", text: join(goal.status, matchingCQs(goal.matches)) })),
       goalButton("View path", () => openPropagation("station", GOALS?.items.find((item) => item.id === goal.id))));
     if (!c.call && locked) return h("div", { class: "empty" }, "QSO controls are paused during Band Scout. ",
       propButton("Survey status", () => openPropagation("scout")));
+    if (!c.call && wspr) return h("div", { class: "empty" }, "QSO controls are paused during WSPR. ",
+      propButton("WSPR status", () => setPage("wspr")));
     if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station."
       : s.running ? "No contact yet: the station that answers shows here." : "Press Start: the contact in progress shows here." });
     const kids = [h("div", { class: "c-call" }, h("b", null, qrzLink(c.call)), h("span", { class: "where", text: join(c.country, c.region) }))];
@@ -749,7 +780,7 @@ function rerenderDx() {
 }
 for (const b of document.querySelectorAll(".dx-toggle")) {
   b.addEventListener("click", () => {
-    if (!S || S.scout?.locked) return;
+    if (!S || S.scout?.locked || wsprLocked()) return;
     const on = !S.dxOnly;
     S.dxOnly = on;                                    // at once; the app confirms on the next refresh
     rerenderDx();
@@ -833,7 +864,7 @@ function periodFrame(t) {
   drawPeriod();
 }
 function drawPeriod() {
-  if (!S || page !== "dash") return;
+  if (!S || page !== "dash" || wsprLocked()) return;
   const m = S.ft2 || S.mode;
   const now = (Date.now() + clockOffset) / 1000;
   const slot = Math.floor(now / m.period);
@@ -1414,7 +1445,7 @@ function renderExternalDecodes() {
   const data = externalDecodes;
   const rx = S.ft2;
   $("ft2Listen").textContent = rx ? "Stop FT2" : "Listen for FT2";
-  $("ft2Listen").disabled = !S.local || (!rx && (S.privacy || !S.connected || !S.receiveDialHz || S.running || S.tuning || S.transmitting || S.scout?.locked || S.followingWSJTX));
+  $("ft2Listen").disabled = !S.local || (!rx && (S.privacy || !S.connected || !S.receiveDialHz || S.running || S.tuning || S.transmitting || S.scout?.locked || wsprLocked() || S.followingWSJTX));
   $("ft2Status").textContent = rx
     ? join(dialLabel(rx.dialHz), rx.simulated ? "Simulated · silent audio" : "Native FT2", plural(rx.periods, "period"),
         rx.skipped ? rx.skipped + " skipped" : "", rx.lastMs == null ? "" : rx.lastMs + " ms")
@@ -1459,19 +1490,19 @@ function renderExternalDecodes() {
 }
 
 function renderBand() {
-  const s = S, can = !s.scout?.locked && !s.ft2;
+  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !s.ft2 && !wspr;
   renderNotices($("bNotices"));
   const lock = !can || s.followingWSJTX;
   modeControls($("bMode"), lock);
   $("p-band").classList.toggle("ft2-listening", !!s.ft2);
   if (s.ft2) $("externalDecodes").open = true;
   bandSelect($("bBand"), lock);
-  $("bBandHint").textContent = s.ft2 ? "FT2 · Current dial only" : s.scout?.locked ? "Band Scout controls receive sampling" : s.followingWSJTX ? "Following WSJT-X's band and mode" : "";
+  $("bBandHint").textContent = wspr ? "WSPR controls the receive dial" : s.ft2 ? "FT2 · Current dial only" : s.scout?.locked ? "Band Scout controls receive sampling" : s.followingWSJTX ? "Following WSJT-X's band and mode" : "";
   stepper($("bTx"), "Tx", s.txFreq, "txFreq", !can);
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
   tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
-  $("tuneHint").textContent = s.ft2 ? "Stop FT2 listening to restore station controls." : s.tuning
+  $("tuneHint").textContent = wspr ? "Stop WSPR to restore station controls." : s.ft2 ? "Stop FT2 listening to restore station controls." : s.tuning
     ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
     : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most." + (s.tuner.supported ? " Antenna Tuner: the radio's automatic tuner." : " Monitor SWR on the radio.");
   const pane = pref("pane", "all");
@@ -1515,7 +1546,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   let done = true;
   if (k === "." && !e.shiftKey) act("halt");
-  else if (sheetDone || S.swrAlert || S.ft2 || S.scout?.locked || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
+  else if (sheetDone || S.swrAlert || S.ft2 || S.scout?.locked || wsprLocked() || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
   else if (k === "enter" && !e.shiftKey) {
     if (S.running) act("stop"); else if (S.canStart) act(S.manual ? "callCQ" : "start"); else toast(S.startWhy || "Can't start yet");
   } else if (e.shiftKey && k === "m") act("manual", S.manual ? "0" : "1");
@@ -3222,7 +3253,7 @@ function scoutSelection() {
 function scoutCanStart() {
   return scout?.local && !scout.readiness && !!scout.dialHz && !scoutPending && !scoutError && !S?.scout?.locked
     && !canStopScout(scout.survey?.phase) && !["returning", "checkDial"].includes(scout.survey?.phase)
-    && !S?.swrAlert && !S?.notice && propagationOnline() && scoutSelection().length > 0;
+    && !S?.swrAlert && !S?.notice && !wsprLocked() && propagationOnline() && scoutSelection().length > 0;
 }
 const scoutListenSeconds = () => scoutPreset === "quick" ? 30 : 60;
 async function changeScout(action, value = null) {
@@ -3466,14 +3497,15 @@ async function loadSettings() {
   const typing = document.activeElement;
   body.classList.remove("busy");
   if (typing && body.contains(typing) && typing.tagName === "INPUT" && typing.type === "text") { delete seen.settings; return; }
-  const can = !S?.scout?.locked && !S?.ft2;
+  const can = !S?.scout?.locked && !S?.ft2 && !wsprLocked();
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
   const row = (label, control, small) => h("div", { class: "set-row" }, h("div", { class: "lab" }, label, small ? h("small", { text: small }) : null), control);
   const ro = (label, value) => row(label, h("span", { class: "val", text: value || "—" }));
   const toggle = (label, k, v, small) => row(label, h("label", { class: "switch" },
-    h("input", { type: "checkbox", checked: v, disabled: !can, onchange: (e) => set(k, e.target.checked ? 1 : 0) }), h("span")), small);
+    h("input", { type: "checkbox", checked: v, disabled: !can && !(wsprLocked() && k === "privacyMode" && !v),
+      onchange: (e) => set(k, e.target.checked ? 1 : 0) }), h("span")), small);
   const step = (label, k, v, min, max, by, fmt) => row(label, h("div", { class: "stepper" },
     h("button", { disabled: !can || v <= min, onclick: () => set(k, Math.round(Math.max(min, v - by) * 100) / 100) }, "−"),
     h("span", { text: fmt(v) }),
@@ -3523,7 +3555,7 @@ async function loadSettings() {
   const sounds = a.sounds;
   const fx4cr = d.radio.fx4cr;
   $("setBody").replaceChildren(...[
-    !can ? propStatus("Radio and operating settings are paused during Band Scout.") : null,
+    !can ? propStatus("Radio and operating settings are paused during " + (wsprLocked() ? "WSPR." : S.ft2 ? "FT2 listening." : "Band Scout.")) : null,
     d.local ? section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
       d.alerts.privacyMode ? ro("Callsign", d.station.call) : row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),
@@ -3538,7 +3570,7 @@ async function loadSettings() {
       return section("Radio", [
         row(r.text, r.connected
           ? h("button", { class: "btn small", onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
-          : h("button", { class: "btn small primary", disabled: (!can && S.scout.phase !== "checkDial") || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
+          : h("button", { class: "btn small primary", disabled: (!can && S.scout?.phase !== "checkDial") || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
         row("Radio type", pick("rigType", r.kind, r.kinds, "")),
         ...(r.kind === "hamlib" ? [r.hamlibFound
           ? row("Model", pick("hamlibModel", r.hamlibModel, r.hamlibModels, "Choose your radio's model"))
@@ -3665,6 +3697,442 @@ async function loadSettings() {
   }
 }
 
+// ---------------------------------------------------------------- WSPR
+
+let wsprData = null, wsprSeq = 0, wsprError = false, wsprPending = false, wsprReportPending = false;
+let wsprReportCall = "";
+let wsprMap = null, wsprPoints = [], wsprMapKey = "";
+const wsprSlotSeconds = 120;
+
+function wsprLocked() { return !!(S?.wspr || S?.beacon); }
+function wsprPhase() {
+  if (S.beacon) return S.beacon.phase === "transmitting" ? "Transmitting" : "Waiting for beacon slot";
+  if (!S.wspr) return "Idle";
+  return ({ scheduled: "Waiting for start", listening: "Listening", decoding: "Decoding" })[S.wspr.phase] || "Listening";
+}
+const wsprStateKey = () => JSON.stringify([
+  S.versions.wspr, S.privacy, S.receiveDialHz, S.station.call, S.station.grid,
+  S.wspr?.phase, S.beacon?.phase, Math.floor(S.now / 3),
+]);
+const wsprUtc = (seconds) => seconds ? new Date(seconds * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "";
+const wsprPreset = () => Number($("wsprPreset").value);
+const wsprRequestOnline = () => !!S && propagationOnline() && !S.swrAlert && !S.notice;
+
+async function loadWspr() {
+  const seq = ++wsprSeq, privacy = S.privacy;
+  try {
+    const data = await getJSON("/api/wspr");
+    if (page !== "wspr" || seq !== wsprSeq || privacy !== S.privacy) return;
+    wsprData = data;
+    wsprError = false;
+  } catch {
+    if (page !== "wspr" || seq !== wsprSeq) return;
+    wsprError = true;
+  }
+  renderWspr();
+}
+
+function leaveWspr() {
+  wsprSeq++;
+  if (sheetUpdate === updateWsprConfirmation) closeSheet(false);
+}
+
+function clearWsprData() {
+  wsprData = null;
+  wsprError = false;
+  wsprReportCall = "";
+  wsprSeq++;
+  delete seen.wspr;
+  $("wsprUpload").checked = false;
+  for (const id of ["wsprHistory", "wsprDecodedRows", "wsprReportRows"]) {
+    const el = $(id);
+    fill(el, "", () => []);
+  }
+  $("wsprDecodeCount").textContent = "";
+  $("wsprReportStatus").textContent = "";
+  drawWsprMap([], []);
+}
+
+function wsprCanChange() {
+  return page === "wspr" && wsprRequestOnline() && !wsprError && !wsprPending && S.local && !S.privacy && !!wsprData?.local;
+}
+
+async function changeWspr(action, value = null) {
+  if (wsprPending || !S || !propagationOnline()) return false;
+  wsprPending = true;
+  renderShell();
+  if (page === "wspr") renderWspr();
+  try {
+    return await act(action, value == null ? null : JSON.stringify(value));
+  } finally {
+    wsprPending = false;
+    if (page === "wspr") {
+      await loadWspr();
+      renderWspr();
+    }
+    renderShell();
+  }
+}
+
+let wsprConfirmation = null;
+function updateWsprConfirmation() {
+  if (!wsprConfirmation || S.swrAlert || S.notice || S.privacy) { closeSheet(false); return; }
+  $("sheet").querySelector('[data-choice="wspr"]').disabled = !wsprConfirmation();
+}
+async function confirmWspr({ title, text, msg, label, danger = false }, valid) {
+  const answer = sheet({ title, text, msg, actions: [{ label, value: "wspr", cls: danger ? "danger" : "primary" }] });
+  wsprConfirmation = valid;
+  sheetUpdate = updateWsprConfirmation;
+  updateWsprConfirmation();
+  const confirmed = await answer;
+  wsprConfirmation = null;
+  return confirmed && valid();
+}
+
+function wsprReceivePlan() {
+  const timestamp = (id) => Date.parse($(id).value) / 1000;
+  return {
+    dialHz: wsprPreset(),
+    start: $("wsprStartKind").value === "later" ? timestamp("wsprStartAt") : 0,
+    end: $("wsprStopKind").value === "later" ? timestamp("wsprStopAt") : 0,
+    upload: $("wsprUpload").checked,
+  };
+}
+function wsprScheduleError({ start, end }) {
+  if (!Number.isFinite(start)) return "Choose a start time.";
+  if (!Number.isFinite(end)) return "Choose a stop time.";
+  if (start && start <= S.now) return "Choose a start time in the future.";
+  if (end && end <= Math.max(start, S.now)) return "The stop time must come after the start.";
+  return "";
+}
+function wsprVerifiedDial(dialHz) {
+  return !!dialHz && wsprData?.dialHz === dialHz && S.receiveDialHz === dialHz;
+}
+function wsprCanSetDial(dialHz, fromHz) {
+  return wsprCanChange() && !wsprLocked() && wsprData.dialReady && !!fromHz &&
+    wsprData.dialHz === fromHz && S.receiveDialHz === fromHz && fromHz !== dialHz &&
+    wsprData.presets.some((preset) => preset.dialHz === dialHz && preset.supported !== false);
+}
+async function setWsprDial() {
+  const dialHz = wsprPreset(), fromHz = S.receiveDialHz;
+  const valid = () => wsprCanSetDial(dialHz, fromHz) && dialHz === wsprPreset();
+  if (!valid()) return;
+  if (await confirmWspr({
+    title: "Set the radio’s WSPR dial?",
+    text: "Move the dial from " + dialLabel(fromHz) + " to " + dialLabel(dialHz) + ". The station stays stopped.",
+    label: "Set dial",
+  }, valid)) await changeWspr("wsprDial", { fromHz, dialHz });
+}
+function wsprCanListen(plan) {
+  return wsprCanChange() && !wsprLocked() && wsprData.ready && wsprVerifiedDial(plan.dialHz) && !wsprScheduleError(plan);
+}
+async function startWspr() {
+  const plan = wsprReceivePlan();
+  const { dialHz, start, end, upload } = plan;
+  const { call, grid } = wsprData || {};
+  const valid = () => wsprCanListen(plan) && dialHz === wsprPreset() &&
+    (!upload || (!!call && !!grid && wsprData.call === call && wsprData.grid === grid &&
+      S.station.call === call && S.station.grid?.startsWith(grid)));
+  if (!valid()) return;
+  if (await confirmWspr({
+    title: "Start WSPR listening?",
+    text: join(dialLabel(dialHz), start ? "Start " + wsprUtc(start) : "Next complete receive slot",
+      end ? "Stop " + wsprUtc(end) : "Until stopped"),
+    msg: "Set your radio to USB or data USB. QSO controls are paused during the session." +
+      (upload ? "\n\nUpload enabled. WSPRnet will receive " + join(call, grid) + " and your decoded spots." : ""),
+    label: "Start listening",
+  }, valid)) {
+    if (await changeWspr("wsprStart", upload ? { ...plan, call, grid } : plan)) $("wsprUpload").checked = false;
+  }
+}
+
+async function startWsprBeacon(event) {
+  event.preventDefault();
+  const call = wsprData?.call, grid = wsprData?.grid?.slice(0, 4);
+  const dialHz = wsprPreset();
+  const { value: dbm } = $("wsprBeaconPower");
+  const plan = {
+    call, grid, dialHz, dbm: Number(dbm),
+    hz: $("wsprBeaconHz").valueAsNumber, percent: Number($("wsprBeaconPercent").value),
+    periods: $("wsprBeaconPeriods").valueAsNumber,
+  };
+  const valid = () => wsprCanChange() && !wsprLocked() && wsprData.beaconReady &&
+    wsprVerifiedDial(dialHz) && dialHz === wsprPreset() && !!dbm && wsprData.powers.includes(plan.dbm) &&
+    !!call && !!grid && wsprData.call === call && wsprData.grid?.slice(0, 4) === grid &&
+    S.station.call === call && S.station.grid?.slice(0, 4) === grid;
+  if (!valid()) return;
+  if (await confirmWspr({
+    title: "Enable WSPR beacon transmissions?",
+    text: join(call, grid, dialLabel(dialHz), plan.hz + " Hz audio", plan.dbm + " dBm",
+      "Every " + (100 / plan.percent) + " slots", (2 * plan.periods) + " min session"),
+    msg: "Confirm the radio is in USB or data USB, with split, RIT, XIT and VOX off. Set its actual transmit power to match the declared level. QSO Studio leaves the radio’s power setting alone.\n\nEach transmission lasts about 110.6 seconds. Check your station can handle that duty, use adequate cooling and supervise the complete session.",
+    label: "Confirm and enable beacon", danger: true,
+  }, valid)) {
+    if (await changeWspr("beaconStart", plan)) $("wsprBeaconPower").value = "";
+  }
+}
+
+async function lookupWsprReports() {
+  const call = wsprData?.call;
+  const valid = () => wsprCanChange() && !!call && call === wsprData.call && call === S.station.call &&
+    !wsprData.reports?.busy && !wsprReportPending;
+  if (!valid() || !await confirmWspr({
+    title: "Look up reception reports?",
+    text: "QSO Studio will send " + call + " to WSPR.live to look up stations that reported hearing your beacon.",
+    label: "Look up reports",
+  }, valid)) return;
+  wsprReportPending = true;
+  renderWspr();
+  try { if (await act("wsprReports", call) && !S.privacy) wsprReportCall = call; }
+  finally {
+    wsprReportPending = false;
+    if (page === "wspr") await loadWspr();
+  }
+}
+
+function drawWsprClock() {
+  if (page !== "wspr" || !$("wsprSlot") || $("wsprSlot").hidden) return;
+  const rx = S?.wspr, beacon = S?.beacon;
+  const now = (Date.now() + clockOffset) / 1000;
+  const duringRx = rx?.phase === "listening" && rx.periodStart;
+  const duringTx = beacon?.phase === "transmitting";
+  const currentSlot = Math.floor(now / wsprSlotSeconds) * wsprSlotSeconds;
+  const deadline = duringTx ? currentSlot + wsprSlotSeconds : duringRx ? rx.periodStart + wsprSlotSeconds
+    : beacon?.nextTx || (rx?.phase === "scheduled" ? rx.start : 0);
+  const countdown = deadline && propagationOnline() ? Math.max(0, Math.ceil(deadline - now)) : null;
+  const label = duringTx ? "Beacon slot" : duringRx ? "Complete receive slot"
+    : beacon?.nextTx ? "Next beacon" : rx?.phase === "scheduled" ? "Scheduled start" : wsprPhase();
+  setText($("wsprSlotLabel"), label);
+  setText($("wsprCountdown"), countdown != null ? Math.floor(countdown / 60) + ":" + String(countdown % 60).padStart(2, "0") : "");
+  const bar = $("wsprProgress");
+  bar.hidden = !(duringRx || duringTx);
+  if (!bar.hidden && countdown != null) {
+    bar.max = wsprSlotSeconds;
+    bar.value = clamp(wsprSlotSeconds - (deadline - now), 0, wsprSlotSeconds);
+  }
+}
+
+function renderWspr() {
+  if (!S) return;
+  const d = wsprData, rx = S.wspr, beacon = S.beacon, active = rx || beacon;
+  const hidden = S.privacy;
+  const available = wsprCanChange(), locked = wsprLocked();
+  const preset = $("wsprPreset"), dial = S.receiveDialHz || d?.dialHz;
+  const oldPreset = preset.value;
+  fill(preset, JSON.stringify(d?.presets || []), () => [
+    new Option("Choose a band", ""),
+    ...(d?.presets || []).map((p) => new Option(join(p.band, dialLabel(p.dialHz)), p.dialHz)),
+  ]);
+  if (oldPreset && [...preset.options].some((option) => option.value === oldPreset)) preset.value = oldPreset;
+  else if (dial && [...preset.options].some((option) => Number(option.value) === dial)) preset.value = dial;
+  if (active?.dialHz && [...preset.options].some((option) => Number(option.value) === active.dialHz)) preset.value = active.dialHz;
+  preset.disabled = !available || locked;
+  $("wsprStartField").hidden = $("wsprStartKind").value !== "later";
+  $("wsprStopField").hidden = $("wsprStopKind").value !== "later";
+  $("wsprRxConfig").disabled = !available || locked;
+  $("wsprOptions").hidden = locked;
+
+  const status = $("wsprPhase");
+  setText(status, !d && !active ? wsprError ? "Status unavailable" : "Loading…" : wsprPhase());
+  status.classList.toggle("wspr-rx", !!rx);
+  status.classList.toggle("wspr-tx", beacon?.phase === "transmitting");
+  const dialTitle = dial ? "Current dial " + dialLabel(dial) : "Waiting for verified radio dial";
+  setText($("wsprDialStatus"), join(dialTitle, d?.simulated ? "Simulated radio" : ""));
+  $("wsprSlot").hidden = !active;
+  $("wsprSlot").classList.toggle("wspr-tx", beacon?.phase === "transmitting");
+  $("wsprListen").hidden = locked;
+  const plan = wsprReceivePlan();
+  $("wsprListen").disabled = !wsprCanListen(plan);
+  const showSetDial = !!d?.local && !locked && !hidden && !!plan.dialHz && !wsprVerifiedDial(plan.dialHz);
+  $("wsprSetDial").hidden = !showSetDial;
+  $("wsprSetDial").disabled = !wsprCanSetDial(plan.dialHz, S.receiveDialHz);
+  $("wsprSetDial").title = $("wsprSetDial").disabled ? d?.dialReason || "" : "";
+  $("wsprStop").hidden = !rx;
+  $("wsprStop").disabled = wsprPending || !propagationOnline();
+  let guidance = "";
+  if (rx) guidance = join(
+    rx.start && rx.phase === "scheduled" ? "Start " + wsprUtc(rx.start) : "", rx.end ? "Stop " + wsprUtc(rx.end) : "",
+    plural(rx.periods, "completed slot"), rx.skipped ? plural(rx.skipped, "skipped slot") : "");
+  else if (beacon) guidance = "Receive monitoring is paused during the beacon session.";
+  else if (hidden) guidance = "Turn off Privacy mode to start WSPR.";
+  else if (!d || wsprError) guidance = wsprError ? "Can’t load WSPR status. Retrying…" : "Reading station status…";
+  else if (!d.local) guidance = "Start a listening session on the station computer.";
+  else if (plan.dialHz && !wsprVerifiedDial(plan.dialHz)) guidance = join(
+    "Set the radio’s USB dial to " + dialLabel(plan.dialHz) + " and wait for readback.",
+    $("wsprSetDial").disabled ? d.dialReason : "");
+  else if (!d.ready && d.reason) guidance = d.reason;
+  else if (!plan.dialHz) guidance = "Choose a band and tune the radio to its WSPR USB dial.";
+  else guidance = wsprScheduleError(plan) || "Decodes appear after a complete two-minute receive slot.";
+  setText($("wsprGuidance"), guidance);
+  drawWsprClock();
+
+  setText($("wsprBeaconState"), beacon?.phase === "transmitting" ? "On air" : beacon ? "Enabled" : "Off");
+  $("wsprBeaconState").classList.toggle("wspr-tx", beacon?.phase === "transmitting");
+  $("wsprBeaconOptions").hidden = locked || !d?.local || hidden;
+  $("wsprBeaconStopRow").hidden = !beacon;
+  $("wsprBeaconStop").disabled = wsprPending || !propagationOnline();
+  const beaconPower = $("wsprBeaconPower"), oldPower = beaconPower.value;
+  if (fill(beaconPower, JSON.stringify(d?.powers || []), () => [
+    new Option("Match your radio", ""), ...(d?.powers || []).map((dbm) => new Option(dbm + " dBm", dbm)),
+  ]) && [...beaconPower.options].some((option) => option.value === oldPower)) beaconPower.value = oldPower;
+  $("wsprTxConfig").disabled = !available || !d?.beaconReady || !wsprVerifiedDial(plan.dialHz);
+  setText($("wsprBeaconGuidance"), beacon ? join(dialLabel(beacon.dialHz), beacon.hz + " Hz audio", beacon.dbm + " dBm",
+    plural(beacon.sent, "transmission"), beacon.end ? "Ends " + wsprUtc(beacon.end) : "")
+    : rx ? "Stop listening before starting a beacon session."
+      : hidden ? "Beacon operation is unavailable in Privacy mode."
+        : !d ? "" : !d.local ? "Enable a beacon from the station computer."
+          : d.beaconReason || (!wsprVerifiedDial(plan.dialHz) ? "Select a preset and verify the radio dial." : join(d.call, d.grid)));
+  setText($("wsprBeaconPlan"), beacon ? join("Every " + (100 / beacon.percent) + " slots",
+    beacon.nextTx ? "Next " + wsprUtc(beacon.nextTx) : "", "Stop beacon or Halt Tx to cancel") : "");
+
+  const history = hidden ? null : d?.history;
+  const live = hidden ? [] : d?.rows || [];
+  const archived = history?.rows || [];
+  const decoded = live.length ? live : archived;
+  const reports = hidden ? null : d?.reports;
+  const reportRows = reports?.rows || [];
+  renderWsprHistory(history);
+  setText($("wsprDecodeCount"), decoded.length ? join(live.length ? "Current decodes" : "Last 24 hours", plural(decoded.length, "spot")) : "");
+  renderWsprTable("wsprDecodedRows", decoded, false, hidden ? "Decodes are hidden in Privacy mode." : rx ? "Waiting for decodes from a complete slot." : "No WSPR decodes yet.");
+  const lookingUp = reports?.busy || wsprReportPending;
+  $("wsprReportLookup").disabled = !available || !d?.call || !!lookingUp;
+  const reportSummary = reportRows.length ? plural(reportRows.length, "report") + " from WSPR.live"
+    : !reports?.error && wsprReportCall === d?.call ? "No reception reports found." : "";
+  setText($("wsprReportStatus"), hidden ? "Report lookup and display are unavailable in Privacy mode."
+    : !d ? "" : !d.local ? "Request reports on the station computer."
+      : lookingUp ? "Looking up reports on WSPR.live…"
+        : join(reports?.error, reportSummary, reports?.uploaded ? plural(reports.uploaded, "spot") + " uploaded to WSPRnet" : "",
+          reports?.failed ? plural(reports.failed, "upload failure") : ""));
+  renderWsprTable("wsprReportRows", reportRows, true, "");
+  drawWsprMap(archived.length ? archived : live, reportRows);
+}
+
+function renderWsprHistory(history) {
+  const utcHour = S.now - S.now % 3600;
+  fill($("wsprHistory"), JSON.stringify([history, utcHour, S.privacy, wsprError]), () => {
+    if (S.privacy) return propNote("Listening history is hidden in Privacy mode.");
+    if (!history) return propNote(wsprError ? "Listening history unavailable." : "Loading listening history…");
+    const samples = new Map((history.hours || []).map((hour) => [hour.utc - hour.utc % 3600, hour]));
+    const hours = Array.from({ length: 24 }, (_, i) => {
+      const utc = utcHour - (23 - i) * 3600;
+      return samples.get(utc) || { utc, count: 0, stations: 0 };
+    });
+    const max = Math.max(1, ...hours.map(({ count }) => count));
+    const axis = (utc) => new Date(utc * 1000).toISOString().slice(11, 16);
+    return [
+      h("div", { class: "wspr-totals" },
+        h("span", null, h("b", { text: history.total }), "Spots"),
+        h("span", null, h("b", { text: history.stations }), "Stations"),
+        h("span", null, h("b", { text: "24 h" }), "Window")),
+      h("div", { class: "wspr-hours", role: "list", "aria-label": "Hourly decoded spots, last 24 hours" },
+        hours.map((hour) => {
+          const label = join(wsprUtc(hour.utc), plural(hour.count, "spot"), plural(hour.stations, "station"));
+          return h("div", { class: "wspr-hour", role: "listitem", title: label, "aria-label": label,
+            "data-empty": hour.count === 0 ? "true" : "false" },
+          h("i", { "aria-hidden": "true", style: "--wspr-height:" + (hour.count / max * 54) + "px" }));
+        })),
+      h("div", { class: "wspr-hour-axis", "aria-hidden": "true" }, h("span", { text: axis(hours[0].utc) }),
+        h("span", { text: axis(hours[8].utc) }), h("span", { text: axis(hours[16].utc) }), h("span", { text: axis(utcHour) })),
+      history.error ? propNote(history.error) : null,
+      history.dropped ? propNote(plural(history.dropped, "spot") + " dropped from history.") : null,
+    ];
+  });
+}
+
+function renderWsprTable(id, rows, report, empty) {
+  fill($(id), JSON.stringify([rows, empty]), () => {
+    if (!rows.length) return empty ? propNote(empty) : [];
+    const header = ["Callsign", "Grid", "UTC", "Band", "SNR", "Power", "RF (MHz)"];
+    if (!report) header.push("DT (s)", "Drift");
+    const cell = (text) => h("td", { text: text ?? "—", class: "mono-digits" });
+    const sorted = rows.slice().sort((a, b) => b.utc - a.utc);
+    return h("div", { class: "wspr-table-wrap", tabindex: "0", role: "region",
+      "aria-label": report ? "WSPR.live reception reports" : "WSPR stations decoded here" },
+      h("table", { class: "wspr-table" },
+        h("thead", null, h("tr", null, header.map((text) => h("th", { scope: "col", text })))),
+        h("tbody", null, sorted.map((row) => h("tr", null,
+          h("th", { scope: "row", text: row.call }), cell(row.grid || "—"),
+          h("td", { class: "mono-digits", text: utcTime(row.utc).replace(" UTC", ""), title: wsprUtc(row.utc) }),
+          cell(row.band), cell(dB(row.snr)), cell(row.dbm != null ? row.dbm + " dBm" : null),
+          cell(row.hz ? (row.hz / 1e6).toFixed(6) : null),
+          report ? null : cell(row.dt?.toFixed(1)), report ? null : cell(row.drift))))));
+  });
+}
+
+// Plot the centre of the transmitted locator. Standard WSPR spots may carry only a four-character
+// locator, so a marker is an area estimate rather than a precise antenna location.
+function wsprGridCentre(grid) {
+  const g = String(grid || "").toUpperCase();
+  if (!/^[A-R]{2}[0-9]{2}(?:[A-X]{2})?$/.test(g)) return null;
+  const lon = (g.charCodeAt(0) - 65) * 20 - 180 + Number(g[2]) * 2;
+  const lat = (g.charCodeAt(1) - 65) * 10 - 90 + Number(g[3]);
+  if (g.length === 4) return [lat + .5, lon + 1];
+  return [lat + (g.charCodeAt(5) - 65 + .5) / 24, lon + (g.charCodeAt(4) - 65 + .5) / 12];
+}
+
+function fitWsprMap() {
+  if (wsprPoints.length) wsprMap.fitBounds(wsprPoints, { maxZoom: 6, padding: [20, 20] });
+}
+function drawWsprMap(decoded, reports) {
+  if (!wsprMap && page === "wspr" && !S.privacy) {
+    $("wsprMap").hidden = false;
+    wsprMap = newMap($("wsprMap"));
+    wsprMap.setView([15, 0], 1);
+    tiles(wsprMap, false);
+  }
+  $("wsprMap").hidden = S.privacy;
+  if (S.privacy) setText($("wsprMapStatus"), "Station locations are hidden in Privacy mode.");
+  if (!wsprMap) return;
+  const key = JSON.stringify([S.privacy, decoded, reports]);
+  if (wsprMapKey === key) return;
+  wsprMapKey = key;
+  wsprMap._layer.clearLayers();
+  wsprPoints = [];
+  $("wsprFit").hidden = true;
+  if (S.privacy) {
+    wsprMap.setView([15, 0], 1);
+    return;
+  }
+  const sources = [
+    { rows: decoded, label: "Decoded here", color: css("--gridc"), reporter: false },
+    { rows: reports, label: "Reported via WSPR.live", color: css("--me"), reporter: true },
+  ];
+  for (const { rows, label, color, reporter } of sources) {
+    const latest = new Map();
+    for (const row of rows) {
+      const key = row.call + "|" + row.grid;
+      if (!latest.has(key) || latest.get(key).utc < row.utc) latest.set(key, row);
+    }
+    for (const row of latest.values()) {
+      const point = wsprGridCentre(row.grid);
+      if (!point) continue;
+      const spot = reporter
+        ? L.marker(point, { icon: L.divIcon({ className: "wspr-reporter-marker", iconSize: [11, 11] }),
+          title: join(row.call, row.grid, label) })
+        : L.circleMarker(point, { radius: 5, color, fillOpacity: .8, weight: 2 });
+      spot.addTo(wsprMap._layer).bindPopup(h("div", null,
+        h("b", { text: join(row.call, row.grid) }),
+        h("div", { text: label }),
+        h("div", { text: join(wsprUtc(row.utc), row.band, dB(row.snr)) })));
+      wsprPoints.push(point);
+    }
+  }
+  $("wsprFit").hidden = !wsprPoints.length;
+  setText($("wsprMapStatus"), wsprPoints.length ? "Markers show the centres of reported grids." : "No stations with grid locators to map.");
+  if (page === "wspr") wsprMap.invalidateSize();
+}
+
+for (const id of ["wsprPreset", "wsprStartKind", "wsprStopKind"]) $(id).addEventListener("change", renderWspr);
+for (const id of ["wsprStartAt", "wsprStopAt"]) $(id).addEventListener("input", renderWspr);
+$("wsprListen").addEventListener("click", startWspr);
+$("wsprSetDial").addEventListener("click", setWsprDial);
+$("wsprStop").addEventListener("click", () => changeWspr("wsprStop"));
+$("topWsprStop").addEventListener("click", () => changeWspr(S?.beacon ? "beaconStop" : "wsprStop"));
+$("wsprBeaconStop").addEventListener("click", () => changeWspr("beaconStop"));
+$("wsprBeaconForm").addEventListener("submit", startWsprBeacon);
+$("wsprReportLookup").addEventListener("click", lookupWsprReports);
+$("wsprFit").addEventListener("click", fitWsprMap);
+
 // ---------------------------------------------------------------- start
 
 buildNav();
@@ -3682,7 +4150,7 @@ document.addEventListener("visibilitychange", () => {
   // Back from the background (or the lock screen): what's shown is old until the Mac answers.
   markStale();
   if (Date.now() - reqStart > 4000) inflight = false;      // frozen while suspended: its answer is old anyway
-  for (const k of ["settings", "stats", "awards", "log", "events", "prop", "paths", "scout"]) delete seen[k];
+  for (const k of ["settings", "stats", "awards", "log", "events", "prop", "paths", "scout", "wspr"]) delete seen[k];
   refreshState(); if (page === "dash") loadWaterfall();
 });
 // iOS can restore the page from its back/forward cache, timers and all, long after it was left.
@@ -3695,6 +4163,7 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   readTheme();
   if (dashMap) tiles(dashMap, pref("mapClean", true));
   if (fullMap) tiles(fullMap, false);
+  if (wsprMap && !S?.privacy) tiles(wsprMap, false);
   for (const c of document.querySelectorAll(".page.on canvas.chart")) if (c._opts) drawChart(c);
 });
 

@@ -2,7 +2,7 @@
 //!
 //! Reads the rig's audio (read-only: macOS and Windows let several apps share an input, so
 //! WSJT-X keeps working; on Linux that depends on the PCM, see devices.rs), converts it to 12 kHz
-//! mono, and keeps the last 90 s indexed by UTC time so each period can be cut out exactly. Also
+//! mono, and keeps the last 125 s indexed by UTC time so each period can be cut out exactly. Also
 //! computes the waterfall.
 //!
 //! Threads: cpal streams stay on an owner thread ("qso-rx-audio"), which opens and closes them
@@ -60,15 +60,15 @@ pub struct RxStatus {
     pub all_zero: bool,
 }
 
-pub(crate) const RING_SIZE: usize = 12_000 * 90;
+pub(crate) const RING_SIZE: usize = 12_000 * 125;
 
-/// The last 90 s of 12 kHz audio, indexed by absolute sample number (UTC seconds * 12000).
+/// The last 125 s of 12 kHz audio, indexed by absolute sample number (UTC seconds * 12000).
 pub(crate) struct Ring {
     ring: Vec<f32>,
     /// Absolute index (UTC seconds * 12000) of the next sample; -1 before any audio.
     write_pos: i64,
     /// The first sample written since the audio (re)started or jumped: anything older in the ring
-    /// is from before a gap, possibly 90 s old (the ring's length), and must read as silence.
+    /// is from before a gap, possibly 125 s old (the ring's length), and must read as silence.
     valid_from: i64,
     /// Padded samples are fine for the decoder but cannot establish listening time.
     /// This is the start of the latest gap-free range, even after a short dropout.
@@ -96,7 +96,7 @@ impl Ring {
         } else if measured - self.write_pos > 480 {
             self.continuous_from = measured;
             // A gap (capture stalled, device restarted, sleep): what's between is silence, not
-            // whatever the ring held from 90 s ago.
+            // whatever the ring held before the gap.
             if measured - self.write_pos >= size {
                 self.valid_from = measured;
             } else {
@@ -514,13 +514,13 @@ impl RxAudio {
     /// Copy exactly the samples used for decoding and snapshot their continuity under one
     /// lock. Inspect silence after releasing the lock so the capture worker can continue.
     pub fn period_samples(&self, from: f64, count: usize) -> (Vec<f32>, bool) {
-        let start = (from * Self::RATE).round() as i64;
-        let (audio, covered) = {
-            let data = lock(&self.shared.data);
-            (data.ring.samples(start, count), !data.all_zero && data.ring.covers(start, count))
-        };
-        let usable = covered && audio.iter().any(|x| x.is_finite() && *x != 0.0);
-        (audio, usable)
+        copy_period(&self.shared, from, count)
+    }
+
+    /// Read a period on a decoder thread without making it own the capture stream.
+    pub fn period_reader(&self) -> impl Fn(f64, usize) -> (Vec<f32>, bool) + Send + 'static {
+        let shared = Arc::clone(&self.shared);
+        move |from, count| copy_period(&shared, from, count)
     }
 
     /// UTC time of the newest sample, or 0 before any audio.
@@ -597,6 +597,16 @@ impl RxAudio {
         }
         self.shared.process(Chunk { gen, rate, first_utc, data: mono.to_vec() });
     }
+}
+
+fn copy_period(shared: &Shared, from: f64, count: usize) -> (Vec<f32>, bool) {
+    let start = (from * RxAudio::RATE).round() as i64;
+    let (audio, covered) = {
+        let data = lock(&shared.data);
+        (data.ring.samples(start, count), !data.all_zero && data.ring.covers(start, count))
+    };
+    let usable = covered && audio.iter().any(|x| x.is_finite() && *x != 0.0);
+    (audio, usable)
 }
 
 impl Drop for RxAudio {
@@ -859,10 +869,11 @@ mod tests {
         let mut r = Ring::new();
         let t0: i64 = 1_765_000_005 * 12_000;
         let block: Vec<f32> = vec![1.0; 12_000];
-        for s in 0..100 {
+        let seconds = RING_SIZE as i64 / 12_000;
+        for s in 0..seconds + 10 {
             r.write(t0 + s * 12_000, &block);
         }
-        // 100 s written; the ring holds 90.
+        // The first 10 s have been overwritten.
         assert_eq!(r.samples(t0, 12_000), vec![0.0; 12_000]);
         let s = r.samples(t0 + 10 * 12_000 - 1, 3);
         assert_eq!(s, vec![0.0, 1.0, 1.0]);

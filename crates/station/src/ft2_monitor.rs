@@ -123,7 +123,7 @@ impl Inner {
 
     pub(crate) fn ft2_start(&mut self, value: Option<&str>) -> ActionResult {
         let dial = self.radio.dial_hz();
-        if self.s.privacy_mode || self.ft2.is_some() || self.scout.locked() {
+        if self.s.privacy_mode || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return ActionResult::fail("Close the other receiver view and turn off Privacy mode first.");
         }
         if !self.radio_connected() || dial == 0 || value.and_then(|v| v.parse::<u64>().ok()) != Some(dial) {

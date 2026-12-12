@@ -940,3 +940,86 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 @media (max-width: 760px) {
   .pota-content { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ---------- WSPR ---------- */
+
+.wspr-dash { min-height: 44px; margin-bottom: 10px; }
+.wspr-dash.wspr-active { color: var(--accent); font-weight: 650; }
+.wspr-layout {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px;
+  max-width: 1440px; margin: auto;
+}
+.wspr-layout > .card { min-width: 0; margin: 0; }
+.wspr-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.wspr-heading h2 { margin: 0; font-size: 17px; letter-spacing: -.01em; }
+.wspr-state {
+  padding: 4px 9px; border-radius: 999px; font-size: 12px; font-weight: 650;
+  color: var(--muted); background: var(--chip);
+}
+.wspr-state.wspr-rx { background: color-mix(in srgb, var(--rx) 14%, var(--card)); color: var(--text); }
+.wspr-state.wspr-tx { background: color-mix(in srgb, var(--tx) 20%, var(--card)); color: var(--text); }
+.wspr-tuning, .wspr-actions, .wspr-layout .hint, .wspr-map { margin-top: 8px; }
+.wspr-heading > .hint, .wspr-heading > div > .hint { margin-top: 0; }
+.wspr-layout .btn, .wspr-field .select, .wspr-field .search { min-height: 44px; }
+.wspr-layout .btn { white-space: normal; }
+.wspr-field { display: grid; align-content: start; gap: 4px; min-width: 0; font-size: 13px; color: var(--muted); }
+.wspr-field :is(input, select) { width: 100%; min-width: 0; max-width: 100%; color: var(--text); }
+.wspr-tuning { align-items: end; justify-content: flex-start; }
+.wspr-tuning .wspr-field { flex: 1 1 180px; }
+.wspr-fields { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr)); }
+.wspr-layout details { margin: 8px 0 0; }
+.wspr-layout summary { min-height: 44px; align-content: center; color: var(--text); cursor: pointer; font-size: 14px; font-weight: 600; }
+.wspr-config { border: 0; margin: 0; padding: 0; min-width: 0; }
+.wspr-check { display: flex; align-items: center; gap: 8px; min-height: 44px; font-size: 14px; }
+.wspr-check input { flex: none; accent-color: var(--accent); }
+.wspr-slot {
+  margin: 10px 0;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--card2); padding: 9px 10px;
+  font-size: 13px; font-weight: 650;
+}
+.wspr-slot progress { width: 100%; height: 8px; display: block; margin: 7px 0 2px; accent-color: var(--rx); }
+.wspr-slot.wspr-tx progress { accent-color: var(--tx); }
+.wspr-totals { display: flex; flex-wrap: wrap; column-gap: 18px; row-gap: 5px; margin: 10px 0 6px; }
+.wspr-totals span { display: grid; color: var(--muted); font-size: 12px; }
+.wspr-totals b { color: var(--text); font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.wspr-hours {
+  display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 2px;
+  height: 58px; align-items: end; padding-bottom: 3px; border-bottom: 1px solid var(--line);
+}
+.wspr-hour { display: grid; align-content: end; height: 100%; }
+.wspr-hour i {
+  display: block; min-height: 2px; height: var(--wspr-height); background: var(--gridc);
+  border-radius: 2px 2px 0 0;
+}
+.wspr-hour[data-empty="true"] i { background: var(--line); }
+.wspr-hour-axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); padding-top: 3px; }
+.wspr-map { height: clamp(210px, 28vw, 340px); border-radius: 10px; overflow: hidden; }
+.wspr-key { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+.wspr-key span { display: inline-flex; align-items: center; gap: 5px; }
+.wspr-key i { display: inline-block; width: 9px; height: 9px; background: var(--gridc); border-radius: 50%; }
+.wspr-key .wspr-report-dot { background: var(--me); border-radius: 2px; }
+.wspr-reporter-marker { background: var(--me); border: 1px solid white; border-radius: 2px; }
+.wspr-table-wrap { overflow: auto; max-height: 360px; margin-top: 8px; }
+.wspr-table { width: 100%; border-collapse: collapse; font-size: 13px; white-space: nowrap; }
+.wspr-table :is(th, td) { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--line); }
+.wspr-table thead th { position: sticky; top: 0; background: var(--card); color: var(--muted); font-weight: 650; }
+.wspr-table tbody th { font-weight: 650; }
+.wspr-table tbody tr:last-child :is(th, td) { border-bottom: 0; }
+.wspr-table :is(th, td):first-child { padding-left: 0; }
+.wspr-table :is(th, td):last-child { padding-right: 0; }
+@media (min-width: 900px) {
+  .wspr-layout { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .wspr-radio { grid-column: 1; grid-row: 1; }
+  .wspr-beacon { grid-column: 2; grid-row: 1; }
+  .wspr-history { grid-column: 1; grid-row: 3; }
+  .wspr-map-card { grid-column: 2; grid-row: 2 / span 2; }
+  .wspr-decoded { grid-column: 1; grid-row: 2; }
+  .wspr-reports { grid-column: 1 / -1; }
+}
+@media (max-width: 600px) {
+  #top.wspr-active { flex-wrap: wrap; gap: 4px 8px; }
+  #top.wspr-active .top-left { flex: 1 1 128px; }
+  #top.wspr-active .top-right { flex-wrap: wrap; gap: 4px; margin-left: auto; }
+  #top.wspr-active .top-right .btn { min-height: 44px; }
+}
+.desk .wspr-dash { min-height: 0; }

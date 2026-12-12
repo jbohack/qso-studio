@@ -293,6 +293,12 @@ fn uptime() -> f64 {
 pub struct Inner {
     pub(crate) ft2: Option<crate::ft2_monitor::Monitor>,
     pub(crate) ft2_version: u64,
+    pub(crate) wspr: Option<crate::wspr::WsprSession>,
+    pub(crate) wspr_decoder: Option<crate::wspr::Decoder>,
+    pub(crate) wspr_version: u64,
+    pub(crate) wspr_history: crate::wspr_history::History,
+    pub(crate) wspr_reports: crate::wspr_reports::Reports,
+    pub(crate) wspr_rows: VecDeque<crate::wspr::Received>,
     pub(crate) external_rx: Option<crate::external_rx::ExternalRx>,
     diagnostics: Diagnostics,
     pub s: Settings,
@@ -422,6 +428,12 @@ impl Inner {
         let mut me = Inner {
             ft2: None,
             ft2_version: 0,
+            wspr: None,
+            wspr_decoder: None,
+            wspr_version: 0,
+            wspr_history: crate::wspr_history::History::new(data.clone()),
+            wspr_reports: crate::wspr_reports::Reports::new(),
+            wspr_rows: VecDeque::new(),
             external_rx: None,
             diagnostics,
             radio: Arc::new(radio),
@@ -762,6 +774,7 @@ impl Inner {
 
     pub fn sync_engine(&mut self) {
         if self.goals.change_station(&self.s) {
+            self.wspr_clear();
             self.invalidate_receive();
             self.scout.station_changed();
             self.reload_log();
@@ -936,6 +949,7 @@ impl Inner {
         self.shutting_down = true;
         self.invalidate_receive();
         self.halt_tx();
+        self.wspr_decoder = None;
         self.scout_stop("Station shut down before the return was verified.", false);
         let closed = self.radio.disconnect_with_completion();
         self.rx.stop();
@@ -971,6 +985,8 @@ impl Inner {
             Some("Band Scout requires a directly controlled serial receiver.")
         } else if self.ft2.is_some() {
             Some("Stop FT2 listening before starting a survey.")
+        } else if self.wspr_locked() {
+            Some("Stop WSPR before starting a survey.")
         } else if self.receiver_busy() {
             Some("Stop operation and resolve any pending transmission, tuning or SWR alert.")
         } else if require_audio && !simulate() &&
@@ -1259,7 +1275,7 @@ impl Inner {
     }
 
     pub fn can_start(&self) -> bool {
-        self.ft2.is_none() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty() && self.s.my_grid.len() >= 4 && !self.tuning
+        self.ft2.is_none() && !self.wspr_locked() && !self.scout.locked() && self.radio_connected() && !self.on_wspr_dial() && !self.s.my_call.is_empty() && self.s.my_grid.len() >= 4 && !self.tuning
     }
 
     pub fn home(&self) -> Option<Coord> {
@@ -1385,6 +1401,7 @@ impl Inner {
         let now = qso_common::now();
         if self.woke_from_sleep {
             self.ft2_stop();
+            self.wspr_stop();
             self.invalidate_receive();
         }
         self.goals.expire(now as i64);
@@ -1403,6 +1420,7 @@ impl Inner {
         }
         self.scout_tick(now);
         self.ft2_tick(now);
+        self.wspr_tick(now);
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;
@@ -1459,7 +1477,7 @@ impl Inner {
             if self.processed.len() > 200 {
                 self.processed.retain(|s| *s > slot - 100);
             }
-            if self.ft2.is_none() {
+            if self.ft2.is_none() && !self.wspr_locked() {
                 self.finish_slot(slot, m);
             }
         }
@@ -2153,6 +2171,7 @@ impl Inner {
     pub fn stop(&mut self) {
         self.sequence_epoch += 1;
         self.ft2_stop();
+        self.wspr_stop();
         self.scout_stop("Survey stopped.", true);
         self.goals.reset_preference();
         self.engine.stop("Stopped");
@@ -2205,6 +2224,7 @@ impl Inner {
     pub fn halt_tx(&mut self) {
         self.sequence_epoch += 1;
         self.ft2_stop();
+        self.wspr_stop();
         self.goals.reset_preference();
         self.cancel_pending_tx(true);
         self.pending.clear();
@@ -2241,7 +2261,7 @@ impl Inner {
 
     /// A click on a decode or a roster entry: call that station.
     pub fn call(&mut self, d: Decode) {
-        if self.ft2.is_some() || self.scout.locked() {
+        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if !self.can_start() {
@@ -2326,7 +2346,7 @@ impl Inner {
     }
 
     pub fn set_band(&mut self, b: &str) {
-        if self.ft2.is_some() || self.scout.locked() {
+        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         self.invalidate_receive();
@@ -2346,7 +2366,7 @@ impl Inner {
     }
 
     pub fn set_mode(&mut self, m: FtxMode) {
-        if self.ft2.is_some() || self.scout.locked() {
+        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if m == self.mode() {
@@ -2368,7 +2388,7 @@ impl Inner {
     }
 
     pub fn set_op_mode(&mut self, m: OpMode) {
-        if self.ft2.is_some() || self.scout.locked() {
+        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if self.op_mode() != m {
@@ -2384,7 +2404,7 @@ impl Inner {
     /// Manual: nothing is called by itself; you pick a station (or Call CQ) and that one QSO is
     /// worked, then it waits for you again. Automatic: Start runs the strategy.
     pub fn set_manual_control(&mut self, on: bool) {
-        if self.ft2.is_some() || self.scout.locked() {
+        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if self.s.manual_control != on {
@@ -2448,7 +2468,7 @@ impl Inner {
     }
 
     fn schedule(&mut self, plan: TxPlan) {
-        if self.ft2.is_some() || self.scout.locked() {
+        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() {
@@ -2769,7 +2789,7 @@ impl Inner {
     }
 
     fn start_tune(&mut self) {
-        if self.ft2.is_some() || self.scout.locked() {
+        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() {
@@ -2844,7 +2864,7 @@ impl Inner {
 
     /// The radio's automatic antenna tuner.
     pub fn auto_tune(&mut self) {
-        if self.ft2.is_some() || self.scout.locked() {
+        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() || self.tuning || self.tuner_busy() || self.tuner_requested_at.is_some() {
@@ -2889,7 +2909,7 @@ impl Inner {
 
     /// Copies station, radio and audio settings from WSJT-X again.
     pub fn import_wsjtx(&mut self) -> bool {
-        if simulate() || self.ft2.is_some() || self.scout.locked() {
+        if simulate() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return false;
         }
         let Some(w) = qso_common::WsjtxSettings::load() else {
@@ -2920,7 +2940,7 @@ impl Inner {
     // MARK: Radio
 
     pub fn connect_radio(&mut self) {
-        if self.ft2.is_some() || self.scout.active() {
+        if self.ft2.is_some() || self.wspr_locked() || self.scout.active() {
             return;
         }
         self.invalidate_receive();
@@ -2977,7 +2997,7 @@ impl Inner {
 
     /// Device enumeration and playback must not hold the station lock.
     fn play_sound(&self, name: &str, alarm: Option<u64>) {
-        if alarm.is_none() && (self.ft2.is_some() || self.scout.active()) {
+        if alarm.is_none() && (self.ft2.is_some() || self.wspr_locked() || self.scout.active()) {
             return;
         }
         if simulate() {
@@ -3351,7 +3371,11 @@ impl Station {
             crate::platform::on_will_sleep(move || {
                 if let Some(s) = weak.upgrade() {
                     let mut me = s.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if !me.shutting_down && (me.running || me.tuning || me.radio.transmitting() || me.tx_queued()) {
+                    if me.shutting_down {
+                        return;
+                    }
+                    me.wspr_stop();
+                    if me.running || me.tuning || me.radio.transmitting() || me.tx_queued() {
                         me.halt_tx();
                         me.log("The computer is going to sleep: stopped transmitting");
                     }
@@ -3721,6 +3745,135 @@ mod tests {
         let scout: Value = serde_json::from_slice(&api.api("scout", &HashMap::new(), true).unwrap()).unwrap();
         assert_eq!(scout["dialHz"], initial["dialHz"]);
         assert!(scout["readiness"].is_null());
+    }
+
+    #[test]
+    fn wspr_session_captures_exact_utc_periods_and_enforces_receiver_ownership() {
+        const TEST: &str = "core::tests::wspr_session_captures_exact_utc_periods_and_enforces_receiver_ownership";
+        if !in_simulated_child(TEST) {
+            return;
+        }
+        use crate::web::Handler;
+        use serde_json::{json, Value};
+
+        let (jobs, _jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (settings, origin) = Settings::load();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        let dial = 14_095_600;
+        let start = (qso_common::now() as i64 / 120 + 2) * 120;
+        let end = start + 240;
+        let request = json!({"dialHz": dial, "start": start, "end": end, "upload": false}).to_string();
+        let expected = Arc::new(Mutex::new(None::<Vec<f32>>));
+        let expected_at_rx = Arc::clone(&expected);
+        station.wspr_decoder = Some(crate::wspr::Decoder::with_decode(&station.rx, move |samples| {
+            assert_eq!(samples.len(), 120 * 12_000);
+            let expected = expected_at_rx.lock().unwrap().take().expect("incomplete period was decoded");
+            assert!(samples == expected, "captured audio moved across a UTC boundary");
+            vec![qso_ftx::wspr::Spot {
+                call: "K1ABC".into(), grid: "FN42".into(), dbm: 23, snr: -18, dt: 0.2, hz: 1500.5, drift: 0,
+            }]
+        }).unwrap());
+        let diagnostics = station.diagnostics.clone();
+        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)), diagnostics };
+        let snapshot = || -> Value {
+            serde_json::from_slice(&api.api("wspr", &HashMap::new(), true).unwrap()).unwrap()
+        };
+        assert!(api.perform("set", Some("webEnabled=1"), true).ok);
+        let phone: Value = serde_json::from_slice(&api.api("wspr", &HashMap::new(), false).unwrap()).unwrap();
+        assert_eq!(phone["local"], false);
+        assert!(phone["call"].is_null() && phone["reports"].is_null());
+        assert!(!api.perform("wsprStart", Some(&request), false).ok);
+        assert!(!api.perform("wsprStart", Some(&request), true).ok);
+        let from = api.inner.lock().unwrap().radio.dial_hz();
+        let select = json!({"fromHz":from, "dialHz":dial}).to_string();
+        assert!(!api.perform("wsprDial", Some(&select), false).ok);
+        assert!(!api.perform("wsprDial", Some(&json!({"fromHz":from,"dialHz":1234}).to_string()), true).ok);
+        assert!(api.perform("wsprDial", Some(&select), true).ok);
+        assert!(!api.perform("wsprDial", Some(&select), true).ok, "stale readback");
+        assert!(!api.perform("start", None, true).ok);
+        assert!(!api.perform("wsprReports", Some("K1ABC"), true).ok);
+        let too_short = json!({"dialHz": dial, "start": start, "end": start + 119, "upload": false}).to_string();
+        assert!(!api.perform("wsprStart", Some(&too_short), true).ok);
+        assert!(!api.perform("wsprStart", Some("[]"), true).ok);
+        assert!(snapshot()["ready"].as_bool().unwrap());
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        assert_eq!(snapshot()["active"]["phase"], "scheduled");
+        assert_eq!(snapshot()["active"]["periodStart"], start);
+        assert!(!api.perform("wsprStop", Some("unexpected"), true).ok);
+        assert!(api.perform("wsprStop", None, false).ok);
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        for cmd in ["start", "callCQ", "tune", "autotune", "band", "ft2Start", "scoutStart", "testSound"] {
+            assert!(!api.perform(cmd, None, true).ok, "{cmd}");
+        }
+        {
+            let mut station = api.inner.lock().unwrap();
+            assert!(!station.can_start());
+            station.radio.ptt(true, 0.1, 0);
+            assert!(!station.radio.transmitting());
+            // Nonzero samples just before the slot and after the end distinguish exact cuts.
+            station.rx.inject(12_000, (start - 1) as f64, &[0.25; 12_000]);
+            station.rx.inject(12_000, start as f64, &vec![0.125; 120 * 12_000]);
+            station.rx.inject(12_000, (start + 120) as f64, &[0.25; 12_000]);
+            *expected.lock().unwrap() = Some(station.rx.samples(start as f64, 120 * 12_000));
+            let mut now = qso_common::now();
+            while now < (start + 120) as f64 {
+                now = (now + 2.0).min((start + 120) as f64);
+                station.wspr_tick(now);
+            }
+            assert_eq!(station.wspr_state(now, true)["phase"], "decoding");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while station.wspr_rows.is_empty() {
+                assert!(Instant::now() < deadline, "decoder did not return a row");
+                std::thread::sleep(Duration::from_millis(5));
+                station.wspr_tick(now);
+            }
+            // The second slot resumes after a gap. It must never reach the decoder.
+            station.rx.inject(12_000, (start + 122) as f64, &vec![0.125; 118 * 12_000]);
+            while now < end as f64 + 0.6 {
+                now = (now + 2.0).min(end as f64 + 0.6);
+                station.wspr_tick(now);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while station.wspr_locked() {
+                assert!(Instant::now() < deadline, "schedule did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+                station.wspr_tick(now);
+            }
+            assert_eq!(station.wspr_rows.len(), 1);
+        }
+        let rows = snapshot()["rows"].as_array().unwrap().clone();
+        assert_eq!(rows[0]["utc"], start);
+        assert_eq!(rows[0]["band"], "20m");
+        assert_eq!(rows[0]["dialHz"], dial);
+        assert_eq!(rows[0]["hz"], 14_097_100.5);
+        assert_eq!(rows[0]["call"], "K1ABC");
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(snapshot()["rows"].as_array().unwrap().is_empty());
+        assert!(!api.perform("wsprStart", Some(&request), true).ok);
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        assert!(api.perform("halt", None, false).ok);
+        assert!(snapshot()["active"].is_null());
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        {
+            let mut station = api.inner.lock().unwrap();
+            let read = station.radio.receive_reading().unwrap();
+            assert!(station.radio.scout_simulate_dial(read.generation, dial + 20));
+            station.wspr_tick(qso_common::now());
+            assert!(!station.wspr_locked());
+            station.radio.set_dial(dial);
+        }
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        {
+            let mut station = api.inner.lock().unwrap();
+            station.woke_from_sleep = true;
+            station.tick();
+            assert!(!station.wspr_locked());
+        }
+        assert!(api.perform("wsprStart", Some(&request), true).ok);
+        assert!(api.perform("disconnect", None, true).ok);
+        assert!(snapshot()["active"].is_null());
     }
 
     fn exercise_ft2(api: &crate::api::Api) {
