@@ -144,7 +144,7 @@
         <div class="card">
           <div class="form-grid">
             <label>Mode</label><div class="seg" id="bMode"></div>
-            <label>Band</label><div><select id="bBand" class="select"></select> <span class="hint" id="bBandHint"></span></div>
+            <label>Band</label><div><select id="bBand" class="select"></select> <button class="btn small" type="button" id="ft2Dial" hidden>Set FT2 dial</button> <span class="hint" id="bBandHint"></span></div>
             <label class="band-operating">Tx / Rx</label>
             <div class="wrap-row band-operating">
               <div class="stepper tx" id="bTx"><button data-d="-10">−</button><span class="mono">Tx</span><button data-d="10">+</button></div>
@@ -450,9 +450,10 @@
             </select></label>
             <label>Band <select id="awardBand"><option value="all">All bands</option></select></label>
             <label>Mode <select id="awardMode">
-              <option value="all">FT8 + FT4</option>
+              <option value="all">All modes</option>
               <option value="FT8">FT8</option>
               <option value="FT4">FT4</option>
+              <option value="FT2">FT2</option>
             </select></label>
             <label>Target <input id="awardSearch" type="search" placeholder="Search targets" autocomplete="off" spellcheck="false"></label>
           </div>

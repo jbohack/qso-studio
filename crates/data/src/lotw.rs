@@ -528,7 +528,7 @@ fn run_tqsl(records: &[String], tqsl: &Path, location: &str, work_dir: &Path) ->
     let stamp = qso_common::now() as i64;
     let file = work_dir.join(format!("upload-{stamp}.adi"));
     let out_file = work_dir.join(format!("upload-{stamp}.log"));
-    let body = String::from("QSO Studio LoTW upload\n<adif_ver:5>3.1.4 <programid:10>QSO Studio <eoh>\n") + &records.concat();
+    let body = String::from("QSO Studio LoTW upload\n<adif_ver:5>3.1.7 <programid:10>QSO Studio <eoh>\n") + &records.concat();
     let result = (|| -> std::io::Result<(bool, String)> {
         std::fs::write(&file, body)?;
         let out = std::fs::File::create(&out_file)?;

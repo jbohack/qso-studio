@@ -159,7 +159,7 @@ document.addEventListener("keydown", (e) => {
   if (!sheetDone || S?.swrAlert) return;
   if (e.key === "Escape") { e.preventDefault(); closeSheet(false); }
   if (e.key !== "Tab") return;
-  const focusable = [...$("sheet").querySelectorAll("button:not(:disabled), summary")];
+  const focusable = [...$("sheet").querySelectorAll("button:not(:disabled), input:not(:disabled), summary")];
   const first = focusable[0], last = focusable.at(-1);
   if (e.shiftKey ? document.activeElement === first : document.activeElement === last) {
     e.preventDefault();
@@ -1396,8 +1396,8 @@ function showReceivers() {
   $("externalDecodes").scrollIntoView({ block: "nearest" });
 }
 function modeControls(el, locked) {
-  const options = [...S.modes.map((m) => [m, m]), ["FT2", "FT2 RX"]];
-  segment(el, options, S.ft2 ? "FT2" : S.mode.name, (v) => v === "FT2" ? showReceivers() : act("mode", v), locked);
+  const options = [...S.modes.map((m) => [m, m === "FT2" ? "FT2 (experimental)" : m]), ["ft2rx", "FT2 RX"]];
+  segment(el, options, S.ft2 ? "ft2rx" : S.mode.name, (v) => v === "ft2rx" ? showReceivers() : act("mode", v), locked);
 }
 $("ft2Dash").addEventListener("click", showReceivers);
 $("ft2Listen").addEventListener("click", async () => {
@@ -1497,7 +1497,11 @@ function renderBand() {
   $("p-band").classList.toggle("ft2-listening", !!s.ft2);
   if (s.ft2) $("externalDecodes").open = true;
   bandSelect($("bBand"), lock);
-  $("bBandHint").textContent = wspr ? "WSPR controls the receive dial" : s.ft2 ? "FT2 · Current dial only" : s.scout?.locked ? "Band Scout controls receive sampling" : s.followingWSJTX ? "Following WSJT-X's band and mode" : "";
+  $("bBandHint").textContent = wspr ? "WSPR controls the receive dial" : s.ft2 ? "FT2 · Current dial only" : s.scout?.locked ? "Band Scout controls receive sampling"
+    : s.followingWSJTX ? "Following WSJT-X's band and mode"
+    : s.mode.name === "FT2" && !s.ft2DialReady ? "Select a preset or set a custom FT2 dial." : "";
+  $("ft2Dial").hidden = s.mode.name !== "FT2" || !s.local || !!s.ft2;
+  $("ft2Dial").disabled = lock || s.running || s.transmitting || s.tuning || s.tuner?.busy;
   stepper($("bTx"), "Tx", s.txFreq, "txFreq", !can);
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
@@ -1560,6 +1564,16 @@ const KEYS = MAC ? { go: "⌘↩", halt: "⌘." } : { go: "Ctrl+Enter", halt: "C
 $("haltBtn").title = $("topHalt").title = `Halt Tx (${KEYS.halt})`;
 $("bandSel").addEventListener("change", (e) => e.target.value && act("band", e.target.value));
 $("bBand").addEventListener("change", (e) => e.target.value && act("band", e.target.value));
+$("ft2Dial").addEventListener("click", async () => {
+  const dial = h("input", { type: "number", min: "1", step: "1", value: S.receiveDialHz || "", "aria-label": "FT2 dial in Hz" });
+  const result = await sheet({
+    title: "Custom FT2 dial",
+    text: "Enter the USB dial in Hz for your local band plan.",
+    content: dial,
+    actions: [{ value: "set", label: "Set dial", cls: "primary" }],
+  });
+  if (result === "set" && dial.value) await act("ft2Dial", dial.value);
+});
 
 function renderDecodes() {
   if (!DECODES || !S) return;
@@ -1825,7 +1839,7 @@ function openGoalEditor(item = null, shortcut = null) {
   const count = h("input", { type: "number", min: "1", max: "100", required: true, value: item?.count || 1 });
   const countField = goalField("Distinct squares", count);
   const completion = h("select");
-  const modes = h("div", { class: "goal-checks" }, goalChecks("modes", ["FT8", "FT4"], shortcut?.modes || item?.modes || [S.mode.name]));
+  const modes = h("div", { class: "goal-checks" }, goalChecks("modes", S.modes, shortcut?.modes || item?.modes || [S.mode.name]));
   const bands = h("div", { class: "goal-checks" });
   const expiry = h("input", { type: "datetime-local", step: "1" });
   if (item?.expiresUtc) {
@@ -2513,7 +2527,7 @@ function renderAwards() {
     if (notice) return awardNotice(notice);
     return h("section", { class: "card award-context", "aria-label": "Award scope" },
       h("div", null, h("span", { class: "award-kicker", text: "Station" }), h("strong", { text: scopeLabel }),
-        h("span", { class: "award-meta", text: mode === "all" ? "FT8 + FT4" : mode })),
+        h("span", { class: "award-meta", text: mode === "all" ? S.modes.join(" + ") : mode })),
       h("div", null, h("span", { class: "award-kicker", text: "Last confirmation update" }),
         h("strong", { text: awardTimestamp(lastUpdateUtc) || "Unavailable" }),
         coverage ? h("span", { class: "award-meta", text: coverage }) : null),
@@ -2672,7 +2686,7 @@ async function showAwardCell(program, row, band) {
     return;
   }
   if (result !== "goal") return;
-  const modes = awardMode() === "all" ? ["FT8", "FT4"] : [awardMode()];
+  const modes = awardMode() === "all" ? S.modes : [awardMode()];
   const bands = band === "all" ? awardData.bands : [band];
   setPage("goals");
   openGoalEditor(null, {
@@ -3227,7 +3241,7 @@ const scoutPhase = (phase, simulated) => ({
   stopped: "Stopped",
   checkDial: "Check dial",
 }[phase] || "Waiting for radio");
-const scoutBlockedActions = new Set([
+const scoutBlockedActions = new Set(["ft2Dial",
   "start", "callCQ", "call", "callStation", "tune", "autotune", "mode", "band",
   "set", "manual", "strategy", "importWSJTX", "testSound", "txFreq", "rxFreq", "clearSpot",
 ]);
@@ -3624,6 +3638,7 @@ async function loadSettings() {
         onchange: (e) => { e.target.blur(); set("cqWord", e.target.value.trim()); } }), "optional"),
       step("FT8: give up after", "maxCalls", o.maxCalls, 1, 20, 1, (v) => `${v} calls`),
       step("FT4: give up after", "maxCallsFT4", o.maxCallsFT4, 1, 30, 1, (v) => `${v} calls`),
+      step("FT2: give up after", "maxCallsFT2", o.maxCallsFT2, 1, 30, 1, (v) => `${v} calls`),
       toggle("No repeat QSOs", "skipWorked", o.skipWorked, "skip stations already worked on this band today (UTC)"),
       toggle("Split operation (Fake It)", "splitFakeIt", o.splitFakeIt, "as in WSJT-X: Tx audio always 1500–2000 Hz. The dial moves in 500 Hz steps while transmitting, so the audio stays where the passband is flat and its harmonics fall outside it."),
       toggle("Move off busy Tx frequencies automatically (before a CQ or a call)", "autoClearFreq", o.autoClearFreq),

@@ -5,14 +5,16 @@ use crate::core::Inner;
 use crate::files::simulate;
 use crate::web::ActionResult;
 use qso_audio::{RxAudio, RxState};
+use qso_common::FtxMode;
 use qso_ftx::{Ft2Decoder, Raw};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::Instant;
 
-const PERIOD: f64 = 3.75;
-const CAPTURE: f64 = 3.2;
+const MODE: FtxMode = FtxMode::Ft2;
+const PERIOD: f64 = MODE.period();
+const CAPTURE: f64 = MODE.decode_at();
 const SAMPLES: usize = (CAPTURE * RxAudio::RATE) as usize;
 const MAX_ROWS: usize = 200;
 
@@ -99,7 +101,7 @@ impl Monitor {
     fn install(&mut self, result: Output) {
         self.periods += 1;
         self.last_ms = Some(result.elapsed_ms);
-        let utc_ms = result.slot.rem_euclid(23_040) * 3750;
+        let utc_ms = (MODE.start_of_slot(result.slot) * 1000.0) as i64 % 86_400_000;
         for d in result.decodes {
             self.rows.push_back(json!({
                 "mode": "FT2", "source": "QSO Studio", "utcMs": utc_ms, "dialHz": self.dial,
@@ -116,8 +118,8 @@ impl Inner {
     pub(crate) fn ft2_state(&self) -> Value {
         self.ft2.as_ref().map_or(Value::Null, |rx| json!({
             "dialHz": rx.dial, "periods": rx.periods, "skipped": rx.skipped, "lastMs": rx.last_ms,
-            "simulated": simulate(), "period": PERIOD, "decodeAt": CAPTURE, "bandwidth": 167,
-            "txStart": Ft2Decoder::NOMINAL_START, "txDuration": 2.52,
+            "simulated": simulate(), "period": PERIOD, "decodeAt": CAPTURE, "bandwidth": MODE.bandwidth(),
+            "txStart": MODE.tx_start(), "txDuration": MODE.tx_duration(),
         }))
     }
 

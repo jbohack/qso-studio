@@ -73,16 +73,16 @@ impl Destination {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Bin {
-    seen: u64,
-    valid: u64,
-    fallback: u64,
+    seen: u128,
+    valid: u128,
+    fallback: u128,
     exclusions: BTreeMap<String, u16>,
     pub(super) destinations: BTreeMap<String, Destination>,
 }
 
 impl Bin {
     pub(super) fn latest_period(&self) -> Option<u32> {
-        (self.valid != 0).then(|| u64::BITS - 1 - self.valid.leading_zeros())
+        (self.valid != 0).then(|| u128::BITS - 1 - self.valid.leading_zeros())
     }
 
     pub(super) fn excluded_periods(&self) -> u32 {
@@ -93,7 +93,7 @@ impl Bin {
         f64::from(self.valid.count_ones()) * mode.period()
     }
 
-    fn add(&mut self, period: &Period, bit: u64) -> io::Result<()> {
+    fn add(&mut self, period: &Period, bit: u128) -> io::Result<()> {
         match &period.result {
             Ok(facts) => {
                 let mut names = BTreeSet::new();
@@ -178,22 +178,27 @@ impl Day {
             .read_to_end(&mut raw)?;
         let shard: Shard = serde_json::from_slice(&raw)?;
         if shard.version != VERSION
-            || shard.bins.len() > MAX_BINS
+            || shard.bins.len() + shard.ft2_bins.len() > MAX_BINS
             || raw.len() as u64 > MAX_DAY_BYTES
         {
             return Err(io::Error::other("Unsupported listening history shard"));
         }
         let mut bins = BTreeMap::new();
-        for (key, bin) in shard.bins {
+        for (key, bin) in shard.bins.into_iter().chain(shard.ft2_bins) {
+            let slots = match key.mode {
+                0 => 20,
+                1 => 40,
+                2 => 80,
+                _ => return Err(io::Error::other("Invalid listening history mode")),
+            };
             if key.minute >= 1440
                 || key.minute % 5 != 0
                 || !key.scope.ready()
                 || key.dial == 0
-                || !matches!(key.mode, 0 | 1)
                 || bin.destinations.len() > MAX_DESTINATIONS
                 || bin.valid & !bin.seen != 0
                 || bin.fallback & !bin.valid != 0
-                || bin.seen >> if key.mode == 0 { 20 } else { 40 } != 0
+                || bin.seen >> slots != 0
                 || bin
                     .exclusions
                     .values()
@@ -217,13 +222,18 @@ impl Day {
         struct WriteShard<'a> {
             version: u32,
             bins: Vec<(&'a BinKey, &'a Bin)>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            ft2_bins: Vec<(&'a BinKey, &'a Bin)>,
         }
+        // Older versions can still read the FT8/FT4 bins in the v1 shard.
+        let (ft2_bins, bins) = self.bins.iter().partition(|(key, _)| key.mode == FtxMode::Ft2.proto());
         let mut out = CappedBytes(Vec::new());
         serde_json::to_writer(
             &mut out,
             &WriteShard {
                 version: VERSION,
-                bins: self.bins.iter().collect(),
+                bins,
+                ft2_bins,
             },
         )?;
         Ok(out.0)
@@ -250,6 +260,8 @@ impl io::Write for CappedBytes {
 struct Shard {
     version: u32,
     bins: Vec<(BinKey, Bin)>,
+    #[serde(default)]
+    ft2_bins: Vec<(BinKey, Bin)>,
 }
 
 #[derive(Clone, Default)]

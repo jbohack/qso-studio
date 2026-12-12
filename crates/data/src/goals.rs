@@ -84,7 +84,7 @@ impl Spec {
         }
         for m in &self.modes {
             let mode = m.parse::<FtxMode>().map_err(|_| "Unknown mode")?;
-            if m != mode.name() || self.bands.iter().any(|b| Bands::dial(b, mode).is_none()) {
+            if m != mode.name() || self.bands.iter().any(|b| !Bands::supports(b, mode)) {
                 return Err("Choose bands available in every selected mode");
             }
         }

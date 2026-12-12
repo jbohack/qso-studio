@@ -204,7 +204,7 @@ fn remote_control(action: &str, value: Option<&str>) -> bool {
         "wsprStop" if value.is_none() => true,
         "goalActivate" | "goalPause" | "scoutStop" => true,
         "set" => matches!(value.and_then(|s| s.split_once('=')).map(|(key, _)| key),
-            Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "watchdogMinutes" | "rosterMinutes"
+            Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "maxCallsFT2" | "watchdogMinutes" | "rosterMinutes"
                 | "txMaxHz" | "depth" | "attenuation" | "txDelay" | "skipWorked" | "dxOnly" | "autoClearFreq"
                 | "splitFakeIt" | "alertNewCountry" | "soundOnLog" | "logSound")),
         "start" | "callCQ" | "stop" | "halt" | "skip" | "manual" | "strategy" | "mode" | "band"
@@ -281,7 +281,11 @@ impl Inner {
         let dial = self.dial_hz();
         let fx4cr = self.fx4cr_profile();
         let bands: Vec<_> = Bands::all().iter()
-            .filter(|b| !fx4cr || qso_radio::rig::fx4cr::supports_tx(b.ft8))
+            .filter(|b| if m == FtxMode::Ft2 {
+                self.s.dial(b.name, m).is_some_and(|hz| !fx4cr || qso_radio::rig::fx4cr::supports_tx(hz))
+            } else {
+                !fx4cr || qso_radio::rig::fx4cr::supports_tx(b.ft8)
+            })
             .map(|b| b.name).collect();
 
         let (radio_state, radio_text) = match self.radio.state() {
@@ -431,7 +435,11 @@ impl Inner {
             "running": self.running, "manual": self.s.manual_control, "opMode": self.op_mode().id(),
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
-            "startWhy": if self.can_start() { "" } else if self.wspr_locked() { "Stop WSPR before operating" } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial" } else if self.ft2.is_some() { "FT2 is receive only" } else if self.radio_connected() { "Set your callsign and grid in Settings" } else { "Connect the radio to transmit" },
+            "startWhy": if self.can_start() { "" } else if self.wspr_locked() { "Stop WSPR before operating" } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial" } else if self.ft2.is_some() { "Stop FT2 receive-only listening first" }
+                else if !self.radio_connected() { "Connect the radio to transmit" }
+                else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial" }
+                else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2" }
+                else { "Set your callsign and grid in Settings" },
             "headline": headline, "subline": sub.join(" · "),
             "txText": self.redact(&self.tx_text), "transmitting": self.transmitting, "tuning": self.tuning, "tuneLeft": tune_left,
             "tuner": {
@@ -443,8 +451,9 @@ impl Inner {
                 "resultSWR": recent.and_then(|r| r.swr).unwrap_or(-1.0),
                 "resultWarn": recent.and_then(|r| r.swr).unwrap_or(0.0) > 2.0,
             },
-            "mode": {"name": m.name(), "period": m.period(), "txStart": FtxMode::TX_START, "txDuration": m.tx_duration(),
+            "mode": {"name": m.name(), "period": m.period(), "txStart": m.tx_start(), "txDuration": m.tx_duration(),
                      "decodeAt": m.decode_at(), "bandwidth": m.bandwidth()},
+            "ft2DialReady": m == FtxMode::Ft2 && self.ft2_tx_dial_ready(),
             "modes": FtxMode::ALL.iter().map(|m| m.name()).collect::<Vec<_>>(),
             "slot": slot, "txSlots": (-1..=2).map(|d| self.is_tx_slot(slot + d)).collect::<Vec<_>>(),
             "band": band, "bands": bands, "bandKnown": bands.contains(&band.as_str()),
@@ -764,7 +773,7 @@ impl Inner {
             "audio": {"in": local.then_some(&self.s.audio_in), "right": self.s.in_right, "out": local.then_some(&self.s.audio_out), "attenuation": self.s.attenuation,
                       "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs,
                       "sounds": local.then(|| sound_settings(devices, &self.s.sound_output, &self.s.audio_out))},
-            "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4,
+            "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4, "maxCallsFT2": self.s.max_calls_ft2,
                           "skipWorked": self.s.skip_worked, "dxOnly": self.s.dx_only, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
                           "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
                           "depth": self.s.depth, "decoder": decoder},
@@ -795,7 +804,7 @@ impl Inner {
             return ActionResult::fail("Stop FT2 listening before changing station controls.");
         }
         if (self.scout.locked() && matches!(action,
-            "start" | "callCQ" | "call" | "callStation" | "tune" | "autotune" | "mode" | "band" |
+            "start" | "callCQ" | "call" | "callStation" | "tune" | "autotune" | "mode" | "band" | "ft2Dial" |
             "set" | "manual" | "strategy" | "importWSJTX" | "testSound" | "txFreq" | "rxFreq" | "clearSpot" |
             "lotwRetry" | "lotwUploadLog"))
             || (self.scout.active() && action == "connect")
@@ -819,6 +828,10 @@ impl Inner {
             "Tuning: stop it first"
         } else if self.tuner_busy() {
             "The antenna tuner is tuning"
+        } else if self.mode() == FtxMode::Ft2 && !self.ft2_tx_dial_ready() {
+            "Select an FT2 preset or set a custom FT2 dial"
+        } else if self.mode() == FtxMode::Ft2 && !self.ft2_tx_delay_ready() {
+            "Set Tx delay to 0.4 s or less for FT2"
         } else {
             "Set your call and grid first"
         };
@@ -867,17 +880,24 @@ impl Inner {
                 let Some(m) = value.and_then(OpMode::from_id) else { return ActionResult::fail("Unknown strategy") };
                 self.set_op_mode(m);
             }
-            "mode" | "band" if following => return ActionResult::fail("Following WSJT-X: change it there"),
+            "mode" | "band" | "ft2Dial" if following => return ActionResult::fail("Following WSJT-X: change it there"),
             "mode" => {
                 let Some(m) = value.and_then(|v| v.parse::<FtxMode>().ok()) else { return ActionResult::fail("Unknown mode") };
                 self.set_mode(m);
             }
             "band" => {
-                let Some(v) = value.filter(|v| Bands::dial(v, self.mode()).is_some()) else { return ActionResult::fail("Unknown band") };
-                if self.fx4cr_profile() && !Bands::dial(v, self.mode()).is_some_and(qso_radio::rig::fx4cr::supports_tx) {
+                let Some(v) = value else { return ActionResult::fail("Unknown band") };
+                let Some(hz) = self.s.dial(v, self.mode()) else { return ActionResult::fail("Unknown band") };
+                if self.fx4cr_profile() && !qso_radio::rig::fx4cr::supports_tx(hz) {
                     return ActionResult::fail("Choose an FX-4CR band from 80 m through 6 m");
                 }
                 self.set_band(v);
+            }
+            "ft2Dial" => {
+                let Some(hz) = value.and_then(|v| v.parse::<u64>().ok()) else { return ActionResult::fail("Enter an FT2 dial in Hz") };
+                if let Err(reason) = self.set_ft2_dial(hz) {
+                    return ActionResult::fail(reason);
+                }
             }
             "txFreq" | "rxFreq" => {
                 let Some(f) = value.and_then(|v| v.parse::<i32>().ok()).filter(|f| (200..=2900).contains(f)) else {
@@ -1027,6 +1047,11 @@ impl Inner {
             "maxCallsFT4" => {
                 let Some(n) = int(1, 30) else { return bad() };
                 self.s.max_calls_ft4 = n;
+                sync = true;
+            }
+            "maxCallsFT2" => {
+                let Some(n) = int(1, 30) else { return bad() };
+                self.s.max_calls_ft2 = n;
                 sync = true;
             }
             "watchdogMinutes" => {

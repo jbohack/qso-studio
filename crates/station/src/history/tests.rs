@@ -303,6 +303,33 @@ fn shards_deduplicate_across_restarts_and_clear_atomically() {
 }
 
 #[test]
+fn ft2_history_reloads_all_eighty_periods_of_a_five_minute_bin() {
+    let mode = FtxMode::Ft2;
+    let path = dir("ft2");
+    let at = (TODAY - 1) as f64 * 86_400.0 + 3600.0;
+    let mut disk = store::Disk::new(path.clone());
+    for slot in 0..80 {
+        disk.record(&period(at + f64::from(slot) * mode.period(), mode, Ok(&[])), TODAY).unwrap();
+    }
+    disk.record(&period(at, FtxMode::Ft8, Ok(&[])), TODAY).unwrap();
+    disk.flush(90, TODAY).unwrap();
+    drop(disk);
+
+    let mut restarted = store::Disk::new(path.clone());
+    restarted.flush(90, TODAY).unwrap();
+    let days = restarted.days();
+    let bins = &days[&(TODAY - 1)].bins;
+    let ft2 = bins.iter().find(|(key, _)| key.mode == mode.proto()).unwrap().1;
+    assert_eq!(ft2.equivalent_seconds(mode), 300.0);
+    assert_eq!(ft2.latest_period(), Some(79));
+    assert!(bins.keys().any(|key| key.mode == FtxMode::Ft8.proto()));
+    restarted.clear().unwrap();
+    drop(restarted);
+    fs::remove_file(path.join("history-v1.lock")).unwrap();
+    fs::remove_dir(path).unwrap();
+}
+
+#[test]
 fn baselines_exclude_today_other_locations_scouts_and_unmonitored_days() {
     let path = dir("baseline");
     let mode = FtxMode::Ft8;

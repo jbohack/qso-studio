@@ -2,7 +2,7 @@
 
 use qso_common::FtxMode;
 
-use crate::{ffi, FtxDecoder, FtxEncoder, Raw};
+use crate::{ffi, ftx::NativeDecoder, FtxEncoder, Raw};
 
 const SAMPLE_RATE: usize = 12_000;
 const SLOT_SAMPLES: usize = 45_000;
@@ -14,7 +14,7 @@ const SYMBOL_PERIOD: f64 = SYMBOL_SAMPLES as f64 / SAMPLE_RATE as f64;
 
 /// Decodes 12 kHz, mono, slot-aligned FT2 audio using the built-in FT4 decoder.
 pub struct Ft2Decoder {
-    ft4: FtxDecoder,
+    ft4: NativeDecoder,
     stretched: Vec<f32>,
 }
 
@@ -26,12 +26,12 @@ impl Default for Ft2Decoder {
 
 impl Ft2Decoder {
     /// Decodium measures DT from 0.5 s to the first Costas symbol, which follows the ramp.
-    pub const NOMINAL_START: f64 = 0.5 - SYMBOL_PERIOD;
+    pub const NOMINAL_START: f64 = FtxMode::Ft2.tx_start();
 
     pub fn new() -> Self {
         Self {
             // The waterfall needs room above the highest tone-0 frequency for all four tones.
-            ft4: FtxDecoder::with_band(
+            ft4: NativeDecoder::new(
                 FtxMode::Ft4,
                 MIN_HZ as f32 / 2.0,
                 (MAX_HZ + 126) as f32 / 2.0,
@@ -85,7 +85,7 @@ pub struct Ft2Encoder;
 impl Ft2Encoder {
     /// Encode FT2 channel tones and return the message as it will be received.
     pub fn tones(text: &str) -> Option<(Vec<u8>, String)> {
-        FtxEncoder::tones(text, FtxMode::Ft4)
+        FtxEncoder::tones(text, FtxMode::Ft2)
     }
 
     /// 24 ms GFSK symbols in the requested output sample rate; `base_hz` is tone 0.

@@ -39,7 +39,7 @@ impl Qsl {
         valid_call(&self.station_call)
             && valid_call(&self.call)
             && self.call != self.station_call
-            && self.mode.parse::<FtxMode>().is_ok_and(|mode| mode.name() == self.mode && Bands::dial(&self.band, mode).is_some())
+            && self.mode.parse::<FtxMode>().is_ok_and(|mode| mode.name() == self.mode && Bands::supports(&self.band, mode))
             && (0..=253402300799).contains(&self.utc)
             && (!self.minute_precision || self.utc % 60 == 0)
             && (self.station_grid.is_empty()

@@ -1,6 +1,7 @@
 use std::f64::consts::TAU;
 
-use qso_ftx::{Ft2Decoder, Ft2Encoder};
+use qso_common::FtxMode;
+use qso_ftx::{Decode, EngineContext, Event, Ft2Decoder, Ft2Encoder, FtxDecoder, FtxEncoder, OpMode, QSOEngine};
 
 const RATE: usize = 12_000;
 
@@ -226,4 +227,95 @@ fn decodes_jtdx_reference() {
     let rms = (errors.iter().map(|e| e * e).sum::<f64>() / found as f64).sqrt();
     println!("SNR mean error {average:.2} dB, median {:.1} dB, RMS {rms:.2} dB", errors[found / 2]);
     assert_eq!(extras, 0);
+}
+
+/// Two sequencers exchange native FT2 audio. Only the decoded results reach their engines.
+#[test]
+fn native_ft2_audio_completes_manual_and_automatic_qsos() {
+    let mode = FtxMode::Ft2;
+    let dial = 14_084_000;
+    let mut longest = std::time::Duration::ZERO;
+    for manual in [true, false] {
+        let start_slot = 1200;
+        let now = mode.start_of_slot(start_slot);
+        let mut stations = [
+            (QSOEngine::new(now), FtxDecoder::new(mode), EngineContext::new("20m", dial, mode, 1150)),
+            (QSOEngine::new(now), FtxDecoder::new(mode), EngineContext::new("20m", dial, mode, 1700)),
+        ];
+        let mut logs = [Vec::new(), Vec::new()];
+        let mut manually_called = false;
+        stations[0].0.settings.my_call = "K1ABC".into();
+        stations[0].0.settings.my_grid = "FN42".into();
+        stations[0].0.settings.mode = OpMode::Hunt;
+        stations[1].0.settings.my_call = "DL1XYZ".into();
+        stations[1].0.settings.my_grid = "JO31".into();
+        stations[1].0.settings.mode = OpMode::Run;
+        stations[1].0.settings.cq_parity = 1;
+        stations[1].0.start(now, false);
+        if !manual {
+            stations[0].0.start(now, false);
+        }
+
+        for slot in start_slot..start_slot + 14 {
+            let at = mode.start_of_slot(slot) + mode.decode_at();
+            let plans = stations.each_ref().map(|(engine, _, _)| engine.plan().filter(|p| p.slot == slot).cloned());
+            assert!(plans.iter().filter(|p| p.is_some()).count() <= 1, "both stations transmitted in {slot}");
+            let signal = plans.iter().enumerate().find_map(|(i, plan)| {
+                let plan = plan.as_ref()?;
+                let freq = stations[i].2.tx_freq;
+                let (tones, normalized) = FtxEncoder::tones(&plan.message, mode).unwrap();
+                let frame = FtxEncoder::audio(&tones, mode, f64::from(freq), RATE as f64);
+                assert_eq!(frame.len(), (mode.tx_duration() * RATE as f64).round() as usize);
+                let mut capture = noise();
+                let offset = (mode.tx_start() * RATE as f64).round() as usize;
+                for (out, audio) in capture[offset..].iter_mut().zip(frame) {
+                    *out += 0.06 * audio;
+                }
+                capture.truncate((mode.decode_at() * RATE as f64).round() as usize);
+                Some((normalized, capture))
+            });
+            for (i, (engine, decoder, context)) in stations.iter_mut().enumerate() {
+                let rx = plans[i].is_none();
+                let mut rows = Vec::new();
+                if let Some((expected, capture)) = signal.as_ref().filter(|_| rx) {
+                    let call = engine.settings.my_call.as_str();
+                    let target = engine.target();
+                    decoder.set_ap(call, target.map_or("", |t| &t.call), target.map(|t| t.freq));
+                    let tick = std::time::Instant::now();
+                    let decoded = decoder.decode(capture, 2);
+                    longest = longest.max(tick.elapsed());
+                    let found = decoded.iter().find(|d| &d.text == expected)
+                        .unwrap_or_else(|| panic!("slot {slot}: expected {expected}, decoded {decoded:?}"));
+                    let mut decode = Decode::new(slot, mode, found.snr, found.dt, found.freq, found.text.clone(), dial);
+                    decode.ap = found.ap;
+                    rows.push(decode);
+                }
+                let events = if manual && i == 0 && !manually_called && rows.first().is_some_and(|d| d.message.starts_with("CQ ")) {
+                    manually_called = true;
+                    engine.call_manually(&rows[0], context, at, Some(slot + 1))
+                } else {
+                    engine.process(slot, &rows, rx, context, at)
+                };
+                logs[i].extend(events.into_iter().filter_map(|e| match e {
+                    Event::Logged(qso) => Some(qso),
+                    _ => None,
+                }));
+            }
+            if logs.iter().all(|log| !log.is_empty()) && (!manual || !stations[0].0.running()) {
+                break;
+            }
+        }
+        assert_eq!(logs[0].len(), 1, "caller (manual={manual})");
+        assert_eq!(logs[1].len(), 1, "answerer (manual={manual})");
+        assert_eq!(logs[0][0].call, "DL1XYZ");
+        assert_eq!(logs[1][0].call, "K1ABC");
+        assert_eq!(logs[0][0].sent, logs[1][0].rcvd);
+        assert_eq!(logs[1][0].sent, logs[0][0].rcvd);
+        assert_eq!(logs[0][0].manual, manual);
+        assert!(logs.iter().all(|log| log[0].mode == FtxMode::Ft2 && log[0].dial_hz == dial));
+        if manual {
+            assert!(!stations[0].0.running());
+        }
+    }
+    println!("Slowest native FT2 decode in the two QSO exchanges: {longest:?}");
 }

@@ -492,6 +492,7 @@ impl View {
             None | Some("" | "all") => None,
             Some("FT8") => Some(FtxMode::Ft8),
             Some("FT4") => Some(FtxMode::Ft4),
+            Some("FT2") => Some(FtxMode::Ft2),
             _ => return json!({"error": "Unsupported mode filter."}),
         };
         let log = self.log.as_deref();
@@ -507,7 +508,7 @@ impl View {
             .filter(|band| {
                 FtxMode::ALL
                     .into_iter()
-                    .any(|candidate| mode.is_none_or(|mode| mode == candidate) && Bands::dial(band.name, candidate).is_some())
+                    .any(|candidate| mode.is_none_or(|mode| mode == candidate) && Bands::supports(band.name, candidate))
             })
             .map(|band| band.name)
             .collect();
@@ -515,7 +516,7 @@ impl View {
         let mut issues = Vec::new();
         if let Some(log) = log {
             if log.excluded > 0 {
-                issues.push(format!("{} records outside this station, location, or FT8/FT4 scope.", log.excluded));
+                issues.push(format!("{} records outside this station, location, or mode scope.", log.excluded));
             }
             if log.review > 0 {
                 issues.push(format!("{} contacts have conflicting log or confirmation evidence.", log.review));
@@ -617,7 +618,7 @@ fn matrix(log: &GoalLog, entities: &BTreeSet<String>, mode: Option<FtxMode>) -> 
             review += usize::from(all.review);
             let mut values = BTreeMap::from([("all", all.json(log.has_confirmations))]);
             for band in Bands::all() {
-                if !FtxMode::ALL.into_iter().any(|candidate| mode.is_none_or(|mode| mode == candidate) && Bands::dial(band.name, candidate).is_some()) {
+                if !FtxMode::ALL.into_iter().any(|candidate| mode.is_none_or(|mode| mode == candidate) && Bands::supports(band.name, candidate)) {
                     continue;
                 }
                 let cell = cells.get(band.name).copied().unwrap_or_default();

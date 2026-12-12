@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 const RULE_VERSION: u32 = 1;
 const MAX_DECODES: usize = 256;
-const MAX_RECENT: usize = 240; // At most fifteen minutes of actual FT4 listening plus retunes.
+const MAX_RECENT: usize = 480; // At most fifteen minutes of actual FT2 listening plus retunes.
 const RECENT_SECONDS: f64 = 900.0;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 

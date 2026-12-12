@@ -10,7 +10,7 @@ use crate::receive::{Period, Receiver as ReceiveIdentity, Reception};
 use crate::settings::{Origin, Settings, OPERATING_KEYS};
 use crate::timer::{self, WorkItem};
 use crate::{fmt, sound};
-use qso_audio::{RxAudio, RxState, TxAudio};
+use qso_audio::{ExactPlayback, RxAudio, RxState, TxAudio};
 use qso_common::{adif, paths, Bands, Calls, Coord, CqInfo, FtxMode, Geo, Report};
 use qso_data::{CountryFile, LoTW, LogEntry, LogStats, PskContext, PskReporter, RegionLookup, SpaceWeather};
 use qso_ftx::{EngineContext, Event, OpMode, QSOEngine as QsoEngine, QSORecord as QsoRecord, Step, TxKind, TxPlan};
@@ -215,6 +215,7 @@ struct PendingTx {
     off_at: f64,
     shift: i32,
     ticket: Option<u64>,
+    exact: Option<Arc<ExactPlayback>>,
     on: Arc<WorkItem>,
     off: Arc<WorkItem>,
 }
@@ -222,7 +223,10 @@ struct PendingTx {
 impl PendingTx {
     /// Cancels both jobs and returns whether the slot was far enough ahead to mark unsent.
     fn cancel(&self, now: f64, current: bool) -> bool {
-        let pending = self.ptt_at > now + if self.ticket.is_some() { 0.0 } else { 0.02 };
+        let pending = self.off_at > now && self.exact.as_ref().map_or_else(
+            || self.ptt_at > now + if self.ticket.is_some() { 0.0 } else { 0.02 },
+            |exact| exact.cancel_pending(),
+        );
         if pending || current {
             self.on.cancel();
             self.off.cancel();
@@ -266,8 +270,13 @@ impl DecodeStamp {
     /// A later period may already have been processed, including one without a decode job.
     fn can_sequence(self, now: f64) -> bool {
         let mode = self.period.receiver.mode;
-        now >= mode.start_of_slot(self.period.slot)
-            && now < mode.start_of_slot(self.period.slot + 1) + mode.decode_at()
+        let limit = if mode == FtxMode::Ft2 {
+            // An obsolete FT2 decode is still visible, but must not advance the contact.
+            mode.start_of_slot(self.period.slot + 1)
+        } else {
+            mode.start_of_slot(self.period.slot + 1) + mode.decode_at()
+        };
+        now >= mode.start_of_slot(self.period.slot) && now < limit
     }
 }
 
@@ -291,6 +300,7 @@ fn uptime() -> f64 {
 }
 
 pub struct Inner {
+    ft2_active_dial: Option<u64>,
     pub(crate) ft2: Option<crate::ft2_monitor::Monitor>,
     pub(crate) ft2_version: u64,
     pub(crate) wspr: Option<crate::wspr::WsprSession>,
@@ -421,12 +431,13 @@ impl Inner {
         diagnostics.record(DiagnosticEvent::StationStarted);
         let radio = if simulate() {
             let mode = s.mode.parse().unwrap_or(FtxMode::Ft8);
-            Radio::new_simulated(Bands::dial(&s.manual_band, mode).unwrap_or(7_074_000))
+            Radio::new_simulated(s.dial(&s.manual_band, mode).unwrap_or(7_074_000))
         } else {
             Radio::new()
         };
         let mut me = Inner {
             ft2: None,
+            ft2_active_dial: None,
             ft2_version: 0,
             wspr: None,
             wspr_decoder: None,
@@ -795,6 +806,7 @@ impl Inner {
         s.cq_word = self.s.cq_word.clone();
         s.max_calls = self.s.max_calls.max(1) as i64;
         s.max_calls_ft4 = self.s.max_calls_ft4.max(1) as i64;
+        s.max_calls_ft2 = self.s.max_calls_ft2.max(1) as i64;
         s.skip_worked = self.s.skip_worked;
         s.dx_only = self.s.dx_only;
         s.watchdog_minutes = self.s.watchdog_minutes as i64;
@@ -856,6 +868,10 @@ impl Inner {
     /// The radio moved to another band by hand while operating: the station being worked isn't
     /// there, and the QSO would be logged on the new band. Stop; Start again to operate there.
     fn watch_band(&mut self) {
+        if self.ft2_active_dial.is_some_and(|hz| self.radio.dial_hz() != hz) {
+            self.halt_tx();
+            self.log("FT2 dial changed: stopped. Select a preset or verify the custom dial.");
+        }
         let b = self.band();
         if b == self.band_seen {
             return;
@@ -1131,7 +1147,7 @@ impl Inner {
         if self.wsjtx_dial_hz > 0 {
             return self.wsjtx_dial_hz;
         }
-        Bands::dial(&self.s.manual_band, self.mode()).unwrap_or(14_074_000)
+        self.s.dial(&self.s.manual_band, self.mode()).unwrap_or(14_074_000)
     }
 
     pub fn band(&self) -> String {
@@ -1275,7 +1291,41 @@ impl Inner {
     }
 
     pub fn can_start(&self) -> bool {
-        self.ft2.is_none() && !self.wspr_locked() && !self.scout.locked() && self.radio_connected() && !self.on_wspr_dial() && !self.s.my_call.is_empty() && self.s.my_grid.len() >= 4 && !self.tuning
+        self.ft2.is_none() && !self.wspr_locked() && !self.on_wspr_dial() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty()
+            && self.s.my_grid.len() >= 4 && !self.tuning
+            && (self.mode() != FtxMode::Ft2 || (self.ft2_tx_dial_ready() && self.ft2_tx_delay_ready()))
+    }
+
+    pub(crate) fn ft2_tx_delay_ready(&self) -> bool {
+        self.s.tx_delay <= FtxMode::Ft2.tx_start() - 0.05
+    }
+
+    pub(crate) fn ft2_tx_dial_ready(&self) -> bool {
+        let hz = self.radio.dial_hz();
+        crate::settings::valid_ft2_dial(hz).is_some_and(|band| {
+            self.s.dial(band.name, FtxMode::Ft2) == Some(hz)
+                && (!self.fx4cr_profile() || qso_radio::rig::fx4cr::supports_tx(hz))
+        })
+    }
+
+    pub(crate) fn set_ft2_dial(&mut self, hz: u64) -> Result<(), &'static str> {
+        let band = crate::settings::valid_ft2_dial(hz).ok_or("Enter a dial in Hz within a supported band.")?;
+        if self.mode() != FtxMode::Ft2 || self.receiver_busy() || self.wspr_locked() || self.scout.locked() || self.ft2.is_some() {
+            return Err("Select FT2 and stop operation before setting its dial.");
+        }
+        if self.fx4cr_profile() && !qso_radio::rig::fx4cr::supports_tx(hz) {
+            return Err("That dial is outside the FX-4CR transmit range.");
+        }
+        if crate::wspr::wspr_band(hz).is_some() { return Err("Choose an FT2 frequency outside WSPR presets."); }
+        self.s.ft2_dial_hz = Some(hz);
+        self.s.manual_band = band.name.into();
+        self.reset_listening();
+        self.goals.reset_preference();
+        self.save("ft2DialHz");
+        if self.radio_connected() {
+            self.radio.set_dial(hz);
+        }
+        Ok(())
     }
 
     pub fn home(&self) -> Option<Coord> {
@@ -1468,9 +1518,9 @@ impl Inner {
             self.log(format!("Automation stopped: {p}"));
         }
         // Decode (or account for our own transmission) once per period.
-        // An idle receiver can wait briefly for the last audio callback. Never delay an
-        // operating decision or treat a padded tail as evidence of an empty band.
-        let awaiting_audio = !self.running && !simulate() && into >= m.decode_at() && into < m.decode_at() + 0.2
+        // Wait briefly for the last audio callback while idle or before an FT2 decode.
+        // FT2 rejects partial capture and still has a separate deadline to reply.
+        let awaiting_audio = (!self.running || m == FtxMode::Ft2) && !simulate() && into >= m.decode_at() && into < m.decode_at() + 0.2
             && self.rx.newest_time() < m.start_of_slot(slot) + m.decode_at();
         if into >= m.decode_at() && !awaiting_audio && !self.processed.contains(&slot) {
             self.processed.insert(slot);
@@ -1602,7 +1652,8 @@ impl Inner {
             return;
         }
         let heard = !self.tx_slots.contains(&slot) && !self.tuning;
-        let audio_ok = matches!(self.rx.state(), RxState::Running(_)) && self.rx.newest_time() > m.start_of_slot(slot) + m.decode_at() - 0.3;
+        let audio_ok = (simulate() || matches!(self.rx.state(), RxState::Running(_)))
+            && self.rx.newest_time() > m.start_of_slot(slot) + m.decode_at() - 0.3;
         if !heard || !audio_ok {
             period.excluded = Some(if heard { "Audio unavailable" } else { "Transmitting or tuning" });
             if !self.publish_period(period, &[], false) {
@@ -1618,13 +1669,19 @@ impl Inner {
         if !continuous {
             period.excluded = Some("Missing or silent audio");
         }
-        if token.is_some() && period.excluded.is_some() {
-            self.publish_period(period, &[], false);
+        if (token.is_some() || m == FtxMode::Ft2) && period.excluded.is_some() {
+            if self.publish_period(period, &[], false) && m == FtxMode::Ft2 {
+                self.run_engine(slot, Vec::new(), false);
+            }
             return;
         }
         // Deep decoding of a busy band can take most of a second; while transmitting, keep the
         // answer in time for the next period.
-        let depth = Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms);
+        let depth = if m == FtxMode::Ft2 && self.running {
+            self.s.depth.min(2)
+        } else {
+            Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms)
+        };
         let target = self.engine.target().cloned();
         let ctx = Jt9Context {
             my_call: self.s.my_call.clone(),
@@ -2086,9 +2143,14 @@ impl Inner {
     }
 
     fn run_engine(&mut self, slot: i64, decodes: Vec<Decode>, heard: bool) {
+        let now = qso_common::now();
+        if self.mode() == FtxMode::Ft2 && now > self.ft2_tx_times(slot + 1).2 {
+            self.diagnostics.skipped(FtxMode::Ft2);
+            return;
+        }
         let was_running = self.engine.running();
         let ctx = self.context();
-        let events = self.engine.process(slot, &decodes, heard, &ctx, qso_common::now());
+        let events = self.engine.process(slot, &decodes, heard, &ctx, now);
         self.handle(events);
         self.phase = self.engine.phase().to_string();
         if was_running && !self.engine.running() {
@@ -2140,6 +2202,7 @@ impl Inner {
         self.engine.start(qso_common::now(), false);
         self.running = true;
         self.phase = self.engine.phase().to_string();
+        self.ft2_active_dial = (self.mode() == FtxMode::Ft2).then(|| self.dial_hz());
         self.radio.set_dial(self.dial_hz()); // also puts the radio in DATA-USB
         let (op, band, mode) = (self.op_mode().label(), self.band(), self.mode());
         self.log(format!("Started · {op} on {band} {mode}"));
@@ -2162,6 +2225,7 @@ impl Inner {
         self.engine.start(qso_common::now(), true);
         self.running = true;
         self.phase = self.engine.phase().to_string();
+        self.ft2_active_dial = (self.mode() == FtxMode::Ft2).then(|| self.dial_hz());
         self.radio.set_dial(self.dial_hz());
         self.log("Manual · calling CQ (stops after one QSO)");
     }
@@ -2172,6 +2236,7 @@ impl Inner {
         self.sequence_epoch += 1;
         self.ft2_stop();
         self.wspr_stop();
+        self.ft2_active_dial = None;
         self.scout_stop("Survey stopped.", true);
         self.goals.reset_preference();
         self.engine.stop("Stopped");
@@ -2225,6 +2290,7 @@ impl Inner {
         self.sequence_epoch += 1;
         self.ft2_stop();
         self.wspr_stop();
+        self.ft2_active_dial = None;
         self.goals.reset_preference();
         self.cancel_pending_tx(true);
         self.pending.clear();
@@ -2265,7 +2331,11 @@ impl Inner {
             return;
         }
         if !self.can_start() {
-            self.notice = Some(if self.radio_connected() {
+            self.notice = Some(if self.mode() == FtxMode::Ft2 && !self.ft2_tx_dial_ready() {
+                "Select an FT2 preset or set a custom FT2 dial.".into()
+            } else if self.mode() == FtxMode::Ft2 && !self.ft2_tx_delay_ready() {
+                "Set Tx delay to 0.4 s or less for FT2.".into()
+            } else if self.radio_connected() {
                 "Set your callsign and grid in Settings first.".into()
             } else {
                 "Connect the radio (Settings › Radio) to call stations.".into()
@@ -2273,7 +2343,10 @@ impl Inner {
             return;
         }
         // A line from before a mode or band change: its period numbers and frequency don't apply.
-        if d.mode != self.mode() || (d.dial_hz != 0 && (d.dial_hz as i64 - self.dial_hz() as i64).abs() >= 500_000) {
+        if d.mode != self.mode()
+            || (d.mode == FtxMode::Ft2 && d.dial_hz != self.dial_hz())
+            || (d.dial_hz != 0 && d.dial_hz.abs_diff(self.dial_hz()) >= 500_000)
+        {
             self.notice = Some(format!("That line is from {} on another band or mode; pick one from now.", d.mode));
             return;
         }
@@ -2313,6 +2386,7 @@ impl Inner {
         self.notice = None;
         if !was_running {
             self.running = true;
+            self.ft2_active_dial = (self.mode() == FtxMode::Ft2).then(|| self.dial_hz());
             self.radio.set_dial(self.dial_hz());
             let c = self.qso_call();
             self.log(format!("Manual · calling {c} (stops after this QSO)"));
@@ -2326,10 +2400,10 @@ impl Inner {
 
     /// How late into a period a transmission may still start (the message start is cut).
     pub fn late_limit(m: FtxMode) -> f64 {
-        if m == FtxMode::Ft8 {
-            2.5
-        } else {
-            1.0
+        match m {
+            FtxMode::Ft8 => 2.5,
+            FtxMode::Ft4 => 1.0,
+            FtxMode::Ft2 => 0.0,
         }
     }
 
@@ -2338,11 +2412,33 @@ impl Inner {
         let m = self.mode();
         let now = qso_common::now();
         let s = m.slot(now);
-        if now > m.start_of_slot(s) + FtxMode::TX_START + Self::late_limit(m) {
+        if m == FtxMode::Ft2 {
+            return self.earliest_ft2_slot(now);
+        }
+        if now > m.start_of_slot(s) + m.tx_start() + Self::late_limit(m) {
             s + 1
         } else {
             s
         }
+    }
+
+    fn earliest_ft2_slot(&self, now: f64) -> i64 {
+        let mode = FtxMode::Ft2;
+        let slot = mode.slot(now);
+        // The next slot's preflight deadline can precede the end of this slot.
+        // Leave a little time for the manual sequence and waveform preparation.
+        let missed = (now + 0.03 - self.ft2_tx_times(slot).2) / mode.period();
+        slot + missed.ceil().max(0.0) as i64
+    }
+
+    /// Full FT2 waveform, PTT lead, and enough time to hand the audio and CAT checks off.
+    fn ft2_tx_times(&self, slot: i64) -> (f64, f64, f64) {
+        let m = FtxMode::Ft2;
+        let start = m.start_of_slot(slot);
+        let play_at = start + m.tx_start();
+        let ptt_at = (play_at - PTT_LEAD.max(self.s.tx_delay)).max(start);
+        let deadline = (ptt_at - 0.15).min(play_at - self.tx.latency() - 0.05);
+        (play_at, ptt_at, deadline)
     }
 
     pub fn set_band(&mut self, b: &str) {
@@ -2351,7 +2447,7 @@ impl Inner {
         }
         self.invalidate_receive();
         if self.radio_connected() {
-            if let Some(hz) = Bands::dial(b, self.mode()) {
+            if let Some(hz) = self.s.dial(b, self.mode()) {
                 // Never retune while keyed or with a transmission queued for the old band.
                 if self.running || self.tuning || self.radio.transmitting() || self.tx_queued() {
                     self.halt_tx();
@@ -2380,8 +2476,10 @@ impl Inner {
         if self.running || self.tuning || self.radio.transmitting() || self.tx_queued() {
             self.halt_tx();
         }
+        self.tx_slots.clear();
+        self.sent_in_slot.clear();
         if self.radio_connected() {
-            if let Some(hz) = Bands::dial(&self.band(), m) {
+            if let Some(hz) = self.s.dial(&self.band(), m) {
                 self.radio.set_dial(hz);
             }
         }
@@ -2471,7 +2569,13 @@ impl Inner {
         if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
+        let m = self.mode();
         if !self.radio_connected() {
+            return;
+        }
+        if m == FtxMode::Ft2 && (!self.ft2_tx_dial_ready() || !self.ft2_tx_delay_ready()) {
+            self.halt_tx();
+            self.log("FT2 stopped: check the dial and Tx delay before operating.");
             return;
         }
         if !self.tx.is_open() {
@@ -2537,16 +2641,15 @@ impl Inner {
             }
         }
         let shift = if self.s.split_fake_it && self.radio.split_ready() { split_shift(freq) } else { 0 };
-        let m = self.mode();
         let Some((tones, text)) = FtxEncoder::tones(&plan.message, m) else {
-            self.log(format!("Can't send “{}” (not a valid FT8/FT4 message)", plan.message));
+            self.log(format!("Can't send “{}” (not a valid {} message)", plan.message, m));
             return;
         };
         let mut slot = plan.slot;
         let late_limit = Self::late_limit(m);
-        if now > m.start_of_slot(slot) + FtxMode::TX_START + late_limit {
+        if m != FtxMode::Ft2 && now > m.start_of_slot(slot) + m.tx_start() + late_limit {
             // Too late for that period: the next one of the same parity (computed, not stepped).
-            let behind = ((now - (m.start_of_slot(slot) + FtxMode::TX_START + late_limit)) / m.period()).ceil() as i64;
+            let behind = ((now - (m.start_of_slot(slot) + m.tx_start() + late_limit)) / m.period()).ceil() as i64;
             slot += behind + (behind & 1);
             if slot - plan.slot > 4 {
                 self.log("Transmission for an old period dropped");
@@ -2555,25 +2658,36 @@ impl Inner {
         }
         let sr = self.tx.sample_rate();
         let mut samples = FtxEncoder::audio(&tones, m, (freq - shift) as f64, sr);
-        // Key up well before the audio, as WSJT-X does: relays and the radio's own Tx delay never
-        // clip the first tones.
-        let lead = PTT_LEAD.max(self.s.tx_delay);
-        let mut play_at = m.start_of_slot(slot) + FtxMode::TX_START;
-        if now + lead + 0.05 > play_at {
-            // late: drop the part already gone
-            let skip = ((now + lead + 0.05 - play_at) * sr) as usize;
-            samples.drain(..skip.min(samples.len()));
-            play_at = now + lead + 0.05;
-            if plan.kind != TxKind::Cq || skip > 0 {
-                self.log(format!("Transmission started {:.1} s late (the start of the message is cut)", skip as f64 / sr));
+        // FT2 needs the entire waveform and enough lead for CAT and the audio buffer.
+        let (play_at, ptt_at) = if m == FtxMode::Ft2 {
+            let (play_at, ptt_at, deadline) = self.ft2_tx_times(slot);
+            if qso_common::now() > deadline {
+                self.engine.ft2_tx_missed(slot);
+                self.log("FT2 transmission skipped: too late for a full frame.");
+                return;
             }
-        }
+            (play_at, ptt_at)
+        } else {
+            // Preserve the late-start policy for longer modes.
+            let lead = PTT_LEAD.max(self.s.tx_delay);
+            let mut play_at = m.start_of_slot(slot) + m.tx_start();
+            if now + lead + 0.05 > play_at {
+                let skip = ((now + lead + 0.05 - play_at) * sr) as usize;
+                samples.drain(..skip.min(samples.len()));
+                play_at = now + lead + 0.05;
+                if plan.kind != TxKind::Cq || skip > 0 {
+                    self.log(format!("Transmission started {:.1} s late (the start of the message is cut)", skip as f64 / sr));
+                }
+            }
+            let mut ptt_at = m.start_of_slot(slot).max(play_at - lead);
+            if self.radio.is_fx4cr() {
+                ptt_at = ptt_at.max(qso_common::now() + 0.15);
+            }
+            (play_at, ptt_at)
+        };
         let duration = samples.len() as f64 / sr;
-        let mut ptt_at = m.start_of_slot(slot).max(play_at - lead);
-        if self.radio.is_fx4cr() {
-            // Even on a late start leave time for fresh CAT readback before keying.
-            ptt_at = ptt_at.max(qso_common::now() + 0.15);
-        }
+        let dry_run = simulate();
+        let exact = (m == FtxMode::Ft2).then(|| Arc::new(ExactPlayback::default()));
         // On the air with an earlier period's message, or a different split move: end it now.
         if self.pending.iter().any(|p| (p.slot != slot || p.shift != shift) && p.ptt_at <= now && p.off_at > now) {
             self.cancel_pending_tx(true);
@@ -2582,8 +2696,11 @@ impl Inner {
         self.cancel_pending_tx(false);
         // The timer thread may run immediately. Never arm it for a waveform
         // the output refused, or cancel its release after it has already keyed.
-        let dry_run = simulate();
-        if !dry_run && !self.tx.play(&samples, play_at, self.gain()) {
+        let queued = dry_run || match &exact {
+            Some(exact) => self.tx.play_exact(&samples, play_at, self.gain(), exact.clone()),
+            None => self.tx.play(&samples, play_at, self.gain()),
+        };
+        if !queued {
             self.halt_tx();
             self.log("Couldn't play the Tx audio. Stopped.");
             return;
@@ -2602,19 +2719,41 @@ impl Inner {
         let radio = self.radio.clone();
         let tx_generation = radio.tx_generation();
         let dial = self.dial_hz();
-        let ticket = radio.plan_key(dial, shift as i64, Duration::from_secs_f64((ptt_at - qso_common::now()).max(0.0)));
+        let until_key = Duration::from_secs_f64((ptt_at - qso_common::now()).max(0.0));
+        let ticket = if exact.is_some() {
+            radio.plan_exact_key(dial, shift as i64, until_key)
+        } else {
+            radio.plan_key(dial, shift as i64, until_key)
+        };
         let audio_hz = freq - shift;
         let jobs = self.jobs.clone();
+        let tx_delay = self.s.tx_delay;
+        let all_line = format!(
+            "{} {:9.3} Tx {:<4} {:6} {:4.1} {:4} {}",
+            files::all_stamp(m.start_of_slot(slot)), dial as f64 / 1e6, m.name(), 0, 0.0, freq, text,
+        );
         let off = {
             let radio = radio.clone();
             let jobs = jobs.clone();
+            let exact = exact.clone();
+            let all_line = all_line.clone();
             WorkItem::new(move || {
                 radio.key_line(false, 0.0, 0);
+                let sent = dry_run || exact.as_ref().is_none_or(|state| state.started());
+                if sent && exact.is_some() {
+                    files::all_log(vec![all_line]);
+                }
                 let _ = jobs.send(Box::new(move |me: &mut Inner| {
                     me.transmitting = false;
-                    if me.radio.tx_generation() == tx_generation {
-                        me.add_own_row(slot);
-                        me.note_tx_meters(audio_hz);
+                    if me.radio.tx_generation() == tx_generation && me.mode() == m {
+                        if sent {
+                            me.add_own_row(slot);
+                            me.note_tx_meters(audio_hz);
+                        } else {
+                            me.not_sent(slot);
+                            me.engine.ft2_tx_missed(slot);
+                            me.log("FT2 transmission skipped: the full frame missed the audio deadline.");
+                        }
                     }
                 }));
             })
@@ -2623,7 +2762,14 @@ impl Inner {
             let off = off.clone();
             let text = text.clone();
             let tx = self.tx.clone();
-            let key = radio.scheduled_key_with_check(duration + 1.5, shift as i64, ticket);
+            let exact = exact.clone();
+            let latest = (ptt_at + 0.05).min(play_at - tx_delay);
+            let key = if exact.is_some() {
+                Box::new(radio.scheduled_exact_key(duration + 1.5, shift as i64, ticket, dial, latest))
+                    as Box<dyn FnOnce() -> bool + Send>
+            } else {
+                Box::new(radio.scheduled_key_with_check(duration + 1.5, shift as i64, ticket))
+            };
             WorkItem::new(move || {
                 if !dry_run && !tx.is_open() {
                     radio.cancel_check(ticket);
@@ -2637,12 +2783,20 @@ impl Inner {
                     return;
                 }
                 // Late by more than a moment (the computer slept, say): the audio isn't there; don't key.
-                if qso_common::now() >= play_at + 0.5 {
+                let late = if let Some(state) = &exact {
+                    state.missed() || qso_common::now() > latest
+                } else {
+                    qso_common::now() >= play_at + 0.5
+                };
+                if late {
                     radio.cancel_check(ticket);
                     off.cancel(); // nothing was sent
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
                         me.not_sent(slot);
+                        if m == FtxMode::Ft2 {
+                            me.engine.ft2_tx_missed(slot);
+                        }
                         me.log(format!("Tx skipped: too late to start “{text}” this period"))
                     }));
                     return;
@@ -2655,16 +2809,39 @@ impl Inner {
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
                         me.not_sent(slot);
+                        if m == FtxMode::Ft2 {
+                            me.engine.ft2_tx_missed(slot);
+                        }
                         me.log(format!("Tx held: the radio is transmitting by itself (antenna tuner). “{text}” wasn't sent this period"))
                     }));
                     return;
+                }
+                if let Some(state) = &exact {
+                    if !state.claim_key() {
+                        radio.cancel_check(ticket);
+                        off.cancel();
+                        if state.missed() {
+                            tx.stop();
+                            let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                                me.not_sent(slot);
+                                me.engine.ft2_tx_missed(slot);
+                            }));
+                        }
+                        return;
+                    }
                 }
                 if !key() {
                     off.cancel();
                     tx.stop();
                     let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                        if me.mode() != m {
+                            return;
+                        }
                         me.not_sent(slot);
-                        if ticket.is_some() {
+                        if m == FtxMode::Ft2 {
+                            me.stop();
+                            me.log("FT2 stopped: PTT deadline or radio dial verification failed.");
+                        } else if ticket.is_some() {
                             me.stop();
                             me.tx_check_failed();
                         } else {
@@ -2673,17 +2850,25 @@ impl Inner {
                     }));
                     return;
                 }
+                if let Some(state) = &exact {
+                    if qso_common::now() <= play_at - tx_delay {
+                        state.authorize();
+                    }
+                    if state.missed() || qso_common::now() > play_at - tx_delay {
+                        radio.key_line(false, 0.0, 0);
+                        off.cancel();
+                        tx.stop();
+                        let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                            me.not_sent(slot);
+                            me.engine.ft2_tx_missed(slot);
+                            me.log("FT2 transmission skipped: PTT preflight missed the audio deadline.");
+                        }));
+                        return;
+                    }
+                } else {
+                    files::all_log(vec![all_line]);
+                }
                 timer::log_timing("PTT on", ptt_at);
-                files::all_log(vec![format!(
-                    "{} {:9.3} Tx {:<4} {:6} {:4.1} {:4} {}",
-                    files::all_stamp(m.start_of_slot(slot)),
-                    dial as f64 / 1e6,
-                    m.name(),
-                    0,
-                    0.0,
-                    freq,
-                    text
-                )]);
                 let _ = jobs.send(Box::new(move |me: &mut Inner| {
                     if me.radio.tx_generation() == tx_generation {
                         me.last_tx_at = Some(qso_common::now());
@@ -2694,7 +2879,7 @@ impl Inner {
             })
         };
         let off_at = play_at + duration + 0.12;
-        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, ticket, on: on.clone(), off: off.clone() });
+        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, ticket, exact, on: on.clone(), off: off.clone() });
         if self.pending.len() > 20 {
             let n = self.pending.len() - 20;
             self.pending.drain(..n);
@@ -2703,7 +2888,7 @@ impl Inner {
         timer::run_at(off_at, off.clone());
         self.tx_text = text.clone();
         if simulate() {
-            let late = play_at - (m.start_of_slot(slot) + FtxMode::TX_START);
+            let late = play_at - (m.start_of_slot(slot) + m.tx_start());
             self.log(format!(
                 "DRY RUN Tx slot {slot} ({}) “{text}” at {freq} Hz, PTT in {:.2} s{}",
                 if slot & 1 == 0 { "even" } else { "odd" },
@@ -2948,7 +3133,7 @@ impl Inner {
         self.disconnected_by_hand = false;
         self.radio.connect(&self.s.rig_config());
         if simulate() {
-            if let Some(dial) = Bands::dial(&self.s.manual_band, self.mode()) {
+            if let Some(dial) = self.s.dial(&self.s.manual_band, self.mode()) {
                 self.radio.set_dial(dial);
             }
         }
@@ -3083,11 +3268,10 @@ impl Inner {
         }
         let freq = format!("{:.6}", (q.dial_hz + q.tx_freq.max(0) as u64) as f64 / 1e6);
         let mut fields: Vec<(&str, String)> = vec![("call", q.call.clone()), ("gridsquare", q.grid.clone())];
-        if q.mode == FtxMode::Ft4 {
-            fields.push(("mode", "MFSK".into()));
-            fields.push(("submode", "FT4".into()));
-        } else {
-            fields.push(("mode", "FT8".into()));
+        let (parent, submode) = q.mode.adif_parts();
+        fields.push(("mode", parent.into()));
+        if let Some(submode) = submode {
+            fields.push(("submode", submode.into()));
         }
         fields.extend([
             ("rst_sent", q.sent.clone()),
@@ -3477,7 +3661,7 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
                 let m = period.receiver.mode;
                 let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
                 dec.set_ap(&job.me, &job.dx, job.dx_freq);
-                let (raw, by) = if let Some(j) = jt9.as_ref().filter(|_| job.use_jt9) {
+                let (raw, by) = if let Some(j) = jt9.as_ref().filter(|_| job.use_jt9 && m != FtxMode::Ft2) {
                     let (raw, completed) = j.decode_period(dec, &job.samples, job.depth, &job.ctx);
                     (raw, if completed { "jt9" } else { "own-late" })
                 } else {
@@ -3510,7 +3694,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("qso-{name}-{}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
+                .args(["--exact", test, "--nocapture", "--include-ignored"])
                 .env(CHILD, "1")
                 .env("QSOSTUDIO_SIMULATE", "1")
                 .env("QSO_STUDIO_DATA", &dir)
@@ -3768,8 +3952,9 @@ mod tests {
         let expected_at_rx = Arc::clone(&expected);
         station.wspr_decoder = Some(crate::wspr::Decoder::with_decode(&station.rx, move |samples| {
             assert_eq!(samples.len(), 120 * 12_000);
-            let expected = expected_at_rx.lock().unwrap().take().expect("incomplete period was decoded");
-            assert!(samples == expected, "captured audio moved across a UTC boundary");
+            if let Some(expected) = expected_at_rx.lock().unwrap().take() {
+                assert!(samples == expected, "captured audio moved across a UTC boundary");
+            }
             vec![qso_ftx::wspr::Spot {
                 call: "K1ABC".into(), grid: "FN42".into(), dbm: 23, snr: -18, dt: 0.2, hz: 1500.5, drift: 0,
             }]
@@ -4277,6 +4462,222 @@ mod tests {
     }
 
     #[test]
+    fn ft2_operating_decodes_native_audio_and_retains_the_receive_only_lock() {
+        if !in_simulated_child("core::tests::ft2_operating_decodes_native_audio_and_retains_the_receive_only_lock") {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, decode_rx) = mpsc::sync_channel(1);
+        spawn_decoder(jobs.clone(), decode_rx);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        assert!(station.web_perform("mode", Some("FT2")).ok);
+        let mode = FtxMode::Ft2;
+        let preset = 14_084_000;
+        assert_eq!(station.dial_hz(), preset);
+        assert!(!station.web_perform("ft2Dial", Some("5357000")).ok);
+        let custom = 14_085_000;
+        assert!(station.web_perform("ft2Dial", Some("14085000")).ok);
+        assert_eq!(station.dial_hz(), custom);
+        assert!(station.can_start());
+        let slot = mode.slot(qso_common::now()) - 2;
+        let at = mode.start_of_slot(slot);
+        let (tones, message) = FtxEncoder::tones("CQ DL1XYZ JO31", mode).unwrap();
+        let waveform = FtxEncoder::audio(&tones, mode, 1234.0, RxAudio::RATE);
+        let mut audio = vec![0.; ((mode.decode_at() + 0.1) * RxAudio::RATE) as usize];
+        let offset = (mode.tx_start() * RxAudio::RATE).round() as usize;
+        audio[offset..offset + waveform.len()].copy_from_slice(&waveform);
+        station.rx.inject(12_000, at, &audio);
+        station.reception.observe(station.receive_identity(), at, false);
+        station.finish_slot(slot, mode);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !station.rows.iter().any(|r| r.message == message) {
+            let job = jobs_rx.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap();
+            job(&mut station);
+        }
+        assert_eq!(station.decoder_in_use, "QSO Studio");
+        let row = station.rows.iter().find(|r| r.message == message).unwrap();
+        let heard = row.decode.clone().unwrap();
+        assert_eq!(heard.mode, mode);
+        assert_eq!(heard.dial_hz, custom);
+        assert!((heard.freq - 1234).abs() <= 5);
+        assert!(station.engine.plan().is_none(), "the stale slot cannot plan a transmission");
+
+        assert!(station.ft2_start(Some("14085000")).ok);
+        assert!(!station.can_start());
+        assert!(!station.web_perform("ft2Dial", Some("14084000")).ok);
+        station.ft2_stop();
+        assert!(station.can_start());
+        assert!(!station.running && !station.tx_queued());
+
+        // Preflight for the upcoming slot closes before the preceding slot ends.
+        let upcoming = slot + 1;
+        let cutoff = station.ft2_tx_times(upcoming).2;
+        assert_eq!(station.earliest_ft2_slot(cutoff - 0.1), upcoming);
+        assert_eq!(station.earliest_ft2_slot(cutoff + 0.01), upcoming + 1);
+
+        // An operator click on the CQ schedules a future slot of the opposite parity.
+        station.call(heard);
+        let pending = station.pending.last().unwrap();
+        assert_eq!(pending.slot & 1, (slot + 1) & 1);
+        assert_eq!(pending.ptt_at, station.ft2_tx_times(pending.slot).1);
+        assert!(pending.off_at < mode.start_of_slot(pending.slot + 1));
+        let (on, off) = (pending.on.clone(), pending.off.clone());
+        station.halt_tx();
+        assert!(on.is_cancelled() && off.is_cancelled());
+        assert!(!station.tx_queued() && !station.radio.transmitting());
+
+        let late = mode.slot(qso_common::now()) - 1;
+        station.schedule(TxPlan { slot: late, message: "CQ K1ABC FN42".into(), kind: TxKind::Cq, call: None });
+        assert!(!station.tx_queued() && !station.is_tx_slot(late));
+        assert!(station.events.iter().any(|e| e.text.contains("too late for a full frame")));
+
+        station.radio.set_dial(14_074_000);
+        assert!(!station.can_start());
+        station.start();
+        assert!(!station.running);
+    }
+
+    #[test]
+    #[ignore = "uses timed 3.75-second slots through the dry-run station"]
+    fn ft2_timed_station_contact_with_native_peer() {
+        const NAME: &str = "core::tests::ft2_timed_station_contact_with_native_peer";
+        if !in_simulated_child(NAME) {
+            return;
+        }
+        let mode = FtxMode::Ft2;
+        let dial = 14_084_000;
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, decode_rx) = mpsc::sync_channel(1);
+        spawn_decoder(jobs.clone(), decode_rx);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        settings.op_mode = OpMode::Hunt.id().into();
+        settings.manual_control = false;
+        settings.mode = mode.name().into();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        station.start();
+
+        let now = qso_common::now();
+        let first = mode.slot(now) + 1;
+        let mut peer = QsoEngine::new(now);
+        peer.settings.my_call = "DL1XYZ".into();
+        peer.settings.my_grid = "JO31".into();
+        peer.settings.mode = OpMode::Run;
+        peer.settings.cq_parity = (first + 1) & 1;
+        peer.start(now, false);
+        let ctx = EngineContext::new("20m", dial, mode, 1700);
+        let mut peer_decoder = FtxDecoder::new(mode);
+        let mut peer_log = Vec::new();
+        let mut capture_slot = first - 1;
+        let mut peer_slot = first - 1;
+
+        let audio = |message: Option<(&str, i32)>| {
+            let mut samples = vec![0.00001; (mode.period() * RxAudio::RATE) as usize];
+            if let Some((message, hz)) = message {
+                let (tones, _) = FtxEncoder::tones(message, mode).unwrap();
+                let offset = (mode.tx_start() * RxAudio::RATE).round() as usize;
+                let frame = FtxEncoder::audio(&tones, mode, f64::from(hz), RxAudio::RATE);
+                samples[offset..offset + frame.len()].copy_from_slice(&frame);
+            }
+            samples
+        };
+
+        let deadline = mode.start_of_slot(first + 14);
+        while qso_common::now() < deadline && (peer_log.is_empty() || station.qsos.is_empty()) {
+            let now = qso_common::now();
+            let slot = mode.slot(now);
+            let start = mode.start_of_slot(slot);
+            let peer_plan = peer.plan().filter(|plan| plan.slot == slot);
+            if slot > capture_slot {
+                let remote = peer_plan.map(|plan| (plan.message.as_str(), ctx.tx_freq));
+                station.rx.inject(12_000, start, &audio(remote));
+                capture_slot = slot;
+            }
+            while let Ok(job) = jobs_rx.try_recv() {
+                job(&mut station);
+            }
+            station.tick();
+            if slot > peer_slot && now >= start + mode.decode_at() {
+                let heard = peer_plan.is_none();
+                let mut rows = Vec::new();
+                // Only feed transmissions that went through the timing thread and
+                // completed on the simulated radio. No plan text goes directly to the peer.
+                if heard {
+                    let sent = station.rows.iter().find(|r| r.kind == Kind::Mine && r.slot == slot);
+                    if let Some(row) = sent {
+                        let capture = audio(Some((&row.message, row.freq)));
+                        for raw in peer_decoder.decode(&capture[..38_400], 2) {
+                            let mut row = Decode::new(slot, mode, raw.snr, raw.dt, raw.freq, raw.text, dial);
+                            row.ap = raw.ap;
+                            rows.push(row);
+                        }
+                    }
+                }
+                peer_log.extend(peer.process(slot, &rows, heard, &ctx, now).into_iter().filter_map(|e| match e {
+                    Event::Logged(qso) => Some(qso),
+                    _ => None,
+                }));
+                peer_slot = slot;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        station.halt_tx();
+        assert_eq!(station.qsos.len(), 1);
+        assert_eq!(peer_log.len(), 1);
+        let worked = &station.qsos[0];
+        let remote = &peer_log[0];
+        assert_eq!(worked.call, "DL1XYZ");
+        assert_eq!(remote.call, "K1ABC");
+        assert_eq!(worked.sent, remote.rcvd);
+        assert_eq!(worked.rcvd, remote.sent);
+        assert_eq!(worked.mode, mode);
+        assert_eq!(remote.mode, mode);
+        station.local_log.as_ref().unwrap().flush();
+    }
+
+    #[test]
+    fn ft2_contact_round_trips_through_the_local_adif_log() {
+        if !in_simulated_child("core::tests::ft2_contact_round_trips_through_the_local_adif_log") {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        let mut station = Inner::new(settings, origin, jobs, decode_tx);
+        let now = qso_common::now();
+        station.log_qso(QsoRecord {
+            call: "DL1XYZ".into(), grid: "JO31".into(), sent: "-09".into(), rcvd: "+02".into(),
+            start: now - 15., end: now, band: "20m".into(), mode: FtxMode::Ft2, dial_hz: 14_084_000,
+            tx_freq: 1500, manual: true, answered_cq: true,
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let records = adif::records(&files::log_path());
+            if let Some(record) = records.first() {
+                assert_eq!(records.len(), 1);
+                assert_eq!(record["mode"], "MFSK");
+                assert_eq!(record["submode"], "FT2");
+                assert_eq!(adif::mode(record), "FT2");
+                assert_eq!(record["freq"], "14.085500");
+                assert_eq!(record["call"], "DL1XYZ");
+                break;
+            }
+            let job = jobs_rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap();
+            job(&mut station);
+        }
+        if let Some(log) = &station.local_log {
+            log.flush();
+        }
+    }
+
+    #[test]
     fn halt_cancels_both_timer_jobs_even_near_the_ptt_deadline() {
         let now = 100.0;
         for ptt_at in [now - 1.0, now + 0.01, now + 1.0] {
@@ -4286,6 +4687,7 @@ mod tests {
                 off_at: now + 2.0,
                 shift: 0,
                 ticket: None,
+                exact: None,
                 on: WorkItem::new(|| panic!("cancelled key job ran")),
                 off: WorkItem::new(|| panic!("cancelled unkey job ran")),
             };

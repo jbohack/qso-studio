@@ -1,4 +1,4 @@
-//! Amateur bands and their FT8 / FT4 dial frequencies.
+//! Amateur bands and their digital mode dial frequencies.
 
 use crate::FtxMode;
 
@@ -73,11 +73,27 @@ impl Bands {
         format!("{mhz:.3} MHz")
     }
 
+    /// FT2 on these bands can also use an operator-selected dial.
+    pub fn supports(band: &str, mode: FtxMode) -> bool {
+        if mode == FtxMode::Ft2 {
+            return band != "60m" && ALL.iter().any(|b| b.name == band);
+        }
+        Self::dial(band, mode).is_some()
+    }
+
     pub fn dial(band: &str, mode: FtxMode) -> Option<u64> {
         let b = ALL.iter().find(|b| b.name == band)?;
         match mode {
             FtxMode::Ft4 => b.ft4,
             FtxMode::Ft8 => Some(b.ft8),
+            // FT2 testing presets shared by MSHV and JTDX-VU. Operators can
+            // use a custom dial for other local plans.
+            FtxMode::Ft2 => match b.name {
+                "40m" => Some(7_052_000),
+                "20m" => Some(14_084_000),
+                "15m" => Some(21_144_000),
+                _ => None,
+            },
         }
     }
 }

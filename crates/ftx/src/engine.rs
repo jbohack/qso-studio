@@ -216,6 +216,7 @@ pub struct EngineSettings {
     /// Tx1 calls / repeats before giving up (FT8): a 3rd call rarely gets an answer
     pub max_calls: i64,
     pub max_calls_ft4: i64,
+    pub max_calls_ft2: i64,
     /// No repeat QSOs: skip stations already worked on this band today (UTC)
     pub skip_worked: bool,
     /// Auto: periods with nothing to answer before calling CQ
@@ -240,6 +241,7 @@ impl Default for EngineSettings {
             cq_word: String::new(),
             max_calls: 2,
             max_calls_ft4: 2,
+            max_calls_ft2: 2,
             skip_worked: true,
             auto_quiet_slots: 4,
             auto_cq_cycles: 3,
@@ -255,10 +257,10 @@ impl EngineSettings {
         self.my_grid.chars().take(4).collect()
     }
     pub fn limit(&self, m: FtxMode) -> i64 {
-        if m == FtxMode::Ft4 {
-            self.max_calls_ft4
-        } else {
-            self.max_calls
+        match m {
+            FtxMode::Ft8 => self.max_calls,
+            FtxMode::Ft4 => self.max_calls_ft4,
+            FtxMode::Ft2 => self.max_calls_ft2,
         }
     }
 }
@@ -488,6 +490,18 @@ impl QSOEngine {
     }
     pub fn plan(&self) -> Option<&TxPlan> {
         self.plan.as_ref()
+    }
+
+    /// An FT2 frame was rejected before transmission, so it didn't use a retry.
+    pub fn ft2_tx_missed(&mut self, slot: i64) {
+        let Some(plan) = self.plan.take_if(|p| p.slot == slot) else { return };
+        if let Some(target) = &mut self.target {
+            if plan.call.as_deref().is_some_and(|c| Calls::same(c, &target.call)) {
+                target.tries = (target.tries - 1).max(0);
+            }
+        } else if plan.kind == TxKind::Cq && self.settings.mode == OpMode::Auto {
+            self.cq_left += 1;
+        }
     }
     pub fn phase(&self) -> &str {
         &self.phase

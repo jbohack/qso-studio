@@ -35,7 +35,7 @@ pub struct Settings {
     /// dB below full scale.
     pub attenuation: f64,
     pub tx_delay: f64,
-    /// "FT8" / "FT4".
+    /// "FT8", "FT4" or "FT2".
     pub mode: String,
     /// OpMode's raw value ("auto", "hunt", "run").
     pub op_mode: String,
@@ -45,6 +45,10 @@ pub struct Settings {
     pub max_calls: i32,
     #[serde(rename = "maxCallsFT4")]
     pub max_calls_ft4: i32,
+    #[serde(rename = "maxCallsFT2")]
+    pub max_calls_ft2: i32,
+    #[serde(rename = "ft2DialHz")]
+    pub ft2_dial_hz: Option<u64>,
     pub skip_worked: bool,
     /// Only DX (another country): the lists show only DX, and Hunt and Auto answer only DX.
     pub dx_only: bool,
@@ -105,6 +109,8 @@ impl Default for Settings {
             tx_first: true,
             max_calls: 2,
             max_calls_ft4: 2,
+            max_calls_ft2: 2,
+            ft2_dial_hz: None,
             skip_worked: true,
             dx_only: false,
             watchdog_minutes: 20,
@@ -151,7 +157,22 @@ pub enum Origin {
     Unreadable(String),
 }
 
+/// Keep the entire audio passband clear of band edges.
+pub(crate) fn valid_ft2_dial(hz: u64) -> Option<&'static qso_common::Band> {
+    let band = Bands::band(hz)?;
+    (band.name != "60m" && hz.checked_add(3_100).and_then(Bands::band) == Some(band)).then_some(band)
+}
+
 impl Settings {
+    pub(crate) fn dial(&self, band: &str, mode: qso_common::FtxMode) -> Option<u64> {
+        if mode == qso_common::FtxMode::Ft2 {
+            if let Some(hz) = self.ft2_dial_hz.filter(|&hz| valid_ft2_dial(hz).is_some_and(|b| b.name == band)) {
+                return Some(hz);
+            }
+        }
+        Bands::dial(band, mode)
+    }
+
     pub fn path() -> PathBuf {
         paths::data_dir().join("settings.json")
     }
@@ -176,7 +197,7 @@ impl Settings {
             if s.manual_band.is_empty() || Bands::dial(&s.manual_band, qso_common::FtxMode::Ft8).is_none() {
                 s.manual_band = "20m".into();
             }
-            s.mode = if w.mode == "FT4" { "FT4".into() } else { "FT8".into() };
+            s.mode = w.mode.parse::<qso_common::FtxMode>().unwrap_or_default().name().into();
             return (s.clamped(), Origin::Wsjtx);
         }
         (Settings::default(), Origin::Defaults)

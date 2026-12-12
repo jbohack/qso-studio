@@ -421,7 +421,7 @@ impl Index {
         }
         let mut fields =
             vec![("station_callsign", station), ("call", call), ("qso_date", date.into()), ("time_on", time.into()), ("band", band)];
-        if mode == "FT4" {
+        if matches!(mode.as_str(), "FT4" | "FT2") {
             fields.extend([("mode", "MFSK".into()), ("submode", mode)]);
         } else {
             fields.push(("mode", parent));

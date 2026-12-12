@@ -111,7 +111,7 @@ impl GoalLog {
                 let call = get("call").to_ascii_uppercase();
                 let band = get("band").to_ascii_lowercase();
                 let identity = get("station_callsign");
-                let mode = contact_mode(get("mode"), get("submode")).filter(|mode| Bands::dial(&band, *mode).is_some());
+                let mode = contact_mode(get("mode"), get("submode")).filter(|mode| Bands::supports(&band, *mode));
                 let utc = utc_start(get("qso_date"), get("time_on"));
                 let (Some(mode), Some((utc, minute_precision))) = (mode, utc) else {
                     log.excluded += 1;
@@ -326,8 +326,10 @@ impl<'a> Matcher<'a> {
 
 pub(crate) fn contact_mode(parent: &str, submode: &str) -> Option<FtxMode> {
     let mode = if submode.is_empty() { parent } else { submode }.parse::<FtxMode>().ok()?;
+    let (adif_mode, adif_submode) = mode.adif_parts();
     (parent.eq_ignore_ascii_case(mode.name())
-        || (mode == FtxMode::Ft4 && parent.eq_ignore_ascii_case("MFSK") && submode.eq_ignore_ascii_case("FT4")))
+        || (parent.eq_ignore_ascii_case(adif_mode)
+            && adif_submode.is_some_and(|name| submode.eq_ignore_ascii_case(name))))
     .then_some(mode)
 }
 

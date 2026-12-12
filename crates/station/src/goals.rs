@@ -539,7 +539,7 @@ impl Inner {
                 value
             })
             .collect();
-        let bands = |m| Bands::all().iter().filter_map(|b| Bands::dial(b.name, m).map(|_| b.name)).collect::<Vec<_>>();
+        let bands = |m| Bands::all().iter().filter(|b| Bands::supports(b.name, m)).map(|b| b.name).collect::<Vec<_>>();
         let error = if store.read_only {
             "Could not read goals-v1.json. The original is preserved. Recover the file and restart to edit goals."
         } else {
@@ -549,7 +549,7 @@ impl Inner {
             "local": local, "privacy": false, "busy": store.busy, "error": error, "readOnly": store.read_only,
             "revision": store.revision.to_string(), "selectedId": book.selected_id, "items": items,
             "stationReady": store.current.station.ready(), "prefer": store.prefer, "canPrefer": local && self.can_prefer(),
-            "entities": &*store.entities, "bands": {"FT8": bands(FtxMode::Ft8), "FT4": bands(FtxMode::Ft4)}
+            "entities": &*store.entities, "bands": {"FT8": bands(FtxMode::Ft8), "FT4": bands(FtxMode::Ft4), "FT2": bands(FtxMode::Ft2)}
         })
     }
 }

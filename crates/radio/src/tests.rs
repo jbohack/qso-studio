@@ -754,6 +754,33 @@ mod protocols {
     }
 
     #[test]
+    fn exact_frame_requires_current_readback_and_rejects_a_late_key() {
+        let dial = 14_084_000;
+        for (refuse_move, late) in [(true, false), (false, true), (false, false)] {
+            let sim = Arc::new(Mutex::new(Sim { dial, data: true, tx: false }));
+            let rig = fx4cr(sim.clone(), refuse_move);
+            let r = radio();
+            r.connect_link_as(RigKind::Fx4cr, "COM7", 115_200, rig.link());
+            connected(&r, &sim);
+            let ticket = r.plan_exact_key(dial, 500, Duration::from_millis(150));
+            assert!(ticket.is_some());
+            if refuse_move {
+                wait_for("split disabled after readback", 1.0, || !r.split_ready());
+            } else {
+                wait_for("split readback", 1.0, || sim.lock().unwrap().dial == dial + 500);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let latest = qso_common::now() + if late { -0.01 } else { 0.1 };
+            assert_eq!(r.scheduled_exact_key(1.0, 500, ticket, dial, latest)(), !refuse_move && !late);
+            assert_eq!(sim.lock().unwrap().tx, !refuse_move && !late);
+            r.disconnect_with_completion().recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(!sim.lock().unwrap().tx);
+            assert_eq!(sim.lock().unwrap().dial, dial);
+            assert_eq!(rig.written().iter().filter(|c| *c == b"TX1;").count(), usize::from(!refuse_move && !late));
+        }
+    }
+
+    #[test]
     fn fx4cr_receive_only_cancels_pending_dial_checks() {
         let dial = 14_074_000;
         let sim = Arc::new(Mutex::new(Sim { dial, data: true, tx: false }));

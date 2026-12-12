@@ -303,7 +303,7 @@ enum Msg {
 
 #[derive(Debug, Clone, Copy)]
 enum Task {
-    CheckTx { id: u64, dial: u64, shift: i64, expires: Instant },
+    CheckTx { id: u64, dial: u64, shift: i64, expires: Instant, exact: bool },
     RestoreDial(u32),
     VerifyMove(i64, u32),
 }
@@ -866,7 +866,7 @@ impl Radio {
     /// With `split_shift` (split, Fake It), the dial is moved by that many Hz before keying, as
     /// WSJT-X does, and back after unkeying.
     pub fn key_line(&self, on: bool, max_seconds: f64, split_shift: i64) {
-        self.key_line_checked(on, max_seconds, split_shift, None, None);
+        self.key_line_checked(on, max_seconds, split_shift, None, None, None);
     }
 
     /// Prepare a one-shot key request for this connection only. A true result
@@ -879,6 +879,19 @@ impl Radio {
     pub fn scheduled_key_with_check(
         self: &Arc<Self>, max_seconds: f64, shift: i64, ticket: Option<u64>,
     ) -> impl FnOnce() -> bool + Send + 'static {
+        self.key_request(max_seconds, shift, ticket, None)
+    }
+
+    /// Only keys an intact-frame transmission with verified CAT and sufficient audio lead.
+    pub fn scheduled_exact_key(
+        self: &Arc<Self>, max_seconds: f64, shift: i64, ticket: Option<u64>, dial: u64, latest: f64,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        self.key_request(max_seconds, shift, ticket, Some((dial, latest)))
+    }
+
+    fn key_request(
+        self: &Arc<Self>, max_seconds: f64, shift: i64, ticket: Option<u64>, exact: Option<(u64, f64)>,
+    ) -> impl FnOnce() -> bool + Send + 'static {
         let radio = self.clone();
         // Capture both the connection and the receive-only lease generation.
         // A job issued before a survey must not key even after it ends.
@@ -886,7 +899,7 @@ impl Radio {
             let state = self.inner.published();
             (state.generation, self.tx_generation())
         };
-        move || radio.key_line_checked(true, max_seconds, shift, Some(expected), ticket)
+        move || radio.key_line_checked(true, max_seconds, shift, Some(expected), ticket, exact)
     }
 
     pub fn is_fx4cr(&self) -> bool {
@@ -896,8 +909,16 @@ impl Radio {
     /// Reserve a CAT check before PTT. No port waits on the caller's thread.
     /// Present the ticket at key-up or cancel it when the plan changes.
     pub fn plan_key(&self, dial: u64, shift: i64, until_key: Duration) -> Option<u64> {
+        self.plan_check(dial, shift, until_key, false)
+    }
+
+    pub fn plan_exact_key(&self, dial: u64, shift: i64, until_key: Duration) -> Option<u64> {
+        self.plan_check(dial, shift, until_key, true)
+    }
+
+    fn plan_check(&self, dial: u64, shift: i64, until_key: Duration, exact: bool) -> Option<u64> {
         let mut io = self.inner.io();
-        if io.receive_only || !io.proto.as_ref()?.is_fx4cr() {
+        if io.receive_only || (!io.proto.as_ref()?.is_fx4cr() && !exact) {
             return None;
         }
         if !io.line_keyed && io.split_shift != 0 {
@@ -907,7 +928,7 @@ impl Radio {
         io.checked = None;
         let id = io.check_id;
         let expires = Instant::now() + until_key + Duration::from_millis(100);
-        io.schedule(until_key.saturating_sub(Duration::from_millis(150)), Task::CheckTx { id, dial, shift, expires });
+        io.schedule(until_key.saturating_sub(Duration::from_millis(150)), Task::CheckTx { id, dial, shift, expires, exact });
         Some(id)
     }
 
@@ -919,7 +940,9 @@ impl Radio {
         }
     }
 
-    fn key_line_checked(&self, on: bool, max_seconds: f64, shift: i64, expected: Option<(u64, u64)>, ticket: Option<u64>) -> bool {
+    fn key_line_checked(
+        &self, on: bool, max_seconds: f64, shift: i64, expected: Option<(u64, u64)>, ticket: Option<u64>, exact: Option<(u64, f64)>,
+    ) -> bool {
         let simulated = self.simulated();
         // State and command together under one lock, so two threads keying and unkeying at once
         // can't leave the radio keyed with no watchdog deadline.
@@ -934,6 +957,16 @@ impl Radio {
             let mut io = self.inner.io();
             if on && (io.receive_only || expected.is_some_and(|(_, g)| io.tx_generation != g)) {
                 return false;
+            }
+            if let Some((dial, latest)) = exact {
+                if qso_common::now() > latest || !state.as_ref().is_some_and(|p| p.status.dial_hz == dial)
+                    || (!simulated && (ticket.is_none() || io.cat_mutations != 0 || io.dial_failed))
+                {
+                    if ticket == Some(io.check_id) && !io.line_keyed {
+                        io.cancel_check();
+                    }
+                    return false;
+                }
             }
             let generation = state.map(|p| p.generation);
             if on && !simulated && io.proto.is_none() {
@@ -984,7 +1017,7 @@ impl Radio {
                         io.moved_at = Some(Instant::now());
                         io.restore_pending = false;
                     }
-                    if !io.ptt_locked(true) && ticket.is_some() {
+                    if !io.ptt_locked(true) && (ticket.is_some() || exact.is_some()) {
                         io.line_keyed = false;
                         io.line_deadline = None;
                         io.unkey_locked(false);
@@ -1308,7 +1341,7 @@ impl Cat {
             let Some(i) = due else { break };
             let (_, task) = self.tasks.remove(i);
             match task {
-                Task::CheckTx { id, dial, shift, expires } => self.check_tx(id, dial, shift, expires),
+                Task::CheckTx { id, dial, shift, expires, exact } => self.check_tx(id, dial, shift, expires, exact),
                 Task::RestoreDial(attempt) => self.restore_dial(attempt),
                 Task::VerifyMove(shift, attempt) => self.verify_move(shift, attempt),
             }
@@ -1579,12 +1612,15 @@ impl Cat {
         std::fs::read_to_string(path).ok()?.trim().parse().ok()
     }
 
-    fn check_tx(&mut self, id: u64, dial: u64, shift: i64, expires: Instant) {
+    fn check_tx(&mut self, id: u64, dial: u64, shift: i64, expires: Instant, exact: bool) {
         let valid = |io: &Io| {
             !io.receive_only && io.check_id == id && io.rx_dial == dial && dial != 0 && !io.line_keyed && !io.dial_failed
                 && !io.own_tx && !io.restore_pending && Instant::now() < expires
         };
-        if !valid(&self.inner.io()) || !self.with(|p, port| p.check_tx(port, dial)).unwrap_or(false) {
+        if !valid(&self.inner.io())
+            || (exact && self.read_freq() != Some(dial))
+            || !self.with(|p, port| p.check_tx(port, dial)).unwrap_or(false)
+        {
             return;
         }
         if shift != 0 {

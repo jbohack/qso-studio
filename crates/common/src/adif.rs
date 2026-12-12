@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-pub const HEADER: &str = "QSO Studio log\n<adif_ver:5>3.1.4 <programid:10>QSO Studio <eoh>\n";
+pub const HEADER: &str = "QSO Studio log\n<adif_ver:5>3.1.7 <programid:10>QSO Studio <eoh>\n";
 
 pub fn record(fields: &[(&str, String)]) -> String {
     let mut parts: Vec<String> = Vec::new();

@@ -103,6 +103,7 @@ impl JT9Decoder {
         match mode {
             FtxMode::Ft8 => 1.1,
             FtxMode::Ft4 => 0.75,
+            FtxMode::Ft2 => 0.0,
         }
     }
 
@@ -128,6 +129,9 @@ impl JT9Decoder {
         ctx: &JT9Context,
     ) -> (Vec<Raw>, bool) {
         let mode = own.mode();
+        if mode == FtxMode::Ft2 {
+            return (own.decode(samples, local_depth.clamp(1, 3)), false);
+        }
         thread::scope(|scope| {
             let jt9 = scope.spawn(|| self.decode(samples, mode, depth, ctx, Self::period_timeout(mode)));
             let local = own.decode(samples, local_depth.clamp(1, 3));
@@ -163,6 +167,9 @@ impl JT9Decoder {
         timeout: f64,
         earlier: Option<&[f32]>,
     ) -> Option<Vec<Raw>> {
+        if mode == FtxMode::Ft2 {
+            return None;
+        }
         let exe = Self::executable()?;
         let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         let full = (mode.period() * 12_000.0) as usize;

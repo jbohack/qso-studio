@@ -44,6 +44,7 @@ struct DecodeStats {
 struct DecoderSession {
     ft8: DecodeStats,
     ft4: DecodeStats,
+    ft2: DecodeStats,
 }
 
 impl DecoderSession {
@@ -51,6 +52,7 @@ impl DecoderSession {
         match mode {
             FtxMode::Ft8 => &mut self.ft8,
             FtxMode::Ft4 => &mut self.ft4,
+            FtxMode::Ft2 => &mut self.ft2,
         }
     }
 }
