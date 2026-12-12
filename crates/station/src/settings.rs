@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 pub struct Settings {
     pub my_call: String,
     pub my_grid: String,
+    /// A confirmed field location is scoped to a single UTC day, never to settings.json.
+    #[serde(skip)]
+    pub(crate) field_grid: Option<(String, i64)>,
     pub audio_in: String,
     pub audio_out: String,
     /// Exact notification output name. Empty follows the system default.
@@ -86,6 +89,7 @@ impl Default for Settings {
         Settings {
             my_call: String::new(),
             my_grid: String::new(),
+            field_grid: None,
             audio_in: "USB Audio CODEC".into(),
             audio_out: "USB Audio CODEC".into(),
             sound_output: String::new(),
@@ -164,6 +168,10 @@ pub(crate) fn valid_ft2_dial(hz: u64) -> Option<&'static qso_common::Band> {
 }
 
 impl Settings {
+    pub(crate) fn operating_grid(&self) -> &str {
+        self.field_grid.as_ref().map_or(&self.my_grid, |(grid, _)| grid)
+    }
+
     pub(crate) fn dial(&self, band: &str, mode: qso_common::FtxMode) -> Option<u64> {
         if mode == qso_common::FtxMode::Ft2 {
             if let Some(hz) = self.ft2_dial_hz.filter(|&hz| valid_ft2_dial(hz).is_some_and(|b| b.name == band)) {

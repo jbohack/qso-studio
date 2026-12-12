@@ -47,7 +47,11 @@
       <!-- Dashboard -->
       <section class="page" id="p-dash">
         <div class="notices" id="dNotices"></div>
-        <button type="button" class="btn small pota-dash" id="potaDash" hidden></button>
+        <details class="card pota-dash" id="potaDash" hidden>
+          <summary id="potaDashSummary"></summary>
+          <div class="pota-dash-body" id="potaDashBody"></div>
+          <button type="button" class="btn small" id="potaDashOpen">Open POTA / SOTA</button>
+        </details>
         <div class="card controls" id="controls">
           <div class="status-row">
             <div class="status-icon" id="stIcon"></div>
@@ -206,51 +210,94 @@
         </div>
       </section>
 
-      <section class="page" id="p-pota" aria-label="Parks on the Air">
+      <section class="page" id="p-pota" aria-label="POTA / SOTA">
         <div id="potaUnavailable" class="empty" hidden></div>
         <div class="pota-content" id="potaContent" hidden>
-          <section class="card pota-card" aria-labelledby="potaActivationTitle">
-            <h2 id="potaActivationTitle">Activation</h2>
-            <div class="pota-current" id="potaCurrent" aria-live="polite"></div>
-            <form id="potaActivationForm">
-              <div class="pota-fields">
-                <label>My confirmed park
-                  <input class="search mono" id="potaPark" placeholder="US-0123" maxlength="10" required autocomplete="off" autocapitalize="characters" spellcheck="false">
-                </label>
-                <label>POTA location <span class="hint">(optional)</span>
-                  <input class="search mono" id="potaLocation" placeholder="US-CA" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false">
-                </label>
+          <div class="portable-workspace">
+            <section class="card pota-card pota-activation" aria-labelledby="potaActivationTitle">
+              <h2 id="potaActivationTitle">Activation</h2>
+              <div class="hint">Use Call, Answer, or Manual Call CQ for each portable contact.</div>
+              <div class="pota-current" id="potaCurrent" aria-live="polite"></div>
+              <div class="pota-draft" id="potaDraft" hidden>
+                <div id="potaDraftStatus"></div>
+                <div class="pota-controls pota-actions">
+                  <button class="btn primary" type="button" id="potaResume">Confirm location and resume logging</button>
+                  <button class="btn" type="button" id="potaDiscard">Discard draft</button>
+                </div>
               </div>
-              <div class="hint">Check the reference and confirm you are within the park. Logging ends at UTC midnight or when the app closes.</div>
-              <button class="btn primary" id="potaStart" type="submit">Start activation logging</button>
-            </form>
-            <button class="btn" type="button" id="potaEnd" hidden>End activation logging</button>
-            <div class="hint">Use Call, Answer, or Manual Call CQ for each POTA contact. Fully automated contacts stay in the regular log.</div>
-          </section>
-          <section class="card pota-card" aria-labelledby="potaPartnerTitle">
-            <h2 id="potaPartnerTitle">Other station's park</h2>
-            <div class="pota-current" id="potaPartnerStatus" aria-live="polite"></div>
-            <form id="potaPartnerForm">
-              <div class="pota-fields">
-                <label>Callsign
-                  <input class="search mono" id="potaPartnerCall" placeholder="K1ABC" maxlength="12" required autocomplete="off" autocapitalize="characters" spellcheck="false">
-                </label>
-                <label>Confirmed park
-                  <input class="search mono" id="potaPartnerPark" placeholder="US-0123" maxlength="10" required autocomplete="off" autocapitalize="characters" spellcheck="false">
-                </label>
-              </div>
-              <div class="hint" id="potaPartnerHelp">The reference applies once to the next matching QSO within 15 minutes.</div>
-              <div class="pota-actions">
-                <button class="btn primary" id="potaConfirmPartner" type="submit">Confirm park</button>
-                <button class="btn" type="button" id="potaClearPartner" hidden>Clear confirmed park</button>
-              </div>
-            </form>
-          </section>
-          <section class="card pota-card" aria-labelledby="potaHistoryTitle">
-            <h2 id="potaHistoryTitle">Saved activations</h2>
-            <div class="hint">Export one park, location and UTC date at a time. Confirm the location in the <a class="pota-site" href="https://pota.app/#/user/logs" target="_blank" rel="noopener noreferrer">POTA log uploader</a> if the park spans several locations.</div>
-            <div id="potaHistory"></div>
-          </section>
+              <form id="potaActivationForm">
+                <div class="pota-park-rows" id="potaParkRows">
+                  <div class="pota-fields pota-park-row">
+                    <label>Park references
+                      <input class="search mono portable-park" id="potaPark" placeholder="US-0123, US-0456" maxlength="240" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                    </label>
+                    <label><span>Park location <span class="hint">(optional)</span></span>
+                      <input class="search mono portable-location" id="potaLocation" placeholder="US-CA" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                    </label>
+                  </div>
+                </div>
+                <button class="btn small" type="button" id="potaAddPark">Add a different park location</button>
+                <div class="pota-fields">
+                  <label>Summit reference
+                    <input class="search mono" id="sotaSummit" placeholder="W6/CT-001" maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                  <label><span>Field grid <span class="hint">(optional)</span></span>
+                    <input class="search mono" id="potaGrid" placeholder="DM04" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                </div>
+                <div class="hint">Verify you are in every listed park and the summit activation zone. A different field grid applies on air until you end logging or the UTC day changes. Upload those contacts to LoTW manually with the correct station location.</div>
+                <div class="pota-controls pota-actions">
+                  <button class="btn primary" id="potaStart" type="submit">Confirm location and start logging</button>
+                </div>
+              </form>
+              <button class="btn" type="button" id="potaEnd" hidden>End activation logging</button>
+              <div class="hint" id="potaActivationHint" role="status" hidden></div>
+              <div class="pota-message" id="potaActivationMessage" role="status" hidden></div>
+            </section>
+            <section class="card pota-card" aria-labelledby="potaPartnerTitle">
+              <h2 id="potaPartnerTitle">Other station's references</h2>
+              <div class="pota-current" id="potaPartnerStatus" aria-live="polite"></div>
+              <form id="potaPartnerForm">
+                <div class="pota-fields">
+                  <label>Callsign heard
+                    <input class="search mono" id="potaPartnerCall" placeholder="K1ABC/P" maxlength="12" required autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                  <label><span>Known station identity <span class="hint">(optional)</span></span>
+                    <input class="search mono" id="potaPartnerIdentity" placeholder="K1ABC" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                </div>
+                <div class="pota-fields">
+                  <label>Confirmed parks
+                    <input class="search mono" id="potaPartnerPark" placeholder="US-0123, US-0456" maxlength="240" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                  <label>Confirmed summit
+                    <input class="search mono" id="sotaPartnerSummit" placeholder="W6/CT-001" maxlength="20" autocomplete="off" autocapitalize="characters" spellcheck="false">
+                  </label>
+                </div>
+                <div class="hint" id="potaPartnerHelp">Applies once to the next matching QSO within 15 minutes.</div>
+                <div class="pota-actions">
+                  <button class="btn primary" id="potaConfirmPartner" type="submit">Confirm references</button>
+                  <button class="btn" type="button" id="potaClearPartner" hidden>Clear confirmation</button>
+                </div>
+                <div class="pota-message" id="potaPartnerMessage" role="status" hidden></div>
+              </form>
+            </section>
+            <section class="card pota-card pota-history-card" aria-labelledby="potaHistoryTitle">
+              <h2 id="potaHistoryTitle">History and exports</h2>
+              <div class="hint">Review each file by UTC day. For parks with multiple locations, confirm the location in the <a class="pota-site" href="https://pota.app/#/user/logs" target="_blank" rel="noopener noreferrer">POTA log uploader</a>.</div>
+              <div id="potaHistory"></div>
+              <section class="pota-preview" id="potaExportPreview" aria-labelledby="potaExportTitle" hidden>
+                <div class="pota-preview-head">
+                  <h3 id="potaExportTitle">Export preview</h3>
+                  <button class="btn small" type="button" id="potaExportClose">Close preview</button>
+                </div>
+                <div id="potaExportStatus" role="status"></div>
+                <ul id="potaExportWarnings" hidden></ul>
+                <pre class="mono" id="potaExportText" tabindex="0" aria-label="Export contents" hidden></pre>
+                <button class="btn primary" type="button" id="potaExportDownload" hidden>Download file</button>
+              </section>
+            </section>
+          </div>
           <section class="card pota-card" aria-labelledby="potaSpotsTitle">
             <div class="pota-actions">
               <h2 id="potaSpotsTitle">Public POTA spots</h2>

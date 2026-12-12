@@ -45,7 +45,7 @@ impl Scope {
     fn from_settings(s: &Settings) -> Scope {
         Scope {
             call: Calls::clean(s.my_call.trim()),
-            grid: s.my_grid.trim().to_ascii_uppercase(),
+            grid: s.operating_grid().trim().to_ascii_uppercase(),
         }
     }
 
@@ -522,7 +522,7 @@ impl Inner {
         let config = *self.history.config.lock().unwrap();
         (
             self.s.my_call.clone(),
-            self.s.my_grid.clone(),
+            self.s.operating_grid().to_owned(),
             self.receive_epoch(),
             config.generation,
             self.goals.evidence_version(),

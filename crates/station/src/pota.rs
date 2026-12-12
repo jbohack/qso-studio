@@ -1,32 +1,25 @@
-//! On-air activation labels are held in memory. Progress and ADIF exports come
-//! from the station's committed log, including contacts recovered on restart.
+//! Portable attribution is confirmed locally. Progress and exports use the committed station log.
+
+mod draft;
+mod index;
 
 use crate::core::{Inner, Job};
-use crate::files;
-use crate::settings::Settings;
-use crate::web::ActionResult;
-use chrono::{NaiveDate, NaiveTime};
+use crate::{files, settings::Settings, web::ActionResult};
+use draft::Draft;
+pub(crate) use index::Index;
+use index::{ParkDay, Progress, SummitDay, SummitProgress};
 use qso_common::{adif, Calls, FtxMode};
 use qso_ftx::QSORecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::path::Path;
-use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc::Sender, Arc};
 
 const TARGET_QSOS: usize = 10;
 const PARTNER_WINDOW: f64 = 15.0 * 60.0;
+const MAX_PARKS: usize = 16;
 
-#[derive(Clone, Serialize, Eq, Ord, PartialEq, PartialOrd)]
-struct ParkDay {
-    date: String,
-    park: String,
-    location: String,
-}
-
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Station {
     call: String,
@@ -35,7 +28,10 @@ struct Station {
 
 impl Station {
     fn read(s: &Settings) -> Self {
-        Self { call: s.my_call.trim().to_ascii_uppercase(), grid: s.my_grid.trim().to_ascii_uppercase() }
+        Self {
+            call: s.my_call.trim().to_ascii_uppercase(),
+            grid: s.my_grid.trim().to_ascii_uppercase(),
+        }
     }
 
     fn matches(&self, s: &Settings) -> bool {
@@ -45,27 +41,56 @@ impl Station {
 
 #[derive(Clone)]
 struct Activation {
-    station: Station,
-    day: ParkDay,
+    site: Draft,
     started: f64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct StartActivation {
-    station: Station,
-    date: String,
+struct Park {
     park: String,
     #[serde(default)]
     location: String,
 }
 
+impl Park {
+    fn validated(&self) -> Option<Self> {
+        Some(Self {
+            park: reference(&self.park)?,
+            location: location_code(&self.location)?,
+        })
+    }
+
+    fn day(&self, date: &str) -> ParkDay {
+        ParkDay {
+            date: date.into(),
+            park: self.park.clone(),
+            location: self.location.clone(),
+        }
+    }
+
+    fn adif(&self) -> String {
+        if self.location.is_empty() {
+            self.park.clone()
+        } else {
+            format!("{}@{}", self.park, self.location)
+        }
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConfirmPartner {
     station: Station,
     call: String,
+    #[serde(default)]
     park: String,
+    #[serde(default)]
+    parks: Vec<String>,
+    #[serde(default)]
+    summit: String,
+    #[serde(default)]
+    station_identity: String,
     band: String,
     mode: String,
 }
@@ -74,15 +99,31 @@ struct ConfirmPartner {
 struct Partner {
     station: Station,
     call: String,
-    park: String,
+    parks: Vec<String>,
+    summit: Option<String>,
+    station_identity: String,
     band: String,
     mode: FtxMode,
+    confirmed: f64,
     expires: f64,
+}
+
+impl Partner {
+    fn view(&self) -> Value {
+        json!({
+            "call": self.call, "park": self.parks.first(), "parks": self.parks, "summit": self.summit,
+            "stationIdentity": self.station_identity, "band": self.band, "mode": self.mode.name(),
+            "expires": self.expires, "confirmed": self.confirmed,
+        })
+    }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Pota {
     active: Option<Activation>,
+    draft: Option<Draft>,
+    draft_pending: bool,
+    last_issue: Option<&'static str>,
     partner: Option<Partner>,
     index: Option<Result<Arc<Index>, ()>>,
     revision: u64,
@@ -95,6 +136,8 @@ type Fields = Vec<(&'static str, String)>;
 pub(crate) struct Attribution {
     fields: Fields,
     consume_partner: bool,
+    observed: bool,
+    issue: Option<&'static str>,
 }
 
 impl Attribution {
@@ -109,19 +152,44 @@ impl Attribution {
 }
 
 impl Pota {
+    pub(crate) fn recover_draft() -> Self {
+        Self {
+            draft: Draft::load(&draft::path()),
+            ..Self::default()
+        }
+    }
+
     fn active(&self, s: &Settings, at: f64) -> Option<&Activation> {
-        self.active.as_ref().filter(|a| a.station.matches(s) && at >= a.started && files::utc_day(at) == a.day.date)
+        self.active
+            .as_ref()
+            .filter(|a| a.site.station.matches(s) && at >= a.started && files::utc_day(at) == a.site.date)
+    }
+
+    pub(crate) fn effective_grid<'a>(&'a self, s: &'a Settings, at: f64) -> &'a str {
+        self.active(s, at)
+            .map(|a| a.site.grid.as_str())
+            .filter(|grid| !grid.is_empty())
+            .unwrap_or(&s.my_grid)
     }
 
     fn partner(&self, s: &Settings, now: f64) -> Option<&Partner> {
-        self.partner.as_ref().filter(|p| p.station.matches(s) && p.expires > now)
+        self.partner
+            .as_ref()
+            .filter(|p| p.station.matches(s) && (p.confirmed..p.expires).contains(&now))
+    }
+
+    pub(crate) fn expire_site(&mut self) {
+        self.active = None;
+        self.partner = None;
+        self.revision += 1;
     }
 
     pub(crate) fn discard_changed_station(&mut self, s: &Settings) {
-        if self.active.as_ref().is_some_and(|a| !a.station.matches(s)) || self.partner.as_ref().is_some_and(|p| !p.station.matches(s))
+        if self.active.as_ref().is_some_and(|a| !a.site.station.matches(s)) || self.partner.as_ref().is_some_and(|p| !p.station.matches(s))
         {
             self.active = None;
             self.partner = None;
+            self.last_issue = None;
             self.revision += 1;
         }
         if s.privacy_mode {
@@ -132,22 +200,51 @@ impl Pota {
     pub(crate) fn attribution(&self, s: &Settings, q: &QSORecord) -> Attribution {
         let mut result = Attribution::default();
         let call = Calls::clean(&q.call);
-        // POTA requires direct operator action for each contact, which the
-        // sequencer marks for explicit Call/Answer and one-shot Manual CQ.
-        if !q.manual || !valid_band(&q.band) || !Calls::is_callsign(&call) || s.my_call.eq_ignore_ascii_case(&call) {
+        let active = self.active(s, q.start);
+        let partner = self
+            .partner(s, q.end)
+            .filter(|p| p.call == call && p.band == q.band && p.mode == q.mode);
+        result.observed = active.is_some() || partner.is_some();
+        // Only explicit operator actions can tag a native portable contact.
+        if !q.manual {
+            result.issue = Some("Automatic contact has no park or summit attribution");
             return result;
         }
-        if let Some(a) = self.active(s, q.start) {
-            add_own_park(&mut result.fields, &a.day.park, &a.day.location);
+        if !valid_band(&q.band) || !Calls::is_callsign(&call) || Calls::same(s.my_call.trim(), &call) {
+            result.issue = Some("Contact has no portable attribution because the callsign or band could not be verified");
+            return result;
         }
-        if let Some(p) = self.partner(s, q.end).filter(|p| p.call == call && p.band == q.band && p.mode == q.mode) {
-            add_partner_park(&mut result.fields, &p.park);
+        if let Some(a) = active {
+            add_own_parks(&mut result.fields, &a.site.parks);
+            if let Some(summit) = &a.site.summit {
+                result.fields.push(("my_sota_ref", summit.clone()));
+            }
+        }
+        if let Some(p) = self
+            .partner(s, q.end)
+            .filter(|p| p.call == call && p.band == q.band && p.mode == q.mode)
+        {
+            add_partner_parks(&mut result.fields, &p.parks);
+            if let Some(summit) = &p.summit {
+                result.fields.push(("sota_ref", summit.clone()));
+            }
+            if !p.station_identity.is_empty() {
+                result.fields.push(("app_qsostudio_station_identity", p.station_identity.clone()));
+            }
             result.consume_partner = true;
+        }
+        if !result.fields.is_empty() {
+            let action = if q.answered_cq { "ANSWER" } else { "MANUAL" };
+            result.fields.push(("app_qsostudio_operator_action", action.into()));
         }
         result
     }
 
     pub(crate) fn queued(&mut self, attribution: Attribution) {
+        if attribution.observed && self.last_issue != attribution.issue {
+            self.last_issue = attribution.issue;
+            self.revision += 1;
+        }
         if attribution.consume_partner {
             self.partner = None;
             self.revision += 1;
@@ -159,37 +256,95 @@ impl Pota {
         self.revision += 1;
     }
 
+    fn park_progress(&self, active: Option<&Activation>) -> Vec<Value> {
+        let Some(active) = active else {
+            return Vec::new();
+        };
+        let days = self.index().and_then(|i| i.stations.get(&active.site.station.call));
+        active
+            .site
+            .parks
+            .iter()
+            .map(|park| {
+                let day = park.day(&active.site.date);
+                days.and_then(|days| days.get(&day))
+                    .map_or_else(|| Progress::default().view(&day), |progress| progress.view(&day))
+            })
+            .collect()
+    }
+
+    fn summit_progress(&self, active: Option<&Activation>) -> Option<Value> {
+        let active = active?;
+        let day = SummitDay {
+            date: active.site.date.clone(),
+            summit: active.site.summit.clone()?,
+        };
+        let progress = self.index().and_then(|i| i.summits.get(&active.site.station.call)?.get(&day));
+        Some(progress.map_or_else(|| SummitProgress::default().view(&day), |progress| progress.view(&day)))
+    }
+
     pub(crate) fn state(&self, s: &Settings, now: f64, local: bool) -> Value {
         if !local || s.privacy_mode {
             return Value::Null;
         }
-        let date = files::utc_day(now);
         let active = self.active(s, now);
         let partner = self.partner(s, now);
+        let parks = active.map_or(&[][..], |a| a.site.parks.as_slice());
         json!({
             "revision": self.revision,
-            "date": date,
-            "activePark": active.map(|a| &a.day.park),
-            "partner": partner.map(|p| &p.park),
+            "date": files::utc_day(now),
+            "activePark": parks.first().map(|p| &p.park),
+            "activeParks": parks,
+            "activeSummit": active.and_then(|a| a.site.summit.as_ref()),
+            "grid": self.effective_grid(s, now),
+            "logStatus": self.log_status(),
+            "partner": partner.and_then(|p| p.parks.first()),
+            "partnerSummit": partner.and_then(|p| p.summit.as_ref()),
+            "parkProgress": self.park_progress(active),
+            "summitProgress": self.summit_progress(active),
+            "draft": active.is_none().then_some(self.draft.as_ref()).flatten(),
+            "draftPending": self.draft_pending,
+            "lastIssue": self.last_issue,
         })
     }
 
     pub(crate) fn view(&self, s: &Settings, now: f64) -> Value {
         let active = self.active(s, now);
-        let partner = self.partner(s, now);
         let station = Station::read(s);
-        let days = self.index().and_then(|i| i.stations.get(&station.call));
-        let history: Vec<_> = days.into_iter().flat_map(|days| days.iter().rev()).map(|(day, progress)| progress.view(day)).collect();
-        let current = active.map(|active| {
-            days.and_then(|days| days.get(&active.day))
-                .map(|progress| progress.view(&active.day))
-                .unwrap_or_else(|| Progress::default().view(&active.day))
-        });
+        let idx = self.index();
+        let days = idx.and_then(|i| i.stations.get(&station.call));
+        let history: Vec<_> = days
+            .into_iter()
+            .flat_map(|days| days.iter().rev())
+            .map(|(day, progress)| progress.view(day))
+            .collect();
+        let summit_days = idx.and_then(|i| i.summits.get(&station.call));
+        let (summit_history, chases): (Vec<_>, Vec<_>) = summit_days
+            .into_iter()
+            .flat_map(|days| days.iter().rev())
+            .partition(|(day, _)| !day.summit.is_empty());
+        let summit_history: Vec<_> = summit_history.into_iter().map(|(day, progress)| progress.view(day)).collect();
+        let chases: Vec<_> = chases.into_iter().map(|(day, progress)| progress.view(day)).collect();
+        let hunts: Vec<_> = idx
+            .and_then(|i| i.hunts.get(&station.call))
+            .into_iter()
+            .flat_map(|days| days.iter().rev())
+            .map(|(date, progress)| progress.hunt_view(date))
+            .collect();
+        let parks = self.park_progress(active);
+        let worked_parks = idx.and_then(|i| i.worked_parks.get(&station.call));
+        let worked_summits = idx.and_then(|i| i.worked_summits.get(&station.call));
         json!({
-            "current": current,
-            "history": history,
-            "logStatus": match self.index { Some(Ok(_)) => "ready", Some(Err(())) => "error", None => "loading" },
-            "partner": partner.map(|p| json!({"call": p.call, "park": p.park, "band": p.band, "mode": p.mode.name(), "expires": p.expires})),
+            "current": parks.first(), "currentParks": parks, "history": history,
+            "summitCurrent": self.summit_progress(active), "summitHistory": summit_history,
+            "chases": chases, "hunts": hunts,
+            "workedParks": worked_parks, "workedSummits": worked_summits,
+            "draft": active.is_none().then_some(self.draft.as_ref()).flatten(),
+            "draftPending": self.draft_pending,
+            "lastIssue": self.last_issue,
+            "logStatus": self.log_status(),
+            "grid": self.effective_grid(s, now),
+            "partner": self.partner(s, now).map(Partner::view),
             "target": TARGET_QSOS,
             "validCall": Calls::is_callsign(&station.call),
             "spots": self.spots.view(now),
@@ -197,95 +352,32 @@ impl Pota {
         })
     }
 
+    fn log_status(&self) -> &str {
+        match self.index {
+            Some(Ok(_)) => "ready",
+            Some(Err(())) => "error",
+            None => "loading",
+        }
+    }
+
     fn index(&self) -> Option<&Index> {
         self.index.as_ref()?.as_deref().ok()
     }
 
     pub(crate) fn export(&self, s: &Settings, q: &HashMap<String, String>) -> Option<Vec<u8>> {
-        let key = ParkDay {
-            date: q.get("date")?.clone(),
-            park: q.get("park")?.clone(),
-            location: q.get("location").cloned().unwrap_or_default(),
-        };
-        let station = Station::read(s);
-        let progress = self.index()?.stations.get(&station.call)?.get(&key)?;
-        // The callsign is a validated ADIF call but a slash is unsafe in a filename.
-        let suffix = format!("{}@{}-{}", station.call.replace('/', "-"), key.park, key.date);
-        let filename = if key.location.is_empty() { format!("{suffix}.adi") } else { format!("{suffix}-{}.adi", key.location) };
-        let body = adif::HEADER.to_string() + &progress.records;
-        serde_json::to_vec(&json!({"filename": filename, "adif": body})).ok()
+        serde_json::to_vec(&self.index()?.export(&Station::read(s).call, q)?).ok()
     }
 }
 
 pub(crate) fn perform(me: &mut Inner, action: &str, value: Option<&str>, jobs: &Sender<Job>) -> ActionResult {
     if me.s.privacy_mode {
-        return ActionResult::fail("Turn off Privacy mode to use Parks on the Air");
+        return ActionResult::fail("Turn off Privacy mode to use portable logging");
     }
     let now = qso_common::now();
-    let station = Station::read(&me.s);
     match action {
-        "potaStart" => {
-            if !Calls::is_callsign(&station.call) {
-                return ActionResult::fail("Set your station callsign in Settings first");
-            }
-            if me.running || me.transmitting || me.tuning || me.tx_queued() || me.engine.target().is_some() {
-                return ActionResult::fail("Stop operating before starting an activation");
-            }
-            if me.pota.active(&me.s, now).is_some() {
-                return ActionResult::fail("End the current activation before starting another");
-            }
-            let Some(form) = value.and_then(|v| serde_json::from_str::<StartActivation>(v).ok()) else {
-                return ActionResult::fail("Provide your confirmed park reference");
-            };
-            let date = files::utc_day(now);
-            if !form.station.matches(&me.s) || form.date != date {
-                return ActionResult::fail("The station or UTC date changed. Confirm the activation again");
-            }
-            let Some(park) = reference(&form.park) else {
-                return ActionResult::fail("Enter a park reference like US-0123 or US-12345");
-            };
-            let Some(location) = location_code(&form.location) else {
-                return ActionResult::fail("Enter a POTA location code like US-CA, or leave it blank");
-            };
-            me.pota.active = Some(Activation { station, day: ParkDay { date, park: park.clone(), location }, started: now });
-            me.pota.partner = None;
-            me.pota.revision += 1;
-            ActionResult::ok_with(format!("POTA logging active for {park}"))
-        }
-        "potaEnd" => {
-            me.pota.active = None;
-            me.pota.partner = None;
-            me.pota.revision += 1;
-            ActionResult::ok_with("POTA activation ended")
-        }
-        "potaConfirmPartner" => {
-            if !Calls::is_callsign(&station.call) {
-                return ActionResult::fail("Set your station callsign in Settings first");
-            }
-            let Some(form) = value.and_then(|v| serde_json::from_str::<ConfirmPartner>(v).ok()) else {
-                return ActionResult::fail("Provide the other station's callsign and confirmed park");
-            };
-            if !form.station.matches(&me.s) {
-                return ActionResult::fail("The station changed. Check the callsign and confirm again");
-            }
-            let mode = me.mode();
-            if form.band != me.band() || form.mode != mode.name() || !valid_band(&form.band) {
-                return ActionResult::fail("The station band or mode changed. Check it and confirm again");
-            }
-            let call = form.call.trim().to_ascii_uppercase();
-            if !Calls::is_callsign(&call) || call == station.call {
-                return ActionResult::fail("Enter the other station's exact callsign");
-            }
-            let Some(park) = reference(&form.park) else {
-                return ActionResult::fail("Enter a park reference like US-0123 or US-12345");
-            };
-            if me.pota.active(&me.s, now).is_some_and(|a| a.day.park == park) {
-                return ActionResult::fail("Enter the other station's park, distinct from yours");
-            }
-            me.pota.partner = Some(Partner { station, call, park, band: form.band, mode, expires: now + PARTNER_WINDOW });
-            me.pota.revision += 1;
-            ActionResult::ok_with("Confirmed park for the next matching QSO")
-        }
+        "potaStart" | "potaResume" => draft::start(me, action, value, jobs, now),
+        "potaEnd" | "potaClearDraft" => draft::end(me, jobs),
+        "potaConfirmPartner" => confirm_partner(me, value, now),
         "potaClearPartner" => {
             me.pota.partner = None;
             me.pota.revision += 1;
@@ -296,8 +388,68 @@ pub(crate) fn perform(me: &mut Inner, action: &str, value: Option<&str>, jobs: &
             me.pota.revision += 1;
             result
         }
-        _ => ActionResult::fail("Unknown Parks on the Air action"),
+        _ => ActionResult::fail("Unknown portable logging action"),
     }
+}
+
+fn confirm_partner(me: &mut Inner, value: Option<&str>, now: f64) -> ActionResult {
+    let station = Station::read(&me.s);
+    if !Calls::is_callsign(&station.call) {
+        return ActionResult::fail("Set your station callsign in Settings first");
+    }
+    let Some(form) = value.and_then(|v| serde_json::from_str::<ConfirmPartner>(v).ok()) else {
+        return ActionResult::fail("Provide the other station's callsign and confirmed references");
+    };
+    if !form.station.call.eq_ignore_ascii_case(&station.call) || !form.station.grid.eq_ignore_ascii_case(me.pota.effective_grid(&me.s, now))
+    {
+        return ActionResult::fail("The station changed. Check the callsign and confirm again");
+    }
+    let mode = me.mode();
+    if form.band != me.band() || form.mode != mode.name() || !valid_band(&form.band) {
+        return ActionResult::fail("The station band or mode changed. Check it and confirm again");
+    }
+    let call = form.call.trim().to_ascii_uppercase();
+    if !Calls::is_callsign(&call) || Calls::same(&call, &station.call) {
+        return ActionResult::fail("Enter the other station's exact callsign");
+    }
+    let mut parks = form.parks;
+    if !form.park.trim().is_empty() {
+        parks.insert(0, form.park);
+    }
+    let Some(parks) = parks.iter().map(|p| reference(p)).collect::<Option<Vec<_>>>() else {
+        return ActionResult::fail("Enter park references like US-0123 or US-12345");
+    };
+    if parks.len() > MAX_PARKS || parks.iter().collect::<HashSet<_>>().len() != parks.len() {
+        return ActionResult::fail("Enter up to 16 different partner park references");
+    }
+    let Some(summit) = optional_summit(&form.summit) else {
+        return ActionResult::fail("Enter a summit reference like W1/HA-001");
+    };
+    let identity = form.station_identity.trim().to_ascii_uppercase();
+    if !identity.is_empty() && (!Calls::is_callsign(&identity) || Calls::same(&identity, &station.call)) {
+        return ActionResult::fail("Enter a valid identity for the other station");
+    }
+    if parks.is_empty() && summit.is_none() && identity.is_empty() {
+        return ActionResult::fail("Provide a confirmed partner reference or station identity");
+    }
+    if me.pota.active(&me.s, now).is_some_and(|a| {
+        a.site.parks.iter().any(|own| parks.contains(&own.park)) || summit.as_ref().is_some_and(|s| a.site.summit.as_ref() == Some(s))
+    }) {
+        return ActionResult::fail("Enter partner references distinct from your own");
+    }
+    me.pota.partner = Some(Partner {
+        station,
+        call,
+        parks,
+        summit,
+        station_identity: identity,
+        band: form.band,
+        mode,
+        confirmed: now,
+        expires: now + PARTNER_WINDOW,
+    });
+    me.pota.revision += 1;
+    ActionResult::ok_with("Confirmed partner details for the next matching QSO")
 }
 
 pub(crate) fn install_spots(me: &mut Inner, generation: u64, result: Result<Vec<crate::pota_spots::Spot>, ()>) {
@@ -314,6 +466,27 @@ pub(crate) fn reference(value: &str) -> Option<String> {
     .then(|| format!("{}-{number}", country.to_ascii_uppercase()))
 }
 
+pub(crate) fn summit_reference(value: &str) -> Option<String> {
+    let (association, region) = value.trim().split_once('/')?;
+    let (region, number) = region.split_once('-')?;
+    ((1..=5).contains(&association.len())
+        && association.bytes().all(|b| b.is_ascii_alphanumeric())
+        && (2..=3).contains(&region.len())
+        && region.bytes().all(|b| b.is_ascii_alphanumeric())
+        && number.len() == 3
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number != "000")
+        .then(|| format!("{association}/{region}-{number}").to_ascii_uppercase())
+}
+
+fn optional_summit(value: &str) -> Option<Option<String>> {
+    if value.trim().is_empty() {
+        Some(None)
+    } else {
+        summit_reference(value).map(Some)
+    }
+}
+
 fn location_code(value: &str) -> Option<String> {
     let value = value.trim().to_ascii_uppercase();
     if value.is_empty() {
@@ -327,113 +500,19 @@ fn location_code(value: &str) -> Option<String> {
     .then_some(value)
 }
 
-fn add_own_park(fields: &mut Fields, park: &str, location: &str) {
-    let reference = if location.is_empty() { park.into() } else { format!("{park}@{location}") };
-    fields.extend([("my_sig", "POTA".into()), ("my_sig_info", park.into()), ("my_pota_ref", reference)]);
-}
-
-fn add_partner_park(fields: &mut Fields, park: &str) {
-    fields.extend([("sig", "POTA".into()), ("sig_info", park.into()), ("pota_ref", park.into())]);
-}
-
-#[derive(Default)]
-struct Progress {
-    // POTA counts a contact once per UTC day, band, mode and partner park.
-    qsos: HashSet<(String, String, String, String)>,
-    park_to_park: usize,
-    records: String,
-}
-
-impl Progress {
-    fn view(&self, day: &ParkDay) -> Value {
-        json!({"day": day, "qsos": self.qsos.len(), "parkToPark": self.park_to_park})
+fn add_own_parks(fields: &mut Fields, parks: &[Park]) {
+    if let Some(first) = parks.first() {
+        fields.extend([
+            ("my_sig", "POTA".into()),
+            ("my_sig_info", first.park.clone()),
+            ("my_pota_ref", parks.iter().map(Park::adif).collect::<Vec<_>>().join(",")),
+        ]);
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Index {
-    stations: HashMap<String, BTreeMap<ParkDay, Progress>>,
-}
-
-impl Index {
-    pub(crate) fn load(path: &Path) -> Result<Self, ()> {
-        match fs::read(path) {
-            Ok(bytes) => Ok(Self::parse(&bytes, &files::utc_day(qso_common::now()))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(_) => Err(()),
-        }
-    }
-
-    fn parse(bytes: &[u8], today: &str) -> Self {
-        let mut index = Self::default();
-        for record in adif::parse_strict(bytes) {
-            index.insert(&record, today);
-        }
-        index
-    }
-
-    fn insert(&mut self, record: &HashMap<String, String>, today: &str) -> Option<()> {
-        let field = |key: &str| record.get(key).map_or("", |v| v.trim());
-        let my_ref = field("my_pota_ref");
-        let (modern_park, region) = my_ref.split_once('@').unwrap_or((my_ref, ""));
-        let park = if field("my_sig").eq_ignore_ascii_case("POTA") { field("my_sig_info") } else { modern_park };
-        let park = reference(park)?;
-        let location = if modern_park.eq_ignore_ascii_case(&park) { location_code(region)? } else { String::new() };
-        let partner = if field("sig").eq_ignore_ascii_case("POTA") {
-            field("sig_info")
-        } else {
-            field("pota_ref").split('@').next().unwrap_or("")
-        };
-        let partner = reference(partner).filter(|p| p != &park).unwrap_or_default();
-        let station = field("station_callsign").to_ascii_uppercase();
-        let call = Calls::clean(field("call"));
-        let band = field("band").to_ascii_uppercase();
-        let mode = adif::mode(record).trim().to_ascii_uppercase();
-        let parent = field("mode").to_ascii_uppercase();
-        let submode = field("submode").to_ascii_uppercase();
-        let date = field("qso_date");
-        let time = field("time_on");
-        let time_fmt = match time.len() {
-            4 => "%H%M",
-            6 => "%H%M%S",
-            _ => return None,
-        };
-        if !Calls::is_callsign(&station)
-            || !Calls::is_callsign(&call)
-            || station == call
-            || date.len() != 8
-            || !date.bytes().all(|b| b.is_ascii_digit())
-            || date > today
-            || NaiveDate::parse_from_str(date, "%Y%m%d").is_err()
-            || !time.bytes().all(|b| b.is_ascii_digit())
-            || NaiveTime::parse_from_str(time, time_fmt).is_err()
-            || !valid_band(&band)
-            || mode.is_empty()
-            || !mode_field(&parent)
-            || !mode_field(&submode)
-        {
-            return None;
-        }
-        let day = ParkDay { date: date.into(), park, location };
-        let progress = self.stations.entry(station.clone()).or_default().entry(day.clone()).or_default();
-        if !progress.qsos.insert((call.clone(), band.clone(), mode.clone(), partner.clone())) {
-            return None;
-        }
-        let mut fields =
-            vec![("station_callsign", station), ("call", call), ("qso_date", date.into()), ("time_on", time.into()), ("band", band)];
-        if matches!(mode.as_str(), "FT4" | "FT2") {
-            fields.extend([("mode", "MFSK".into()), ("submode", mode)]);
-        } else {
-            fields.push(("mode", parent));
-            fields.push(("submode", submode));
-        }
-        add_own_park(&mut fields, &day.park, &day.location);
-        if !partner.is_empty() {
-            add_partner_park(&mut fields, &partner);
-            progress.park_to_park += 1;
-        }
-        progress.records.push_str(&adif::record(&fields));
-        Some(())
+fn add_partner_parks(fields: &mut Fields, parks: &[String]) {
+    if let Some(first) = parks.first() {
+        fields.extend([("sig", "POTA".into()), ("sig_info", first.clone()), ("pota_ref", parks.join(","))]);
     }
 }
 
@@ -445,17 +524,18 @@ fn valid_band(band: &str) -> bool {
         && number.parse::<f64>().is_ok_and(|n| n > 0.0)
 }
 
-fn mode_field(field: &str) -> bool {
-    field.len() <= 20 && field.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::local_log::LocalLog;
+    use std::fs;
 
     fn station() -> Settings {
-        Settings { my_call: "K1ABC".into(), my_grid: "FN42".into(), ..Settings::default() }
+        Settings {
+            my_call: "K1ABC".into(),
+            my_grid: "FN42".into(),
+            ..Settings::default()
+        }
     }
 
     fn record(start: f64) -> QSORecord {
@@ -479,13 +559,32 @@ mod tests {
     fn park_attribution_is_contact_scoped_and_expires() {
         let start = 1_776_038_340.0;
         let s = station();
-        let day = ParkDay { date: files::utc_day(start), park: "US-0123".into(), location: "US-MA".into() };
+        let day = ParkDay {
+            date: files::utc_day(start),
+            park: "US-0123".into(),
+            location: "US-MA".into(),
+        };
         let mut pota = Pota {
-            active: Some(Activation { station: Station::read(&s), day, started: start }),
+            active: Some(Activation {
+                site: Draft {
+                    station: Station::read(&s),
+                    date: day.date,
+                    parks: vec![Park {
+                        park: day.park,
+                        location: day.location,
+                    }],
+                    summit: None,
+                    grid: s.my_grid.clone(),
+                },
+                started: start,
+            }),
             partner: Some(Partner {
                 station: Station::read(&s),
                 call: "JA1ABC/P".into(),
-                park: "JP-55555".into(),
+                parks: vec!["JP-55555".into()],
+                summit: None,
+                station_identity: String::new(),
+                confirmed: start,
                 band: "20m".into(),
                 mode: FtxMode::Ft4,
                 expires: start + PARTNER_WINDOW,
@@ -518,15 +617,81 @@ mod tests {
         assert!(pota.attribution(&s, &record(start + 86400.0)).fields.is_empty());
         pota.queued(result);
         assert!(!pota.attribution(&s, &record(start + 30.0)).consume_partner);
-        let private = Settings { privacy_mode: true, ..s.clone() };
+        let private = Settings {
+            privacy_mode: true,
+            ..s.clone()
+        };
         assert!(pota.attribution(&private, &record(start + 30.0)).fields.is_empty());
         pota.discard_changed_station(&private);
         assert!(pota.attribution(&s, &record(start + 30.0)).fields.is_empty());
     }
 
     #[test]
+    fn combined_attribution_keeps_one_durable_contact() {
+        let start = 1_776_038_340.0;
+        let settings = station();
+        let site = Draft {
+            station: Station::read(&settings),
+            date: files::utc_day(start),
+            parks: vec![
+                Park {
+                    park: "US-0123".into(),
+                    location: "US-MA".into(),
+                },
+                Park {
+                    park: "US-0124".into(),
+                    location: String::new(),
+                },
+            ],
+            summit: Some("W1/HA-001".into()),
+            grid: "FN41".into(),
+        };
+        let pota = Pota {
+            active: Some(Activation {
+                site: site.clone(),
+                started: start,
+            }),
+            draft: Some(site),
+            partner: Some(Partner {
+                station: Station::read(&settings),
+                call: "JA1ABC/P".into(),
+                parks: vec!["JP-55555".into(), "JP-55556".into()],
+                summit: Some("JA/KN-001".into()),
+                station_identity: "JA1ABC".into(),
+                band: "20m".into(),
+                mode: FtxMode::Ft4,
+                confirmed: start,
+                expires: start + PARTNER_WINDOW,
+            }),
+            ..Default::default()
+        };
+        let contact = record(start + 50.0);
+        let fields = vec![
+            ("call", contact.call.clone()),
+            ("rst_sent", contact.sent.clone()),
+            ("rst_rcvd", contact.rcvd.clone()),
+        ];
+        let tagged = pota.attribution(&settings, &contact).log_record(&adif::record(&fields), &fields);
+        let records = adif::parse_strict(tagged.as_bytes());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["my_pota_ref"], "US-0123@US-MA,US-0124");
+        assert_eq!(records[0]["pota_ref"], "JP-55555,JP-55556");
+        assert_eq!(records[0]["my_sota_ref"], "W1/HA-001");
+        assert_eq!(records[0]["sota_ref"], "JA/KN-001");
+        assert_eq!(records[0]["rst_sent"], "-10");
+        assert_eq!(records[0]["rst_rcvd"], "-03");
+        assert_eq!(pota.effective_grid(&settings, contact.start), "FN41");
+        assert_eq!(settings.my_grid, "FN42");
+        assert!(pota.state(&settings, start + 86_400.0, true)["activeSummit"].is_null());
+        assert_eq!(pota.state(&settings, start + 86_400.0, true)["draft"]["summit"], "W1/HA-001");
+        assert_eq!(pota.effective_grid(&settings, start + 86_400.0), "FN42");
+    }
+
+    #[test]
     fn durable_activation_export_counts_unique_qsos_by_utc_day_and_location() {
-        let path = std::env::temp_dir().join(format!("qso-pota-test-{}", std::process::id())).join("test.adi");
+        let path = std::env::temp_dir()
+            .join(format!("qso-pota-test-{}", std::process::id()))
+            .join("test.adi");
         // Only this test owns these generated files. Starting with a unique filename also
         // protects a previous failed test's files from being mistaken for fresh evidence.
         let path = path.with_file_name(format!("test-{}.adi", crate::core::next_id()));
@@ -541,9 +706,15 @@ mod tests {
                 ("mode", "MFSK".into()),
                 ("submode", "FT4".into()),
             ];
-            add_own_park(&mut fields, "US-0123", location);
+            add_own_parks(
+                &mut fields,
+                &[Park {
+                    park: "US-0123".into(),
+                    location: location.into(),
+                }],
+            );
             if !partner.is_empty() {
-                add_partner_park(&mut fields, partner);
+                add_partner_parks(&mut fields, &[partner.into()]);
             }
             assert!(writer.append(adif::record(&fields)));
         };

@@ -460,7 +460,7 @@ impl Inner {
             awards: crate::awards::Awards::open(&data),
             history: crate::history::History::start(data.clone(), &s, cty.clone()),
             scout: crate::scout::Scout::new(data.join("scout-recovery-v1.json")),
-            pota: crate::pota::Pota::default(),
+            pota: crate::pota::Pota::recover_draft(),
             cty,
             psk_ctx,
             jobs,
@@ -625,7 +625,7 @@ impl Inner {
     fn psk_context(&self) {
         let call = Calls::clean(&self.s.my_call);
         let call = if call.len() >= 3 { call } else { String::new() };
-        let grid = self.s.my_grid.clone();
+        let grid = self.s.operating_grid().to_owned();
         let active = self.transmitted_lately();
         *self.psk_ctx.lock().unwrap() = PskContext { call, grid, active };
     }
@@ -720,9 +720,37 @@ impl Inner {
 
     pub fn save(&mut self, key: &str) {
         self.pota.discard_changed_station(&self.s);
+        self.sync_portable_grid();
         self.save_station_settings();
         if !OPERATING_KEYS.contains(&key) {
             self.settings_version += 1;
+        }
+    }
+
+    /// Keep the persisted station identity separate from the grid used on air.
+    /// The activation writer checks for idle operation again before installing a site.
+    pub(crate) fn sync_portable_grid(&mut self) {
+        let now = qso_common::now();
+        let grid = self.pota.effective_grid(&self.s, now);
+        let field = (!grid.eq_ignore_ascii_case(&self.s.my_grid))
+            .then(|| (grid.to_owned(), now as i64 / 86_400));
+        if field != self.s.field_grid {
+            // Also covers privacy mode, which can discard the site while operating.
+            if self.receiver_busy() || self.wspr.is_some() || self.scout.active() {
+                self.halt_tx();
+            }
+            self.s.field_grid = field;
+            self.reset_listening();
+            self.sync_engine();
+            self.settings_version += 1;
+        }
+    }
+
+    fn check_field_day(&mut self, now: f64) {
+        if self.s.field_grid.as_ref().is_some_and(|(_, day)| *day != now as i64 / 86_400) {
+            self.pota.expire_site();
+            self.sync_portable_grid();
+            self.notice = Some("Field day ended. Home grid restored. Confirm your site before operating again.".into());
         }
     }
 
@@ -802,7 +830,7 @@ impl Inner {
             self.sequence_epoch += 1;
         }
         s.my_call = my_call;
-        s.my_grid = self.s.my_grid.to_uppercase();
+        s.my_grid = self.s.operating_grid().to_uppercase();
         s.mode = if one_shot && s.mode == OpMode::Run { OpMode::Run } else { op };
         s.cq_parity = if self.s.tx_first { 0 } else { 1 };
         s.cq_word = self.s.cq_word.clone();
@@ -1292,7 +1320,7 @@ impl Inner {
 
     pub fn can_start(&self) -> bool {
         self.beacon.is_none() && self.super_hound.is_none() && !self.wspr_locked() && !self.on_wspr_dial() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty()
-            && self.s.my_grid.len() >= 4 && !self.tuning
+            && self.s.operating_grid().len() >= 4 && !self.tuning
             && (self.mode() != FtxMode::Ft2 || (self.ft2_tx_dial_ready() && self.ft2_tx_delay_ready()))
     }
 
@@ -1329,7 +1357,7 @@ impl Inner {
     }
 
     pub fn home(&self) -> Option<Coord> {
-        Geo::coordinate(&self.s.my_grid)
+        Geo::coordinate(self.s.operating_grid())
     }
 
     /// Where a station is: its grid if it's been heard sending one (or is in the log), else its
@@ -1407,7 +1435,7 @@ impl Inner {
         if self.s.privacy_mode {
             "••••".into()
         } else {
-            self.s.my_grid.clone()
+            self.s.operating_grid().to_owned()
         }
     }
     pub fn qso_call(&self) -> String {
@@ -1455,6 +1483,7 @@ impl Inner {
             self.wspr_stop();
             self.invalidate_receive();
         }
+        self.check_field_day(now);
         self.goals.expire(now as i64);
         if self.woke_from_sleep || self.wsjtx_running {
             self.goals.reset_preference();
@@ -1706,7 +1735,7 @@ impl Inner {
         let target = self.engine.target().cloned();
         let ctx = Jt9Context {
             my_call: self.s.my_call.clone(),
-            my_grid: self.s.my_grid.clone(),
+            my_grid: self.s.operating_grid().to_owned(),
             dx_call: target.as_ref().map(|t| t.call.clone()).unwrap_or_default(),
             dx_grid: target.as_ref().map(|t| t.grid.clone()).unwrap_or_default(),
             rx_freq: target.as_ref().map(|t| t.freq).unwrap_or(self.s.tx_freq),
@@ -2214,7 +2243,7 @@ impl Inner {
             && self.s.tx_delay <= FtxMode::TX_START && self.mode() == FtxMode::Ft8
             && !self.scout.locked() && !self.receiver_busy()
             && self.receive_identity().connected && !self.band().is_empty() && self.s.ptt_method != PttMethod::Vox
-            && Calls::is_callsign(&self.s.my_call) && qso_common::Locator::is_grid(&self.s.my_grid)
+            && Calls::is_callsign(&self.s.my_call) && qso_common::Locator::is_grid(self.s.operating_grid())
             && (simulate() || (self.sfrx.is_some() && matches!(self.rx.state(), RxState::Running(_))))
     }
 
@@ -2292,7 +2321,7 @@ impl Inner {
         } else {
             superhound::WATCHDOG
         };
-        let contact = superhound::Contact::new(candidate, Calls::clean(&self.s.my_call), self.s.my_grid.clone(),
+        let contact = superhound::Contact::new(candidate, Calls::clean(&self.s.my_call), self.s.operating_grid().to_owned(),
             freq, now, timeout);
         let plan = contact.plan(slot);
         if !contact.can_send(slot, now) {
@@ -3570,7 +3599,7 @@ impl Inner {
             ("band", q.band.clone()),
             ("freq", freq),
             ("station_callsign", self.s.my_call.to_uppercase()),
-            ("my_gridsquare", self.s.my_grid.to_uppercase()),
+            ("my_gridsquare", self.s.operating_grid().to_uppercase()),
         ]);
         if let Some(p) = self.radio.power_w() {
             fields.push(("tx_pwr", format!("{}", p as i64)));
@@ -3592,7 +3621,12 @@ impl Inner {
             adif::append(&fields, &wsjtx_log);
         }
         if self.s.lotw_upload && !simulate() {
-            self.lotw.add(&q.call, &record);
+            if self.s.field_grid.is_none() {
+                self.lotw.add(&q.call, &record);
+            } else {
+                // A saved TQSL station location can sign a field contact at the wrong QTH.
+                self.log("Field grid in use. Upload this contact with the correct LoTW station location.".to_string());
+            }
         }
         let country = self.cty.entity(&q.call).map(|e| e.name.clone());
         self.log(format!(
@@ -5173,6 +5207,77 @@ mod tests {
         assert_eq!(worked.mode, mode);
         assert_eq!(remote.mode, mode);
         station.local_log.as_ref().unwrap().flush();
+    }
+
+    #[test]
+    fn portable_site_controls_only_the_confirmed_day_and_local_log() {
+        use serde_json::json;
+        if !in_simulated_child("core::tests::portable_site_controls_only_the_confirmed_day_and_local_log") {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        settings.lotw_upload = false;
+        let mut me = Inner::new(settings, origin, jobs, decode_tx);
+        let day = files::utc_day(qso_common::now());
+        let form = json!({
+            "station":{"call":"K1ABC","grid":"FN42"}, "date":day, "grid":"CN89AB",
+            "parks":[{"park":"CA-1234","location":"CA-BC"},{"park":"CA-1235","location":"CA-BC"}],
+            "summit":"VE7/SL-001"
+        }).to_string();
+        assert!(me.pota_action("potaStart", Some(&form)).ok);
+        assert!(!me.pota_action("potaStart", Some(&form)).ok);
+        let until = Instant::now() + Duration::from_secs(10);
+        let step = |me: &mut Inner| jobs_rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap()(me);
+        while me.s.field_grid.is_none() {
+            step(&mut me);
+        }
+        assert!(!me.running && !me.tx_queued() && !me.radio.transmitting());
+        assert_eq!(me.engine.settings.my_grid, "CN89AB");
+        assert_eq!(me.shown_grid(), "CN89AB");
+        let saved = serde_json::to_value(&me.s).unwrap();
+        assert_eq!(saved["myGrid"], "FN42");
+        assert!(saved.get("fieldGrid").is_none());
+        assert!(me.pota.state(&me.s, qso_common::now(), false).is_null());
+        me.running = true;
+        assert!(!me.pota_action("potaEnd", None).ok);
+        me.running = false;
+        let partner = json!({
+            "station":{"call":"K1ABC","grid":"CN89AB"}, "call":"DL1XYZ",
+            "band":me.band(), "mode":me.mode().name(), "summit":"DM/BM-001","parks":["DE-1234"]
+        }).to_string();
+        assert!(me.pota_action("potaConfirmPartner", Some(&partner)).ok);
+        let now = qso_common::now();
+        me.log_qso(QsoRecord {
+            call: "DL1XYZ".into(), grid: "JO31".into(), sent: "-09".into(), rcvd: "+02".into(),
+            start: now, end: now, band: me.band().to_string(), mode: me.mode(), dial_hz: me.dial_hz(),
+            tx_freq: 1500, manual: true, answered_cq: true,
+        });
+        loop {
+            let records = adif::records(&files::log_path());
+            if let Some(record) = records.first() {
+                assert_eq!(records.len(), 1);
+                assert_eq!(record["my_gridsquare"], "CN89AB");
+                assert_eq!(record["my_sota_ref"], "VE7/SL-001");
+                assert!(record["my_pota_ref"].contains("CA-1234") && record["my_pota_ref"].contains("CA-1235"));
+                assert_eq!(record["sota_ref"], "DM/BM-001");
+                assert!(record["pota_ref"].contains("DE-1234"));
+                break;
+            }
+            step(&mut me);
+        }
+        me.check_field_day(now + 86_400.);
+        assert_eq!(me.engine.settings.my_grid, "FN42");
+        assert!(!me.tx_queued());
+        let recovered = crate::pota::Pota::recover_draft();
+        assert_eq!(recovered.effective_grid(&me.s, now), "FN42");
+        assert!(recovered.state(&me.s, now, true)["draft"].is_object());
+        if let Some(log) = &me.local_log {
+            log.flush();
+        }
     }
 
     #[test]

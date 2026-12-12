@@ -294,7 +294,7 @@ impl Inner {
             "local": local, "simulated": simulate(),
             "beacon": self.beacon_state(), "beaconReady": identity && beacon_reason.is_none(),
             "beaconReason": beacon_reason, "powers": crate::beacon::POWERS,
-            "call": identity.then_some(&self.s.my_call), "grid": identity.then_some(&self.s.my_grid),
+            "call": identity.then_some(&self.s.my_call), "grid": identity.then_some(self.s.operating_grid()),
             "history": visible.then(|| self.wspr_history.snapshot()),
             "reports": identity.then(|| self.wspr_reports.snapshot()), "active": self.wspr_state(qso_common::now(), true),
             "ready": reason.is_empty(), "reason": reason, "dialHz": dial,
@@ -316,7 +316,7 @@ impl Inner {
             );
         };
         if options.upload && (simulate() || self.s.privacy_mode || options.call != self.s.my_call
-            || options.grid != self.s.my_grid || wspr_history::call(&options.call).is_none()
+            || options.grid != self.s.operating_grid() || wspr_history::call(&options.call).is_none()
             || wspr_history::grid(&options.grid).is_none())
         {
             return ActionResult::fail("WSPRnet requires a live station and the confirmed callsign and locator.");
@@ -517,7 +517,7 @@ impl Inner {
             if self.wspr.as_ref().is_some_and(|s| s.upload) && !self.s.privacy_mode && !simulate()
                 && !qso_common::Calls::same(&self.s.my_call, &observation.call)
             {
-                if let Err(reason) = self.wspr_reports.upload(&self.s.my_call, &self.s.my_grid, observation.clone()) {
+                if let Err(reason) = self.wspr_reports.upload(&self.s.my_call, self.s.operating_grid(), observation.clone()) {
                     self.log(reason);
                 }
             }

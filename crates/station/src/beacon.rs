@@ -414,7 +414,7 @@ impl Inner {
             "Stop operating and release WSJT-X before starting WSPR."
         } else if self.s.ptt_method == PttMethod::Vox {
             "Select CAT, RTS or DTR PTT before starting WSPR."
-        } else if !wspr::valid_message(&self.s.my_call, &grid4(&self.s.my_grid), 0) {
+        } else if !wspr::valid_message(&self.s.my_call, &grid4(self.s.operating_grid()), 0) {
             "Set a standard WSPR callsign and Maidenhead locator in Settings."
         } else if !simulate() && (!input_running(&self.rx) || self.s.audio_out.trim().is_empty()) {
             "Check the radio's audio input and output before starting WSPR."
@@ -435,7 +435,7 @@ impl Inner {
         if let Err(reason) = self.beacon_readiness() {
             return ActionResult::fail(reason);
         }
-        if request.call != self.s.my_call || request.grid != grid4(&self.s.my_grid) {
+        if request.call != self.s.my_call || request.grid != grid4(self.s.operating_grid()) {
             return ActionResult::fail("The confirmed WSPR callsign or grid no longer matches station Settings.");
         }
         let Some(reading) = self.radio.receive_reading().filter(|r| r.hz == request.dial_hz) else {

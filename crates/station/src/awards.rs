@@ -436,7 +436,7 @@ impl View {
         Self {
             local,
             hidden: me.s.privacy_mode,
-            scope: (me.s.my_call.trim().to_ascii_uppercase(), me.s.my_grid.trim().to_ascii_uppercase()),
+            scope: (me.s.my_call.trim().to_ascii_uppercase(), me.s.operating_grid().trim().to_ascii_uppercase()),
             loading,
             log,
             entities: me.goals.award_entities(),

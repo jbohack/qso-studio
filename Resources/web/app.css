@@ -918,18 +918,38 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 }
 
 /* Parks on the Air */
-.pota-dash { margin-bottom: 8px; }
-.pota-content { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
-.pota-content[hidden] { display: none; }
-.pota-card { display: grid; gap: 12px; padding: 14px; min-width: 0; }
+.pota-dash { border-inline-start: 3px solid var(--accent); }
+.pota-dash summary { cursor: pointer; font-weight: 650; overflow-wrap: anywhere; }
+.pota-dash-body { display: grid; gap: 8px; margin: 10px 0; }
+.pota-content, .portable-workspace { display: grid; gap: 12px; align-items: start; }
+.portable-workspace { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.pota-history-card { grid-column: 1 / -1; }
+.pota-card { display: grid; gap: 12px; padding: 14px; min-width: 0; margin: 0; }
 .pota-card h2 { font-size: 17px; margin: 0; }
-.pota-card form { display: grid; gap: 10px; }
+.pota-card form, .pota-park-rows { display: grid; gap: 10px; }
 .pota-card form > .btn, .pota-card > .btn { justify-self: start; }
 .pota-fields, .pota-actions { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; }
 .pota-fields { align-items: flex-end; }
-.pota-fields label { flex: 1 1 110px; min-width: 0; display: grid; gap: 4px; }
+.pota-fields label { flex: 1 1 125px; min-width: 0; display: grid; gap: 4px; }
+.pota-fields .search { min-width: 0; width: 100%; }
 .pota-current:empty { display: none; }
-.pota-current progress { display: block; width: 100%; height: 12px; margin-top: 8px; accent-color: var(--accent); }
+.pota-activation { border-block-start: 3px solid var(--accent); }
+.pota-progress { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 8px; }
+.pota-progress-card, .pota-draft, .pota-preview {
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px;
+}
+.pota-progress-card, .pota-draft { display: grid; gap: 6px; min-width: 0; background: var(--card2); }
+.pota-progress-heading, .pota-preview-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
+.pota-progress-heading > span { font-variant-numeric: tabular-nums; }
+.pota-progress progress { display: block; width: 100%; height: 8px; accent-color: var(--accent); }
+.pota-message { padding: 8px 10px; border-inline-start: 3px solid var(--accent); background: var(--card2); overflow-wrap: anywhere; }
+.pota-message.error { border-color: var(--warn); }
+.pota-preview { display: grid; gap: 10px; min-width: 0; }
+.pota-preview > .btn { justify-self: start; }
+.pota-preview-head h3 { margin: 0; }
+.pota-preview ul { margin: 0; padding-inline-start: 20px; }
+.pota-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; max-height: 280px; overflow: auto; background: var(--card2); padding: 10px; }
+.pota-history-group + .pota-history-group { margin-top: 12px; }
 .pota-list { display: grid; gap: 6px; max-height: 450px; overflow: auto; scrollbar-gutter: stable; }
 .pota-list-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; padding: 8px 4px; border-bottom: 1px solid var(--line); }
 .pota-list-row:last-child { border-bottom: 0; }
@@ -937,7 +957,7 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 .pota-site { color: var(--accent); }
 #potaRosterNotice { flex-basis: 100%; }
 @media (max-width: 760px) {
-  .pota-content { grid-template-columns: minmax(0, 1fr); }
+  .portable-workspace { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* ---------- WSPR ---------- */

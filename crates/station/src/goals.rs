@@ -29,7 +29,7 @@ struct Station {
 
 impl Station {
     fn from_settings(s: &Settings) -> Self {
-        Self { call: s.my_call.trim().to_ascii_uppercase(), grid: s.my_grid.trim().to_ascii_uppercase() }
+        Self { call: s.my_call.trim().to_ascii_uppercase(), grid: s.operating_grid().trim().to_ascii_uppercase() }
     }
 
     fn ready(&self) -> bool {
