@@ -141,10 +141,7 @@ impl History {
     }
 
     pub(crate) fn record(&self, obs: Observation) {
-        if !matches!(
-            self.queue.as_ref().map(|queue| queue.try_send(obs)),
-            Some(Ok(()))
-        ) {
+        if !self.queue.as_ref().is_some_and(|queue| queue.try_send(obs).is_ok()) {
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
             self.shared.version.fetch_add(1, Ordering::Release);
         }

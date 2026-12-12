@@ -15,7 +15,6 @@ struct Work {
     period: Period,
     generation: u64,
     sequence: u64,
-    native: bool,
     samples: Vec<f32>,
 }
 
@@ -25,7 +24,6 @@ pub(crate) struct AudioRx {
     pub(crate) generation: u64,
     pub(crate) version: u64,
     pub(crate) failed: bool,
-    pub(crate) fallback: bool,
     pub(crate) rows: VecDeque<Value>,
 }
 
@@ -49,16 +47,11 @@ impl AudioRx {
                     period,
                     generation,
                     sequence,
-                    native,
                     samples,
                 } in work
                 {
                     let at = period.receiver.mode.start_of_slot(period.slot);
-                    let (rows, verification) = if native {
-                        qso_ftx::superfox::decode_frame(&samples)
-                    } else {
-                        (Vec::new(), None)
-                    };
+                    let (rows, verification) = qso_ftx::superfox::decode_frame(&samples);
                     // Give the native result priority. The helper can't distinguish free
                     // text from structured call/report records, so it never drives Tx.
                     let use_fallback = rows.is_empty() && fallback.is_some();
@@ -74,7 +67,7 @@ impl AudioRx {
                             period,
                             sequence,
                             generation,
-                            native && !use_fallback,
+                            !use_fallback,
                             output,
                             verification,
                         );
@@ -92,7 +85,6 @@ impl AudioRx {
             generation: 0,
             version: 0,
             failed: bad_fallback,
-            fallback: helper_available,
             rows: VecDeque::new(),
         }))
     }
@@ -115,7 +107,6 @@ impl AudioRx {
         period: Period,
         sequence: u64,
         samples: Vec<f32>,
-        native: bool,
     ) {
         if !eligible(&period) {
             return;
@@ -126,7 +117,6 @@ impl AudioRx {
                 period,
                 generation: self.generation,
                 sequence,
-                native,
                 samples,
             })
             .is_err()

@@ -215,7 +215,7 @@ impl Inner {
     }
 
     pub(crate) fn wspr_locked(&self) -> bool {
-        self.wspr.is_some()
+        self.wspr.is_some() && self.beacon.is_none()
     }
 
     pub(crate) fn wspr_blocks(&self, action: &str, value: Option<&str>) -> bool {
@@ -277,7 +277,7 @@ impl Inner {
         if self.s.privacy_mode {
             return Value::Null;
         }
-        self.wspr.as_ref().map_or(Value::Null, |session| json!({
+        self.wspr.as_ref().filter(|_| self.beacon.is_none()).map_or(Value::Null, |session| json!({
             "phase": session.phase(now), "upload": session.upload, "dialHz": session.dial, "start": session.start, "end": session.end,
             "periodStart": session.pending.unwrap_or(session.next), "periods": session.periods, "skipped": session.skipped,
         }))
@@ -288,9 +288,12 @@ impl Inner {
         let identity = visible && local;
         let dial = self.radio.dial_hz();
         let reason = self.wspr_issue(dial).err().unwrap_or_default();
+        let beacon_reason = identity.then(|| self.beacon_readiness().err()).flatten();
         let dial_reason = self.wspr_dial_readiness().err().unwrap_or_default();
         json!({
             "local": local, "simulated": simulate(),
+            "beacon": self.beacon_state(), "beaconReady": identity && beacon_reason.is_none(),
+            "beaconReason": beacon_reason, "powers": crate::beacon::POWERS,
             "call": identity.then_some(&self.s.my_call), "grid": identity.then_some(&self.s.my_grid),
             "history": visible.then(|| self.wspr_history.snapshot()),
             "reports": identity.then(|| self.wspr_reports.snapshot()), "active": self.wspr_state(qso_common::now(), true),
@@ -371,6 +374,22 @@ impl Inner {
         ActionResult::ok()
     }
 
+    /// A beacon owns the radio lease. Its receive periods use the same bounded
+    /// decoder and history as monitoring, without a second CAT lock or uploads.
+    pub(crate) fn wspr_between_frames(&mut self, read: ReceiveReading, start: i64, end: i64) -> std::io::Result<()> {
+        if self.wspr_decoder.is_none() {
+            self.wspr_decoder = Some(Decoder::start(&self.rx)?);
+        }
+        self.wspr_reports.cancel_uploads();
+        self.wspr_version = self.wspr_version.wrapping_add(1);
+        self.wspr_rows.clear();
+        self.wspr = Some(WsprSession {
+            id: self.wspr_version, dial: read.hz, generation: read.generation, start, end,
+            upload: false, previous: qso_common::now(), next: start, pending: None, periods: 0, skipped: 0,
+        });
+        Ok(())
+    }
+
     pub(crate) fn wspr_stop(&mut self) {
         self.wspr_reports.cancel_uploads();
         self.wspr_finish("WSPR listening stopped. Operating remains stopped.");
@@ -379,7 +398,11 @@ impl Inner {
     fn wspr_finish(&mut self, reason: &str) {
         if self.wspr.take().is_some() {
             self.wspr_version = self.wspr_version.wrapping_add(1);
-            self.radio.end_receive_only();
+            if self.beacon.is_some() {
+                self.beacon_stop();
+            } else {
+                self.radio.end_receive_only();
+            }
             self.reset_listening();
             self.log(reason);
         }
@@ -397,11 +420,11 @@ impl Inner {
     pub(crate) fn wspr_tick(&mut self, now: f64) {
         if self.wspr.as_ref().is_some_and(|session| {
             self.s.privacy_mode
-                || self.receiver_busy()
+                || (self.beacon.is_none() && self.receiver_busy())
                 || (!simulate() && !matches!(self.rx.state(), RxState::Running(_)))
-                || !self.radio.receive_reading().is_some_and(|read| {
+                || (self.beacon.is_none() && !self.radio.receive_reading().is_some_and(|read| {
                     read.hz == session.dial && read.generation == session.generation
-                })
+                }))
         }) {
             self.wspr_finish("WSPR stopped because the receiver, dial or audio input changed.");
         }
@@ -450,7 +473,9 @@ impl Inner {
         if session.slot_due(now, self.rx.newest_time()) {
             let utc = session.next;
             session.next += PERIOD;
-            if decoder.busy || now >= (utc + PERIOD) as f64 + MAX_CLOCK_STEP {
+            if self.beacon.as_ref().is_some_and(|beacon| beacon.reserves_period(utc)) {
+                // Even an aborted transmission is never evidence of a quiet band.
+            } else if decoder.busy || now >= (utc + PERIOD) as f64 + MAX_CLOCK_STEP {
                 session.skipped += 1;
             } else if decoder
                 .send(Job {

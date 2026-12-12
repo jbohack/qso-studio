@@ -106,9 +106,10 @@ impl ExactPlayback {
 /// A transmission waiting for, or being played by, the callback.
 pub(crate) struct Scheduled {
     pub(crate) seq: u64,
-    pub(crate) samples: Vec<f32>,
+    pub(crate) samples: Arc<Vec<f32>>,
     pub(crate) at: f64,
     exact: Option<Arc<ExactPlayback>>,
+    permit: Option<Arc<AtomicBool>>,
 }
 
 struct Playing {
@@ -146,10 +147,24 @@ impl Player {
         let n = out.len();
         let mut report = None;
         let mut o = 0usize;
+        if let Some(permit) = &c.s.permit {
+            if let Some(pos) = c.pos {
+                // A WSPR frame must stay on the original UTC clock and behind
+                // live authorization to transmit.
+                if !permit.load(Ordering::Acquire) || (utc0 - (c.s.at + pos as f64 / sr)).abs() > 0.25 {
+                    self.current = None;
+                    return None;
+                }
+            }
+        }
         if c.pos.is_none() {
             let offset = ((c.s.at - utc0) * sr).round() as i64;
             if offset >= n as i64 {
                 return None; // not yet
+            }
+            if c.s.permit.as_ref().is_some_and(|permit| offset < 0 || !permit.load(Ordering::Acquire)) {
+                self.current = None;
+                return None;
             }
             let (start_frame, skip) = if let Some(exact) = &c.s.exact {
                 if !exact.start((-offset).max(0) as f64 / sr) {
@@ -273,7 +288,10 @@ impl Shared {
         self.playing.store(false, Ordering::SeqCst);
     }
 
-    fn schedule(&self, gen: u64, previous_seq: u64, samples: Vec<f32>, at: f64, exact: Option<Arc<ExactPlayback>>) -> bool {
+    fn schedule(
+        &self, gen: u64, previous_seq: u64, samples: Arc<Vec<f32>>, at: f64, exact: Option<Arc<ExactPlayback>>,
+        permit: Option<Arc<AtomicBool>>,
+    ) -> bool {
         let d = lock(&self.data);
         if gen != self.gen.load(Ordering::SeqCst) || !self.is_open_locked(&d) {
             return false;
@@ -283,7 +301,7 @@ impl Shared {
             return false;
         }
         let seq = self.stop_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        *pending = Some(Scheduled { seq, samples, at, exact });
+        *pending = Some(Scheduled { seq, samples, at, exact, permit });
         true
     }
 
@@ -488,7 +506,15 @@ impl TxAudio {
         }
         let g = gain.clamp(0.0, 1.0);
         let scaled = samples.iter().map(|v| v * g).collect();
-        self.shared.schedule(gen, previous_seq, scaled, at, exact)
+        self.shared.schedule(gen, previous_seq, Arc::new(scaled), at, exact, None)
+    }
+
+    /// Queue a pre-scaled complete frame. If key-up isn't authorized when the
+    /// first audio buffer is due, or the start is already past, discard it.
+    pub fn play_complete(&self, samples: Arc<Vec<f32>>, at: f64, permit: Arc<AtomicBool>) -> bool {
+        let gen = self.shared.gen.load(Ordering::SeqCst);
+        let previous_seq = self.shared.stop_seq.load(Ordering::SeqCst);
+        self.shared.schedule(gen, previous_seq, samples, at, None, Some(permit))
     }
 
     /// Stops what's playing (and what's scheduled).
@@ -722,7 +748,7 @@ mod tests {
     use super::*;
 
     fn sched(seq: u64, n: usize, at: f64) -> Scheduled {
-        Scheduled { seq, samples: (1..=n).map(|i| i as f32).collect(), at, exact: None }
+        Scheduled { seq, samples: Arc::new((1..=n).map(|i| i as f32).collect()), at, exact: None, permit: None }
     }
 
     /// Runs the player over buffers of `frames` starting at `utc0`, returning the whole output.
@@ -757,6 +783,40 @@ mod tests {
         assert!((reps[0].started - (t0 + 0.5)).abs() < 1e-6);
         assert_eq!(reps[0].skipped_samples, 0);
         assert!(!p.is_playing());
+    }
+
+    #[test]
+    fn beacon_audio_requires_a_live_permit_and_a_complete_start() {
+        let permit = Arc::new(AtomicBool::new(false));
+        let complete_frame = || {
+            let mut frame = sched(1, 500, 101.0);
+            frame.permit = Some(permit.clone());
+            frame
+        };
+        let mut player = Player::default();
+        player.update(Some(complete_frame()), 1);
+        let (out, reports) = run(&mut player, 100.995, 12_000.0, 50, 1);
+        assert!(out.iter().all(|v| *v == 0.0) && reports.is_empty());
+        assert!(player.is_playing());
+        let (out, reports) = run(&mut player, 101.0, 12_000.0, 50, 1);
+        assert!(out.iter().all(|v| *v == 0.0) && reports.is_empty());
+        assert!(!player.is_playing());
+
+        permit.store(true, Ordering::Release);
+        player.update(Some(complete_frame()), 1);
+        let (out, reports) = run(&mut player, 101.1, 12_000.0, 100, 1);
+        assert!(out.iter().all(|v| *v == 0.0) && reports.is_empty());
+        assert!(!player.is_playing());
+
+        player.update(Some(complete_frame()), 1);
+        let (out, reports) = run(&mut player, 100.995, 12_000.0, 100, 1);
+        assert_eq!(&out[58..63], &[0.0, 0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(reports[0].started, 101.0);
+        assert_eq!(reports[0].skipped_samples, 0);
+        permit.store(false, Ordering::Release);
+        let (out, reports) = run(&mut player, 101.0 + 40.0 / 12_000.0, 12_000.0, 100, 1);
+        assert!(out.iter().all(|v| *v == 0.0) && reports.is_empty());
+        assert!(!player.is_playing());
     }
 
     #[test]
@@ -865,11 +925,11 @@ mod tests {
         let gen = tx.shared.gen.load(Ordering::SeqCst);
         let seq = tx.shared.stop_seq.load(Ordering::SeqCst);
         tx.stop();
-        assert!(!tx.shared.schedule(gen, seq, vec![0.5; 10], 101.0, None));
+        assert!(!tx.shared.schedule(gen, seq, Arc::new(vec![0.5; 10]), 101.0, None, None));
         reset(&tx.shared);
         initialize_output();
         let seq = tx.shared.stop_seq.load(Ordering::SeqCst);
-        assert!(!tx.shared.schedule(gen, seq, vec![0.5; 10], 101.0, None));
+        assert!(!tx.shared.schedule(gen, seq, Arc::new(vec![0.5; 10]), 101.0, None, None));
         tx.shared.stream_error(gen, cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
         assert!(tx.is_open());
         assert!(tx.play(&[0.5; 10], 101.0, 1.0));

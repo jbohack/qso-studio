@@ -132,10 +132,18 @@ impl Handler for Api {
         if !local && (!me.s.web_enabled || !remote_control(action, value)) {
             return ActionResult::fail("Use QSO Studio on the station computer to change this");
         }
+        if me.beacon.is_some() && !beacon_action_allowed(action, value) {
+            return ActionResult::fail("Stop the WSPR beacon before changing station controls.");
+        }
         if me.wspr_blocks(action, value) {
             return ActionResult::fail("Stop WSPR before changing station controls.");
         }
         match action {
+            "beaconStart" if local => return me.beacon_start(value),
+            "beaconStop" if value.is_none() => {
+                me.beacon_stop();
+                return ActionResult::ok();
+            }
             "wsprDial" => return me.wspr_dial(value),
             "wsprReports" => return me.wspr_lookup(value),
             "wsprStart" => return me.wspr_start(value),
@@ -215,11 +223,17 @@ impl Handler for Api {
     }
 }
 
+/// The immediate stop controls and privacy activation remain available at all times.
+fn beacon_action_allowed(action: &str, value: Option<&str>) -> bool {
+    matches!(action, "beaconStop" | "halt" | "stop" | "disconnect" | "dismissNotice" | "dismissSwr")
+        || (action == "set" && value == Some("privacyMode=1"))
+}
+
 /// The phone can operate a configured station. New actions and settings stay local
 /// until explicitly reviewed for use from the network.
 fn remote_control(action: &str, value: Option<&str>) -> bool {
     match action {
-        "wsprStop" if value.is_none() => true,
+        "wsprStop" | "beaconStop" if value.is_none() => true,
         "goalActivate" | "goalPause" | "scoutStop" => true,
         "set" => matches!(value.and_then(|s| s.split_once('=')).map(|(key, _)| key),
             Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "maxCallsFT2" | "watchdogMinutes" | "rosterMinutes"
@@ -468,7 +482,8 @@ impl Inner {
             "running": self.running, "manual": self.s.manual_control, "opMode": self.op_mode().id(),
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
-            "startWhy": if self.can_start() { "" } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity" } else if self.wspr_locked() { "Stop WSPR before operating" } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial" } else if self.ft2.is_some() { "Stop FT2 receive-only listening first" }
+            "beacon": self.beacon_state(),
+            "startWhy": if self.can_start() { "" } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT" } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity" } else if self.wspr_locked() { "Stop WSPR before operating" } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial" } else if self.ft2.is_some() { "Stop FT2 receive-only listening first" }
                 else if !self.radio_connected() { "Connect the radio to transmit" }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial" }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2" }
@@ -828,6 +843,9 @@ impl Inner {
         if self.shutting_down {
             return ActionResult::fail("QSO Studio is shutting down");
         }
+        if self.beacon.is_some() && !beacon_action_allowed(action, value) {
+            return ActionResult::fail("Stop the WSPR beacon before changing station controls.");
+        }
         if self.wspr_blocks(action, value) {
             return ActionResult::fail("Stop WSPR before changing station controls.");
         }
@@ -1156,6 +1174,7 @@ impl Inner {
                     if self.super_hound.is_some() {
                         self.halt_tx();
                     }
+                    self.beacon_stop();
                     self.ft2_stop();
                     self.wspr_clear();
                     if let Some(rx) = &mut self.sfrx { rx.clear(); }

@@ -593,7 +593,7 @@ function renderDash() {
     fill(sub, "t" + s.tuner.seconds + s.tuner.swr, () => [`${s.tuner.seconds} s` + (s.tuner.swr > 0 ? ` · SWR ${s.tuner.swr.toFixed(1)}` : "") + " · QSO Studio waits until it's done"]);
   } else if (s.tuner.result && !s.transmitting) {
     fill(sub, "r" + s.tuner.result, () => [h("span", { class: s.tuner.resultWarn ? "warn" : "ok", text: s.tuner.result })]);
-  } else if (s.transmitting || (s.running && s.txText)) {
+  } else if (!wspr && (s.transmitting || (s.running && s.txText))) {
     fill(sub, "x" + s.transmitting + s.txText, () => [s.transmitting ? "Sending " : "Next ",
       h("span", { class: "sending" + (s.transmitting ? " tx" : ""), text: s.txText })]);
   } else if (s.ft2) {
@@ -1481,7 +1481,7 @@ function renderExternalDecodes() {
         : "Optional external receivers use QSOSTUDIO_WSJTX_UDP_PORT for FT2 and QSOSTUDIO_SUPERFOX_ALL for WSJT-X SuperFox.";
   const sfAudio = !S.privacy && data?.sfrxEnabled
     ? data.sfrxFailed ? "The optional WSJT-X sfrx helper failed or the decoder is busy."
-      : sh?.enabled ? "Local SuperFox listens in even FT8 periods near 750 Hz." : "" : "";
+      : sh?.enabled ? "Local SuperFox listens in even FT8 periods near 750 Hz." : "Native SuperFox reception runs while idle in FT8." : "";
   $("externalDecodeHint").textContent = join(sfAudio, !S.privacy && data?.superFoxRxEnabled ? "SuperFox from WSJT-X ALL.TXT." : "",
     !S.privacy && !data?.port && (data?.superFoxRxEnabled || sh?.enabled) ? "" : hint);
   const rows = data?.rows || [];
@@ -3911,11 +3911,11 @@ async function startWsprBeacon(event) {
     S.station.call === call && S.station.grid?.slice(0, 4) === grid;
   if (!valid()) return;
   if (await confirmWspr({
-    title: "Enable WSPR beacon transmissions?",
+    title: wsprData.simulated ? "Simulate a WSPR beacon?" : "Enable WSPR beacon transmissions?",
     text: join(call, grid, dialLabel(dialHz), plan.hz + " Hz audio", plan.dbm + " dBm",
       "Every " + (100 / plan.percent) + " slots", (2 * plan.periods) + " min session"),
-    msg: "Confirm the radio is in USB or data USB, with split, RIT, XIT and VOX off. Set its actual transmit power to match the declared level. QSO Studio leaves the radio’s power setting alone.\n\nEach transmission lasts about 110.6 seconds. Check your station can handle that duty, use adequate cooling and supervise the complete session.",
-    label: "Confirm and enable beacon", danger: true,
+    msg: "Confirm the radio is in USB or data USB, with split, RIT, XIT and VOX off. Set its actual transmit power to match the declared level. QSO Studio leaves the radio’s power setting alone.\n\nThe first period transmits for about 110.6 seconds. The selected interval limits repeats, so a short session can have a higher duty cycle. Check your station can handle that duty, use adequate cooling and supervise the complete session.",
+    label: wsprData.simulated ? "Start simulated beacon" : "Confirm and enable beacon", danger: true,
   }, valid)) {
     if (await changeWspr("beaconStart", plan)) $("wsprBeaconPower").value = "";
   }
@@ -3924,7 +3924,7 @@ async function startWsprBeacon(event) {
 async function lookupWsprReports() {
   const call = wsprData?.call;
   const valid = () => wsprCanChange() && !!call && call === wsprData.call && call === S.station.call &&
-    !wsprData.reports?.busy && !wsprReportPending;
+    !wsprData.simulated && !S.beacon && !wsprData.reports?.busy && !wsprReportPending;
   if (!valid() || !await confirmWspr({
     title: "Look up reception reports?",
     text: "QSO Studio will send " + call + " to WSPR.live to look up stations that reported hearing your beacon.",
@@ -3979,6 +3979,8 @@ function renderWspr() {
   $("wsprStartField").hidden = $("wsprStartKind").value !== "later";
   $("wsprStopField").hidden = $("wsprStopKind").value !== "later";
   $("wsprRxConfig").disabled = !available || locked;
+  $("wsprUpload").disabled = !!d?.simulated;
+  if (d?.simulated) $("wsprUpload").checked = false;
   $("wsprOptions").hidden = locked;
 
   const status = $("wsprPhase");
@@ -4002,7 +4004,7 @@ function renderWspr() {
   if (rx) guidance = join(
     rx.start && rx.phase === "scheduled" ? "Start " + wsprUtc(rx.start) : "", rx.end ? "Stop " + wsprUtc(rx.end) : "",
     plural(rx.periods, "completed slot"), rx.skipped ? plural(rx.skipped, "skipped slot") : "");
-  else if (beacon) guidance = "Receive monitoring is paused during the beacon session.";
+  else if (beacon) guidance = "Listening between transmissions. Spots stay local during beacon operation.";
   else if (hidden) guidance = "Turn off Privacy mode to start WSPR.";
   else if (!d || wsprError) guidance = wsprError ? "Can’t load WSPR status. Retrying…" : "Reading station status…";
   else if (!d.local) guidance = "Start a listening session on the station computer.";
@@ -4015,7 +4017,7 @@ function renderWspr() {
   setText($("wsprGuidance"), guidance);
   drawWsprClock();
 
-  setText($("wsprBeaconState"), beacon?.phase === "transmitting" ? "On air" : beacon ? "Enabled" : "Off");
+  setText($("wsprBeaconState"), beacon?.phase === "transmitting" ? (d?.simulated ? "Simulated Tx" : "On air") : beacon ? "Enabled" : "Off");
   $("wsprBeaconState").classList.toggle("wspr-tx", beacon?.phase === "transmitting");
   $("wsprBeaconOptions").hidden = locked || !d?.local || hidden;
   $("wsprBeaconStopRow").hidden = !beacon;
@@ -4044,11 +4046,13 @@ function renderWspr() {
   setText($("wsprDecodeCount"), decoded.length ? join(live.length ? "Current decodes" : "Last 24 hours", plural(decoded.length, "spot")) : "");
   renderWsprTable("wsprDecodedRows", decoded, false, hidden ? "Decodes are hidden in Privacy mode." : rx ? "Waiting for decodes from a complete slot." : "No WSPR decodes yet.");
   const lookingUp = reports?.busy || wsprReportPending;
-  $("wsprReportLookup").disabled = !available || !d?.call || !!lookingUp;
+  $("wsprReportLookup").disabled = !available || !d?.call || !!lookingUp || !!d?.simulated || !!beacon;
   const reportSummary = reportRows.length ? plural(reportRows.length, "report") + " from WSPR.live"
     : !reports?.error && wsprReportCall === d?.call ? "No reception reports found." : "";
   setText($("wsprReportStatus"), hidden ? "Report lookup and display are unavailable in Privacy mode."
     : !d ? "" : !d.local ? "Request reports on the station computer."
+      : d.simulated ? "Uploads and report lookups are disabled in a dry run."
+      : beacon ? "Look up reception reports after the beacon session."
       : lookingUp ? "Looking up reports on WSPR.live…"
         : join(reports?.error, reportSummary, reports?.uploaded ? plural(reports.uploaded, "spot") + " uploaded to WSPRnet" : "",
           reports?.failed ? plural(reports.failed, "upload failure") : ""));

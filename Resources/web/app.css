@@ -909,7 +909,9 @@ a.qrz:hover, a.qrz:focus-visible { color: var(--accent); text-decoration: underl
 html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-empty .btn,
     .goal-fields input, .goal-fields textarea, .goal-fields select, .goal-check, .contact-goal .btn) { min-height: 44px; }
 @media (max-width: 480px) {
-  #dashGoal { font-size: 0; }
+  #dashGoal { font-size: 0; max-width: 55%; }
+  #bMode, #modeSeg { flex-wrap: wrap; }
+  #bMode button, #modeSeg button { padding-inline: 7px; font-size: 13px; }
   #dashGoal::after { content: attr(data-compact); font-size: 13.5px; }
   .goal-fields { grid-template-columns: minmax(0, 1fr); }
   .goal-card-head { flex-wrap: wrap; }
@@ -943,7 +945,7 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 
 /* ---------- WSPR ---------- */
 
-.wspr-dash { min-height: 44px; margin-bottom: 10px; }
+.wspr-dash { min-height: 44px; }
 .wspr-dash.wspr-active { color: var(--accent); font-weight: 650; }
 .wspr-layout {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px;

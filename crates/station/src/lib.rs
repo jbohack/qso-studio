@@ -4,6 +4,7 @@
 
 pub mod api;
 mod awards;
+mod beacon;
 pub mod core;
 mod diagnostics;
 mod external_rx;

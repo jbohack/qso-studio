@@ -301,6 +301,8 @@ fn uptime() -> f64 {
 
 pub struct Inner {
     ft2_active_dial: Option<u64>,
+    pub(crate) beacon: Option<crate::beacon::Beacon>,
+    pub(crate) beacon_cooldown: Option<Instant>,
     pub(crate) ft2: Option<crate::ft2_monitor::Monitor>,
     pub(crate) ft2_version: u64,
     pub(crate) wspr: Option<crate::wspr::WsprSession>,
@@ -437,6 +439,8 @@ impl Inner {
             Radio::new()
         };
         let mut me = Inner {
+            beacon: None,
+            beacon_cooldown: None,
             ft2: None,
             ft2_active_dial: None,
             ft2_version: 0,
@@ -985,7 +989,7 @@ impl Inner {
     }
 
     pub(crate) fn receiver_busy(&self) -> bool {
-        self.super_hound.is_some() || self.running || self.engine.running() || self.engine.target().is_some() || self.engine.plan().is_some()
+        self.beacon.is_some() || self.super_hound.is_some() || self.running || self.engine.running() || self.engine.target().is_some() || self.engine.plan().is_some()
             || self.tx_queued() || self.tx.is_playing() || self.radio.transmitting() || self.tuning || self.tuner_busy()
             || self.tuner_requested_at.is_some() || self.swr_alert.is_some() || self.wsjtx_running
     }
@@ -1293,7 +1297,7 @@ impl Inner {
     }
 
     pub fn can_start(&self) -> bool {
-        self.super_hound.is_none() && self.ft2.is_none() && !self.wspr_locked() && !self.on_wspr_dial() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty()
+        self.beacon.is_none() && self.super_hound.is_none() && self.ft2.is_none() && !self.wspr_locked() && !self.on_wspr_dial() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty()
             && self.s.my_grid.len() >= 4 && !self.tuning
             && (self.mode() != FtxMode::Ft2 || (self.ft2_tx_dial_ready() && self.ft2_tx_delay_ready()))
     }
@@ -1453,6 +1457,7 @@ impl Inner {
         }
         let now = qso_common::now();
         if self.woke_from_sleep {
+            self.beacon_stop();
             self.ft2_stop();
             self.wspr_stop();
             self.invalidate_receive();
@@ -1471,6 +1476,11 @@ impl Inner {
         if !simulate() {
             self.check_tx_output();
         }
+        if self.on_wspr_dial() && (self.running || self.tx_queued()) && self.beacon.is_none() {
+            self.halt_tx();
+            self.log("QSO stopped after the radio moved to a WSPR preset.");
+        }
+        self.beacon_tick(qso_common::now());
         self.scout_tick(now);
         self.ft2_tick(now);
         self.wspr_tick(now);
@@ -1508,7 +1518,7 @@ impl Inner {
         self.watch_radio();
         self.watch_band();
         let receiver = self.receive_identity();
-        let interrupted = self.tuning || self.tuner_busy() || t || self.radio.transmitting_on_its_own();
+        let interrupted = self.beacon.is_some() || self.tuning || self.tuner_busy() || t || self.radio.transmitting_on_its_own();
         self.reception.observe(receiver, now, interrupted);
         self.super_hound_tick(now);
         // Keep "running" in step with the sequencer (it can stop by itself).
@@ -1531,14 +1541,14 @@ impl Inner {
             if self.processed.len() > 200 {
                 self.processed.retain(|s| *s > slot - 100);
             }
-            if self.ft2.is_none() && !self.wspr_locked() {
+            if self.beacon.is_none() && self.ft2.is_none() && !self.wspr_locked() {
                 self.finish_slot(slot, m);
             }
         }
         if now - self.last_follow > 3.0 {
             self.last_follow = now;
             self.follow_wsjtx();
-            if self.s.lotw_upload && !simulate() && !self.scout.locked() {
+            if self.beacon.is_none() && self.s.lotw_upload && !simulate() && !self.scout.locked() {
                 self.lotw.pump(&self.s.lotw_location, false);
             }
             if let Some(t) = self.tune_started {
@@ -1683,7 +1693,7 @@ impl Inner {
         if super_hound {
             if self.superfox_permitted(period) {
                 if let Some(rx) = &mut self.sfrx {
-                    rx.submit(period, self.sequence_epoch, samples, true);
+                    rx.submit(period, self.sequence_epoch, samples);
                 }
             }
             return;
@@ -1727,9 +1737,7 @@ impl Inner {
             dx_freq: target.as_ref().map(|t| t.freq),
             ctx,
             use_jt9: self.use_jt9,
-            sfrx_generation: self.sfrx.as_ref().filter(|rx| {
-                rx.fallback && self.superfox_permitted(period)
-            }).map(|rx| rx.generation),
+            sfrx_generation: self.sfrx.as_ref().filter(|_| self.superfox_permitted(period)).map(|rx| rx.generation),
         };
         if self.decode_tx.try_send(job).is_err() {
             self.diagnostics.skipped(m);
@@ -1777,7 +1785,7 @@ impl Inner {
         if same_sequence && self.superfox_permitted(period) {
             if let (Some(rx), Some((generation, audio))) = (&mut self.sfrx, samples) {
                 if rx.generation == generation {
-                    rx.submit(period, self.sequence_epoch, audio, false);
+                    rx.submit(period, self.sequence_epoch, audio);
                 }
             }
         }
@@ -2210,7 +2218,7 @@ impl Inner {
     // MARK: Super Hound
 
     pub(crate) fn super_hound_available(&self) -> bool {
-        !self.shutting_down && !self.s.privacy_mode && !self.wspr_locked() && !self.on_wspr_dial()
+        !self.shutting_down && !self.s.privacy_mode && self.beacon.is_none() && !self.wspr_locked() && !self.on_wspr_dial()
             && self.s.tx_delay <= FtxMode::TX_START && self.mode() == FtxMode::Ft8
             && self.ft2.is_none() && !self.scout.locked() && !self.receiver_busy()
             && self.receive_identity().connected && !self.band().is_empty() && self.s.ptt_method != PttMethod::Vox
@@ -2482,6 +2490,7 @@ impl Inner {
     /// Stops the automation. A transmission already on the air finishes (as in WSJT-X); one that
     /// hasn't started yet is cancelled. Halt Tx stops the current one too.
     pub fn stop(&mut self) {
+        self.beacon_stop();
         if self.super_hound.is_some() {
             self.halt_tx();
             self.log("Super Hound stopped.");
@@ -2541,6 +2550,7 @@ impl Inner {
 
     /// Stops transmitting now (and the automation).
     pub fn halt_tx(&mut self) {
+        self.beacon_stop();
         if self.super_hound.take().is_some() {
             self.running = false;
             self.phase = "Stopped".into();
@@ -2585,7 +2595,7 @@ impl Inner {
 
     /// A click on a decode or a roster entry: call that station.
     pub fn call(&mut self, d: Decode) {
-        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if !self.can_start() {
@@ -2700,7 +2710,7 @@ impl Inner {
     }
 
     pub fn set_band(&mut self, b: &str) {
-        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         self.invalidate_receive();
@@ -2720,7 +2730,7 @@ impl Inner {
     }
 
     pub fn set_mode(&mut self, m: FtxMode) {
-        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if m == self.mode() {
@@ -2744,7 +2754,7 @@ impl Inner {
     }
 
     pub fn set_op_mode(&mut self, m: OpMode) {
-        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if self.op_mode() != m {
@@ -2760,7 +2770,7 @@ impl Inner {
     /// Manual: nothing is called by itself; you pick a station (or Call CQ) and that one QSO is
     /// worked, then it waits for you again. Automatic: Start runs the strategy.
     pub fn set_manual_control(&mut self, on: bool) {
-        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if self.s.manual_control != on {
@@ -2797,7 +2807,7 @@ impl Inner {
         }
     }
 
-    fn open_tx_audio(&mut self) -> Option<String> {
+    pub(crate) fn open_tx_audio(&mut self) -> Option<String> {
         if simulate() {
             return None;
         }
@@ -2820,7 +2830,7 @@ impl Inner {
         self.tx.open(&out).err()
     }
 
-    fn gain(&self) -> f32 {
+    pub(crate) fn gain(&self) -> f32 {
         TxAudio::gain_for_attenuation(self.s.attenuation)
     }
 
@@ -2829,7 +2839,7 @@ impl Inner {
     }
 
     fn schedule_at(&mut self, plan: TxPlan, decision_at: f64) {
-        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.on_wspr_dial() || self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         let m = self.mode();
@@ -3261,7 +3271,7 @@ impl Inner {
     }
 
     fn start_tune(&mut self) {
-        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() {
@@ -3336,7 +3346,7 @@ impl Inner {
 
     /// The radio's automatic antenna tuner.
     pub fn auto_tune(&mut self) {
-        if self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() || self.tuning || self.tuner_busy() || self.tuner_requested_at.is_some() {
@@ -3381,7 +3391,7 @@ impl Inner {
 
     /// Copies station, radio and audio settings from WSJT-X again.
     pub fn import_wsjtx(&mut self) -> bool {
-        if simulate() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
+        if simulate() || self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.locked() {
             return false;
         }
         let Some(w) = qso_common::WsjtxSettings::load() else {
@@ -3412,7 +3422,7 @@ impl Inner {
     // MARK: Radio
 
     pub fn connect_radio(&mut self) {
-        if self.ft2.is_some() || self.wspr_locked() || self.scout.active() {
+        if self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.active() {
             return;
         }
         self.invalidate_receive();
@@ -3469,7 +3479,7 @@ impl Inner {
 
     /// Device enumeration and playback must not hold the station lock.
     fn play_sound(&self, name: &str, alarm: Option<u64>) {
-        if alarm.is_none() && (self.ft2.is_some() || self.wspr_locked() || self.scout.active()) {
+        if alarm.is_none() && (self.beacon.is_some() || self.ft2.is_some() || self.wspr_locked() || self.scout.active()) {
             return;
         }
         if simulate() {
@@ -3846,7 +3856,7 @@ impl Station {
                         return;
                     }
                     me.wspr_stop();
-                    if me.running || me.tuning || me.radio.transmitting() || me.tx_queued() {
+                    if me.beacon.is_some() || me.running || me.tuning || me.radio.transmitting() || me.tx_queued() {
                         me.halt_tx();
                         me.log("The computer is going to sleep: stopped transmitting");
                     }
@@ -4631,6 +4641,135 @@ mod tests {
         }
         assert!(!station.is_tx_slot(slot));
         assert!(station.last_tx_at.is_none());
+    }
+
+    #[test]
+    fn beacon_requires_local_confirmation_and_halts_on_station_interlocks() {
+        if !in_simulated_child("core::tests::beacon_requires_local_confirmation_and_halts_on_station_interlocks") {
+            return;
+        }
+        use crate::web::Handler;
+        let (jobs, _jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42ab".into();
+        settings.web_enabled = true;
+        settings.privacy_mode = false;
+        let station = Inner::new(settings, origin, jobs, decode_tx);
+        let dial = 14_095_600;
+        station.radio.set_dial(dial);
+        let diagnostics = station.diagnostics.clone();
+        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)), diagnostics };
+        let request = r#"{"dialHz":14095600,"call":"K1ABC","grid":"FN42","hz":1500,"dbm":20,"percent":25,"periods":2}"#;
+        assert!(!api.perform("beaconStart", Some(request), false).ok);
+        let wrong_dial = request.replace("14095600", "14095601");
+        assert!(!api.perform("beaconStart", Some(&wrong_dial), true).ok);
+        let wrong_call = request.replace("K1ABC", "K9ABC");
+        assert!(!api.perform("beaconStart", Some(&wrong_call), true).ok);
+        let wrong_grid = request.replace("FN42", "FN43");
+        assert!(!api.perform("beaconStart", Some(&wrong_grid), true).ok);
+        let start = || {
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                let result = api.perform("beaconStart", Some(request), true);
+                if result.ok || !result.message.contains("completing earlier work") || Instant::now() >= until {
+                    assert!(result.ok, "{}", result.message);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        start();
+        assert!(!api.perform("beaconStart", Some(request), true).ok);
+        for action in ["start", "callCQ", "callStation", "tune", "autotune", "scoutStart", "ft2Start", "band", "testSound", "connect"] {
+            assert!(!api.perform(action, None, true).ok, "{action}");
+        }
+        assert!(!api.perform("set", Some("txDelay=0.1"), true).ok);
+        assert!(api.perform("halt", None, false).ok);
+        assert!(api.inner.lock().unwrap().beacon.is_none());
+
+        start();
+        assert!(!api.perform("beaconStop", Some("bad value"), false).ok);
+        assert!(api.perform("beaconStop", None, false).ok);
+
+        // Drive only the receive side with synthetic UTC. Never arm a PTT timer.
+        start();
+        {
+            let mut station = api.inner.lock().unwrap();
+            let start = station.beacon_state()["start"].as_i64().unwrap();
+            let mut now = qso_common::now();
+            let wave = qso_ftx::wspr::encode("W9XYZ", "EN50", 23, 1490.0, 12_000.0).unwrap();
+            let mut samples = vec![0.0; 120 * 12_000];
+            samples[12_000..12_000 + wave.len()].copy_from_slice(&wave);
+            for utc in [start, start + 120] {
+                station.rx.inject(12_000, utc as f64, &samples);
+                while now < (utc + 120) as f64 {
+                    now = (now + 2.0).min((utc + 120) as f64);
+                    station.wspr_tick(now);
+                }
+                if utc == start {
+                    assert!(station.wspr_rows.is_empty());
+                    assert!(station.beacon.is_some());
+                }
+            }
+            // Flush the resampler past the last slot and advance through the input grace period.
+            station.rx.inject(12_000, (start + 240) as f64, &[0.001; 12_000]);
+            now += 0.6;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while station.beacon.is_some() {
+                assert!(Instant::now() < deadline, "last receive period did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+                station.wspr_tick(now);
+            }
+            assert!(station.wspr.is_none());
+            assert_eq!(station.wspr_rows.len(), 1);
+            assert_eq!(station.wspr_rows[0].utc, start + 120);
+            assert_eq!(station.wspr_rows[0].call, "W9XYZ");
+            assert!(station.qsos.is_empty());
+        }
+
+        for interlock in ["dial", "reconnect", "sleep", "swr", "disconnect", "stop", "privacy"] {
+            start();
+            match interlock {
+                "dial" => {
+                    let mut station = api.inner.lock().unwrap();
+                    station.radio.set_dial(dial + 1);
+                    station.beacon_tick(qso_common::now());
+                    station.radio.set_dial(dial);
+                }
+                "reconnect" => {
+                    let mut station = api.inner.lock().unwrap();
+                    station.radio.disconnect();
+                    station.radio.connect(&station.s.rig_config());
+                    station.radio.set_dial(dial);
+                    station.beacon_tick(qso_common::now());
+                }
+                "sleep" => {
+                    let mut station = api.inner.lock().unwrap();
+                    station.woke_from_sleep = true;
+                    station.tick();
+                }
+                "swr" => {
+                    let mut station = api.inner.lock().unwrap();
+                    station.trip_swr(6.0, 3.0);
+                    station.swr_alert = None;
+                }
+                "disconnect" => {
+                    assert!(api.perform("disconnect", None, true).ok);
+                    let mut station = api.inner.lock().unwrap();
+                    station.connect_radio();
+                    station.radio.set_dial(dial);
+                }
+                "stop" => assert!(api.perform("beaconStop", None, true).ok),
+                "privacy" => assert!(api.perform("set", Some("privacyMode=1"), true).ok),
+                _ => unreachable!(),
+            }
+            let station = api.inner.lock().unwrap();
+            assert!(station.beacon.is_none());
+            assert!(!station.radio.transmitting() && !station.tx_queued());
+            assert!(station.rows.is_empty() && station.qsos.is_empty());
+        }
     }
 
     #[test]

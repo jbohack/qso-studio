@@ -95,6 +95,59 @@ fn receive_only_lease_observes_the_dial_without_writing_or_keying() {
 }
 
 #[test]
+fn beacon_requires_fresh_simplex_readback_and_unkeys_if_the_dial_moves() {
+    let r = ready();
+    let dial = r.radio.dial_hz();
+    r.mock.clear_log();
+    let ticket = r.radio.plan_beacon_key(dial, Duration::from_millis(650)).unwrap();
+    let key = r.radio.scheduled_beacon_key(dial, 112.0, ticket);
+    wait_for("beacon CAT preflight", 1.0, || r.mock.commands().iter().any(|c| c == "FA;"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(key());
+    assert!(r.mock.state().cat_tx);
+    assert!(r.radio.refresh_beacon_watchdog(dial));
+    r.mock.state().dial = dial + 100;
+    wait_for("unkey on a mismatched readback", 1.8, || !r.mock.state().cat_tx && !r.radio.transmitting());
+    assert!(!r.radio.refresh_beacon_watchdog(dial));
+    assert!(!r.mock.sets().iter().any(|c| c.starts_with("FA") || c.starts_with("MD")), "{:?}", r.mock.sets());
+}
+
+#[test]
+fn cancelled_beacon_and_external_ptt_cannot_key() {
+    let r = ready();
+    let dial = r.radio.dial_hz();
+    let ticket = r.radio.plan_beacon_key(dial, Duration::from_millis(650)).unwrap();
+    let key = r.radio.scheduled_beacon_key(dial, 112.0, ticket);
+    r.radio.cancel_check(Some(ticket));
+    assert!(!key());
+
+    r.mock.clear_log();
+    r.mock.state().own_tx = true;
+    let ticket = r.radio.plan_beacon_key(dial, Duration::from_millis(650)).unwrap();
+    let key = r.radio.scheduled_beacon_key(dial, 112.0, ticket);
+    wait_for("beacon querying external PTT", 1.0, || r.mock.commands().iter().any(|c| c == "TX;"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!key());
+    assert!(!r.mock.state().cat_tx);
+    assert!(!r.mock.sets().iter().any(|c| c == "TX1;"));
+}
+
+#[test]
+fn beacon_watchdog_releases_ptt_when_the_station_stops_confirming_it() {
+    let r = ready();
+    let dial = r.radio.dial_hz();
+    r.mock.clear_log();
+    let ticket = r.radio.plan_beacon_key(dial, Duration::from_millis(650)).unwrap();
+    let key = r.radio.scheduled_beacon_key(dial, 112.0, ticket);
+    wait_for("beacon CAT preflight", 1.0, || r.mock.commands().iter().any(|c| c == "FA;"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(key());
+    assert!(r.mock.state().cat_tx);
+    wait_for("beacon heartbeat watchdog", 3.5, || !r.mock.state().cat_tx && !r.radio.transmitting());
+    assert!(!r.radio.refresh_beacon_watchdog(dial));
+}
+
+#[test]
 fn connects_and_polls() {
     let r = rig();
     let v0 = r.radio.version();
