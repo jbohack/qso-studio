@@ -1,9 +1,13 @@
 QSO Studio for Linux
 ====================
 
-Run ./qso-studio. It opens in its own window (WebKitGTK) and is also on your network at
-http://<this computer>:8075 for a phone or tablet. On a computer without a screen (a Raspberry Pi
-in the shack), run ./qso-studio --headless and use it from a phone or browser.
+Run ./qso-studio to open a window (WebKitGTK), or ./qso-studio --headless for a computer
+without a screen. New installations serve http://127.0.0.1:8075/ locally. To access a headless
+computer, forward the port with ssh -L 8075:127.0.0.1:8075 user@station and open that address.
+
+To use a phone or tablet, enable sharing under Settings > Web page and open the address shown.
+Only share on a trusted network. Anyone who can reach the page can operate the station and
+view the log without a password.
 
 Install for your user (the program, a menu entry, and its icon):
     ./install.sh

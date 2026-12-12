@@ -1,5 +1,5 @@
 # Releases QSO Studio: on a version tag (v0.1.1, ...), tests and packages it on Windows, macOS
-# and Linux (x86 and ARM), then publishes a GitHub Release with the four packages.
+# and Linux (x86 and ARM), then publishes a GitHub Release with the packages.
 # To release: set `version` in Cargo.toml, commit, then  git tag v<version> && git push origin v<version>
 name: release
 
@@ -52,15 +52,26 @@ jobs:
         run: cargo clippy --workspace --release --all-targets -- -D warnings
       - name: Headless build (no window)
         run: cargo build --release -p qso-studio --no-default-features
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        run: |
+          choco install innosetup --version=6.7.1 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value "${env:ProgramFiles(x86)}\Inno Setup 6"
       - name: Package
         shell: bash
-        run: packaging/package.sh
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export QSO_STUDIO_ISCC=ISCC.exe
+          fi
+          packaging/package.sh
       - uses: actions/upload-artifact@v4
         with:
           name: qso-studio-${{ runner.os }}-${{ runner.arch }}
           path: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*-setup.exe
 
   # Only when every platform built and passed.
   release:

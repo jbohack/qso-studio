@@ -2985,6 +2985,7 @@ dependencies = [
  "qso-radio",
  "serde",
  "serde_json",
+ "socket2",
  "ureq",
  "windows-sys 0.59.0",
 ]
@@ -3003,6 +3004,7 @@ dependencies = [
  "qso-station",
  "tao",
  "webbrowser",
+ "windows-sys 0.61.2",
  "winresource",
  "wry",
 ]

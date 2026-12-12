@@ -20,6 +20,7 @@ const desk = () => document.documentElement.classList.contains("desk");
 // ---------------------------------------------------------------- helpers
 
 const $ = (id) => document.getElementById(id);
+const loopbackPage = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(location.hostname);
 function h(tag, props, ...kids) {
   const e = document.createElement(tag);
   if (props) for (const [k, v] of Object.entries(props)) {
@@ -277,8 +278,7 @@ function renderSwrAlert() {
     h("button", { class: "btn primary", onclick: () => act("dismissSwr") }, "OK")));
   el.hidden = false;
   el.querySelector("button").focus();
-  const local = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(location.hostname);
-  if (!local && swrBeeped !== a.id && Date.now() / 1000 - a.at < 120) { swrBeeped = a.id; beepAlarm(); }
+  if (!loopbackPage && swrBeeped !== a.id && Date.now() / 1000 - a.at < 120) { swrBeeped = a.id; beepAlarm(); }
 }
 
 /** Three falling two-tone beeps, on this device (a phone or tablet), and a buzz where there's one. */
@@ -377,7 +377,7 @@ function renderShell() {
   fill($("sideStatus"), JSON.stringify([r, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
       h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
-    r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
+    !s.local || r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (au.ok ? "ok" : "bad") }),
       h("div", null, h("b", { text: au.name || "Audio" }),
         h("small", { text: au.ok ? join(`${Math.round(au.level)} dBFS`, s.decodeMs > 0 ? `decode ${s.decodeMs} ms` : "") : "Check Settings › Audio" }))),
@@ -416,7 +416,7 @@ function renderNotices(el) {
     h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss")));
   if (!s.audio.ok && (s.audio.title === "Microphone access is off" || s.audio.title === "No sound from the radio")) out.push(notice("red", ICON.micOff, s.audio.title, s.audio.detail));
   if (s.radio.state === "failed") out.push(notice("red", ICON.cable, "Radio", s.radio.text,
-    h("button", { class: "btn small", onclick: () => act("connect") }, "Connect")));
+    s.local ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
   fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio]), () => out);
 }
 
@@ -1258,7 +1258,7 @@ document.addEventListener("keydown", (e) => {
   } else if (e.shiftKey && k === "m") act("manual", S.manual ? "0" : "1");
   else if (e.shiftKey && k === "k") { if (S.running && S.qsoCall) act("skip", S.qsoCall); }
   else if (e.shiftKey && k === "f") act("clearSpot");
-  else if (e.shiftKey && k === "p") act("set", `privacyMode=${S.privacy ? 0 : 1}`);
+  else if (S.local && e.shiftKey && k === "p") act("set", `privacyMode=${S.privacy ? 0 : 1}`);
   else done = false;
   if (done) e.preventDefault();
 });
@@ -1542,6 +1542,23 @@ $("actCopy").addEventListener("click", async () => {
   toast((await copyText(text)) ? `Copied ${EVENTS.length} lines` : "Couldn't copy");
 });
 
+const supportReport = $("supportReport");
+supportReport.hidden = !loopbackPage;
+supportReport.addEventListener("click", async () => {
+  supportReport.disabled = true;
+  try {
+    const response = await fetch("/api/support-report", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    if (!response.ok || !(await copyText(await response.text()))) throw new Error();
+    toast("Support report copied");
+  } catch {
+    toast("Couldn't copy support report");
+  } finally {
+    supportReport.disabled = false;
+  }
+});
+
 // ---------------------------------------------------------------- PSK Reporter
 
 const SNR_HUE = (snr) => (snr == null ? "#8e8e93" : snr >= -10 ? STATUS_COLOR.good : snr >= -17 ? STATUS_COLOR.warning : STATUS_COLOR.serious);
@@ -1718,15 +1735,16 @@ async function loadSettings() {
   };
   const host = d.hostName || "this computer";
   const o = d.operating, a = d.audio;
-  $("setBody").replaceChildren(
-    section("Station", [
+  $("setBody").replaceChildren(...[
+    d.local ? section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
       d.alerts.privacyMode ? ro("Callsign", d.station.call) : row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),
       d.alerts.privacyMode ? ro("Grid", d.station.grid) : row("Grid", text("myGrid", d.station.grid, "FN42", 6)),
       ...(d.wsjtxFound ? [row("Copy station, radio and audio settings from WSJT-X",
         h("button", { class: "btn small", disabled: !can, onclick: () => act("importWSJTX", null, { title: "Copy WSJT-X's settings?", ok: "Copy" }).then(() => setTimeout(loadSettings, 300)) }, "Import"))] : []),
-    ]),
-    (() => {
+    ]) : section("Station", [ro("Radio", d.radio.text)],
+      "Use QSO Studio on the station computer to change station details, hardware, sharing, privacy or uploads."),
+    !d.local ? null : (() => {
       const r = d.radio;
       const ports = r.ports || [];
       return section("Radio", [
@@ -1753,9 +1771,9 @@ async function loadSettings() {
       ], "Connecting only reads the radio; nothing is sent on the air until you press Start. The radio is put in its data mode (DATA-USB, USB-D…), and unkeyed if anything goes wrong (a transmission over its time, Halt Tx, quitting, or a crash). With VOX, the radio keys itself on the audio.");
     })(),
     section("Audio", [
-      row("Input (from radio)", pick("audioIn", a.in, a.inputs, "Choose the radio's audio input")),
-      seg("Channel", "inRight", a.right ? 1 : 0, [[0, "Left / Mono"], [1, "Right"]]),
-      row("Output (to radio)", pick("audioOut", a.out, a.outputs, "Choose the radio's audio output")),
+      d.local ? row("Input (from radio)", pick("audioIn", a.in, a.inputs, "Choose the radio's audio input")) : null,
+      d.local ? seg("Channel", "inRight", a.right ? 1 : 0, [[0, "Left / Mono"], [1, "Right"]]) : null,
+      d.local ? row("Output (to radio)", pick("audioOut", a.out, a.outputs, "Choose the radio's audio output")) : null,
       row("Tx level", (() => {
         // A slider (0 to −30 dB), sent when it's let go.
         const lab = h("span", { class: "mono slider-val", text: a.attenuation === 0 ? "Full" : `−${a.attenuation.toFixed(1)} dB` });
@@ -1791,7 +1809,7 @@ async function loadSettings() {
       ...(d.log.path ? [row("QSO Studio's log", h("div", { class: "btn-row" },
         h("button", { class: "btn small", disabled: !can, onclick: () => act("openLogFolder") }, `Show on ${host}`),
         h("button", { class: "btn small", disabled: !can, onclick: () => act("reloadLog") }, "Reload")), d.log.path)] : []),
-      toggle("Also add QSOs to WSJT-X's log (wsjtx_log.adi), if WSJT-X is installed", "writeWSJTXLog", d.log.writeWSJTXLog),
+      d.local ? toggle("Also add QSOs to WSJT-X's log (wsjtx_log.adi), if WSJT-X is installed", "writeWSJTXLog", d.log.writeWSJTXLog) : null,
       toggle("Play a sound when a QSO is logged", "soundOnLog", d.log.soundOnLog, `plays on ${host}`),
       row("Sound", h("div", { class: "btn-row" },
         h("select", { class: "select", disabled: !can || !d.log.soundOnLog,
@@ -1800,7 +1818,7 @@ async function loadSettings() {
           d.log.sounds.map((x) => new Option(x, x, false, x === d.log.logSound))),
         h("button", { class: "btn small", title: "Play it", disabled: !can || !d.log.soundOnLog, onclick: () => act("testSound") }, "▶"))),
     ], "Every QSO goes into QSO Studio's own log. Worked-before (new country, band, grid) also counts anything in WSJT-X's log."),
-    section("LoTW", [
+    !d.local ? null : section("LoTW", [
       d.lotw.tqsl === false
         ? row("Upload each QSO to LoTW as it's logged", h("span", { class: "val warn", text: "TQSL isn't installed. Get it from arrl.org/tqsl." }))
         : toggle("Upload each QSO to LoTW as it's logged", "lotwUpload", d.lotw.upload),
@@ -1813,14 +1831,13 @@ async function loadSettings() {
         h("button", { class: "btn small", disabled: !can || d.lotw.busy || d.lotw.tqsl === false,
           onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO in QSO Studio's log goes through TQSL. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload Whole Log"))),
     ], "Signed and uploaded with ARRL's TQSL, like GridTracker does. If TQSL or the internet isn't available, QSOs wait (even across restarts) and are retried every 5 minutes. TQSL skips anything already uploaded, so nothing is sent twice."),
-    ...(d.web ? [section("Web page", [
+    ...(d.local && d.web ? [section("Web page", [
       row("Web page on the local network", h("label", { class: "switch" },
-        h("input", { type: "checkbox", checked: d.web.enabled !== false, disabled: !can, onchange: async (e) => {
+        h("input", { type: "checkbox", checked: d.web.enabled === true, disabled: !can, onchange: async (e) => {
           const on = e.target.checked;
-          // Turned off from a phone, that phone loses the page: say so first.
-          const remote = !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
-          if (!on && remote && !(await ask({ title: "Turn off the web page?", text: `This device loses its connection. Turn it back on in Settings on ${host}.`, ok: "Turn Off", cls: "danger" }))) {
-            e.target.checked = true;
+          const input = e.target;
+          if (on && !(await ask({ title: "Share station controls?", text: "Anyone who can reach this computer on the network can view the log and operate the radio without a password. Only enable sharing on a trusted network.", ok: "Enable Sharing" }))) {
+            input.checked = false;
             return;
           }
           set("webEnabled", on ? 1 : 0);
@@ -1829,12 +1846,13 @@ async function loadSettings() {
     ], "The same pages and controls on a phone or tablet on your network. Open the address there, then Share › Add to Home Screen. Anyone on your network can use it, controls included.")] : []),
     section("Alerts and privacy", [
       toggle("Sound when a new country calls CQ", "alertNewCountry", d.alerts.alertNewCountry, `plays on ${host}`),
-      toggle("Privacy mode", "privacyMode", d.alerts.privacyMode, "hides your call and grid on screen"),
+      d.local ? toggle("Privacy mode", "privacyMode", d.alerts.privacyMode, "hides your call and grid on screen") : null,
     ]),
     section("Support", [
       row("QSO Studio is free. If it's earned a place in your shack, you can buy its developer a coffee.",
         h("a", { class: "btn small kofi", href: "https://ko-fi.com/jbohack", target: "_blank", rel: "noopener noreferrer" }, "♥ Ko-fi")),
-    ]));
+    ]),
+  ].filter(Boolean));
 }
 
 // ---------------------------------------------------------------- start

@@ -230,7 +230,7 @@ struct Inner {
     version: AtomicU64,
     change_pending: AtomicBool,
     io: Mutex<Io>,
-    simulated: AtomicBool,
+    simulated: bool,
     cmd: Sender<Msg>,
     events: Sender<Event>,
     on_split_problem: Mutex<Option<TextCallback>>,
@@ -275,7 +275,7 @@ struct Io {
 enum Msg {
     /// `silent`: the message when nothing answers.
     Connect { gen: u64, spec: RigSpec, silent: String, open: Opener },
-    Disconnect,
+    Disconnect(Option<Sender<()>>),
     SetDial(u64),
     AutoTune,
     PollFaster(f64),
@@ -374,18 +374,20 @@ impl Io {
     /// after TX0) and read back. The caller holds `io`.
     fn unkey_locked(&mut self, immediate: bool) {
         self.ptt_locked(false);
-        if self.split_shift == 0 {
+        if self.split_shift == 0 && !(immediate && self.restore_pending) {
             return;
         }
         self.split_shift = 0;
         self.shift_gen += 1;
         self.moved_at = Some(Instant::now());
         if immediate {
+            self.restore_pending = false;
             if self.rx_dial > 0 {
                 thread::sleep(Duration::from_millis(100));
-                self.send_freq_locked(self.rx_dial);
+                if self.send_freq_locked(self.rx_dial) {
+                    self.arm_restore(None);
+                }
             }
-            self.arm_restore(None);
             return;
         }
         self.restore_pending = true;
@@ -442,11 +444,28 @@ impl Radio {
         Self::with_options(RadioOptions::default())
     }
 
+    /// A virtual radio whose transport cannot be replaced by a real one.
+    pub fn new_simulated(dial_hz: u64) -> Radio {
+        let opts = RadioOptions { restore_file: None, safety_handlers: false };
+        Self::create(opts, Some(dial_hz))
+    }
+
     pub fn with_options(opts: RadioOptions) -> Radio {
+        Self::create(opts, None)
+    }
+
+    fn create(opts: RadioOptions, simulated_dial: Option<u64>) -> Radio {
+        let mut published = Published { status: RadioStatus::default(), generation: 0 };
+        if let Some(dial_hz) = simulated_dial {
+            published.status.simulated = true;
+            published.status.dial_hz = dial_hz;
+            published.status.rig_id = "Simulated radio".into();
+            published.set_state(State::Connected(published.status.rig_id.clone()));
+        }
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let inner = Arc::new(Inner {
-            published: Mutex::new(Published { status: RadioStatus::default(), generation: 0 }),
+            published: Mutex::new(published),
             version: AtomicU64::new(1),
             change_pending: AtomicBool::new(false),
             io: Mutex::new(Io {
@@ -468,7 +487,7 @@ impl Radio {
                 restore_pending: false,
                 split_failed: false,
             }),
-            simulated: AtomicBool::new(false),
+            simulated: simulated_dial.is_some(),
             cmd: cmd_tx,
             events: ev_tx,
             on_split_problem: Mutex::new(None),
@@ -552,7 +571,7 @@ impl Radio {
         self.inner.published().status.rig_id.clone()
     }
     pub fn simulated(&self) -> bool {
-        self.inner.simulated.load(Ordering::SeqCst)
+        self.inner.simulated
     }
 
     /// The receive dial is known and the radio follows split moves, so a transmission can use split.
@@ -599,20 +618,14 @@ impl Radio {
 
     // MARK: Connect
 
-    /// For dry runs (QSOSTUDIO_SIMULATE=1): behaves as connected, never touches a port.
-    pub fn simulate(&self, dial_hz: u64) {
-        self.inner.simulated.store(true, Ordering::SeqCst);
-        self.inner.update(|p| {
-            p.status.simulated = true;
-            p.status.dial_hz = dial_hz;
-            p.status.rig_id = "Simulated radio".into();
-            let id = p.status.rig_id.clone();
-            p.set_state(State::Connected(id));
-            true
-        });
-    }
-
     pub fn connect(&self, cfg: &RigConfig) {
+        if self.simulated() {
+            self.inner.update(|p| {
+                p.set_state(State::Connected(p.status.rig_id.clone()));
+                true
+            });
+            return;
+        }
         if Self::wsjtx_running() {
             self.inner.update(|p| {
                 p.set_state(State::Failed("WSJT-X is running and owns the radio. Quit WSJT-X first.".into()));
@@ -651,6 +664,9 @@ impl Radio {
     }
 
     fn start_connect(&self, spec: RigSpec, silent: String, open: Opener) {
+        if self.simulated() {
+            return;
+        }
         let gen = {
             let mut p = self.inner.published();
             p.generation += 1;
@@ -660,12 +676,27 @@ impl Radio {
     }
 
     pub fn disconnect(&self) {
-        if self.inner.simulated.swap(false, Ordering::SeqCst) {
+        self.request_disconnect(None);
+    }
+
+    /// Requests disconnect and signals when the CAT worker has released its handles.
+    pub fn disconnect_with_completion(&self) -> Receiver<()> {
+        let (done, completion) = mpsc::channel();
+        self.request_disconnect(Some(done));
+        completion
+    }
+
+    fn request_disconnect(&self, done: Option<Sender<()>>) {
+        if self.simulated() {
             self.inner.update(|p| {
-                p.status.simulated = false;
                 p.set_state(State::Disconnected);
+                p.status.transmitting = false;
                 true
             });
+            self.key_line(false, 0.0, 0);
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
             return;
         }
         self.inner.update(|p| {
@@ -682,7 +713,7 @@ impl Radio {
             io.own_tx = false;
             io.tuner_since = None;
         }
-        let _ = self.inner.cmd.send(Msg::Disconnect);
+        let _ = self.inner.cmd.send(Msg::Disconnect(done));
     }
 
     // MARK: Commands
@@ -707,9 +738,6 @@ impl Radio {
     /// Keys or unkeys the transmitter. `max_seconds` is a hard limit: the radio is unkeyed then
     /// even if nothing else does it.
     pub fn ptt(&self, on: bool, max_seconds: f64, split_shift: i64) {
-        if !self.inner.is_connected() && on {
-            return;
-        }
         self.key_line(on, max_seconds, split_shift);
     }
 
@@ -723,8 +751,19 @@ impl Radio {
         let simulated = self.simulated();
         // State and command together under one lock, so two threads keying and unkeying at once
         // can't leave the radio keyed with no watchdog deadline.
-        {
+        let generation = {
+            // A timer can fire after disconnect or loss of contact. Take the
+            // locks in connect's order, then release published before any I/O.
+            // A release must always be allowed, even on a failed link.
+            let state = on.then(|| self.inner.published());
+            if state.as_ref().is_some_and(|p| !p.status.connected) {
+                return;
+            }
             let mut io = self.inner.io();
+            let generation = state.map(|p| p.generation);
+            if on && !simulated && io.proto.is_none() {
+                return;
+            }
             if on && !simulated && shift != 0 && (io.rx_dial == 0 || io.split_failed) {
                 // The audio was made for a moved dial that can't be moved now: sending it unmoved
                 // would put the signal up to 1.5 kHz off. Don't key.
@@ -771,8 +810,12 @@ impl Radio {
                     io.unkey_locked(false);
                 }
             }
-        }
+            generation
+        };
         self.inner.update(|p| {
+            if generation.is_some_and(|g| !p.status.connected || p.generation != g) {
+                return false;
+            }
             let mut ch = false;
             if on && !p.status.transmitting {
                 p.status.tx_peaks = TxPeaks::default();
@@ -1083,10 +1126,13 @@ impl Cat {
     fn handle(&mut self, m: Msg) -> bool {
         match m {
             Msg::Connect { gen, spec, silent, open } => self.connect(gen, &spec, silent, open),
-            Msg::Disconnect => {
+            Msg::Disconnect(done) => {
                 self.polling = false;
                 self.unkey_now();
                 self.close_port();
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
             }
             Msg::SetDial(hz) => self.set_dial(hz),
             Msg::AutoTune => self.auto_tune(),
@@ -1203,6 +1249,8 @@ impl Cat {
         io.writer = None;
         io.proto = None;
         io.ptt_line = None;
+        io.line_keyed = false;
+        io.line_deadline = None;
         // learnt again on the next connect
         io.rx_dial = 0;
         io.split_shift = 0;

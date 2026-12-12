@@ -2,60 +2,10 @@
 //! (WSJT-X's decodes of each are in the .txt beside it), and JT9Decoder's parsing, WAV writing
 //! and merging (jt9 itself: jt9_tests.rs).
 
-use std::path::PathBuf;
+mod recordings;
+use recordings::{fixtures, load_wav};
 
 use qso_ftx::{FtxDecoder, FtxEncoder, FtxMode, JT9Decoder, Raw};
-
-fn wav_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Tests/wav")
-}
-
-/// 16-bit mono PCM at 12 kHz (the fixtures), as floats.
-fn load_wav(path: &PathBuf) -> Vec<f32> {
-    let b = std::fs::read(path).unwrap();
-    assert_eq!(&b[0..4], b"RIFF");
-    assert_eq!(
-        u32::from_le_bytes(b[24..28].try_into().unwrap()),
-        12_000,
-        "12 kHz"
-    );
-    assert_eq!(u16::from_le_bytes(b[22..24].try_into().unwrap()), 1, "mono");
-    let mut i = 12;
-    while i + 8 <= b.len() {
-        let len = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
-        if &b[i..i + 4] == b"data" {
-            let data = &b[i + 8..(i + 8 + len).min(b.len())];
-            return (0..data.len() / 2)
-                .map(|k| i16::from_le_bytes([data[2 * k], data[2 * k + 1]]) as f32 / 32768.0)
-                .collect();
-        }
-        i += 8 + len + (len & 1);
-    }
-    panic!("no data chunk in {}", path.display());
-}
-
-/// (wav, WSJT-X's decodes) for every fixture.
-fn fixtures() -> Vec<(PathBuf, Vec<Raw>)> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(wav_dir())
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("wav"))
-        .collect();
-    v.sort();
-    v.into_iter()
-        .map(|w| {
-            let txt = std::fs::read_to_string(w.with_extension("txt")).unwrap();
-            let refs: Vec<Raw> = txt.lines().filter_map(JT9Decoder::parse).collect();
-            assert_eq!(
-                refs.len(),
-                txt.lines().filter(|l| !l.trim().is_empty()).count(),
-                "every reference line parses"
-            );
-            (w, refs)
-        })
-        .collect()
-}
 
 /// A message without its hashed calls: how they show depends on the calls heard before (the
 /// hash table is shared by everything in the process).
@@ -256,6 +206,16 @@ fn ap_decoding_setting() {
     assert!(plain.iter().any(|r| r.text == "CQ R7IW LN35"));
     dec.set_ap("KD0TST", "R7IW", Some(1291));
     assert!(dec.decode(&s, 2).iter().any(|r| r.text == "CQ R7IW LN35"));
+}
+
+#[test]
+fn period_depth_only_backs_off_while_operating() {
+    assert_eq!(JT9Decoder::period_depth(3, true, 600), 3);
+    assert_eq!(JT9Decoder::period_depth(3, true, 601), 2);
+    assert_eq!(JT9Decoder::period_depth(3, false, 1200), 3);
+    assert_eq!(JT9Decoder::period_depth(1, true, 1200), 1);
+    assert_eq!(JT9Decoder::period_timeout(FtxMode::Ft8), 1.1);
+    assert_eq!(JT9Decoder::period_timeout(FtxMode::Ft4), 0.75);
 }
 
 #[test]

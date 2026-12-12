@@ -6,15 +6,13 @@ use chrono::{TimeZone, Utc};
 use qso_common::{paths, Calls, Locator};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 
-/// Dry-run mode (QSOSTUDIO_SIMULATE=1): simulated radio, silent audio, logs elsewhere.
-pub fn simulate() -> bool {
-    std::env::var("QSOSTUDIO_SIMULATE").as_deref() == Ok("1")
-}
+pub use paths::simulate;
 
 pub fn support_dir() -> PathBuf {
     let d = paths::data_dir();
@@ -32,10 +30,27 @@ pub fn log_path() -> PathBuf {
     support_dir().join("qsostudio_log.adi")
 }
 
-/// The logs read for what's been worked: ours and WSJT-X's. A dry run given its own log
-/// (QSOSTUDIO_SIM_LOG) reads only that, so it shows none of the real station's QSOs.
+/// Replace a station file only after all new contents have been written.
+pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The logs read for what's been worked: ours and, outside a dry run, WSJT-X's.
 pub fn logs_read() -> Vec<PathBuf> {
-    if simulate() && std::env::var_os("QSOSTUDIO_SIM_LOG").is_some() {
+    if simulate() {
         vec![log_path()]
     } else {
         vec![log_path(), paths::wsjtx_log()]
@@ -103,7 +118,11 @@ fn tail(path: &Path, keep: u64) -> Option<String> {
 /// carrying a grid), so stations heard now without one can still be placed on the map. Only the
 /// last 16 MB of each file is read (WSJT-X never trims its ALL.TXT).
 pub fn grid_history() -> HashMap<String, String> {
-    let files = [support_dir().join("ALL.TXT"), paths::wsjtx_data().join("ALL.TXT")];
+    let files = if simulate() {
+        std::env::var_os("QSOSTUDIO_SIM_ALL").map(PathBuf::from).into_iter().collect()
+    } else {
+        vec![support_dir().join("ALL.TXT"), paths::wsjtx_data().join("ALL.TXT")]
+    };
     let mut grids = HashMap::new();
     for path in files.iter().rev() {
         // WSJT-X's (older) first: QSO Studio's wins
@@ -183,7 +202,7 @@ pub fn refresh_lotw_users() -> bool {
 /// The LoTW users (active in the last year), from the copy here (or WSJT-X's).
 pub fn lotw_users() -> HashSet<String> {
     let own = support_dir().join("lotw-user-activity.csv");
-    let path = if own.exists() { own } else { paths::wsjtx_data().join("lotw-user-activity.csv") };
+    let path = if simulate() || own.exists() { own } else { paths::wsjtx_data().join("lotw-user-activity.csv") };
     let Ok(text) = fs::read_to_string(path) else { return HashSet::new() };
     let cutoff = Utc
         .timestamp_opt(qso_common::now() as i64 - 365 * 86_400, 0)
@@ -204,7 +223,7 @@ pub fn lotw_users() -> HashSet<String> {
 /// all work without WSJT-X. Returns the number of QSOs copied.
 pub fn import_wsjtx_log() -> Option<usize> {
     let own = log_path();
-    if !qso_common::adif::records(&own).is_empty() {
+    if !own.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return None;
     }
     let data = fs::read(paths::wsjtx_log()).ok()?;
@@ -216,8 +235,10 @@ pub fn import_wsjtx_log() -> Option<usize> {
         None => &text[..],
     };
     let n = qso_common::adif::parse(body.as_bytes()).len();
-    let header = "QSO Studio log\n<adif_ver:5>3.1.4 <programid:10>QSO Studio <eoh>\n";
-    fs::write(&own, format!("{header}{}", body.trim_start_matches(['\r', '\n']))).ok()?;
+    // Never replace an existing, empty or unreadable station log.
+    let mut out = OpenOptions::new().write(true).create_new(true).open(&own).ok()?;
+    out.write_all(qso_common::adif::HEADER.as_bytes()).ok()?;
+    out.write_all(body.trim_start_matches(['\r', '\n']).as_bytes()).ok()?;
     Some(n)
 }
 

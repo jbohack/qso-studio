@@ -1,5 +1,4 @@
-//! Crash-time unkey: if the app is killed or crashes mid-transmission, the radio is still unkeyed
-//! and, if the dial was moved for split, put back.
+//! Best-effort crash-time PTT release and split dial restore on process events that run a handler.
 //!
 //! Unix: signal handlers (SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGABRT, SIGSEGV, SIGBUS, SIGILL,
 //! SIGTRAP, SIGFPE, SIGSYS) and atexit. A handler the app installed before (Ctrl-C's clean
@@ -7,12 +6,11 @@
 //! Windows: the console control handler (Ctrl-C, close; logoff and shutdown only with a console),
 //! a hidden window for logoff and shutdown (the release app has no console), the
 //! unhandled-exception filter and atexit. Both: a panic hook.
-//! Everything the handlers use is in atomics, so they neither lock nor allocate.
+//! The raw release path stores its handles and commands in atomics, outside the station lock.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
-/// The last open CAT port (or rigctld socket), so a crash or a kill can still unkey the radio
-/// (-1: none).
+/// The last open CAT port (or rigctld socket) used for a raw release attempt (-1: none).
 static CAT_FD: AtomicI64 = AtomicI64::new(-1);
 /// CAT_FD is a network socket (Windows writes to those with `send`).
 static CAT_SOCKET: AtomicBool = AtomicBool::new(false);

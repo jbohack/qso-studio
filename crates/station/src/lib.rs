@@ -4,8 +4,10 @@
 
 pub mod api;
 pub mod core;
+mod diagnostics;
 pub mod files;
 pub mod fmt;
+mod local_log;
 pub mod platform;
 pub mod settings;
 pub mod sound;

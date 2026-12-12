@@ -2,7 +2,7 @@
 //! meters, watchdog, lost contact. Never touches a real port.
 
 use crate::mock::MockRadio;
-use crate::{PttMethod, Radio, RadioOptions, State};
+use crate::{PttMethod, Radio, RadioOptions, RigConfig, RigKind, State};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -300,9 +300,24 @@ fn lost_contact() {
     wait_for("lost", 15.0, || matches!(r.radio.state(), State::Failed(_)));
     assert_eq!(r.radio.state(), State::Failed("Lost contact with the radio".into()));
     assert!(!r.radio.transmitting());
+    // Failure is published before the CAT worker releases PTT and closes the port.
+    wait_for("lost link closed", 2.0, || !r.radio.split_ready());
     // Unkeyed in case it could still hear.
     assert_eq!(r.mock.commands().last().map(String::as_str), Some("TX0;"));
-    assert!(!r.radio.split_ready());
+    r.radio.key_line(true, 16.0, 0);
+    assert!(!r.radio.transmitting(), "a late timer cannot key a failed link");
+}
+
+#[test]
+fn late_timer_cannot_key_after_disconnect() {
+    let r = ready();
+    let closed = r.radio.disconnect_with_completion();
+    closed.recv_timeout(Duration::from_secs(2)).unwrap();
+    let before = r.mock.commands();
+    r.radio.key_line(true, 16.0, 0);
+    assert_eq!(r.mock.commands(), before);
+    assert!(!r.radio.transmitting());
+    assert_eq!(r.radio.state(), State::Disconnected);
 }
 
 #[test]
@@ -321,6 +336,23 @@ fn disconnect_unkeys_and_restores_split_now() {
     let n = r.mock.commands().len();
     std::thread::sleep(Duration::from_millis(1300));
     assert_eq!(r.mock.commands().len(), n, "still polling after disconnect");
+}
+
+#[test]
+fn disconnect_restores_split_after_ptt_off() {
+    let r = ready();
+    r.radio.key_line(true, 16.0, 1000);
+    assert_eq!(r.mock.state().dial, 14_075_000);
+
+    // Station shutdown first halts Tx, then disconnects before the delayed restore.
+    r.radio.key_line(false, 0.0, 0);
+    let closed = r.radio.disconnect_with_completion();
+    assert!(!r.radio.transmitting());
+    closed.recv_timeout(Duration::from_secs(2)).expect("CAT disconnect completion");
+    assert!(!r.radio.split_ready());
+    assert!(!r.mock.state().cat_tx);
+    assert_eq!(r.mock.state().dial, 14_074_000);
+    wait_for("restore cleared", 2.0, || !r.restore.exists());
 }
 
 #[test]
@@ -346,8 +378,7 @@ fn restores_dial_left_moved_by_a_kill() {
 
 #[test]
 fn simulated_radio() {
-    let radio = Radio::with_options(RadioOptions { restore_file: None, safety_handlers: false });
-    radio.simulate(7_074_000);
+    let radio = Radio::new_simulated(7_074_000);
     assert_eq!(radio.state(), State::Connected("Simulated radio".into()));
     assert!(radio.simulated());
     assert!(!radio.split_ready());
@@ -355,11 +386,29 @@ fn simulated_radio() {
     assert_eq!(radio.dial_hz(), 14_074_000);
     radio.ptt(true, 16.0, 1000);
     assert!(radio.transmitting());
-    radio.key_line(false, 16.0, 0);
-    assert!(!radio.transmitting());
     radio.disconnect();
+    assert!(!radio.transmitting());
     assert_eq!(radio.state(), State::Disconnected);
-    assert!(!radio.simulated());
+    assert!(radio.simulated());
+    radio.key_line(true, 16.0, 0);
+    assert!(!radio.transmitting());
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let cfg = RigConfig {
+        kind: RigKind::Rigctld,
+        address: listener.local_addr().unwrap().to_string(),
+        ..RigConfig::default()
+    };
+    radio.connect(&cfg);
+    assert_eq!(radio.state(), State::Connected("Simulated radio".into()));
+    assert_eq!(radio.dial_hz(), 14_074_000);
+    radio.ptt(true, 16.0, 0);
+    assert!(radio.transmitting());
+    radio.key_line(false, 0.0, 0);
+    assert!(!radio.transmitting());
+    drop(radio); // Join the worker before checking for any attempted transport connection.
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 }
 
 #[test]

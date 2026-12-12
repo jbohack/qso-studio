@@ -616,7 +616,10 @@ fn owner_loop(shared: Arc<Shared>, cmds: mpsc::Receiver<Cmd>, chunks: mpsc::Send
 
 fn open(shared: &Arc<Shared>, device: &str, right: bool, chunks: &mpsc::Sender<Chunk>) -> Option<cpal::Stream> {
     let gen = shared.gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let candidates = AudioDevices::find(device, true);
+    let Ok(candidates) = AudioDevices::find(device, true) else {
+        shared.set_state(RxState::Failed(format!("More than one audio input matches “{device}”")));
+        return None;
+    };
     if candidates.is_empty() {
         shared.set_state(RxState::NoDevice(device.to_string()));
         return None;

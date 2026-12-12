@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct ActionResult {
     pub ok: bool,
@@ -33,10 +33,14 @@ impl ActionResult {
 
 /// What the server asks the station for.
 pub trait Handler: Send + Sync + 'static {
+    fn support_report(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// JSON for GET /api/<name>; None: not found.
-    fn api(&self, name: &str, query: &HashMap<String, String>) -> Option<Vec<u8>>;
+    fn api(&self, name: &str, query: &HashMap<String, String>, local: bool) -> Option<Vec<u8>>;
     /// Runs a control action.
-    fn perform(&self, action: &str, value: Option<&str>) -> ActionResult;
+    fn perform(&self, action: &str, value: Option<&str>, local: bool) -> ActionResult;
 }
 
 struct File {
@@ -144,6 +148,126 @@ base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 /// tie the server up with idle connections.
 const MAX_CONNECTIONS: usize = 32;
 
+pub(crate) fn bind(port: u16, local_only: bool) -> std::io::Result<TcpListener> {
+    let ip = if local_only { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+    #[cfg(windows)]
+    {
+        bind_exclusive(ip, port)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use socket2::{Domain, Socket, Type};
+
+        // macOS permits overlapping loopback and wildcard listeners with SO_REUSEADDR.
+        // Claim the requested address first, then check the other address while we
+        // still hold the first. Only the requested socket ever starts listening.
+        // Keep address reuse for prompt rebinding after an HTTP connection closes.
+        let reserve = |addr: SocketAddr| -> std::io::Result<Socket> {
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+            socket.set_reuse_address(true)?;
+            socket.bind(&addr.into())?;
+            Ok(socket)
+        };
+        let socket = reserve((ip, port).into())?;
+        let bound = socket.local_addr()?.as_socket().expect("bound IPv4 socket");
+        let other = if local_only { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+        let _guard = reserve((other, bound.port()).into())?;
+        socket.listen(128)?;
+        Ok(socket.into())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        TcpListener::bind((ip, port))
+    }
+}
+
+#[cfg(windows)]
+fn bind_exclusive(ip: Ipv4Addr, port: u16) -> std::io::Result<TcpListener> {
+    use std::io::Error;
+    use std::mem::{size_of, MaybeUninit};
+    use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket};
+    use std::ptr::{from_ref, null};
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Networking::WinSock as ws;
+
+    // Keep the Winsock session alive for the process, as std does for its own sockets.
+    static WINSOCK: OnceLock<i32> = OnceLock::new();
+    let init = *WINSOCK.get_or_init(|| {
+        let mut data = MaybeUninit::uninit();
+        // Winsock receives writable storage for its WSADATA result.
+        unsafe { ws::WSAStartup(0x0202, data.as_mut_ptr()) }
+    });
+    if init != 0 {
+        return Err(Error::from_raw_os_error(init));
+    }
+
+    // A default Windows wildcard listener can overlap a loopback listener on the same port.
+    // Reserve this socket exclusively before bind and keep it for the server.
+    // Null protocol info selects the IPv4 TCP provider from the three explicit arguments.
+    let raw = unsafe {
+        ws::WSASocketW(ws::AF_INET.into(), ws::SOCK_STREAM, ws::IPPROTO_TCP, null(), 0, ws::WSA_FLAG_NO_HANDLE_INHERIT | ws::WSA_FLAG_OVERLAPPED)
+    };
+    if raw == ws::INVALID_SOCKET {
+        return Err(Error::from_raw_os_error(unsafe { ws::WSAGetLastError() }));
+    }
+    // Successful WSASocketW returns an owned socket; close it on all early returns.
+    let socket = unsafe { OwnedSocket::from_raw_socket(raw as _) };
+    let enabled = 1_i32;
+    let address = ws::SOCKADDR_IN {
+        sin_family: ws::AF_INET,
+        sin_port: port.to_be(),
+        // The octets are already in network order. Preserve those bytes in S_addr's memory.
+        sin_addr: ws::IN_ADDR { S_un: ws::IN_ADDR_0 { S_addr: u32::from_ne_bytes(ip.octets()) } },
+        sin_zero: [0; 8],
+    };
+    let raw = socket.as_raw_socket() as ws::SOCKET;
+    // The option and sockaddr pointers reference initialized objects of the passed sizes.
+    unsafe {
+        if ws::setsockopt(raw, ws::SOL_SOCKET, ws::SO_EXCLUSIVEADDRUSE, from_ref(&enabled).cast(), size_of::<i32>() as i32) == ws::SOCKET_ERROR
+            || ws::bind(raw, from_ref(&address).cast(), size_of::<ws::SOCKADDR_IN>() as i32) == ws::SOCKET_ERROR
+            || ws::listen(raw, 128) == ws::SOCKET_ERROR
+        {
+            return Err(Error::from_raw_os_error(ws::WSAGetLastError()));
+        }
+    }
+    Ok(TcpListener::from(socket))
+}
+
+// A dry run must never open an existing live station on a conflicting port.
+fn instance_path(simulated: bool) -> &'static str {
+    if simulated { "/api/qso-studio-dry-run" } else { "/api/qso-studio-instance" }
+}
+
+const INSTANCE_RESPONSE: &[u8] = b"HTTP/1.1 204 No Content\r\nX-QSO-Studio-Instance: 1\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+
+/// Identifies another QSO Studio listener on this computer after a bind conflict.
+pub fn is_qso_studio(port: u16) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)) else { return false };
+    let path = instance_path(crate::files::simulate());
+    let request = format!("HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if s.set_write_timeout(Some(Duration::from_millis(300))).is_err() || s.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+
+    let mut response = [0; INSTANCE_RESPONSE.len()];
+    let mut received = 0;
+    while received < response.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || s.set_read_timeout(Some(remaining)).is_err() {
+            return false;
+        }
+        match s.read(&mut response[received..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => received += n,
+        }
+        if response[..received] != INSTANCE_RESPONSE[..received] {
+            return false;
+        }
+    }
+    true
+}
+
 pub struct WebServer {
     port: u16,
     handler: Arc<dyn Handler>,
@@ -160,7 +284,7 @@ pub struct WebServer {
 }
 
 impl WebServer {
-    pub fn new(port: u16, handler: Arc<dyn Handler>) -> Arc<WebServer> {
+    pub(crate) fn new(port: u16, local_only: bool, handler: Arc<dyn Handler>) -> Arc<WebServer> {
         let (f, v) = load_files();
         Arc::new(WebServer {
             port,
@@ -168,32 +292,34 @@ impl WebServer {
             files: Mutex::new((Arc::new(f), v)),
             running: AtomicBool::new(false),
             open: AtomicUsize::new(0),
-            local_only: AtomicBool::new(false),
+            local_only: AtomicBool::new(local_only),
             generation: std::sync::atomic::AtomicU64::new(0),
             bound: Mutex::new(None),
         })
     }
 
-    /// Listens (on a thread of its own), trying again every 5 s if the port is taken.
-    pub fn start(self: &Arc<Self>) {
-        if self.running.swap(true, Ordering::SeqCst) {
-            return;
-        }
+    /// Serves the startup listener, then rebinds when the network setting changes.
+    pub(crate) fn start(self: &Arc<Self>, listener: TcpListener) {
+        self.running.store(true, Ordering::SeqCst);
+        let gen = self.generation.load(Ordering::SeqCst);
         let me = self.clone();
         std::thread::Builder::new()
             .name("web".into())
             .spawn(move || {
+                *me.bound.lock().unwrap() = listener.local_addr().ok();
+                me.serve(listener, gen);
                 let mut warned = false;
                 while me.running.load(Ordering::SeqCst) {
                     let gen = me.generation.load(Ordering::SeqCst);
-                    let ip = if me.local_only.load(Ordering::SeqCst) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
-                    match TcpListener::bind(SocketAddr::new(IpAddr::V4(ip), me.port)) {
+                    let local_only = me.local_only.load(Ordering::SeqCst);
+                    match bind(me.port, local_only) {
                         Ok(l) => {
                             warned = false;
                             *me.bound.lock().unwrap() = l.local_addr().ok();
                             me.serve(l, gen);
                         }
                         Err(e) => {
+                            *me.bound.lock().unwrap() = None;
                             if !warned {
                                 eprintln!("QSO Studio: can't listen on port {}: {e} (trying again every 5 s)", me.port);
                                 warned = true;
@@ -285,8 +411,18 @@ impl WebServer {
     }
 
     fn respond(&self, s: &mut TcpStream, r: &Request) {
+        // Check the actual peer again after reading the request. Sharing may have been
+        // disabled while the connection was waiting for its body.
+        let local = s.peer_addr().is_ok_and(|peer| peer.ip().is_loopback());
+        if !local && self.local_only.load(Ordering::SeqCst) {
+            return;
+        }
         if !host_allowed(r) {
             self.send(s, "421 Misdirected Request", "text/plain", b"Use this computer's address or name\n", false, "no-store", None);
+            return;
+        }
+        if local && r.method == "HEAD" && r.path == instance_path(crate::files::simulate()) {
+            let _ = s.write_all(INSTANCE_RESPONSE);
             return;
         }
         if dev_dir().is_some() {
@@ -303,9 +439,17 @@ impl WebServer {
             let html = f.kind.starts_with("text/html");
             let cache = if html { "no-store" } else { "max-age=86400" };
             self.send(s, "200 OK", f.kind, &f.data, m == "HEAD", cache, if html { Some(PAGE_POLICY) } else { None });
+        } else if r.path == "/api/support-report" {
+            if !support_report_allowed(r, s.peer_addr().ok()) {
+                self.send(s, "403 Forbidden", "text/plain", b"Support report is available from this computer's page\n", false, "no-store", None);
+            } else if let Some(report) = self.handler.support_report() {
+                self.send(s, "200 OK", "application/json", &report, false, "no-store", None);
+            } else {
+                self.send(s, "503 Service Unavailable", "text/plain", b"Support report unavailable\n", false, "no-store", None);
+            }
         } else if m == "GET" && r.path.starts_with("/api/") && r.path != "/api/action" {
             let name = &r.path[5..];
-            match self.handler.api(name, &r.query) {
+            match self.handler.api(name, &r.query, local) {
                 Some(body) => self.send(s, "200 OK", "application/json", &body, false, "no-store", None),
                 None => self.send(s, "404 Not Found", "text/plain", b"Not found\n", false, "no-store", None),
             }
@@ -318,7 +462,7 @@ impl WebServer {
             let json: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null);
             let action = json.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let value = json.get("value").and_then(|v| v.as_str());
-            let res = self.handler.perform(action, value);
+            let res = self.handler.perform(action, value, local);
             let out = serde_json::json!({"ok": res.ok, "message": res.message}).to_string();
             self.send(s, if res.ok { "200 OK" } else { "403 Forbidden" }, "application/json", out.as_bytes(), false, "no-store", None);
         } else if r.path == "/" || r.path == "/api/action" {
@@ -421,7 +565,7 @@ pub fn parse(buf: &[u8]) -> Option<Request> {
 /// browser names the page it came from, it's this server's own.
 fn from_own_page(r: &Request) -> bool {
     let ct = r.headers.get("content-type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-    if !ct.starts_with("application/json") {
+    if ct.split(';').next().map(str::trim) != Some("application/json") {
         return false;
     }
     if let Some(site) = r.headers.get("sec-fetch-site").map(|s| s.to_ascii_lowercase()) {
@@ -432,6 +576,10 @@ fn from_own_page(r: &Request) -> bool {
     let Some(origin) = r.headers.get("origin").filter(|o| !o.is_empty()) else { return true };
     let host = r.headers.get("host").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     origin.to_ascii_lowercase() == format!("http://{host}")
+}
+
+fn support_report_allowed(r: &Request, peer: Option<SocketAddr>) -> bool {
+    peer.is_some_and(|addr| addr.ip().is_loopback()) && r.method == "POST" && from_own_page(r)
 }
 
 /// The Host header names this computer (localhost, one of its addresses, or its .local name), so
@@ -553,9 +701,131 @@ mod tests {
             r
         };
         assert!(from_own_page(&mk(&[("content-type", "application/json"), ("host", "localhost:8075"), ("origin", "http://localhost:8075")])));
+        assert!(from_own_page(&mk(&[("content-type", "application/json; charset=utf-8")])));
+        assert!(!from_own_page(&mk(&[("content-type", "application/jsonp")])));
         assert!(!from_own_page(&mk(&[("content-type", "text/plain")])));
         assert!(!from_own_page(&mk(&[("content-type", "application/json"), ("sec-fetch-site", "cross-site")])));
         assert!(!from_own_page(&mk(&[("content-type", "application/json"), ("host", "localhost:8075"), ("origin", "http://evil.com")])));
+    }
+
+    #[test]
+    fn support_report_requires_local_same_origin_post() {
+        let local = Some(SocketAddr::from(([127, 0, 0, 1], 12345)));
+        let remote = Some(SocketAddr::from(([192, 0, 2, 1], 12345)));
+        let request = |method, origin, content_type| {
+            parse(format!("{method} /api/support-report HTTP/1.1\r\nHost: localhost:8075\r\nOrigin: {origin}\r\nContent-Type: {content_type}\r\n\r\n").as_bytes()).unwrap()
+        };
+        let post = request("POST", "http://localhost:8075", "application/json");
+        assert!(support_report_allowed(&post, local));
+        assert!(!support_report_allowed(&post, remote));
+        assert!(!support_report_allowed(&post, None));
+        assert!(!support_report_allowed(&request("GET", "http://localhost:8075", "application/json"), local));
+        assert!(!support_report_allowed(&request("POST", "http://example.com", "application/json"), local));
+        assert!(!support_report_allowed(&request("POST", "http://localhost:8075", "text/plain"), local));
+    }
+
+    #[test]
+    fn support_report_http_response() {
+        struct TestReport;
+        impl Handler for TestReport {
+            fn support_report(&self) -> Option<Vec<u8>> {
+                Some(br#"{"events":["station_started"]}"#.to_vec())
+            }
+            fn api(&self, _: &str, _: &HashMap<String, String>, _: bool) -> Option<Vec<u8>> {
+                None
+            }
+            fn perform(&self, _: &str, _: Option<&str>, _: bool) -> ActionResult {
+                ActionResult::fail("unused")
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = WebServer::new(address.port(), true, Arc::new(TestReport));
+        for (origin, status) in [(format!("http://{address}"), 200), ("http://example.com".into(), 403)] {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            write!(client, "POST /api/support-report HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+            server.connection(listener.accept().unwrap().0);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+            assert!(response.contains("Cache-Control: no-store"));
+            assert_eq!(response.contains("station_started"), status == 200);
+        }
+    }
+
+    #[test]
+    fn reserved_listener_becomes_the_qso_studio_server() {
+        struct NoApi;
+
+        impl Handler for NoApi {
+            fn api(&self, _name: &str, _query: &HashMap<String, String>, _: bool) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn perform(&self, _action: &str, _value: Option<&str>, _: bool) -> ActionResult {
+                panic!("startup probe must never perform an action")
+            }
+        }
+
+        let listener = bind(0, true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(bind(port, true).is_err(), "the startup listener must reserve its port");
+
+        let server = WebServer::new(port, true, Arc::new(NoApi));
+        server.start(listener);
+        assert!(is_qso_studio(port));
+
+        let mut other = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let path = instance_path(!crate::files::simulate());
+        other.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(other, "HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut reply = Vec::new();
+        other.read_to_end(&mut reply).unwrap();
+        assert!(!reply.starts_with(INSTANCE_RESPONSE));
+        drop(other);
+
+        // A live probe has just used the loopback listener. Both address changes must rebind
+        // promptly on the same port, including with exclusive sockets on Windows.
+        for (local_only, ip) in [(false, Ipv4Addr::UNSPECIFIED), (true, Ipv4Addr::LOCALHOST)] {
+            server.set_local_only(local_only);
+            let expected = SocketAddr::from((ip, port));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while *server.bound.lock().unwrap() != Some(expected) {
+                assert!(Instant::now() < deadline, "server did not rebind to {expected}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(is_qso_studio(port));
+        }
+        server.stop();
+    }
+
+    #[test]
+    fn loopback_and_wildcard_listeners_cannot_both_reserve_a_port() {
+        for local_only in [false, true] {
+            let listener = bind(0, local_only).unwrap();
+            let bound = listener.local_addr().unwrap();
+            let expected = if local_only { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
+            assert_eq!(bound.ip(), expected);
+            assert!(bind(bound.port(), !local_only).is_err());
+        }
+    }
+
+    #[test]
+    fn unrelated_http_listener_is_not_qso_studio() {
+        let listener = bind(0, true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let foreign = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = [0; 256];
+            assert!(s.read(&mut request).unwrap() > 0);
+            s.write_all(b"HTTP/1.1 200 OK\r\nX-Page-Version: other-app\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+
+        assert!(!is_qso_studio(port));
+        foreign.join().unwrap();
     }
 
     #[test]

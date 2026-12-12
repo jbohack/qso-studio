@@ -1,82 +1,202 @@
 # QSO Studio
 
-An FT8 and FT4 app for Windows, macOS and Linux. It decodes, works stations automatically or by
-hand, keys the radio over CAT, logs, and uploads to LoTW. It does the work of WSJT-X, an
-auto-sequencer and GridTracker in one window, and the same pages work on a phone or tablet.
+**FT8 and FT4 operating, mapping and logging for Windows, macOS and Linux.**
 
-![Dashboard](docs/dashboard.png)
+Pick a station from the Call Roster or let QSO Studio rank CQs by the countries, bands and grids
+you still need. Follow the exchange on your desktop, phone or tablet. QSO Studio logs completed
+contacts in ADIF and can upload them to Logbook of the World (LoTW).
+
+[**Download the latest release**](https://github.com/jbohack/qso-studio/releases/latest) ·
+[Getting started](#getting-started) · [Radios](#radios) · [Operating](#operating) ·
+[Phone and tablet](#phone-and-tablet) · [FAQ](#faq) · [Support](#support)
+
+[![Windows CI](https://github.com/jbohack/qso-studio/actions/workflows/windows-ci.yml/badge.svg)](https://github.com/jbohack/qso-studio/actions/workflows/windows-ci.yml)
+[![License GPL v3 or later](https://img.shields.io/badge/license-GPLv3%2B-blue)](LICENSE)
+
+![QSO Studio Dashboard showing a simulated FT4 contact, live map, waterfall and ranked CQs](docs/dashboard.png)
+
+## Getting started
+
+### Download and install
+
+Open the [latest release](https://github.com/jbohack/qso-studio/releases/latest) and choose the
+package for your computer under **Assets**. To compile the app yourself, see [Building from source](#building-from-source).
+
+| Platform | Package and installation |
+|---|---|
+| **Windows 10 or 11** (x86-64) | Run the `-setup.exe` installer for your account, or extract the portable ZIP and open `QSO Studio.exe`. Requires WebView2, included in Windows 11. [Windows setup notes](packaging/windows/README.txt) |
+| **macOS 11 or later** | Extract the macOS ZIP matching your Mac and move `QSO Studio.app` to Applications. Use `arm64` for Apple silicon or `x86_64` for Intel. If your architecture is missing, [build locally](#building-from-source). |
+| **Linux** (x86-64 or ARM64) | Extract the matching `.tar.gz` and run `./qso-studio` from that folder. Run `./install.sh` to add a menu entry and icon, or `./install.sh --remove` to remove them. [Linux setup notes](packaging/linux/INSTALL.txt) |
+
+### Requirements
+
+- **For on-air operation**, use a [CAT-compatible radio](#radios) and a working audio connection.
+  On Linux, install `libwebkit2gtk-4.1`, `libgtk-3` and `libasound2` for the desktop app.
+  Your account may need membership in `dialout` for serial port access.
+- **Optional software** includes WSJT-X for its [`jt9` decoder](#decoding) and ARRL TQSL for
+  [LoTW uploads](#lotw). Some radios also need Hamlib.
+
+### First launch
+
+1. Open **Settings** and confirm your call sign and grid. QSO Studio imports available WSJT-X
+   settings on first launch, including radio, audio and transmit settings.
+2. Check **Radio** for the model, serial port, speed and PTT method. On a dual-port Yaesu
+   under Windows, CAT uses the CP210x **Enhanced** COM port.
+3. Check the input and output in **Audio**. If devices have identical names, rename them
+   in Windows so you can tell them apart.
+4. Select the band and FT8 or FT4. Look for signals on the waterfall and decoded messages
+   in **Band Activity**. Check **Activity** for connection or audio errors.
+5. Review **Settings › LoTW** and the [radio safeguards](#radio-and-safety). When you're
+   ready, choose [Manual](#manual) to pick a station or [Automatic](#automatic) to run a strategy.
+
+> [!IMPORTANT]
+> Connecting does not start operating. **Stop** cancels upcoming transmissions and lets the
+> current one finish. **Halt Tx** stops transmit audio immediately, cancels pending transmissions
+> and requests PTT release. Use **Ctrl+.** on Windows or Linux, or **⌘.** on macOS.
+
+Want to explore without a radio? [Try a dry run](#dry-run) with simulated hardware and silent audio.
 
 ## Features
 
-- **One-screen Dashboard**: the map, the contact in progress, the waterfall and spectrum, and
-  every CQ heard, ranked and ready to call.
-- **Live map**:
-  - who's on the air, who's calling you, and today's contacts;
-  - lines between other stations working each other (the QSOs checkbox turns them off);
-  - stations placed by grid, remembered from everything in your ALL.TXT history, or by country
-    for small countries when the grid has never been heard.
-- **Automatic or Manual**: let it run (Auto, Hunt or Run), or pick each station yourself.
-- **WSJT-X's own decoder**: `jt9` (bundled on macOS, or WSJT-X's), plus a second decoder of its
-  own that fills in hashed calls and catches the odd weak signal `jt9` misses.
-- **State and region** next to each station's country (Maryland, Ontario, Bavaria…), from its
-  grid. Grids that cross a border show both ("Maryland / Pennsylvania").
-- **Smart sequencing**:
-  - new countries first;
-  - no duplicate contacts on the same day;
-  - moves on from stations that are busy or not answering;
-  - answers stations calling you first.
-- **CAT control** for the radios WSJT-X supports, with PTT that is timed precisely and several
-  layers of protection against getting stuck transmitting. See [Radios](#radios).
-- **High-SWR stop**: if the radio reads an SWR over the limit (3.0 by default, in Settings › Radio)
-  twice in a row while transmitting, QSO Studio stops transmitting and operating, shows an alert on
-  every open page and sounds an alarm: on the computer's own speakers when its sound output is the
-  radio, and on a phone showing the page.
-- **Logging and LoTW**: ADIF log, an optional sound for each logged contact, and each contact
-  is uploaded through TQSL as soon as it's logged.
-- **Phone and tablet**: the same pages and controls in a web page on your network, laid out for a
-  small screen. It can be added to the Home Screen.
-- **Standalone**: WSJT-X doesn't need to be running. If it is, QSO Studio listens alongside it.
+| Feature | What you can do |
+|---|---|
+| **Dashboard** | Follow the current contact, map, waterfall, spectrum and ranked CQs in one window. |
+| **Live map** | See who's calling you, today's contacts and lines between stations working each other. Toggle the lines with **QSOs**. |
+| **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. |
+| **Decoding** | Run the built-in FT8 and FT4 decoder alone or alongside WSJT-X's `jt9`. |
+| **Radio control** | Use native CAT drivers or Hamlib, with transmit watchdogs and high-SWR protection on radios that report SWR. |
+| **Logging** | Save contacts in ADIF, play an optional sound when logged and queue LoTW uploads while offline. |
+| **PSK Reporter** | See where you're heard and compare signal reports in both directions. |
+| **Phone and tablet** | Operate through a browser on a trusted local network. |
 
-## Requirements
+## Operating
 
-- **Windows** 10 or 11 (x86-64), with the WebView2 runtime (already part of Windows 11)
-- **macOS** 11 or later (Apple silicon or Intel)
-- **Linux** x86-64 or ARM64, with `libwebkit2gtk-4.1`, `libgtk-3` and `libasound2`
-- A radio with CAT (see [Radios](#radios))
-- WSJT-X installed, for its `jt9` decoder (optional: without it, QSO Studio uses its own decoder)
-- ARRL TQSL, for LoTW uploads (optional)
+### Manual
 
-To build: Rust ([rustup.rs](https://rustup.rs)) and a C compiler (Xcode Command Line Tools on
-macOS, `build-essential` on Linux, MSVC Build Tools on Windows).
+Choose how to start a contact.
 
-## Install
+- **Call** next to a CQ, **Answer** next to a station calling you, or double-click any decode.
+  QSO Studio works one contact, then stops. If you select a station too late for the next
+  transmit period, it waits for the next period of the same parity. Retry counting starts
+  after the first transmission.
+- **Call CQ** calls until someone answers, works them, then stops.
 
-**macOS:**
+Switching to Manual while the automation is running lets the current contact finish first.
 
-```sh
-./build.sh
-```
+### Automatic
 
-This builds and signs `~/Applications/QSO Studio.app` (bundling WSJT-X's `jt9` if it's
-installed), then opens it if it was running. If QSO Studio is operating, the build waits until you
-press Stop before replacing it (`FORCE_INSTALL=1` skips the wait).
+Pick a strategy and press **Start**. Stay with the station while it operates.
 
-**Windows and Linux:**
+| Strategy | What it does |
+|---|---|
+| **Hunt** | Answers CQs, best first |
+| **Run** | Calls CQ and works whoever answers |
+| **Auto** | Hunts when there's something worth answering; calls CQ when the band is quiet |
 
-```sh
-cargo build --release -p qso-studio
-packaging/package.sh                    # a .zip (Windows) or .tar.gz (Linux) in dist/
-```
+### How stations are chosen
 
-- **Windows:** unzip anywhere and run `qso-studio.exe`. On a Yaesu with two ports, CAT is the
-  CP210x **Enhanced** COM port. Keep the clock synced (`w32tm /resync`). See
-  `packaging/windows/README.txt`.
-- **Linux:** run `./install.sh` from the unpacked folder for a menu entry and icon (`--remove`
-  takes it out). Add yourself to the `dialout` group for the serial port. See
-  `packaging/linux/INSTALL.txt`.
+- **Priority**:
+  1. stations calling you;
+  2. new countries;
+  3. countries new on this band;
+  4. new grids;
+  5. then the strongest signal.
+- **Skipped**: stations already worked on this band today (UTC), contest CQs, and CQs directed
+  somewhere you're not (`CQ DX` from your own country, `CQ JA` and so on). DX means another
+  country, here and for DX only.
+- **DX only** (the button on the Dashboard, Band Activity and Call Roster): Hunt and Auto answer
+  only CQs from other countries than yours, CQs go out as `CQ DX` (unless Settings › Directed CQ
+  has a word of its own), and the lists and maps show only DX. A station calling you is still
+  shown and answered, whatever its country.
 
-On first launch it imports your call, grid, radio (model, port, speed, PTT), audio devices and Tx
-settings from WSJT-X. Check them in **Settings**.
+<details>
+<summary>Retries, late answers and logging rules</summary>
+
+- **Gives up** after 2 unanswered calls (configurable), or 4 repeats once a contact is under way,
+  then leaves that station alone for 10 minutes.
+  - If they keep repeating their report after a give-up, the same contact resumes (grid, start
+    time and report kept) for one more round of 4; after that they're left alone for 5 minutes.
+- **Moves on** as soon as the station it's calling is heard working someone else. The exceptions:
+  - new countries are kept through their pileup (up to 8 periods);
+  - so are stations you picked yourself;
+  - once such a station is free again (calling CQ), it gets at least one more call; and periods
+    spent waiting through its pileup don't count against the contact once it answers.
+- **Late answers are still taken.** Giving up only stops the calling: if the station answers a
+  period or two later, the contact goes ahead.
+- **Logged** when RR73 is sent (Run), or when RR73, RRR or 73 is received (Hunt). A station that
+  repeats its R-report within 3 minutes (it missed your RR73) gets RR73 again, never a second log
+  entry. A log entry without a grid takes the one the station sent earlier, if heard.
+- **False decodes ignored.** A decode that needed the decoder's guess at your call ("a2" and up),
+  from a station not heard on its own in the last 30 minutes, isn't treated as a call to you: those
+  are usually noise (impossible calls and grids).
+
+</details>
+
+### Keyboard shortcuts
+
+| Action | Windows and Linux | macOS |
+|---|---|---|
+| **Halt Tx immediately** | Ctrl+. | ⌘. |
+| Start or stop automation, or call CQ in Manual | Ctrl+Enter | ⌘↩ |
+| Switch between Automatic and Manual | Ctrl+Shift+M | ⇧⌘M |
+| Skip the current contact | Ctrl+Shift+K | ⇧⌘K |
+| Move Tx to a clear frequency | Ctrl+Shift+F | ⇧⌘F |
+| Toggle privacy mode to hide your call and grid | Ctrl+Shift+P | ⇧⌘P |
+
+### Pages
+
+| Page | What it shows |
+|---|---|
+| **Dashboard** | Map, current contact, waterfall, CQs from the latest period and clock check |
+| **Band Activity** | Full decode lists (as in WSJT-X), Rx frequency, Tune |
+| **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
+| **Map** | Stations on the air and the grids you've worked |
+| **Propagation** | Band conditions |
+| **PSK Reporter** | Reception map, signal reports, distances and receivers by band and continent |
+| **Log** | Your log |
+| **Statistics** | Contact counts and other figures |
+| **Activity** | What the app did, and why |
+| **Settings** | Station, radio, audio, operating, LoTW, web page |
+
+**Dashboard** can zoom to the station you're working. The waterfall highlights your Tx
+while sending and the other station while listening. The clock check shows the latest
+period's median time offset (DT), orange beyond ±0.5 s and red beyond ±1 s.
+
+**PSK Reporter** shows who heard you in the past 15 minutes, the farthest receiver,
+median SNR and a map coloured by SNR. **Both ways** compares reports with your own decodes.
+QSO Studio queries [PSK Reporter](https://pskreporter.info) every five minutes while the page
+is open or you've transmitted in the past hour. It sends your call sign. Reports lag 5–10 minutes.
+
+CQs Now, Band Activity and the Call Roster share a call sign filter. Type part of a call
+(`K1ABC`, `VK` or `/P`) to see matches, including stations being called. The filter resets
+on restart. Each phone has its own filter.
+
+### Phone and tablet
+
+| Call Roster | Band Activity |
+|:---:|:---:|
+| <img src="docs/phone-roster.png" width="290" alt="Phone roster showing new country, band and grid flags"> | <img src="docs/phone-band.png" width="290" alt="Phone band controls and decoded FT8 messages"> |
+
+*Phone views with simulated station data.*
+
+> [!WARNING]
+> **Share only on a trusted network.** Anyone who can reach the page can read the log and
+> operate the station, including starting transmissions, without a password.
+
+New installations listen only on this computer. Existing installations keep their saved sharing
+preference. To share, open **Settings › Web page** on the station computer, enable local network
+access and confirm. Open the displayed address on the phone or tablet, then use Share › Add to
+Home Screen. On a headless computer you can reach the local page through an SSH tunnel such as
+`ssh -L 8075:127.0.0.1:8075 user@station`, then open `http://127.0.0.1:8075/`.
+
+Disable sharing to restore local-only access. The desktop window keeps working.
+
+- **Phone and tablet** controls include Start, Stop, Halt Tx, Tune, mode, band, frequency, calling
+  stations and operating settings. The phone stacks pages with tabs along the bottom. Tablets
+  use a sidebar.
+- **On the station computer**, use the local page for station identity, connection, radio and
+  audio devices, SWR limit, LoTW, file access, privacy, support reports and network sharing.
+- The maps load tiles from Esri. Everything else comes from the computer running QSO Studio.
 
 ## Radios
 
@@ -114,125 +234,19 @@ What each type reads besides the dial:
 > high in DATA-USB: transmissions land 1 kHz below where you think, and the top of the band isn't
 > received.
 
-## Operating
-
-### Automatic
-
-Pick a strategy and press **Start** (⌘↩):
-
-| Strategy | What it does |
-|---|---|
-| **Hunt** | Answers CQs, best first |
-| **Run** | Calls CQ and works whoever answers |
-| **Auto** | Hunts when there's something worth answering; calls CQ when the band is quiet |
-
-### Manual
-
-Nothing is transmitted until you choose to:
-
-- **Call** next to a CQ, **Answer** next to a station calling you, or double-click any decode.
-  That works one contact, then stops. Too late in a period for the next one, the first message goes
-  out in the one after (same parity), and nothing is given up until it has.
-- **Call CQ** calls until someone answers, works them, then stops.
-
-Switching to Manual while the automation is running lets the current contact finish first.
-
-### How stations are chosen
-
-- **Priority**:
-  1. stations calling you;
-  2. new countries;
-  3. countries new on this band;
-  4. new grids;
-  5. then the strongest signal.
-- **Skipped**: stations already worked on this band today (UTC), contest CQs, and CQs directed
-  somewhere you're not (`CQ DX` from your own country, `CQ JA` and so on). DX means another
-  country, here and for DX only.
-- **DX only** (the button on the Dashboard, Band Activity and Call Roster): Hunt and Auto answer
-  only CQs from other countries than yours, CQs go out as `CQ DX` (unless Settings › Directed CQ
-  has a word of its own), and the lists and maps show only DX. A station calling you is still
-  shown and answered, whatever its country.
-- **Gives up** after 2 unanswered calls (configurable), or 4 repeats once a contact is under way,
-  then leaves that station alone for 10 minutes.
-  - Based on WSJT-X history: a third call was answered 4–7% of the time, a fourth almost never.
-  - If they keep repeating their report after a give-up, the same contact resumes (grid, start
-    time and report kept) for one more round of 4; after that they're left alone for 5 minutes.
-- **Moves on** as soon as the station it's calling is heard working someone else. The exceptions:
-  - new countries are kept through their pileup (up to 8 periods);
-  - so are stations you picked yourself;
-  - once such a station is free again (calling CQ), it gets at least one more call; and periods
-    spent waiting through its pileup don't count against the contact once it answers.
-- **Late answers are still taken.** Giving up only stops the calling: if the station answers a
-  period or two later, the contact goes ahead.
-- **Logged** when RR73 is sent (Run), or when RR73, RRR or 73 is received (Hunt). A station that
-  repeats its R-report within 3 minutes (it missed your RR73) gets RR73 again, never a second log
-  entry. A log entry without a grid takes the one the station sent earlier, if heard.
-- **False decodes ignored.** A decode that needed the decoder's guess at your call ("a2" and up),
-  from a station not heard on its own in the last 30 minutes, isn't treated as a call to you: those
-  are usually noise (impossible calls and grids).
-
-### Keyboard shortcuts
-
-⌘ on macOS, Ctrl on Windows and Linux:
-
-| Keys | Action |
-|---|---|
-| ⌘↩ | Start / Stop (Manual: Call CQ) |
-| ⇧⌘M | Switch Automatic / Manual |
-| ⌘. | Halt Tx, immediately |
-| ⇧⌘K | Skip the current contact |
-| ⇧⌘F | Move Tx to a clear frequency |
-| ⇧⌘P | Privacy mode (hides your call and grid) |
-
-### Pages
-
-| Page | |
-|---|---|
-| **Dashboard** | Controls, map (Auto Zoom follows the station you're working), current contact and activity, waterfall (highlights where to look: your Tx while sending, the station you're working while listening for their reply), CQs Now (the latest period only, each with the time heard and its DT), and the clock check: the median DT of the latest period, orange past ±0.5 s and red past ±1 s |
-| **Band Activity** | Full decode lists (as in WSJT-X), Rx frequency, Tune |
-| **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
-| **Map** | Stations on the air and the grids you've worked |
-| **Propagation** | Band conditions |
-| **PSK Reporter** | Who hears you, from [PSK Reporter](https://pskreporter.info): stations heard by in the last 15 minutes (the headline), receivers, countries, farthest, median SNR, a map coloured by SNR, receivers by band and continent, and "both ways": for stations that report you and that you decode, how well they hear you against how well you hear them. Asked every 5 minutes (PSK Reporter's limit) while you've transmitted in the last hour or the page is open; only your call sign is sent. Reports lag 5–10 minutes |
-| **Log** | Your log |
-| **Statistics** | Contact counts and other figures |
-| **Activity** | What the app did, and why |
-| **Settings** | Station, radio, audio, operating, LoTW, web page |
-
-CQs Now, Band Activity and the Call Roster share a call sign filter: type any part of a call (K1ABC, VK, /P) to show only matching stations, including ones being called. It isn't saved, so it can't hide stations after a restart. On the phone page the filter is per device.
-
-### Phone and tablet
-
-The window shows a web page, and QSO Studio serves the same page on your network, at port 8075
-(Settings › Web page shows the address). Open it on the phone, then use Share › Add to Home Screen
-to run it as an app.
-
-- **Phone:** the pages stack, with tabs along the bottom (Dashboard, Band, Roster, Log, More).
-- **Tablet:** a sidebar. From about 1000 px wide, the Dashboard is laid out as in the window.
-- **Same controls:**
-  - Start, Stop and Halt Tx;
-  - Automatic or Manual, and the Run, Hunt or Auto strategy;
-  - mode, band, and Tx and Rx frequencies (tap or drag on the waterfall: Tap: Rx / Tx chooses which; with a mouse, Shift sets Tx and Ctrl/Cmd sets both);
-  - Answer and Call (tap any station on a list or the map);
-  - Tune and the antenna tuner;
-  - most settings.
-  Your call, grid, serial port and audio devices are set on the computer running QSO Studio.
-- **No password:** anyone on your network can use it, controls included. Turn it off in
-  Settings › Web page on a network you don't trust (the window keeps working). Other web sites
-  open in a browser can't use it: it answers only to the computer's own addresses, and takes
-  controls only from its own page.
-- The maps load tiles from Esri. Everything else comes from the computer running QSO Studio.
-
 ## Radio and safety
 
-- **Connecting only reads the radio.** Nothing is transmitted until you press Start or Call.
-  Operating never starts by itself.
-- **The radio is unkeyed** on:
-  - Halt Tx;
-  - quit, log off or shut down;
-  - the computer going to sleep (macOS and Windows; Linux stops when it wakes);
-  - a crash or kill (signal handlers send `TX0;`; on Windows, a crash handler);
-  - a transmission that runs past its time (a watchdog in the CAT poll).
+- **Connecting never starts operating.** Start, Call, Answer and Call CQ can initiate
+  transmissions. **Tune** sends a steady tone for up to two minutes. **Antenna Tuner**
+  can also cause the radio to transmit. Supervise automatic operation and use **Halt Tx**
+  to interrupt a transmission.
+- **High SWR** stops transmission and operation after two consecutive readings above the
+  limit (default 3.0 in **Settings › Radio**). The app shows an alert on open pages and
+  sounds an alarm. This protection requires a radio that reports SWR.
+- QSO Studio attempts to release PTT on Halt Tx, quit, log off, shutdown, sleep (on Linux,
+  on wake), a handled crash or a watchdog timeout. Forced termination, power loss and failed
+  connections can prevent release. See the [Windows shutdown audit](docs/windows-shutdown-audit.md)
+  for the tested paths and remaining hardware checks.
 - **Antenna tuner:** when the radio's tuner tunes (started from QSO Studio, from the radio's
   TUNE button, or on its own), the Dashboard and the web page show it, with the SWR as it tunes
   and the result after. The web page also shows live SWR during Tune, for tuning by hand away
@@ -251,26 +265,28 @@ to run it as an app.
   radio to another band by hand while operating also stops, so a QSO isn't logged on the wrong band.
 - **Tx watchdog:** stops after 20 minutes of transmitting with no answers. Time spent only
   listening doesn't count.
-- **Tx and Rx frequencies, as in WSJT-X:**
-  - **Split operation (Fake It)**, on by default (Settings › Operating). While transmitting, the
-    dial moves in 500 Hz steps so the Tx audio is always 1500–2000 Hz, and moves back for
-    receiving. This uses the same formula as WSJT-X. The audio stays where the radio's passband is
-    flat, its harmonics fall outside it, and power doesn't depend on where Tx sits on the waterfall.
-  - **Rx follows the station you're working**, including when it moves. Your Tx stays on your own
-    spot, as with WSJT-X's Hold Tx Freq.
-  - **Waterfall:** click sets Rx, Shift-click sets Tx, and Command- (or Control-) click sets both.
-    On the phone page, Tap: Rx / Tx chooses.
-  - **Fox/Hound DXpeditions:** a station sending several answers in one message
-    ("A RR73; B <FOX> -05") is treated as WSJT-X's Hound mode treats a Fox. It's called above
-    1000 Hz, even with the automatic move off. Calling continues while the Fox works others, for up
-    to 5 minutes (WSJT-X's Hound watchdog). The R+report goes out on the frequency the Fox called
-    you on (300 Hz off it if that brings no RR73), and its RR73 logs the QSO with no 73. SuperFox
-    signals can't be decoded; use WSJT-X for those.
-  - **Split safety:** every dial move is read back. The dial goes back 0.1 s after unkeying, since
-    the FT-991 can miss a change sent right after TX0. If the radio doesn't follow a move, that
-    transmission is stopped rather than sent off frequency, and split stays off until the radio
-    reconnects. The receive dial is also restored if QSO Studio quits or crashes mid-transmission,
-    and on the next connect if it was killed.
+
+### Transmit and receive frequencies
+
+- **Split operation (Fake It)**, on by default (Settings › Operating). While transmitting, the
+  dial moves in 500 Hz steps so the Tx audio is always 1500–2000 Hz, and moves back for
+  receiving. This uses the same formula as WSJT-X. The audio stays where the radio's passband is
+  flat, its harmonics fall outside it, and power doesn't depend on where Tx sits on the waterfall.
+- **Rx follows the station you're working**, including when it moves. Your Tx stays on your own
+  spot, as with WSJT-X's Hold Tx Freq.
+- **Waterfall:** click sets Rx, Shift-click sets Tx, and Command- (or Control-) click sets both.
+  On the phone page, Tap: Rx / Tx chooses.
+- **Fox/Hound DXpeditions:** a station sending several answers in one message
+  ("A RR73; B <FOX> -05") is treated as WSJT-X's Hound mode treats a Fox. It's called above
+  1000 Hz, even with the automatic move off. Calling continues while the Fox works others, for up
+  to 5 minutes (WSJT-X's Hound watchdog). The R+report goes out on the frequency the Fox called
+  you on (300 Hz off it if that brings no RR73), and its RR73 logs the QSO with no 73. SuperFox
+  signals can't be decoded; use WSJT-X for those.
+- **Split safety:** every dial move is read back. The dial goes back 0.1 s after unkeying, since
+  the FT-991 can miss a change sent right after TX0. If the radio doesn't follow a move, that
+  transmission is stopped rather than sent off frequency, and split stays off until the radio
+  reconnects. QSO Studio attempts to restore the receive dial on exit and can retry
+  on reconnect if it saved the recovery information before an interruption.
 - **Moving off busy Tx frequencies (QSO Studio's own; WSJT-X has no automatic move):** before a CQ or
   a call to a station, in Manual and Automatic, a busy Tx frequency moves to the nearest clear gap.
   Busy means a signal in the same half of the cycle you're about to transmit in (signals in the
@@ -289,12 +305,11 @@ to run it as an app.
 - **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the
   period. A strict timer thread keeps PTT within about 1 ms, and the display can't delay it (on
   macOS, App Nap is turned off for QSO Studio; on Windows, the timer resolution is 1 ms).
-- **Sharing with WSJT-X:** while WSJT-X has the radio, QSO Studio leaves CAT alone, listens on the
-  shared audio input, and follows WSJT-X's band and mode.
 
 ## Decoding
 
-At the end of each period (13.9 s into FT8, 6.6 s into FT4), the audio is decoded two ways at once.
+QSO Studio starts decoding 13.9 s into an FT8 period or 6.6 s into an FT4 period.
+When `jt9` is available, both decoders run in parallel.
 
 - **WSJT-X's `jt9`** runs with the same a-priori context WSJT-X gives it:
   - your call and grid;
@@ -302,8 +317,11 @@ At the end of each period (13.9 s into FT8, 6.6 s into FT4), the audio is decode
   - your Rx frequency;
   - how far the contact has progressed.
 
-  A busy FT8 period takes 0.3–0.6 s. If `jt9` fails or runs late, that period's decodes come from
-  QSO Studio's own decoder.
+  Decode time varies with band activity, hardware and depth. QSO Studio waits up to 1.1 s
+  for the `jt9` process on FT8 and 0.75 s on FT4. If it fails or runs late, QSO Studio uses
+  its own decoder for that period. While operating, the deepest setting backs off to depth 2
+  when the previous decode took more than 600 ms. On Windows, live decoding uses fast
+  FFT planning to reduce the time needed to start with an empty cache.
 - **QSO Studio's own decoder** (`Sources/FTX`, C) is [ft8_lib](https://github.com/kgoba/ft8_lib)
   extended to work the way WSJT-X does:
   - coherent demodulation over 1, 2 and 3 symbols (1, 2 and 4 for FT4);
@@ -311,33 +329,63 @@ At the end of each period (13.9 s into FT8, 6.6 s into FT4), the audio is decode
   - multi-pass signal subtraction;
   - WSJT-X-style SNR.
 
-  It finds about 85% of what WSJT-X does on live band recordings, with no false decodes. It also
-  remembers calls between periods, which fills in the hashed calls `jt9` shows as `<...>`.
+  It remembers calls between periods, which fills in the hashed calls `jt9` shows as `<...>`.
 
 Every decode and transmission is also written to `ALL.TXT` in WSJT-X's format, for comparison.
 
-`jt9` is found next to QSO Studio (macOS bundles it), in WSJT-X's install, or where
+`jt9` is found next to QSO Studio (including local Mac builds that bundle it), in WSJT-X's install, or where
 `QSO_STUDIO_JT9` points.
 
 ## LoTW
 
-Each contact is signed and uploaded with TQSL as soon as it's logged. If TQSL or the internet is
+With uploads enabled, QSO Studio uses TQSL to sign and upload each logged contact. If TQSL or the internet is
 unavailable, uploads are queued, survive restarts, and are retried every 5 minutes. Pick the TQSL
 station location in **Settings › LoTW**, where Upload Whole Log sends everything (TQSL skips what's
 already there).
 
 ## State and region names
 
+The map uses grids heard in `ALL.TXT` and can fall back to country locations for small
+countries. Grids spanning a border can show both regions, such as Maryland / Pennsylvania.
 Names come from [OpenStreetMap](https://www.openstreetmap.org)'s Nominatim, looked up once per
 grid square and kept in `regions.json`. Only the grid square's coordinates are sent.
+
+## FAQ
+
+**Do I need WSJT-X?** No. QSO Studio has a [built-in decoder](#decoding). If WSJT-X is
+running and controls the radio, QSO Studio leaves CAT alone, listens on the shared audio
+input and follows WSJT-X's band and mode.
+
+**What happens to my existing log?** QSO Studio seeds its own [ADIF log](#files) once from
+the WSJT-X log. Writing new contacts back to `wsjtx_log.adi` is optional.
+
+**Can I operate offline?** Local decoding and logging work offline. Map tiles, new region
+lookups, PSK Reporter and LoTW need internet access. Pending uploads survive restarts.
+
+**Does it support DXpeditions?** QSO Studio recognizes standard Fox/Hound exchanges.
+Use WSJT-X for SuperFox signals. See [frequency handling](#transmit-and-receive-frequencies).
+
+**Can I try it without a radio?** Yes. Use a [dry run](#dry-run). The `--headless` option
+alone only hides the window and can still operate real hardware.
+
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| No decodes | Check **Settings › Audio**, the waterfall, band and mode. Look in **Activity** for audio or radio errors. |
+| Radio won't connect | Check the [radio type](#radios), port and speed, and whether WSJT-X owns the radio. On Linux, check serial port permissions. |
+| Phone can't connect | Check [network sharing](#phone-and-tablet) on the station computer and use the address shown there. |
+| Uploads are waiting | Check TQSL, the station location in **Settings › LoTW** and internet access. [Queued uploads](#lotw) retry every five minutes. |
+| Log or settings warning | Follow the [file recovery instructions](#files) before restarting. |
 
 ## Running without a window
 
 - `qso-studio --headless` runs only the web page, for a radio computer with no screen.
 - `--browser` opens the page in the default browser instead of a window.
-- `--port` sets the port (default 8075).
+- `--port N` sets the port (default 8075). Use `--port 0` to let the system pick a free port.
 
-Starting QSO Studio a second time brings the first one forward.
+A second launch can open an existing QSO Studio session on the same port and in the same mode
+(live or simulated). If another service owns the port, choose another port or close that service.
 
 ## Files
 
@@ -347,18 +395,64 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 - **macOS:** `~/Library/Application Support/QSO Studio`
 - **Linux:** `~/.local/share/qso-studio`
 
-
-| File | |
+| File | Contents |
 |---|---|
 | `settings.json` | Settings |
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
 | `ALL.TXT` | Every decode and transmission |
 | `lotw_queue.json` | Contacts waiting to upload |
 | `regions.json` | States and regions already looked up, by grid |
+| `qsostudio_log.pending.json` | Pending local ADIF writes. Keep this file during recovery. |
+| `qsostudio_log.lock` | Coordinates log updates across instances |
+| `diagnostics-v1.json` | Up to 128 recent diagnostic events |
+
+If a log write fails, QSO Studio retries after 15 seconds and checks pending writes on startup.
+If the warning says contacts are only in memory, keep the app open and restore write access.
+If settings are unreadable, QSO Studio leaves the original file intact and starts with temporary
+settings. Back up and repair the file or move it aside before restarting.
+
+## Support
+
+[Report a bug or request a feature](https://github.com/jbohack/qso-studio/issues). For bugs,
+include your operating system, QSO Studio version, radio model and steps to reproduce.
+
+For troubleshooting, open **Activity › Copy support report** on the station computer. Review
+the JSON before sharing it. The report uses diagnostic event categories and excludes contact
+details, device names and file paths.
+
+QSO Studio is free. If it's useful to you, you can support its development on
+[Ko-fi](https://ko-fi.com/jbohack). The same link is at the end of Settings.
 
 ## Development
 
-[GitHub Actions](.github/workflows/ci.yml) runs these checks on Linux, macOS and Windows
+### Building from source
+
+Install stable Rust with [rustup](https://rustup.rs) and a C compiler. Use MSVC Build Tools
+on Windows, Xcode Command Line Tools on macOS or `build-essential` on Linux.
+On Ubuntu, install the desktop build dependencies used by the [release workflow](.github/workflows/build.yml).
+
+```sh
+sudo apt-get install build-essential pkg-config libasound2-dev libudev-dev libwebkit2gtk-4.1-dev libgtk-3-dev
+```
+
+From the repository root, build the executable in `target/release/`.
+
+```sh
+cargo build --release -p qso-studio
+```
+
+To create a distribution archive, run `packaging/package.sh` in Bash. It rebuilds the app
+and **replaces `dist/`**. On Windows, use Git Bash with 7-Zip on PATH. Set `QSO_STUDIO_ISCC`
+to Inno Setup 6's `ISCC.exe` to build the installer alongside the ZIP.
+
+On macOS, `./build.sh` builds and signs `~/Applications/QSO Studio.app` and bundles `jt9`
+when WSJT-X and its required libraries are available. If QSO Studio is operating, the script
+waits for **Stop** before replacing the app (`FORCE_INSTALL=1` skips the wait). It reopens
+the app if it was running.
+
+### Testing
+
+[GitHub Actions](.github/workflows/ci.yml) runs the first three checks on Linux, macOS and Windows
 for pull requests and pushes to `main`. Use stable Rust with Clippy and a C compiler.
 
 ```sh
@@ -366,9 +460,9 @@ cargo test --locked --workspace --release
 cargo clippy --locked --workspace --release --all-targets -- -D warnings
 cargo build --locked --release -p qso-studio --no-default-features
 
-# Optional
-cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
-                                           # over-the-air loopback (needs jt9)
+# Optional synthetic loopback and timed FT8 replay (require jt9)
+cargo test --locked --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
+cargo test --locked --release -p qso-ftx --test ft8_replay -- --ignored --nocapture
 ```
 
 - **Engine and sequencing tests** (`crates/ftx/tests`) run the sequencer through each scenario:
@@ -379,24 +473,53 @@ cargo test --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
 - **Over-the-air loopback** (`crates/ftx/tests/ota_loopback.rs`) tests calling and decoding end
   to end with no radio:
   1. it synthesizes a busy band, with noise and a DX station at a set SNR and clock offset;
-  2. that audio goes through the app's decode path into the engine;
-  3. each transmission is decoded by `jt9` at the DX end, and the DX answers as a WSJT-X
-     operator would.
-- **Dry run:** a simulated radio and silent audio, with a separate log. It never touches the
-  serial port or the audio output:
+  2. the app's two decoders run in parallel with the same depth adjustment used on the air.
+     The summary reports elapsed time and how often the built-in decoder took over.
+  3. At the DX end, `jt9` decodes each transmission. For compound calls, it first hears the
+     earlier CQ recording so it can resolve a hashed callsign. Only the current reply counts.
+- **Timed FT8 replay** (`crates/ftx/tests/ft8_replay.rs`) runs nine recordings three times
+  and reports decode times, fallbacks and matches against WSJT-X reference messages.
+  Set `QSO_STUDIO_REPLAY_PASSES` to change the run length or `QSO_STUDIO_REPLAY_DEPTH`
+  to request depth 1, 2 or 3.
 
-  ```sh
-  QSOSTUDIO_SIMULATE=1 QSO_STUDIO_DATA=/tmp/qso-dry QSOSTUDIO_SIM_LOG=/tmp/qso-dry/dry.adi \
-    target/release/qso-studio --port 8076
-  ```
+### Dry run
 
-  With its own `QSO_STUDIO_DATA` and port it runs alongside the installed app.
+A dry run uses a simulated radio and silent audio. It skips physical devices, WSJT-X imports
+and LoTW uploads. By default it keeps its data under `simulation/` in the data folder.
+Explicit `QSO_STUDIO_DATA`, `QSOSTUDIO_SIM_LOG` and `QSOSTUDIO_SIM_ALL` paths are honored,
+so use separate test paths. `QSOSTUDIO_SIM_OUT` no longer opens a physical output.
+
+After a desktop build, run one of these examples from the repository root in a fresh shell
+with port 8076 free. Confirm **DRY RUN: simulated radio, silent audio** in **Activity**.
+
+**Windows PowerShell** (close this shell afterward to clear the simulation settings)
+
+```powershell
+$data = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
+$env:QSOSTUDIO_SIMULATE = '1'
+$env:QSO_STUDIO_DATA = $data.FullName
+$env:QSOSTUDIO_SIM_LOG = Join-Path $data.FullName 'dry.adi'
+.\target\release\qso-studio.exe --port 8076
+```
+
+**macOS and Linux**
+
+```sh
+data=$(mktemp -d) &&
+  QSOSTUDIO_SIMULATE=1 QSO_STUDIO_DATA="$data" QSOSTUDIO_SIM_LOG="$data/dry.adi" \
+  target/release/qso-studio --port 8076
+```
+
+### Web interface and releases
+
 - **Web page:** `Resources/web` (plain HTML, CSS and JavaScript; no build step; built into the
   app). With `QSOSTUDIO_WEB_DIR=$PWD/Resources/web`, the app serves the files from there, so a
   page reload picks up edits. The data comes from `/api/<name>` (`crates/station/src/api.rs`).
-- **Releases:** `.github/workflows/build.yml` runs only on a version tag. It tests and packages
-  Windows, macOS and Linux (x86-64 and ARM64), then publishes a GitHub Release with the four
-  packages. To release, set `version` in Cargo.toml, commit, then
+- **Windows CI** runs the release tests, Clippy, a headless build and a C decoder recording
+  check on branch pushes and pull requests.
+- **Releases** run through `.github/workflows/build.yml` on version tags. The workflow tests
+  and packages Windows (ZIP and installer), macOS and Linux (x86-64 and ARM64), then publishes
+  a GitHub Release. To release, set `version` in Cargo.toml, commit, then
   `git tag v<version> && git push origin v<version>` (a tag that doesn't match the version stops
   before anything builds).
 
@@ -418,11 +541,6 @@ packaging/   Info.plist, Linux desktop entry and installer, package.sh
 Tests/       sample recordings, C decoder tests
 ```
 
-## Support
-
-QSO Studio is free. If it's useful to you, you can support its development on
-[Ko-fi](https://ko-fi.com/jbohack). The same link is at the end of Settings.
-
 ## License
 
 QSO Studio is free software: you can redistribute it and/or modify it under the terms of the
@@ -435,7 +553,7 @@ The parts below keep their own licenses.
 
 - [ft8_lib](https://github.com/kgoba/ft8_lib) by Kārlis Goba: MIT (`Sources/FTX/LICENSE-ft8_lib.txt`)
 - `jt9` from [WSJT-X](https://wsjt.sourceforge.io) by Joe Taylor K1JT and the WSJT Development
-  Group, and FFTW: GPLv3, bundled on macOS at build time and run as a separate program
+  Group, and FFTW: GPLv3, optionally bundled by `build.sh` on macOS and run as a separate program
   (`Resources/JT9-NOTICE.txt`)
 - Country file `cty.dat` by AD1C ([country-files.com](https://www.country-files.com))
 - [Leaflet](https://leafletjs.com) 1.9.4 for the web page's maps: BSD-2-Clause

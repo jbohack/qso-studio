@@ -481,7 +481,7 @@ table.pairs td.bad { color: #f18a59; font-weight: 600; }
 .psk-listhead h3 { margin: 0; }
 
 /* Activity: Copy */
-.act-bar { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+.act-bar { display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 8px; }
 .a-item { user-select: text; -webkit-user-select: text; }
 
 /* Sidebar status (radio, audio), as on the Mac */

@@ -15,13 +15,21 @@ use std::sync::{Arc, Mutex};
 
 pub struct Api {
     pub inner: Arc<Mutex<Inner>>,
+    pub(crate) diagnostics: crate::diagnostics::Diagnostics,
 }
 
 impl Handler for Api {
-    fn api(&self, name: &str, q: &HashMap<String, String>) -> Option<Vec<u8>> {
+    fn support_report(&self) -> Option<Vec<u8>> {
+        self.diagnostics.export()
+    }
+
+    fn api(&self, name: &str, q: &HashMap<String, String>, local: bool) -> Option<Vec<u8>> {
         let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !local && !me.s.web_enabled {
+            return None;
+        }
         let v = match name {
-            "state" => me.web_state(),
+            "state" => me.web_state(local),
             "decodes" => me.web_decodes(),
             "roster" => me.web_roster(),
             "map" => me.web_map(q.get("all").map(String::as_str) == Some("1")),
@@ -34,7 +42,7 @@ impl Handler for Api {
             "stats" => me.web_stats(),
             "propagation" => me.web_propagation(),
             "psk" => me.web_psk(q.get("window").and_then(|s| s.parse().ok()).unwrap_or(3600.0), q.get("all").map(String::as_str) == Some("1")),
-            "settings" => me.web_settings(),
+            "settings" => me.web_settings(local),
             "events" => me.web_events(),
             _ => return None,
         };
@@ -42,9 +50,41 @@ impl Handler for Api {
         serde_json::to_vec(&v).ok()
     }
 
-    fn perform(&self, action: &str, value: Option<&str>) -> ActionResult {
+    fn perform(&self, action: &str, value: Option<&str>, local: bool) -> ActionResult {
         let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !local && (!me.s.web_enabled || !remote_control(action, value)) {
+            return ActionResult::fail("Use QSO Studio on the station computer to change this");
+        }
         me.web_perform(action, value)
+    }
+}
+
+/// The phone can operate a configured station. New actions and settings stay local
+/// until explicitly reviewed for use from the network.
+fn remote_control(action: &str, value: Option<&str>) -> bool {
+    match action {
+        "set" => matches!(value.and_then(|s| s.split_once('=')).map(|(key, _)| key),
+            Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "watchdogMinutes" | "rosterMinutes"
+                | "txMaxHz" | "depth" | "attenuation" | "txDelay" | "skipWorked" | "dxOnly" | "autoClearFreq"
+                | "splitFakeIt" | "alertNewCountry" | "soundOnLog" | "logSound")),
+        "start" | "callCQ" | "stop" | "halt" | "skip" | "manual" | "strategy" | "mode" | "band"
+        | "txFreq" | "rxFreq" | "clearSpot" | "call" | "callStation" | "tune" | "autotune"
+        | "dismissNotice" | "dismissSwr" | "refreshPropagation" | "testSound" => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn remote_controls_preserve_operating_access_and_protect_setup() {
+    for action in ["start", "stop", "halt", "call", "tune", "band"] {
+        assert!(remote_control(action, None), "{action}");
+    }
+    assert!(remote_control("set", Some("depth=2")));
+    for key in ["myCall", "myGrid", "serialPort", "rigAddress", "audioOut", "swrLimit", "lotwUpload", "privacyMode", "webEnabled", "future"] {
+        assert!(!remote_control("set", Some(&format!("{key}=1"))), "{key}");
+    }
+    for action in ["connect", "importWSJTX", "openLogFolder", "reloadLog", "lotwUploadLog", "future"] {
+        assert!(!remote_control(action, None), "{action}");
     }
 }
 
@@ -60,7 +100,7 @@ fn host_name() -> &'static str {
 impl Inner {
     // MARK: State (the Dashboard, every second)
 
-    fn web_state(&self) -> Value {
+    fn web_state(&self, local: bool) -> Value {
         let now = qso_common::now();
         let m = self.mode();
         let slot = m.slot(now);
@@ -95,6 +135,9 @@ impl Inner {
             RxState::Running(name) => {
                 audio["ok"] = true.into();
                 audio["name"] = name.into();
+            }
+            RxState::Off if files::simulate() => {
+                audio["title"] = "Audio disabled for dry run".into();
             }
             RxState::Off => {
                 audio["title"] = "Audio is off".into();
@@ -185,7 +228,7 @@ impl Inner {
         let clock = self.clock_dt().map(|(dt, count)| json!({"dt": dt, "count": count})).unwrap_or(Value::Null);
         let psk_version = self.psk.last_fetch().unwrap_or(0.0);
         json!({
-            "now": now, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
+            "now": now, "local": local, "privacy": self.s.privacy_mode, "appVersion": env!("CARGO_PKG_VERSION"),
             "station": {"call": self.shown_call(), "grid": self.shown_grid()},
             "versions": {
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
@@ -387,7 +430,11 @@ impl Inner {
     }
 
     fn web_propagation(&self) -> Value {
-        qso_data::propagation_json(&self.space, self.home(), &self.band())
+        if files::simulate() {
+            qso_data::propagation_json_from(&self.space.snapshot(), self.home(), &self.band(), qso_common::now())
+        } else {
+            qso_data::propagation_json(&self.space, self.home(), &self.band())
+        }
     }
 
     fn web_psk(&self, window: f64, all_bands: bool) -> Value {
@@ -399,7 +446,11 @@ impl Inner {
             .collect();
         let band = self.band();
         let st = qso_data::PskStation { my_call: &self.s.my_call, band: &band, rows: &rows, last_tx_at: self.last_tx_at };
-        qso_data::psk_json(&self.psk, &st, window, all_bands, self.home(), &self.shown_call())
+        if files::simulate() {
+            qso_data::psk_json_from(&self.psk.snapshot(), &st, window, all_bands, self.home(), &self.shown_call(), qso_common::now())
+        } else {
+            qso_data::psk_json(&self.psk, &st, window, all_bands, self.home(), &self.shown_call())
+        }
     }
 
     // MARK: Activity
@@ -414,11 +465,11 @@ impl Inner {
     fn web_radio(&self, text: String, ports: Vec<Value>) -> Value {
         use qso_radio::rig::hamlib::{self, PortType};
         let kind = self.s.rig_type;
-        let hamlib_found = kind.is_hamlib() && hamlib::find_rigctld().is_some();
+        let hamlib_found = !files::simulate() && kind.is_hamlib() && hamlib::find_rigctld().is_some();
         // Only what this type needs is offered: the serial port, rigctld's address, or both.
         let (serial, address) = match kind {
             RigKind::Rigctld => (false, true),
-            RigKind::Hamlib if self.s.hamlib_model == 0 => (true, false),
+            RigKind::Hamlib if files::simulate() || self.s.hamlib_model == 0 => (true, false),
             RigKind::Hamlib => match hamlib::port_type(self.s.hamlib_model) {
                 PortType::Serial => (true, false),
                 PortType::Network => (false, true),
@@ -426,7 +477,7 @@ impl Inner {
             },
             _ => (true, false),
         };
-        let models: Vec<Value> = if kind == RigKind::Hamlib {
+        let models: Vec<Value> = if !files::simulate() && kind == RigKind::Hamlib {
             hamlib::models().into_iter().map(|m| json!({"id": m.id.to_string(), "label": m.display()})).collect()
         } else {
             Vec::new()
@@ -456,7 +507,7 @@ impl Inner {
         }
     }
 
-    fn web_settings(&self) -> Value {
+    fn web_settings(&self, local: bool) -> Value {
         let radio_text = match self.radio.state() {
             RadioState::Connected(rig) => format!("{rig} connected · {:.3} MHz", self.radio.dial_hz() as f64 / 1e6),
             RadioState::Failed(why) => why,
@@ -468,32 +519,40 @@ impl Inner {
                 }
             }
         };
-        let ports: Vec<Value> = qso_radio::ports::port_infos().into_iter().map(|p| json!({"id": p.name, "label": p.label})).collect();
-        let inputs: Vec<Value> = qso_audio::AudioDevices::inputs().into_iter().map(|n| json!({"id": n, "label": n})).collect();
-        let outputs: Vec<Value> = qso_audio::AudioDevices::outputs().into_iter().map(|n| json!({"id": n, "label": n})).collect();
+        let simulated = files::simulate();
+        let (ports, inputs, outputs): (Vec<Value>, Vec<Value>, Vec<Value>) = if simulated || !local {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (
+                qso_radio::ports::port_infos().into_iter().map(|p| json!({"id": p.name, "label": p.label})).collect(),
+                qso_audio::AudioDevices::inputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
+                qso_audio::AudioDevices::outputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
+            )
+        };
+        let locations = if simulated || !local { Vec::new() } else { qso_data::LoTW::station_locations() };
         let decoder = if self.decoder_in_use.is_empty() {
             if qso_ftx::JT9Decoder::executable().is_some() { "WSJT-X (jt9)".to_string() } else { "QSO Studio".into() }
         } else {
             self.decoder_in_use.clone()
         };
         json!({
-            "hostName": host_name(),
-            "wsjtxFound": qso_common::paths::wsjtx_ini().exists(),
+            "hostName": host_name(), "local": local,
+            "wsjtxFound": local && !simulated && qso_common::paths::wsjtx_ini().exists(),
             "station": {"call": if self.s.privacy_mode { self.shown_call() } else { self.s.my_call.clone() },
                         "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
-            "radio": self.web_radio(radio_text, ports),
-            "audio": {"in": self.s.audio_in, "right": self.s.in_right, "out": self.s.audio_out, "attenuation": self.s.attenuation,
+            "radio": if local { self.web_radio(radio_text, ports) } else { json!({"text": radio_text}) },
+            "audio": {"in": local.then_some(&self.s.audio_in), "right": self.s.in_right, "out": local.then_some(&self.s.audio_out), "attenuation": self.s.attenuation,
                       "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs},
             "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4,
                           "skipWorked": self.s.skip_worked, "dxOnly": self.s.dx_only, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
                           "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
                           "depth": self.s.depth, "decoder": decoder},
-            "log": {"path": files::log_path().display().to_string(), "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
-            "lotw": {"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
-                     "busy": self.lotw.busy(), "tqsl": qso_data::LoTW::find_tqsl().is_some(),
-                     "locations": qso_data::LoTW::station_locations().into_iter()
+            "log": {"path": if local { files::log_path().display().to_string() } else { String::new() }, "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::NAMES},
+            "lotw": local.then(|| json!({"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
+                     "busy": self.lotw.busy(), "tqsl": !simulated && qso_data::LoTW::find_tqsl().is_some(),
+                     "locations": locations.into_iter()
                         .map(|l| json!({"id": l.name, "label": if l.call.is_empty() { l.name.clone() } else { format!("{} · {}", l.name, l.call) }}))
-                        .collect::<Vec<_>>()},
+                        .collect::<Vec<_>>()})),
             "alerts": {"alertNewCountry": self.s.alert_new_country, "privacyMode": self.s.privacy_mode},
             "web": {"urls": self.web_urls, "enabled": self.s.web_enabled},
         })
@@ -502,6 +561,14 @@ impl Inner {
     // MARK: Controls
 
     pub fn web_perform(&mut self, action: &str, value: Option<&str>) -> ActionResult {
+        if files::simulate() {
+            match action {
+                "lotwRetry" | "lotwUploadLog" => return ActionResult::fail("LoTW uploads are disabled in a dry run"),
+                "importWSJTX" => return ActionResult::fail("WSJT-X import is disabled in a dry run"),
+                "refreshPropagation" => return ActionResult::fail("Space weather refresh is disabled in a dry run"),
+                _ => {}
+            }
+        }
         let not_connected = "The radio isn't connected";
         let cant_start = if !self.radio_connected() {
             not_connected
@@ -822,7 +889,7 @@ impl Inner {
                         self.s.civ_address = crate::settings::parse_civ(v).map(|a| format!("{a:02X}")).unwrap_or_default();
                     }
                     "hamlibModel" => {
-                        let Some(m) = v.parse::<u32>().ok().filter(|m| qso_radio::rig::hamlib::model(*m).is_some()) else { return bad() };
+                        let Some(m) = v.parse::<u32>().ok().filter(|m| files::simulate() || qso_radio::rig::hamlib::model(*m).is_some()) else { return bad() };
                         self.s.hamlib_model = m;
                     }
                     "rigAddress" => {

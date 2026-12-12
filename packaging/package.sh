@@ -4,6 +4,7 @@
 #   Linux:   qso-studio-<version>-linux-<arch>.tar.gz (binary, .desktop file, icons, install.sh)
 #   Windows: qso-studio-<version>-windows-<arch>.zip (run from Git Bash; the .exe has its icon)
 # Usage: packaging/package.sh [cargo target triple]
+# On Windows, set QSO_STUDIO_ISCC to the Inno Setup compiler to also build the x64 installer.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TARGET="${1:-}"
@@ -44,6 +45,15 @@ MINGW*|MSYS*|CYGWIN*)
     cp packaging/windows/README.txt Sources/FTX/LICENSE-ft8_lib.txt Resources/web/vendor/LICENSE-leaflet.txt "$D/"
     cp LICENSE "$D/LICENSE.txt"
     (cd dist && 7z a -tzip "$(basename "$D").zip" "$(basename "$D")" >/dev/null)
+    if [[ -n "${QSO_STUDIO_ISCC:-}" ]]; then
+        if [[ "$ARCH" != x86_64 ]]; then
+            echo "The Windows installer requires an x86_64 build." >&2
+            exit 1
+        fi
+        MSYS2_ARG_CONV_EXCL='*' "$QSO_STUDIO_ISCC" "/DAppVersion=$VERSION" \
+            "/DPackageDir=$(cygpath -aw "$D")" "/O$(cygpath -aw dist)" \
+            "$(cygpath -aw packaging/windows/setup.iss)"
+    fi
     ;;
 esac
 ls -la dist
