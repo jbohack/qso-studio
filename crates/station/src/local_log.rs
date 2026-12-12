@@ -118,6 +118,9 @@ impl Log {
         self.flush().map_err(|e| {
             let action = if self.in_memory.is_empty() {
                 format!("Keep {}. QSO Studio will retry automatically after the log or folder is repaired.", self.journal.display())
+            } else if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
+                format!("{} new QSO(s) are only in memory. Keep QSO Studio open and check the log and recovery file {}.",
+                    self.in_memory.len(), self.journal.display())
             } else {
                 format!("{} new QSO(s) are only in memory. Keep QSO Studio open and restore write access to {}.",
                     self.in_memory.len(), self.journal.display())
@@ -161,6 +164,16 @@ impl Log {
             }
             Err(e) => return Err(e),
         };
+        // Validate against the persisted records alone. A new contact must
+        // never fill a missing slot in an interrupted batch.
+        if let Some(attempt) = &journal.attempt {
+            if attempt.count == 0 || attempt.count > journal.records.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid QSO count in recovery file",
+                ));
+            }
+        }
         if !self.in_memory.is_empty() {
             journal.records.extend(self.in_memory.iter().cloned());
             self.write_journal(&journal)?;
@@ -169,11 +182,23 @@ impl Log {
 
         let mut saved = 0;
         while !journal.records.is_empty() {
-            let mut log = OpenOptions::new()
+            // A nonzero append offset requires the original log. Leave its
+            // path free for restoration instead of creating a blank log.
+            let needs_original = journal.attempt.as_ref().is_some_and(|a| a.offset > 0);
+            let opened = OpenOptions::new()
                 .read(true)
                 .append(true)
-                .create(true)
-                .open(&self.path)?;
+                .create(!needs_original)
+                .open(&self.path);
+            let mut log = match opened {
+                Err(e) if needs_original && e.kind() == io::ErrorKind::NotFound => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "the original log is missing. Restore it to resume the pending append",
+                    ));
+                }
+                result => result?,
+            };
             if journal.attempt.is_none() {
                 let offset = log.seek(SeekFrom::End(0))?;
                 let prefix = if offset == 0 {
@@ -196,16 +221,7 @@ impl Log {
                 self.write_journal(&journal)?;
             }
             let attempt = journal.attempt.take().expect("append attempt");
-            let records = journal
-                .records
-                .get(..attempt.count)
-                .filter(|records| !records.is_empty())
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid QSO count in recovery file",
-                    )
-                })?;
+            let records = &journal.records[..attempt.count];
             let mut expected = attempt.prefix;
             for record in records {
                 expected.push_str(record);
@@ -347,6 +363,132 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             format!("{original}{}", record("W9XYZ"))
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_original_is_left_absent_until_restored() {
+        let dir = fixture("missing-original");
+        let path = dir.join("log.adi");
+        let original = format!("{HEADER}{}", record("K1ABC"));
+        let mut log = Log::new(path.clone());
+        log.write_journal(&Journal {
+            records: vec![record("W9XYZ")],
+            attempt: Some(Attempt {
+                offset: original.len() as u64,
+                prefix: String::new(),
+                count: 1,
+            }),
+        })
+        .unwrap();
+
+        assert!(log.retry().unwrap_err().contains("original log is missing"));
+        assert!(!path.exists(), "recovery created an empty replacement log");
+        assert!(log.journal.is_file());
+        fs::write(&path, &original).unwrap();
+        assert_eq!(log.retry().unwrap(), 1);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original + &record("W9XYZ")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_contact_cannot_complete_a_damaged_journal() {
+        let dir = fixture("invalid-count");
+        let path = dir.join("log.adi");
+        let mut log = Log::new(path.clone());
+        let mut journal = Journal {
+            records: vec![record("W9XYZ")],
+            attempt: Some(Attempt {
+                offset: 0,
+                prefix: HEADER.into(),
+                count: 2,
+            }),
+        };
+        log.write_journal(&journal).unwrap();
+        let damaged = fs::read(&log.journal).unwrap();
+        log.in_memory.push(record("N0CALL"));
+        assert!(log.retry().unwrap_err().contains("only in memory"));
+        assert_eq!(fs::read(&log.journal).unwrap(), damaged);
+        assert!(!path.exists());
+        assert_eq!(log.in_memory, [record("N0CALL")]);
+
+        journal.attempt.as_mut().unwrap().count = 1;
+        log.write_journal(&journal).unwrap();
+        assert_eq!(log.retry().unwrap(), 2);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{HEADER}{}{}", record("W9XYZ"), record("N0CALL"))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn truncated_journal_survives_retries_by_the_log_worker() {
+        let dir = fixture("truncated");
+        let path = dir.join("log.adi");
+        let journal = path.with_extension("pending.json");
+        let truncated = br#"{"records": ["#;
+        fs::write(&journal, truncated).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = LocalLog::start(path.clone(), move |update| {
+            let _ = tx.send(update);
+        })
+        .unwrap();
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(next(), Update::Warning(_)));
+        assert!(worker.append(record("W9XYZ")));
+        assert!(matches!(next(), Update::Warning(text) if text.contains("only in memory")));
+        worker.flush();
+        assert_eq!(fs::read(&journal).unwrap(), truncated);
+        assert!(!path.exists());
+
+        // Restore the older contact and retry without waiting for the periodic timer.
+        Log::new(path.clone())
+            .write_journal(&Journal {
+                records: vec![record("K1ABC")],
+                attempt: None,
+            })
+            .unwrap();
+        worker.flush();
+        assert!(matches!(
+            next(),
+            Update::Saved {
+                count: 2,
+                recovered: true
+            }
+        ));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{HEADER}{}{}", record("K1ABC"), record("W9XYZ"))
+        );
+        assert!(!journal.exists());
+        drop(worker);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lock_contention_retains_a_session_in_order() {
+        let dir = fixture("contended");
+        let path = dir.join("log.adi");
+        let lock = File::create(path.with_extension("lock")).unwrap();
+        lock.try_lock().unwrap();
+        let mut log = Log::new(path.clone());
+        let mut expected = HEADER.to_owned();
+        for i in 0..256 {
+            let contact = record(&format!("K{i}ABC"));
+            expected.push_str(&contact);
+            log.in_memory.push(contact);
+            assert!(log.retry().unwrap_err().contains("only in memory"));
+        }
+        assert!(!path.exists());
+        drop(lock);
+        assert_eq!(log.retry().unwrap(), 256);
+        assert_eq!(Log::new(path.clone()).retry().unwrap(), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert!(!log.journal.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
