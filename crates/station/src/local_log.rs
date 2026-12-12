@@ -112,7 +112,7 @@ pub(crate) fn append_mirror(path: &Path, record: &str) -> io::Result<LogAppend> 
     let before = FileStamp::read(path);
     let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
     let offset = file.seek(SeekFrom::End(0))?;
-    let prefix = if offset == 0 && before.as_ref().is_ok_and(Option::is_some) { "" } else { append_prefix(&mut file, offset)? };
+    let prefix = append_prefix(&mut file, offset)?;
     let expected = format!("{prefix}{record}");
     let tracked = before.as_ref().is_ok_and(|stamp| FileStamp::matches_open(&file, stamp));
     file.write_all(expected.as_bytes())?;
@@ -331,6 +331,25 @@ mod tests {
 
     fn record(call: &str) -> String {
         qso_common::adif::record(&[("call", call.into())])
+    }
+
+    #[test]
+    fn mirror_writes_one_header_for_new_and_existing_empty_files() {
+        let dir = fixture("mirror-header");
+        let first = record("K1ABC");
+        let second = record("W9XYZ");
+        let empty = dir.join("empty.adi");
+        fs::File::create(&empty).unwrap();
+
+        for path in [dir.join("new.adi"), empty] {
+            let initial = append_mirror(&path, &first).unwrap();
+            let next = append_mirror(&path, &second).unwrap();
+            assert_eq!(initial.bytes, format!("{HEADER}{first}"), "{}", path.display());
+            assert_eq!(next.bytes, second);
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{HEADER}{first}{second}"));
+            assert_eq!(qso_common::adif::records(&path).len(), 2);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
