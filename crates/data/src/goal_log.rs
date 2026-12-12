@@ -82,80 +82,111 @@ fn merge_text(target: &mut String, added: &str, conflict: &mut bool) {
     }
 }
 
-impl GoalLog {
-    pub fn valid_scope(call: &str, grid: &str) -> bool {
-        valid_call(call) && Locator::is_grid(grid)
+type FactKey = (String, String, FtxMode, i64, bool, String);
+
+/// Scope-specific evidence before ledger confirmations are applied. Sources are
+/// ordered so that local and external copies merge as they do in a clean read.
+pub struct GoalLogIndex {
+    station_call: String,
+    station_grid: String,
+    excluded: usize,
+    sources: Vec<Vec<(Fact, usize)>>,
+    facts: HashMap<FactKey, (usize, usize)>,
+}
+
+impl GoalLogIndex {
+    pub fn new(call: &str, grid: &str, sources: usize) -> Self {
+        Self {
+            station_call: call.trim().to_ascii_uppercase(),
+            station_grid: grid.trim().to_ascii_uppercase(),
+            excluded: 0,
+            sources: (0..sources).map(|_| Vec::new()).collect(),
+            facts: HashMap::new(),
+        }
     }
 
-    pub fn load(paths: &[PathBuf], cty: &CountryFile, my_call: &str, my_grid: &str) -> io::Result<Self> {
-        let mut log = Self {
-            station_call: my_call.trim().to_ascii_uppercase(),
-            station_grid: my_grid.trim().to_ascii_uppercase(),
-            dxcc_names: cty.dxcc_names.clone(),
-            ..Self::default()
+    pub fn scope_matches(&self, call: &str, grid: &str) -> bool {
+        self.station_call.eq_ignore_ascii_case(call.trim()) && self.station_grid.eq_ignore_ascii_case(grid.trim())
+    }
+
+    /// False means an earlier source touched a contact already merged with a
+    /// later source. Rebuild in source order to preserve conflict precedence.
+    pub fn append(&mut self, source: usize, record: &HashMap<String, String>, cty: &CountryFile) -> bool {
+        if !GoalLog::valid_scope(&self.station_call, &self.station_grid) {
+            return true;
+        }
+        let get = |key| record.get(key).map_or("", |value| value.trim());
+        let location = get("my_gridsquare").to_ascii_uppercase();
+        let call = get("call").to_ascii_uppercase();
+        let band = get("band").to_ascii_lowercase();
+        let identity = get("station_callsign");
+        let mode = contact_mode(get("mode"), get("submode")).filter(|mode| Bands::supports(&band, *mode));
+        let utc = utc_start(get("qso_date"), get("time_on"));
+        let (Some(mode), Some((utc, minute_precision))) = (mode, utc) else {
+            self.excluded += 1;
+            return true;
         };
-        if !Self::valid_scope(&log.station_call, &log.station_grid) {
-            return Ok(log);
+        if (!identity.eq_ignore_ascii_case(&self.station_call) && !identity.is_empty())
+            || !valid_call(&call)
+            || call == self.station_call
+        {
+            self.excluded += 1;
+            return true;
         }
-        let mut indexed = HashMap::<_, Fact>::new();
-        let mut insertion_order = Vec::new();
-        for (source, path) in paths.iter().enumerate() {
-            let bytes = match fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            for record in adif::parse_strict(&bytes) {
-                let get = |key| record.get(key).map_or("", |value| value.trim());
-                let location = get("my_gridsquare").to_ascii_uppercase();
-                let call = get("call").to_ascii_uppercase();
-                let band = get("band").to_ascii_lowercase();
-                let identity = get("station_callsign");
-                let mode = contact_mode(get("mode"), get("submode")).filter(|mode| Bands::supports(&band, *mode));
-                let utc = utc_start(get("qso_date"), get("time_on"));
-                let (Some(mode), Some((utc, minute_precision))) = (mode, utc) else {
-                    log.excluded += 1;
-                    continue;
-                };
-                if (!identity.eq_ignore_ascii_case(&log.station_call) && !identity.is_empty())
-                    || !valid_call(&call)
-                    || call == log.station_call
-                {
-                    log.excluded += 1;
-                    continue;
-                }
-                // Preserve an unassigned station or invalid locator as a possible ambiguity.
-                let location = if !identity.is_empty() && Locator::is_grid(&location) { location } else { String::new() };
-                let key = (call.clone(), band.clone(), mode, utc, minute_precision, location.clone());
-                let grid = grid_square(get("gridsquare"));
-                let boundary = boundary_grids(get("vucc_grids"), &grid);
-                let dxcc = (!get("dxcc").is_empty()).then(|| get("dxcc").parse::<u16>().unwrap_or(0));
-                let entity = cty.entity(&call).map_or_else(String::new, |entity| entity.name);
-                let state = state_evidence(get("state"), dxcc, &entity);
-                let yes = get("lotw_qsl_rcvd").eq_ignore_ascii_case("Y");
-                let no = get("lotw_qsl_rcvd").eq_ignore_ascii_case("N");
-                let fact = indexed.entry(key.clone()).or_insert_with(|| {
-                    insertion_order.push(key);
-                    Fact { call, band, mode, utc, minute_precision, location, entity, ..Fact::default() }
-                });
-                if let Some(dxcc) = dxcc {
-                    if fact.dxcc.is_some_and(|old| old != dxcc) {
-                        fact.entity_conflict = true;
-                    }
-                    fact.dxcc = Some(dxcc);
-                }
-                fact.qsl_yes |= yes;
-                fact.qsl_no |= no;
-                fact.merge_grids(&grid, boundary.as_ref());
-                merge_text(&mut fact.state, &state, &mut fact.state_conflict);
-                let source = if source == 0 { "QSO Studio log" } else { "WSJT-X log" };
-                if !fact.sources.iter().any(|name| name == source) {
-                    fact.sources.push(source.into());
-                }
+        // Preserve an unassigned station or invalid locator as a possible ambiguity.
+        let location = if !identity.is_empty() && Locator::is_grid(&location) { location } else { String::new() };
+        let key = (call.clone(), band.clone(), mode, utc, minute_precision, location.clone());
+        let grid = grid_square(get("gridsquare"));
+        let boundary = boundary_grids(get("vucc_grids"), &grid);
+        let dxcc = (!get("dxcc").is_empty()).then(|| get("dxcc").parse::<u16>().unwrap_or(0));
+        let entity = cty.entity(&call).map_or_else(String::new, |entity| entity.name);
+        let state = state_evidence(get("state"), dxcc, &entity);
+        let yes = get("lotw_qsl_rcvd").eq_ignore_ascii_case("Y");
+        let no = get("lotw_qsl_rcvd").eq_ignore_ascii_case("N");
+        let fact = match self.facts.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let entries = &mut self.sources[source];
+                slot.insert((source, entries.len()));
+                entries.push((Fact { call, band, mode, utc, minute_precision, location, entity, ..Fact::default() }, source));
+                &mut entries.last_mut().expect("just inserted a fact").0
             }
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let &(first_source, position) = entry.get();
+                let (fact, last_source) = &mut self.sources[first_source][position];
+                if source < *last_source {
+                    return false;
+                }
+                *last_source = source;
+                fact
+            }
+        };
+        if let Some(dxcc) = dxcc {
+            if fact.dxcc.is_some_and(|old| old != dxcc) {
+                fact.entity_conflict = true;
+            }
+            fact.dxcc = Some(dxcc);
         }
-        for key in insertion_order {
-            let mut fact = indexed.remove(&key).unwrap();
+        fact.qsl_yes |= yes;
+        fact.qsl_no |= no;
+        fact.merge_grids(&grid, boundary.as_ref());
+        merge_text(&mut fact.state, &state, &mut fact.state_conflict);
+        let source = if source == 0 { "QSO Studio log" } else { "WSJT-X log" };
+        if !fact.sources.iter().any(|name| name == source) {
+            fact.sources.push(source.into());
+        }
+        true
+    }
+
+    pub fn snapshot(&self, cty: &CountryFile) -> GoalLog {
+        let mut log = GoalLog {
+            station_call: self.station_call.clone(),
+            station_grid: self.station_grid.clone(),
+            excluded: self.excluded,
+            dxcc_names: cty.dxcc_names.clone(),
+            ..GoalLog::default()
+        };
+        for (fact, _) in self.sources.iter().flatten() {
+            let mut fact = fact.clone();
             if fact.location != log.station_grid {
                 log.excluded += 1;
                 log.other_locations.push(fact);
@@ -174,7 +205,30 @@ impl GoalLog {
             log.latest = Some(log.latest.map_or(fact.utc, |prev| prev.max(fact.utc)));
             log.entries.push(fact);
         }
-        Ok(log)
+        log
+    }
+}
+
+impl GoalLog {
+    pub fn valid_scope(call: &str, grid: &str) -> bool {
+        valid_call(call) && Locator::is_grid(grid)
+    }
+
+    pub fn load(paths: &[PathBuf], cty: &CountryFile, my_call: &str, my_grid: &str) -> io::Result<Self> {
+        let mut index = GoalLogIndex::new(my_call, my_grid, paths.len());
+        if Self::valid_scope(&index.station_call, &index.station_grid) {
+            for (source, path) in paths.iter().enumerate() {
+                let bytes = match fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                for record in adif::parse_strict(&bytes) {
+                    index.append(source, &record, cty);
+                }
+            }
+        }
+        Ok(index.snapshot(cty))
     }
 
     pub fn with_confirmations(mut self, qsls: &BTreeSet<Qsl>, loaded: bool) -> Self {

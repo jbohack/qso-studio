@@ -8,8 +8,10 @@ use crate::util::{self, distance_text, start_of_utc_day};
 use chrono::{NaiveDate, Timelike};
 use qso_common::{adif, Bands, Maidenhead};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const DAY: f64 = 86_400.0;
 
@@ -112,11 +114,15 @@ impl LogEntry {
         })
     }
 
+    fn merge_key(&self) -> String {
+        format!("{}|{}|{}", self.call, self.band, (self.date / 120.0) as i64)
+    }
+
     /// Combines logs (QSO Studio's own and WSJT-X's), dropping the same QSO logged twice.
     pub fn merge(all: Vec<LogEntry>) -> Vec<LogEntry> {
         let mut seen = HashSet::new();
         all.into_iter()
-            .filter(|e| seen.insert(format!("{}|{}|{}", e.call, e.band, (e.date / 120.0) as i64)))
+            .filter(|e| seen.insert(e.merge_key()))
             .collect()
     }
 }
@@ -147,7 +153,11 @@ pub const CONTINENT_NAMES: [(&str, &str); 7] = [
 
 /// A continent's name from its code (the code itself if it isn't one).
 pub fn continent_name(code: &str) -> String {
-    CONTINENT_NAMES.iter().find(|(c, _)| *c == code).map(|(_, n)| n.to_string()).unwrap_or_else(|| code.to_string())
+    continent_label(code).into()
+}
+
+fn continent_label(code: &str) -> &str {
+    CONTINENT_NAMES.iter().find(|(c, _)| *c == code).map_or(code, |(_, name)| *name)
 }
 
 /// Biggest first; ties by label (a stable order).
@@ -166,7 +176,7 @@ pub(crate) fn band_order(label: &str) -> usize {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LogStats {
     /// newest first
-    pub entries: Vec<LogEntry>,
+    pub entries: Vec<Arc<LogEntry>>,
     pub total: usize,
     pub today: usize,
     pub last7: usize,
@@ -180,6 +190,31 @@ pub struct LogStats {
     /// "00"..."23" UTC
     pub by_hour: Vec<Count>,
     pub top_countries: Vec<Count>,
+}
+
+/// Incremental first-source-wins merge with a stable newest-first order.
+#[derive(Default)]
+pub struct LogStatsIndex {
+    seen: HashMap<String, usize>,
+    ordered: BTreeMap<(Reverse<i64>, usize, usize), Arc<LogEntry>>,
+}
+
+impl LogStatsIndex {
+    /// None means a new entry in an earlier file would displace a previously
+    /// indexed external entry. Rebuild in source order in that case.
+    pub fn append(&mut self, source: usize, entry: Arc<LogEntry>) -> Option<bool> {
+        let key = entry.merge_key();
+        if let Some(previous_source) = self.seen.get(&key) {
+            return (*previous_source <= source).then_some(false);
+        }
+        self.seen.insert(key, source);
+        self.ordered.insert((Reverse(entry.date as i64), source, self.ordered.len()), entry);
+        Some(true)
+    }
+
+    pub fn snapshot(&self, now: f64) -> LogStats {
+        LogStats::from_sorted(self.ordered.values().cloned().collect(), now)
+    }
 }
 
 impl LogStats {
@@ -204,43 +239,47 @@ impl LogStats {
     }
 
     pub fn new(raw: Vec<LogEntry>, now: f64) -> LogStats {
-        let mut s = LogStats::default();
-        let mut entries = raw;
+        let mut entries: Vec<_> = raw.into_iter().map(Arc::new).collect();
         entries.sort_by(|a, b| b.date.total_cmp(&a.date));
-        s.total = entries.len();
+        Self::from_sorted(entries, now)
+    }
+
+    fn from_sorted(entries: Vec<Arc<LogEntry>>, now: f64) -> LogStats {
+        let mut s = LogStats::default();
         let today0 = start_of_utc_day(now);
-        s.today = entries.iter().filter(|e| e.date >= today0).count();
         let week0 = today0 - 6.0 * DAY;
-        s.last7 = entries.iter().filter(|e| e.date >= week0).count();
-
-        s.entities = entries.iter().filter_map(|e| e.entity.as_ref().map(|x| &x.name)).collect::<HashSet<_>>().len();
-        s.grids = entries
-            .iter()
-            .map(|e| util::prefix(&e.grid, 4))
-            .filter(|g| g.chars().count() == 4)
-            .collect::<HashSet<_>>()
-            .len();
-        // The farthest QSO; the last of equal maxima.
-        for e in entries.iter().filter(|e| e.km.is_some()) {
-            let better = match &s.best {
-                Some(b) => e.km >= b.km,
-                None => true,
-            };
-            if better {
-                s.best = Some(e.clone());
-            }
-        }
-
-        let mut by_cont: HashMap<String, usize> = HashMap::new();
-        for e in entries.iter().filter_map(|e| e.entity.as_ref()) {
-            *by_cont.entry(continent_name(&e.continent)).or_default() += 1;
-        }
-        s.continents = by_count(by_cont);
-
-        let mut by_day: HashMap<i64, usize> = HashMap::new();
+        s.total = entries.len();
+        let mut grid_squares = HashSet::new();
+        let mut by_cont = HashMap::new();
+        let mut by_day = HashMap::new();
+        let mut bands = HashMap::new();
+        let mut hours = [0usize; 24];
+        let mut countries = HashMap::new();
+        let mut best: Option<&LogEntry> = None;
         for e in &entries {
+            s.today += usize::from(e.date >= today0);
+            s.last7 += usize::from(e.date >= week0);
+            if let Some((end, last)) = e.grid.char_indices().nth(3) {
+                grid_squares.insert(&e.grid[..end + last.len_utf8()]);
+            }
+            if e.km.is_some() && best.is_none_or(|previous| e.km >= previous.km) {
+                best = Some(e);
+            }
+            if let Some(entity) = &e.entity {
+                *by_cont.entry(continent_label(&entity.continent)).or_default() += 1;
+                *countries.entry(entity.name.as_str()).or_default() += 1;
+            }
             *by_day.entry(start_of_utc_day(e.date) as i64).or_default() += 1;
+            if !e.band.is_empty() {
+                *bands.entry(e.band.as_str()).or_default() += 1;
+            }
+            let h = chrono::DateTime::from_timestamp(e.date.floor() as i64, 0).map(|d| d.hour()).unwrap_or(0);
+            hours[h as usize] += 1;
         }
+        s.best = best.cloned();
+        s.grids = grid_squares.len();
+        s.entities = countries.len();
+        s.continents = by_count(by_cont.into_iter().map(|(name, count)| (name.into(), count)).collect());
         // From the first QSO, at least a week and at most 30 days.
         let first = entries.last().map(|e| start_of_utc_day(e.date)).unwrap_or(today0);
         let days = ((today0 - first) / DAY).round() as i64;
@@ -253,27 +292,12 @@ impl LogStats {
             })
             .collect();
 
-        let mut bands: HashMap<String, usize> = HashMap::new();
-        for e in entries.iter().filter(|e| !e.band.is_empty()) {
-            *bands.entry(e.band.clone()).or_default() += 1;
-        }
-        let mut by_band: Vec<Count> = bands.into_iter().map(|(label, count)| Count { label, count }).collect();
+        let mut by_band: Vec<Count> = bands.into_iter().map(|(label, count)| Count { label: label.into(), count }).collect();
         // bands we don't list: stable order
         by_band.sort_by(|a, b| band_order(&a.label).cmp(&band_order(&b.label)).then_with(|| a.label.cmp(&b.label)));
         s.by_band = by_band;
-
-        let mut hours = [0usize; 24];
-        for e in &entries {
-            let h = chrono::DateTime::from_timestamp(e.date.floor() as i64, 0).map(|d| d.hour()).unwrap_or(0);
-            hours[h as usize] += 1;
-        }
         s.by_hour = (0..24).map(|h| Count { label: format!("{h:02}"), count: hours[h] }).collect();
-
-        let mut countries: HashMap<String, usize> = HashMap::new();
-        for e in entries.iter().filter_map(|e| e.entity.as_ref()) {
-            *countries.entry(e.name.clone()).or_default() += 1;
-        }
-        s.top_countries = by_count(countries).into_iter().take(8).collect();
+        s.top_countries = by_count(countries.into_iter().map(|(name, count)| (name.into(), count)).collect()).into_iter().take(8).collect();
         s.entries = entries;
         s
     }
@@ -330,12 +354,12 @@ pub struct SessionInfo {
 /// The log as a scope and a search show it, newest first.
 pub fn log_entries<'a>(stats: &'a LogStats, scope: LogScope, search: &str, session: &SessionInfo, now: f64) -> Vec<&'a LogEntry> {
     let all: Vec<&LogEntry> = match scope {
-        LogScope::All => stats.entries.iter().collect(),
+        LogScope::All => stats.entries.iter().map(Arc::as_ref).collect(),
         // Entries are newest first: read only as far back as the scope goes (the log page redraws
         // often, and a whole log can be many thousands).
         LogScope::Today => {
             let d0 = start_of_utc_day(now);
-            stats.entries.iter().take_while(|e| e.date >= d0).collect()
+            stats.entries.iter().take_while(|e| e.date >= d0).map(Arc::as_ref).collect()
         }
         LogScope::Session => {
             let calls: HashSet<String> =
@@ -349,6 +373,7 @@ pub fn log_entries<'a>(stats: &'a LogStats, scope: LogScope, search: &str, sessi
                     .iter()
                     .take_while(|e| e.date >= since)
                     .filter(|e| (-2..=2).any(|k| calls.contains(&format!("{}|{}", e.call, (e.date / 60.0) as i64 + k))))
+                    .map(Arc::as_ref)
                     .collect()
             }
         }

@@ -205,21 +205,16 @@ fn read_import(data: &Path) -> Result<Vec<u8>, &'static str> {
     })
 }
 
-#[derive(PartialEq, Eq)]
-pub(crate) struct LogStamp(Vec<(PathBuf, Option<(u64, SystemTime)>)>);
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct LogStamp(pub(crate) Vec<(PathBuf, Option<files::FileStamp>)>);
 
 impl LogStamp {
     pub(crate) fn read() -> io::Result<Self> {
-        let mut result = Vec::new();
-        for path in files::logs_read() {
-            let stamp = match path.metadata() {
-                Ok(meta) => Some((meta.len(), meta.modified()?)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
-            result.push((path, stamp));
-        }
-        Ok(Self(result))
+        Self::read_paths(&files::logs_read())
+    }
+
+    pub(crate) fn read_paths(paths: &[PathBuf]) -> io::Result<Self> {
+        paths.iter().map(|path| Ok((path.clone(), files::FileStamp::read(path)?))).collect::<io::Result<_>>().map(Self)
     }
 }
 

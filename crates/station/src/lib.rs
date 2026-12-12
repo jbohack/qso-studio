@@ -14,6 +14,7 @@ pub mod fmt;
 mod goals;
 pub(crate) mod history;
 mod local_log;
+mod log_views;
 mod lotw_download;
 pub mod platform;
 mod receive;

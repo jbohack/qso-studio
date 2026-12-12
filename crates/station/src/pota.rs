@@ -251,9 +251,9 @@ impl Pota {
         }
     }
 
-    pub(crate) fn install_log(&mut self, index: Result<Index, ()>) {
-        self.index = Some(index.map(Arc::new));
+    pub(crate) fn install_log(&mut self, index: Result<Arc<Index>, ()>) -> Option<Result<Arc<Index>, ()>> {
         self.revision += 1;
+        self.index.replace(index)
     }
 
     fn park_progress(&self, active: Option<&Activation>) -> Vec<Value> {
@@ -740,7 +740,7 @@ mod tests {
         writer.flush();
 
         let mut reopened = Pota::default();
-        reopened.install_log(Index::load(&path));
+        let _ = reopened.install_log(Index::load(&path).map(Arc::new));
         let s = station();
         let now = 1_776_000_000.0;
         let history = reopened.view(&s, now);

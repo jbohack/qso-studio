@@ -58,16 +58,18 @@ pub fn mode(record: &HashMap<String, String>) -> &str {
 }
 
 pub fn parse(b: &[u8]) -> Vec<HashMap<String, String>> {
-    parse_records(b, false)
+    parse_bounded(b, false).0
 }
 
 /// Completed records with well-formed fields. A malformed, duplicate or incomplete
 /// field disqualifies its record from use as evidence.
 pub fn parse_strict(b: &[u8]) -> Vec<HashMap<String, String>> {
-    parse_records(b, true)
+    parse_bounded(b, true).0
 }
 
-fn parse_records(b: &[u8], strict: bool) -> Vec<HashMap<String, String>> {
+/// Also report whether a separately parsed append can follow these bytes without
+/// joining an incomplete field or record across the boundary.
+pub fn parse_bounded(b: &[u8], strict: bool) -> (Vec<HashMap<String, String>>, bool) {
     let mut out = Vec::new();
     let mut rec: HashMap<String, String> = HashMap::new();
     let mut valid = true;
@@ -100,7 +102,7 @@ fn parse_records(b: &[u8], strict: bool) -> Vec<HashMap<String, String>> {
         if let Some(len) = len {
             let Some(value) = b[i..].get(..len) else {
                 // Keep complete records before a truncated field.
-                break;
+                return (out, false);
             };
             if strict
                 && (name.is_empty()
@@ -130,7 +132,7 @@ fn parse_records(b: &[u8], strict: bool) -> Vec<HashMap<String, String>> {
             valid = false;
         }
     }
-    out
+    (out, i == b.len() && rec.is_empty() && valid)
 }
 
 

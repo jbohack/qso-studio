@@ -57,6 +57,112 @@ pub fn logs_read() -> Vec<PathBuf> {
     }
 }
 
+/// File identity and version used to validate a cached ADIF view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(windows)]
+    identity: (u32, u64),
+}
+
+impl FileStamp {
+    pub(crate) fn read(path: &Path) -> io::Result<Option<Self>> {
+        match fs::File::open(path) {
+            Ok(file) => Self::of(&file).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn of(file: &fs::File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a regular log file"));
+        }
+        #[cfg(unix)]
+        let (identity, changed) = {
+            use std::os::unix::fs::MetadataExt;
+            ((meta.dev(), meta.ino()), (meta.ctime(), meta.ctime_nsec()))
+        };
+        #[cfg(windows)]
+        let identity = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            // The live File owns the handle and the API initializes info on success.
+            let info = unsafe {
+                if GetFileInformationByHandle(file.as_raw_handle().cast(), info.as_mut_ptr()) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                info.assume_init()
+            };
+            (info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+        };
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(any(unix, windows))]
+            identity,
+            #[cfg(unix)]
+            changed,
+        })
+    }
+
+    pub(crate) fn matches_open(file: &fs::File, expected: &Option<Self>) -> bool {
+        Self::of(file).is_ok_and(|actual| expected.as_ref().map_or(actual.len == 0, |expected| actual == *expected))
+    }
+
+    fn same_file(&self, other: &Self) -> bool {
+        #[cfg(any(unix, windows))]
+        {
+            self.identity == other.identity
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            false
+        }
+    }
+}
+
+/// A write receipt usable only if its predecessor and successor still match the index
+/// and the file. Byte length covers the exact inserted header/separator and records.
+pub(crate) struct LogAppend {
+    pub(crate) path: PathBuf,
+    pub(crate) before: Option<FileStamp>,
+    pub(crate) after: FileStamp,
+    pub(crate) bytes: String,
+}
+
+impl LogAppend {
+    pub(crate) fn verify(
+        path: &Path,
+        before: Option<FileStamp>,
+        bytes: String,
+    ) -> io::Result<Self> {
+        let mut file = fs::File::open(path)?;
+        let after = FileStamp::of(&file)?;
+        let start = before.as_ref().map_or(0, |stamp| stamp.len);
+        if start.checked_add(bytes.len() as u64) != Some(after.len)
+            || before.as_ref().is_some_and(|stamp| !stamp.same_file(&after))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "log changed during append"));
+        }
+        file.seek(SeekFrom::Start(start))?;
+        let mut written = vec![0; bytes.len()];
+        file.read_exact(&mut written)?;
+        if written != bytes.as_bytes() || FileStamp::read(path)?.as_ref() != Some(&after) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "log changed during append"));
+        }
+        Ok(Self { path: path.into(), before, after, bytes })
+    }
+}
+
 /// "yyMMdd_HHmmss" UTC, as in ALL.TXT.
 pub fn all_stamp(t: f64) -> String {
     Utc.timestamp_opt(t.floor() as i64, 0).single().map(|d| d.format("%y%m%d_%H%M%S").to_string()).unwrap_or_default()

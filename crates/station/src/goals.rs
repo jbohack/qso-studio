@@ -260,34 +260,38 @@ impl Goals {
         self.entities.clone()
     }
 
-    /// Capture the immutable inputs for the existing log worker.
-    pub fn log_loader(&self, ledger: Arc<crate::awards::Ledger>) -> impl FnOnce(&CountryFile) -> Snapshot + Send + 'static {
-        let station = self.current.station.clone();
-        let book = self.current.book.clone();
-        move |cty| {
-            let log = GoalLog::load(&files::logs_read(), cty, &station.call, &station.grid).ok().map(|log| Arc::new(ledger.apply(log)));
-            Snapshot::build(book, station, log)
-        }
+    /// Capture the immutable inputs for the log view worker.
+    pub(crate) fn log_station(&self) -> (String, String) {
+        (self.current.station.call.clone(), self.current.station.grid.clone())
     }
 
-    /// False means that edits overtook the log read. Retry with the latest saved scopes.
-    pub fn install_log(&mut self, next: Snapshot) -> bool {
+    pub(crate) fn log_loader(
+        &self,
+        ledger: Arc<crate::awards::Ledger>,
+    ) -> impl FnOnce(Option<GoalLog>) -> Snapshot + Send + 'static {
+        let station = self.current.station.clone();
+        let book = self.current.book.clone();
+        move |log| Snapshot::build(book, station, log.map(|log| Arc::new(ledger.apply(log))))
+    }
+
+    /// An error means edits overtook the log read. Retry with the latest saved scopes.
+    pub(crate) fn install_log(&mut self, next: Arc<Snapshot>) -> Result<Arc<Snapshot>, Arc<Snapshot>> {
         if !Arc::ptr_eq(&next.book, &self.current.book) || next.station != self.current.station {
-            return false;
+            return Err(next);
         }
         let complete = next.active().is_some_and(|(g, p)| g.complete(p));
         let newly_complete = self.current.active().is_some_and(|(g, p)| !g.complete(p));
         if complete && (self.saving_contact || newly_complete) {
             self.notice = Some((qso_common::now() as i64, "Goal complete".into()));
         }
-        self.current = Arc::new(next);
+        let old = std::mem::replace(&mut self.current, next);
         self.log_version += 1;
         self.loading = false;
         self.saving_contact = false;
         if complete || self.current.active().is_none_or(|(g, p)| !available(g, p, qso_common::now() as i64)) {
             self.reset_preference();
         }
-        true
+        Ok(old)
     }
 
     pub fn pending(&mut self, q: &QSORecord, cty: &CountryFile) {

@@ -1,14 +1,13 @@
 use super::{add_own_parks, add_partner_parks, reference, summit_reference, valid_band, Fields, Park, TARGET_QSOS};
+#[cfg(test)]
 use crate::files;
 use chrono::{NaiveDate, NaiveTime};
 use qso_common::{adif, Bands, Calls, Locator};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs,
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(test)]
+use std::{fs, path::Path};
 
 const SOTA_TARGET: usize = 4;
 const WARNINGS_SHOWN: usize = 30;
@@ -196,6 +195,7 @@ pub(crate) struct Index {
 }
 
 impl Index {
+    #[cfg(test)]
     pub(crate) fn load(path: &Path) -> Result<Self, ()> {
         match fs::read(path) {
             Ok(bytes) => Ok(Self::parse(&bytes, &files::utc_day(qso_common::now()))),
@@ -204,6 +204,7 @@ impl Index {
         }
     }
 
+    #[cfg(test)]
     fn parse(bytes: &[u8], today: &str) -> Self {
         let mut index = Self::default();
         for record in adif::parse_strict(bytes) {

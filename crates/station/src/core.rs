@@ -6,6 +6,7 @@
 use crate::diagnostics::{DiagnosticEvent, Diagnostics};
 use crate::files::{self, simulate};
 use crate::local_log::{LocalLog, Update as LogUpdate};
+use crate::log_views;
 use crate::receive::{Period, Receiver as ReceiveIdentity, Reception};
 use crate::settings::{Origin, Settings, OPERATING_KEYS};
 use crate::timer::{self, WorkItem};
@@ -414,6 +415,7 @@ pub struct Inner {
     radio_lost_at: Option<f64>,
     radio_retry_at: f64,
     pub(crate) log_generation: u64,
+    log_views: Option<log_views::Worker>,
     local_log: Option<LocalLog>,
     local_log_warning: Option<String>,
     settings_warning: Option<String>,
@@ -537,6 +539,7 @@ impl Inner {
             radio_lost_at: None,
             radio_retry_at: 0.0,
             log_generation: 0,
+            log_views: None,
             local_log: None,
             local_log_warning: None,
             settings_warning: None,
@@ -1000,6 +1003,7 @@ impl Inner {
 
     fn shutdown(&mut self) -> Receiver<()> {
         self.shutting_down = true;
+        self.log_views = None;
         self.invalidate_receive();
         self.halt_tx();
         self.wspr_decoder = None;
@@ -2020,7 +2024,7 @@ impl Inner {
     /// Today's QSOs (UTC), newest first.
     pub fn todays_contact_list(&self) -> Vec<LogEntry> {
         let d0 = fmt::utc_midnight(qso_common::now());
-        self.stats.entries.iter().take_while(|e| e.date >= d0).cloned().collect()
+        self.stats.entries.iter().take_while(|e| e.date >= d0).map(|entry| (**entry).clone()).collect()
     }
 
     pub fn todays_contacts(&self) -> Vec<ContactPin> {
@@ -3539,16 +3543,18 @@ impl Inner {
         let jobs = self.jobs.clone();
         match LocalLog::start(files::log_path(), move |update| {
             let _ = jobs.send(Box::new(move |me: &mut Inner| match update {
-                LogUpdate::Saved { count, recovered } => {
+                LogUpdate::Saved { count, recovered, appends } => {
                     if recovered && count > 0 {
                         me.log(format!("Recovered and saved {count} pending QSO(s) to the local log"));
                     }
-                    if me.notice == me.local_log_warning {
-                        me.notice = None;
+                    if count > 0 || appends.is_empty() {
+                        if me.notice == me.local_log_warning {
+                            me.notice = None;
+                        }
+                        me.local_log_warning = None;
                     }
-                    me.local_log_warning = None;
-                    if count > 0 {
-                        me.reload_log();
+                    if count > 0 || !appends.is_empty() {
+                        me.refresh_log(appends, recovered);
                     }
                 }
                 LogUpdate::Warning(text) => {
@@ -3615,17 +3621,24 @@ impl Inner {
         // Keep park metadata in the station's own journal and log. Other configured
         // destinations continue to receive the ordinary QSO record.
         let attribution = self.pota.attribution(&self.s, &q);
-        if self.local_log.as_ref().is_some_and(|log| log.append(attribution.log_record(&record, &fields))) {
+        let wsjtx_log = paths::wsjtx_log();
+        let mirror = (self.s.write_wsjtx_log && !simulate() && wsjtx_log.parent().is_some_and(|d| d.exists()))
+            .then(|| (wsjtx_log, record.clone()));
+        let queued = if let Some(log) = &self.local_log {
+            log.append_with_mirror(attribution.log_record(&record, &fields), mirror)
+        } else {
+            if let Some((path, record)) = mirror {
+                let _ = crate::local_log::append_mirror(&path, &record);
+            }
+            false
+        };
+        if queued {
             self.pota.queued(attribution);
             self.goals.pending(&q, &self.cty);
         } else {
             let text = format!("Couldn't queue {} for the local log. Copy the contact from this session before closing QSO Studio.", q.call);
             self.log(text.clone());
             self.notice = Some(text);
-        }
-        let wsjtx_log = paths::wsjtx_log();
-        if self.s.write_wsjtx_log && !simulate() && wsjtx_log.parent().is_some_and(|d| d.exists()) {
-            adif::append(&fields, &wsjtx_log);
         }
         if self.s.lotw_upload && !simulate() {
             if self.s.field_grid.is_none() {
@@ -3678,34 +3691,55 @@ impl Inner {
         });
     }
 
-    /// Reads the logs again (in the background). Bumped per reload: an older one finishing last
-    /// would put back worked-before sets without the QSO just logged.
+    /// Explicit reloads cover station/ledger changes, imports and manual refresh.
     pub fn reload_log(&mut self) {
+        self.refresh_log(Vec::new(), true);
+    }
+
+    pub(crate) fn refresh_changed_logs(&mut self) {
+        self.refresh_log(Vec::new(), false);
+    }
+
+    fn refresh_log(&mut self, appends: Vec<files::LogAppend>, full: bool) {
+        if self.shutting_down {
+            return;
+        }
+        if self.log_views.is_none() {
+            match log_views::Worker::start(self.jobs.clone(), files::logs_read()) {
+                Ok(worker) => self.log_views = Some(worker),
+                Err(error) => {
+                    self.log(format!("Couldn't start log views ({error})"));
+                    return;
+                }
+            }
+        }
         self.awards.invalidate();
         self.awards.stamp = None;
+        let station = self.goals.log_station();
         let load_goals = self.goals.log_loader(self.awards.ledger.clone());
         self.log_generation += 1;
         let gen = self.log_generation;
         let jobs = self.jobs.clone();
         let cty = self.cty.clone();
-        std::thread::spawn(move || {
-            let stamp = crate::awards::LogStamp::read().ok();
-            let st = LogStats::load(&files::logs_read(), &cty);
-            let progress = load_goals(&cty);
-            let stamp = stamp.filter(|expected| crate::awards::LogStamp::read().is_ok_and(|after| after == *expected));
-            let pota_index = crate::pota::Index::load(&files::log_path());
+        self.log_views.as_ref().unwrap().refresh(appends, full, move |index, appends, full| {
+            let next = index.refresh(appends, full, &cty, &station, qso_common::now());
+            let progress = Arc::new(load_goals(next.goals));
+            let (rebuild, entries) = match next.worked {
+                log_views::Worked::Replace(entries) => (true, entries),
+                log_views::Worked::Append(entries) => (false, entries),
+            };
             let mut cb = HashSet::new();
             let mut calls = HashSet::new();
             let mut ents = HashSet::new();
             let mut eb = HashSet::new();
             let mut gb = HashSet::new();
             let mut grids: HashMap<String, String> = HashMap::new();
-            for e in &st.entries {
+            for e in entries {
                 cb.insert(format!("{}|{}|{}", e.call, e.band, files::utc_day(e.date)));
                 calls.insert(e.call.clone());
-                if let Some(n) = cty.entity(&e.call).map(|x| x.name.clone()) {
-                    eb.insert(format!("{n}|{}", e.band));
-                    ents.insert(n);
+                if let Some(entity) = &e.entity {
+                    eb.insert(format!("{}|{}", entity.name, e.band));
+                    ents.insert(entity.name.clone());
                 }
                 if e.grid.len() >= 4 {
                     gb.insert(format!("{}|{}", grid4(&e.grid), e.band));
@@ -3713,24 +3747,62 @@ impl Inner {
                 }
             }
             let _ = jobs.send(Box::new(move |me: &mut Inner| {
-                if gen != me.log_generation {
-                    return;
-                }
-                me.stats = Arc::new(st);
-                me.pota.install_log(pota_index);
-                if me.goals.install_log(progress) {
-                    me.awards.stamp = stamp.map(Arc::new);
-                    me.awards.invalidate();
+                // The worker posts ordered replacements and deltas. Keep every
+                // worked-before delta even when a newer goal view was requested.
+                if rebuild {
+                    let old_worked = (
+                        std::mem::replace(&mut me.worked_call_band, cb),
+                        std::mem::replace(&mut me.worked_calls, calls),
+                        std::mem::replace(&mut me.worked_entities, ents),
+                        std::mem::replace(&mut me.worked_entity_band, eb),
+                        std::mem::replace(&mut me.worked_grid_band, gb),
+                    );
+                    if let Some(worker) = &me.log_views {
+                        worker.retire(old_worked);
+                    }
+                    // Retain this session's completed contacts, including pending writes.
+                    for q in &me.qsos {
+                        me.worked_call_band.insert(format!("{}|{}|{}", q.call, q.band, files::utc_day(q.start)));
+                        me.worked_calls.insert(q.call.clone());
+                        if let Some(entity) = me.cty.entity(&q.call) {
+                            me.worked_entity_band.insert(format!("{}|{}", entity.name, q.band));
+                            me.worked_entities.insert(entity.name);
+                        }
+                        if q.grid.len() >= 4 {
+                            me.worked_grid_band.insert(format!("{}|{}", grid4(&q.grid), q.band));
+                        }
+                    }
                 } else {
-                    me.reload_log();
+                    me.worked_call_band.extend(cb);
+                    me.worked_calls.extend(calls);
+                    me.worked_entities.extend(ents);
+                    me.worked_entity_band.extend(eb);
+                    me.worked_grid_band.extend(gb);
                 }
-                me.worked_call_band = cb;
-                me.worked_calls = calls;
-                me.worked_entities = ents;
-                me.worked_entity_band = eb;
-                me.worked_grid_band = gb;
                 for (k, v) in grids {
                     me.grid_cache.entry(k).or_insert(v);
+                }
+                if gen != me.log_generation {
+                    if let Some(worker) = &me.log_views {
+                        worker.retire((next.stats, next.pota, progress));
+                    }
+                    return;
+                }
+                let old_stats = std::mem::replace(&mut me.stats, next.stats);
+                let old_pota = me.pota.install_log(next.pota);
+                let old_goals = match me.goals.install_log(progress) {
+                    Ok(old) => {
+                        me.awards.stamp = next.stamp.map(Arc::new);
+                        me.awards.invalidate();
+                        old
+                    }
+                    Err(stale) => {
+                        me.refresh_changed_logs();
+                        stale
+                    }
+                };
+                if let Some(worker) = &me.log_views {
+                    worker.retire((old_stats, old_pota, old_goals));
                 }
             }));
         });
@@ -3752,11 +3824,11 @@ impl Inner {
     pub fn log_entries(&self, scope: LogScope, search: &str) -> Vec<LogEntry> {
         let entries = &self.stats.entries;
         let all: Vec<LogEntry> = match scope {
-            LogScope::All => entries.clone(),
+            LogScope::All => entries.iter().map(|entry| (**entry).clone()).collect(),
             // Entries are newest first: read only as far back as the scope goes.
             LogScope::Today => {
                 let d0 = fmt::utc_midnight(qso_common::now());
-                entries.iter().take_while(|e| e.date >= d0).cloned().collect()
+                entries.iter().take_while(|e| e.date >= d0).map(|entry| (**entry).clone()).collect()
             }
             LogScope::Session => {
                 let calls: HashSet<String> = self.qsos.iter().map(|q| format!("{}|{}", q.call, (q.start / 60.0) as i64)).collect();
@@ -3768,7 +3840,7 @@ impl Inner {
                         .iter()
                         .take_while(|e| e.date >= since)
                         .filter(|e| (-2..=2).any(|d| calls.contains(&format!("{}|{}", e.call, (e.date / 60.0) as i64 + d))))
-                        .cloned()
+                        .map(|entry| (**entry).clone())
                         .collect()
                 }
             }
