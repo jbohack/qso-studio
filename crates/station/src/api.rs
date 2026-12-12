@@ -91,6 +91,27 @@ impl Handler for Api {
             );
             return report(serde_json::to_vec(&value).ok()?);
         }
+        if name == "activation-outlook" {
+            if !local || private {
+                return None;
+            }
+            let stamp = me.activation_outlook_stamp();
+            let request = me.activation_outlook(q.get("grid").map_or("", String::as_str));
+            drop(me);
+            let value = match request {
+                Ok(request) => request.json(),
+                Err(status) => json!({"status": status}),
+            };
+            let body = serde_json::to_vec(&value).ok()?;
+            let current = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            return if current.s.privacy_mode {
+                None
+            } else if current.activation_outlook_stamp() != stamp {
+                Some(br#"{"status":"stale"}"#.to_vec())
+            } else {
+                Some(body)
+            };
+        }
         if name == "paths" {
             let stamp = me.path_stamp();
             let request = me.path_request(q);

@@ -1099,3 +1099,11 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 @media (max-width: 650px) {
   .atlas-workspace { grid-template-columns: minmax(0, 1fr); }
 }
+.activation-outlook { margin-bottom: 12px; }
+.activation-outlook[hidden] { display: none; }
+.activation-outlook > summary { cursor: pointer; font-size: 17px; font-weight: 650; }
+.activation-outlook p { margin: 8px 0; }
+.activation-outlook-samples { margin-top: 12px; }
+.activation-outlook-list { margin: 6px 0; padding-left: 20px; }
+.activation-outlook-list li { padding: 4px 0; }
+.activation-outlook-list .hint { display: block; }

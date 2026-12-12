@@ -2,6 +2,7 @@
 //! owns the history writer and publishes immutable snapshots for the web API.
 
 pub(crate) mod analysis;
+pub(crate) mod outlook;
 mod store;
 
 #[cfg(test)]

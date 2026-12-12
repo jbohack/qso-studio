@@ -220,6 +220,15 @@ in `history-v1/` for 1–90 days. Recording defaults off. History is scoped by s
 and grid and stores no archive of decoded calls. The hourly comparison uses up to 30 days,
 requiring five monitored minutes per qualifying hour. Clear history separately from your log.
 
+On the station computer, open **Plan an activation** on the portable operating page and
+enter the planned Maidenhead grid. The planner compares saved reception by band, mode
+and UTC hour over the last 30 completed days within your retention setting. A band and
+hour needs at least five minutes of valid listening on each of three days. Results rank
+by the share of those days with an identified station heard. A four-character grid
+includes its subsquares. A six-character grid requires a matching saved subsquare.
+Home-grid history, when shown, is a separate reference. The planner uses local history
+with Privacy mode off and makes no radio or logging changes.
+
 In **Propagation › Band Scout**, select up to six bands in the current mode, review the order
 and choose 30 or 60 seconds per band. Start locally while idle. On a supported direct serial
 connection, move the dial **by hand** when prompted. Scout checks idle receive readback and

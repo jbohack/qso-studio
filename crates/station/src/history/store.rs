@@ -81,6 +81,10 @@ pub(super) struct Bin {
 }
 
 impl Bin {
+    pub(super) fn valid_mask(&self) -> u128 {
+        self.valid
+    }
+
     pub(super) fn latest_period(&self) -> Option<u32> {
         (self.valid != 0).then(|| u128::BITS - 1 - self.valid.leading_zeros())
     }
@@ -137,7 +141,7 @@ pub(super) struct Day {
 }
 
 impl Day {
-    fn add(&mut self, period: &Period) -> io::Result<()> {
+    pub(super) fn add(&mut self, period: &Period) -> io::Result<()> {
         let bin_start = (period.at().floor() as i64).div_euclid(300) * 300;
         let bit = 1 << (period.slot - period.mode.slot(bin_start as f64));
         let minute = bin_start.rem_euclid(DAY_SECONDS) / 60;

@@ -395,6 +395,7 @@ function render() {
   renderShell();
   renderSwrAlert();
   renderPota();
+  updateActivationOutlook();
   sheetUpdate?.();
   if (page === "goals") renderGoals();
   if (page === "roster") renderRoster();
@@ -4811,6 +4812,123 @@ $("atlasManualForm").addEventListener("submit", async (e) => {
     latitude: Number.isNaN(latitude) ? undefined : latitude, longitude: Number.isNaN(longitude) ? undefined : longitude,
     validFrom: field("atlasManualFrom") || undefined, validTo: field("atlasManualTo") || undefined };
   await changeAtlas("catalogSave", JSON.stringify(item), "atlasToolsStatus");
+});
+
+// ---------------------------------------------------------------- Activation planning
+
+const activationOutlookPanel = $("activationOutlook");
+const activationOutlookForm = $("activationOutlookForm");
+const activationOutlookGrid = $("activationOutlookGrid");
+const activationOutlookResult = $("activationOutlookResult");
+const activationOutlookCopyGrid = $("activationOutlookCopyGrid");
+let activationOutlookSequence = 0;
+let activationOutlookPending = false;
+let activationOutlookContext = "";
+
+const activationOutlookAvailable = () => !!S?.local && loopbackPage && !S.privacy;
+const activationOutlookKey = () => activationOutlookAvailable()
+  ? JSON.stringify([S.station.call, S.station.grid, S.versions.settings, Math.floor(S.now / 86400)]) : "";
+
+function resetActivationOutlookResult() {
+  activationOutlookSequence++;
+  activationOutlookPending = false;
+  activationOutlookResult.replaceChildren();
+}
+
+function updateActivationOutlook() {
+  const context = activationOutlookKey();
+  if (context !== activationOutlookContext) {
+    activationOutlookContext = context;
+    resetActivationOutlookResult();
+  }
+  activationOutlookPanel.hidden = !context;
+  if (!context) {
+    activationOutlookPanel.open = false;
+    activationOutlookForm.reset();
+    return;
+  }
+  activationOutlookCopyGrid.hidden = !$("potaGrid")?.value.trim();
+  $("activationOutlookRun").disabled = activationOutlookPending;
+}
+
+function activationOutlookSamples(title, evidence, data) {
+  const windowTime = (hour) => String(hour).padStart(2, "0") + ":00";
+  const suggestions = evidence.suggestions;
+  const message = !evidence.sampled ? "No valid listening recorded for this grid in the period."
+    : evidence.mostValidDays < data.minValidDays
+      ? `Insufficient listening history. The best-covered band, mode and hour has ${plural(evidence.mostValidDays, "valid day")}.`
+      : "No identified stations were heard in windows with enough listening.";
+  return h("section", { class: "activation-outlook-samples" }, h("h2", { text: title }),
+    suggestions.length ? h("ul", { class: "activation-outlook-list" }, suggestions.map((row) => h("li", null,
+      h("strong", { text: `${row.band} ${row.mode} · ${windowTime(row.hour)}–${windowTime(row.hour + 1)} UTC` }),
+      h("span", { class: "hint", text: `Heard on ${row.heardDays} of ${row.validDays} valid days · ${Math.round(row.monitoredSeconds / 60)} min listened` }))))
+      : h("p", { class: "hint", text: message }));
+}
+
+function renderActivationOutlook(data) {
+  const messages = {
+    invalidGrid: "Enter a valid 4- or 6-character Maidenhead grid.",
+    stationNotReady: "Set your station callsign and grid in Settings first.",
+    loading: "Listening history is loading. Try again in a moment.",
+    clearing: "Listening history is being cleared. Try again in a moment.",
+    unavailable: "Listening history is unavailable.",
+    stale: "Station or history settings changed. Compare again.",
+  };
+  if (data.status !== "ready") {
+    activationOutlookResult.textContent = messages[data.status] || messages.unavailable;
+    return;
+  }
+  const period = data.firstDay
+    ? `UTC dates checked · ${data.firstDay} to ${data.lastDay}`
+    : "The retention setting includes no completed UTC days.";
+  activationOutlookResult.replaceChildren(
+    h("p", { class: "hint", text: period }),
+    h("p", { class: "hint", text: `A valid day has at least ${data.minMinutesPerHour} minutes of listening for that band, mode and hour. Suggestions require ${data.minValidDays} valid days and rank by the share with an identified station heard.` }),
+    activationOutlookSamples(`Site grid · ${data.siteGrid}`, data.site, data),
+    data.homeCoveredBySite ? h("p", { class: "hint", text: `The site search includes the home grid (${data.homeGrid}).` })
+      : activationOutlookSamples(`Home grid reference · ${data.homeGrid}`, data.home, data),
+    !data.homeCoveredBySite ? h("p", { class: "hint", text: "Conditions at the activation site can differ from those at home." }) : "",
+    !data.recording ? h("p", { class: "hint", text: "Recording is off. Enable Record listening history in Settings › Operating to collect more samples." }) : "");
+}
+
+activationOutlookGrid.addEventListener("input", () => {
+  resetActivationOutlookResult();
+  updateActivationOutlook();
+});
+activationOutlookCopyGrid.addEventListener("click", () => {
+  const grid = $("potaGrid")?.value.trim();
+  if (!grid) return;
+  activationOutlookGrid.value = grid;
+  resetActivationOutlookResult();
+  updateActivationOutlook();
+  activationOutlookGrid.focus();
+});
+activationOutlookForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!activationOutlookAvailable() || activationOutlookPending) return;
+  if (document.body.classList.contains("stale")) {
+    activationOutlookResult.textContent = "Wait for the station connection to return.";
+    return;
+  }
+  const context = activationOutlookKey();
+  const sequence = ++activationOutlookSequence;
+  const grid = activationOutlookGrid.value.trim();
+  activationOutlookPending = true;
+  updateActivationOutlook();
+  activationOutlookResult.textContent = "Comparing listening history…";
+  try {
+    const data = await getJSON("/api/activation-outlook?" + new URLSearchParams({ grid }));
+    if (sequence === activationOutlookSequence && context === activationOutlookKey()) renderActivationOutlook(data);
+  } catch {
+    if (sequence === activationOutlookSequence && context === activationOutlookKey()) {
+      activationOutlookResult.textContent = "Couldn't load listening history. Try again.";
+    }
+  } finally {
+    if (sequence === activationOutlookSequence) {
+      activationOutlookPending = false;
+      updateActivationOutlook();
+    }
+  }
 });
 
 // ---------------------------------------------------------------- start

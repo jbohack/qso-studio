@@ -212,6 +212,22 @@
 
       <section class="page" id="p-pota" aria-label="POTA / SOTA">
         <div id="potaUnavailable" class="empty" hidden></div>
+        <details class="card pota-card activation-outlook" id="activationOutlook" hidden>
+          <summary>Plan an activation</summary>
+          <p class="hint">Compare bands and UTC hours using listening history on this computer. Available locally with Privacy mode off.</p>
+          <form id="activationOutlookForm">
+            <div class="pota-fields">
+              <label>Planned site grid
+                <input class="search mono" id="activationOutlookGrid" placeholder="FN42 or FN42ab" maxlength="6" required autocomplete="off" autocapitalize="characters" spellcheck="false">
+              </label>
+            </div>
+            <div class="pota-actions">
+              <button class="btn primary" type="submit" id="activationOutlookRun">Compare listening history</button>
+              <button class="btn" type="button" id="activationOutlookCopyGrid" hidden>Use activation grid</button>
+            </div>
+          </form>
+          <div id="activationOutlookResult" aria-live="polite"></div>
+        </details>
         <div class="pota-content" id="potaContent" hidden>
           <div class="portable-workspace">
             <section class="card pota-card pota-activation" aria-labelledby="potaActivationTitle">
