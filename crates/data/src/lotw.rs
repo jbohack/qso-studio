@@ -123,6 +123,12 @@ impl LoTW {
         self.state.lock().unwrap().queue.len()
     }
 
+    /// An unreadable file or a failed final dequeue can require a retry even
+    /// when no contacts are visible in the in-memory queue.
+    pub fn storage_failed(&self) -> bool {
+        self.state.lock().unwrap().queue_error.is_some()
+    }
+
     pub fn queue(&self) -> Vec<Pending> {
         self.state.lock().unwrap().queue.clone()
     }
@@ -396,7 +402,10 @@ impl LoTW {
                 }
                 true
             }
-            Err(message) => {
+            Err(mut message) => {
+                if st.queue_needs_save && !st.queue.is_empty() {
+                    message.push_str(". New uploads may be only in memory. Keep QSO Studio open until the queue is saved");
+                }
                 st.retry_at = qso_common::now() + 300.0;
                 if st.queue_error.as_ref() != Some(&message) {
                     notes.reports.push(format!("LoTW: {message}. Queue storage will be retried in 5 minutes"));
@@ -652,10 +661,13 @@ mod tests {
         fs::write(&path, damaged).unwrap();
         let l = Arc::new(LoTW::new(&dir));
         assert!(l.status().contains("couldn't read the LoTW queue"));
+        assert!(l.storage_failed());
+        assert_eq!(l.queued(), 0);
         l.add("W9XYZ", "<call:5>W9XYZ <eor>\n");
         assert_eq!(fs::read(&path).unwrap(), damaged);
         assert_eq!(l.queued(), 1);
         assert!(l.status().contains("couldn't read the LoTW queue"));
+        assert!(l.status().contains("only in memory"));
 
         fs::write(&path, br#"[{"call":"K1ABC","record":"<call:5>K1ABC <eor>\n","since":786000000.5}]"#).unwrap();
         l.pump("", true);
@@ -663,6 +675,7 @@ mod tests {
         assert_eq!(queue.iter().map(|q| q.call.as_str()).collect::<Vec<_>>(), ["K1ABC", "W9XYZ"]);
         assert_eq!(queue[0].since, 786_000_000.5 + 978_307_200.0);
         assert!(!l.status().contains("couldn't read the LoTW queue"));
+        assert!(!l.storage_failed());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -699,6 +712,7 @@ mod tests {
         l.finish_batch(&batch, true, "uploaded 1 QSO");
         assert_eq!(l.queued(), 0);
         assert_eq!(LoTW::new(&dir).queued(), 1);
+        assert!(l.storage_failed());
         assert!(l.status().contains("couldn't save the LoTW queue"));
         fs::remove_dir(&tmp).unwrap();
         l.pump("", false);
@@ -706,6 +720,7 @@ mod tests {
         l.state.lock().unwrap().retry_at = f64::NEG_INFINITY;
         l.pump("", false);
         assert_eq!(LoTW::new(&dir).queued(), 0);
+        assert!(!l.storage_failed());
         assert!(l.status().starts_with("Up to date"));
         fs::remove_dir_all(dir).unwrap();
     }
