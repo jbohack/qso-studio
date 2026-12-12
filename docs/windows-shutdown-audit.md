@@ -12,6 +12,8 @@
 
 ## Regressions covered
 
+- A key request prepared before a disconnect is rejected on the replacement connection. Tests exercise both a simulated station and two successive in-memory CAT links. A rejected key request stops queued audio and skips the transmission log entry.
+- Simulated wake and output loss cancel the queued key and release callbacks. The output loss test also stops an active simulated Tune. Separate audio tests replace a stream with pending samples and deliver a buffer after the entire waveform has expired.
 - Station shutdown rejects web actions and discards queued station jobs while it waits for CAT closure. A dry-run regression checks that a reconnect or Tune request cannot reopen the radio, that pending PTT callbacks stay canceled and that an active simulated transmission releases PTT.
 - Halt Tx now cancels both jobs belonging to each tracked transmission, including one on the air or within 20 ms of keying. A pre-existing PTT-off timer could arrive during a later transmission. The direct release and timing-thread follow-up still cover a key job that has already started. The station test uses fixed times and checks that canceled jobs cannot perform their callbacks. [Pending Tx state and test](../crates/station/src/core.rs).
 - An in-memory FT-991A stayed at 14.075 MHz when a 14.074 MHz reception dial was shifted for Tx, then PTT-off was followed immediately by disconnect. PTT-off cleared the shift and scheduled a delayed restore, which disconnect bypassed before closing CAT. Disconnect now processes that pending restore while the link is open. The test checks PTT, the restored dial and removal of the saved restore marker. [CAT release](../crates/radio/src/radio.rs), [radio test](../crates/radio/src/tests.rs).
