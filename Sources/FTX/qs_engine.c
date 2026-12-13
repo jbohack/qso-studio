@@ -13,9 +13,18 @@
 #include <ft8/encode.h>
 #include "qs_ft8demod.h"
 #include "qs_ft4demod.h"
+#include "qs_track.h"
 
 // The WSJT-X-style demodulator for the protocol (FT8 or FT4), behind one interface.
-static void* dm_new(int ft4) { return ft4 ? (void*)qs_ft4demod_new() : (void*)qs_ft8demod_new(); }
+static int uses_ft4(int protocol) { return protocol == QS_FT4 || protocol == QS_FT2; }
+
+// Use FT4's search geometry for FT2 directly at half the effective input clock.
+static int receive_clock(int protocol) { return protocol == QS_FT2 ? 6000 : 12000; }
+
+static void* dm_new(int protocol)
+{
+    return uses_ft4(protocol) ? (void*)qs_ft4demod_new(protocol == QS_FT2) : (void*)qs_ft8demod_new();
+}
 static void* dm_worker(int ft4, void* p) { return ft4 ? (void*)qs_ft4demod_new_worker(p) : (void*)qs_ft8demod_new_worker(p); }
 static void dm_free(int ft4, void* d) { if (ft4) qs_ft4demod_free(d); else qs_ft8demod_free(d); }
 static void dm_load(int ft4, void* d, const float* x, int n) { if (ft4) qs_ft4demod_load(d, x, n); else qs_ft8demod_load(d, x, n); }
@@ -163,9 +172,36 @@ int qs_call_is_standard(const char* call)
 #define QS_SNR_OFFSET 0.0
 #endif
 
+typedef struct { double r, i; } phasor_t;
+
+static inline phasor_t phasor(double angle)
+{
+    phasor_t p = { cos(angle), sin(angle) };
+    return p;
+}
+
+static inline phasor_t rotate(phasor_t a, phasor_t b)
+{
+    phasor_t p = { a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r };
+    return p;
+}
+
+enum { HISTORY_SIZE = 128, FT8_HISTORY_AGE = 4, FT8_HISTORY_TRIES = 32,
+       GUIDED_AGE = 16, GUIDED_TRIES = 48 };
+
+typedef struct {
+    char call[16];
+    uint8_t bits[77];             // calls and format only, never a report or grid
+    float freq, start;
+    unsigned slot;
+} signal_track_t;
+
 struct qs_decoder {
     int protocol;
     monitor_t mon;
+    monitor_t extra_mon[3];
+    int nmon, high_guard;
+    phasor_t* steps;              // lazy GFSK rotations for multi-pass subtraction
     void* demod;                  // WSJT-X-style demodulation, FT8 or FT4 (holds the slot's spectrum)
     int nworkers;                 // candidates are demodulated in parallel, one scratch each
     void* workers[16];
@@ -174,7 +210,26 @@ struct qs_decoder {
     uint8_t ap_bits[3][77], ap_mask[3][77];
     char ap_my[16], ap_dx[16];
     float ap_dx_freq;
+    bool supplemental;
+    unsigned history_slot;
+    signal_track_t history[HISTORY_SIZE];
+    signal_track_t guided[HISTORY_SIZE];
 };
+
+void qs_decoder_set_supplemental(qs_decoder_t* d)
+{
+    if (d) d->supplemental = true;
+}
+
+void qs_decoder_clear_history(qs_decoder_t* d)
+{
+    if (d) {
+        memset(d->mon.last_frame, 0, sizeof(float) * d->mon.nfft);
+        d->history_slot = 0;
+        memset(d->history, 0, sizeof d->history);
+        memset(d->guided, 0, sizeof d->guided);
+    }
+}
 
 static void payload_bits(const ftx_message_t* m, uint8_t* bits)
 {
@@ -255,26 +310,41 @@ qs_decoder_t* qs_decoder_new(int protocol, float f_min, float f_max)
     qs_decoder_t* d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->protocol = protocol;
+    // f_max denotes tone zero. Keep all eight tones of an FT8 track near
+    // the upper limit, while retaining the Fast/Normal candidate budget and
+    // tie ordering over their original range. Leave the Nyquist bin unused.
+    if (protocol == QS_FT8 && f_max + 8 / FT8_SYMBOL_PERIOD < 6000) d->high_guard = 7;
     monitor_config_t cfg = {
-        .f_min = f_min, .f_max = f_max, .sample_rate = 12000, .time_osr = 2, .freq_osr = 2,
-        .protocol = protocol == QS_FT4 ? FTX_PROTOCOL_FT4 : FTX_PROTOCOL_FT8,
+        .f_min = f_min, .f_max = f_max + d->high_guard / FT8_SYMBOL_PERIOD,
+        .sample_rate = receive_clock(protocol), .time_osr = 2, .freq_osr = 2,
+        .protocol = uses_ft4(protocol) ? FTX_PROTOCOL_FT4 : FTX_PROTOCOL_FT8,
     };
-    monitor_init(&d->mon, &cfg);
-    if (!getenv("QS_NO_DEMOD")) d->demod = dm_new(protocol == QS_FT4);
+    if (!monitor_init(&d->mon, &cfg)) {
+        monitor_free(&d->mon);
+        free(d);
+        return NULL;
+    }
+    if (!getenv("QS_NO_DEMOD")) d->demod = dm_new(protocol);
     int ncpu = qs_cpu_count();
     if (getenv("QS_THREADS")) ncpu = atoi(getenv("QS_THREADS"));
     d->nworkers = ncpu < 1 ? 1 : ncpu > 16 ? 16 : ncpu;
+    d->nmon = 1;
+    while (d->nmon <= 3 && d->nmon + (d->demod != NULL) < d->nworkers
+           && monitor_init_worker(&d->extra_mon[d->nmon - 1], &d->mon))
+        ++d->nmon;
     if (d->demod)
-        for (int w = 0; w < d->nworkers; ++w) d->workers[w] = dm_worker(protocol == QS_FT4, d->demod);
+        for (int w = 0; w < d->nworkers; ++w) d->workers[w] = dm_worker(uses_ft4(protocol), d->demod);
     return d;
 }
 
 void qs_decoder_free(qs_decoder_t* d)
 {
     if (!d) return;
+    for (int i = 1; i < d->nmon; ++i) monitor_free_worker(&d->extra_mon[i - 1]);
     monitor_free(&d->mon);
-    for (int w = 0; w < d->nworkers; ++w) if (d->workers[w]) dm_free(d->protocol == QS_FT4, d->workers[w]);
-    if (d->demod) dm_free(d->protocol == QS_FT4, d->demod);
+    free(d->steps);
+    for (int w = 0; w < d->nworkers; ++w) if (d->workers[w]) dm_free(uses_ft4(d->protocol), d->workers[w]);
+    if (d->demod) dm_free(uses_ft4(d->protocol), d->demod);
     free(d);
 }
 
@@ -289,7 +359,7 @@ typedef struct { double coef[6]; double i0, span, df; int ok; } qs_base_t;
 
 static int cmp_float(const void* a, const void* b) { float x = *(const float*)a, y = *(const float*)b; return x < y ? -1 : x > y; }
 
-static void rect_baseline(const float* x, int n, int nsym, float fa, float fb, qs_base_t* b)
+static void rect_baseline(const float* x, int n, int nsym, int sample_rate, float fa, float fb, qs_base_t* b)
 {
     memset(b, 0, sizeof(*b));
     int nb = nsym / 2 + 1;
@@ -308,7 +378,7 @@ static void rect_baseline(const float* x, int n, int nsym, float fa, float fb, q
         for (int k = 0; k < nb; ++k) spec[k] += (double)out[k].r * out[k].r + (double)out[k].i * out[k].i;
     }
     if (frames == 0) goto done;
-    b->df = 12000.0 / nsym;
+    b->df = (double)sample_rate / nsym;
     int ia = (int)(fa / b->df), ib = (int)(fb / b->df);
     if (ib > nb - 1) ib = nb - 1;
     for (int k = ia; k <= ib; ++k) spec[k] = 10 * log10(spec[k] / frames + 1e-30);
@@ -360,60 +430,83 @@ static double baseline_power(const qs_base_t* b, double f)
 
 /// Mean tone power over the message for a start sample and tone-0 frequency.
 static double tone_power(const float* x, int n, int start, double f0, const uint8_t* tones, int ntones, int nsym,
-                         double spacing, int stride)
+                         double spacing, int stride, int sample_rate)
 {
+    // Symbol lengths are multiples of the block size. Reuse a short oscillator
+    // for every block of a tone, then combine the block DFTs from the end
+    // of the symbol. The inner dot product has no oscillator dependency.
+    enum { MAX_BLOCK = 64 };
+    const int block = sample_rate == 6000 ? 32 : MAX_BLOCK;
+    phasor_t wave[8][MAX_BLOCK], advance[8];
+    int initialized = 0;
     double sum = 0;
     int count = 0;
     for (int i = 0; i < ntones; i += stride) {
         int a = start + i * nsym;
         if (a < 0 || a + nsym > n) continue;
-        double w = 2 * M_PI * (f0 + tones[i] * spacing) / 12000.0;
-        double cr = cos(w), ci = -sin(w), pr = 1, pi = 0, re = 0, im = 0;
-        for (int k = 0; k < nsym; ++k) {
-            double v = x[a + k];
-            re += v * pr; im += v * pi;
-            double t = pr * cr - pi * ci; pi = pr * ci + pi * cr; pr = t;
+        int tone = tones[i];
+        if (!(initialized & (1 << tone))) {
+            phasor_t step = phasor(-2 * M_PI * (f0 + tone * spacing) / sample_rate);
+            phasor_t p = { 1, 0 };
+            for (int k = 0; k < block; ++k) {
+                wave[tone][k] = p;
+                p = rotate(p, step);
+            }
+            advance[tone] = p;
+            initialized |= 1 << tone;
         }
-        sum += re * re + im * im;
+        const phasor_t* ref = wave[tone];
+        phasor_t total = { 0, 0 };
+        for (int end = a + nsym; end > a; end -= block) {
+            double re = 0, im = 0;
+            for (int k = 0; k < block; ++k) {
+                double v = x[end - block + k];
+                re += v * ref[k].r;
+                im += v * ref[k].i;
+            }
+            total = rotate(total, advance[tone]);
+            total.r += re;
+            total.i += im;
+        }
+        sum += total.r * total.r + total.i * total.i;
         count++;
     }
     return count ? sum / count : 0;
 }
 
-/// SNR (2500 Hz) and DT for a decode. `t` is the candidate's start time from the waterfall.
+/// SNR (2500 Hz) and DT for a decode. The center is the estimated start in seconds.
 static void measure(int protocol, const float* x, int n, const qs_base_t* base, const ftx_message_t* msg,
-                    double t, double f0, int* snr, float* dt, int* startOut, double* freqOut, uint8_t* tones)
+                    double center, double f0, int* snr, float* dt, int* startOut, double* freqOut, uint8_t* tones)
 {
-    int ft4 = protocol == QS_FT4;
+    int ft4 = uses_ft4(protocol);
+    const int sample_rate = receive_clock(protocol);
     int ntones = ft4 ? QS_FT4_TONES : QS_FT8_TONES;
     if (ft4) ft4_encode(msg->payload, tones); else ft8_encode(msg->payload, tones);
-    int nsym = ft4 ? 576 : 1920;
-    double spacing = 12000.0 / nsym;
-    // FT4's tone list includes a ramp symbol at each end; it starts one symbol earlier.
-    double center = t - QS_DT_BIAS * (ft4 ? 0.3 : 1.0);
-    // Coarse (1/8 symbol, every 3rd symbol), then fine (1/48 symbol), then frequency (1/10 tone).
-    int bestStart = (int)lround(center * 12000), c0 = bestStart;
+    int nsym = ft4 ? sample_rate * 48 / 1000 : 1920;
+    double spacing = (double)sample_rate / nsym;
+    // Coarse (1/8 symbol, every 3rd symbol), then fine (1/48 symbol), then frequency (1/8 tone).
+    int bestStart = (int)lround(center * sample_rate), c0 = bestStart;
     double bestP = -1;
     for (int k = -4; k <= 4; ++k) {
         int st = c0 + k * nsym / 8;
-        double p = tone_power(x, n, st, f0, tones, ntones, nsym, spacing, 3);
+        double p = tone_power(x, n, st, f0, tones, ntones, nsym, spacing, 3, sample_rate);
         if (p > bestP) { bestP = p; bestStart = st; }
     }
     c0 = bestStart; bestP = -1;
     for (int k = -3; k <= 3; ++k) {
         int st = c0 + k * nsym / 48;
-        double p = tone_power(x, n, st, f0, tones, ntones, nsym, spacing, 2);
+        double p = tone_power(x, n, st, f0, tones, ntones, nsym, spacing, 2, sample_rate);
         if (p > bestP) { bestP = p; bestStart = st; }
     }
     double bestF = f0;
     bestP = -1;
     for (int k = -3; k <= 3; ++k) {
         double f = f0 + k * spacing / 8;
-        double p = tone_power(x, n, bestStart, f, tones, ntones, nsym, spacing, 2);
+        double p = tone_power(x, n, bestStart, f, tones, ntones, nsym, spacing, 2, sample_rate);
         if (p > bestP) { bestP = p; bestF = f; }
     }
-    bestP = tone_power(x, n, bestStart, bestF, tones, ntones, nsym, spacing, 1);
-    *dt = (float)((double)bestStart / 12000.0 - 0.5);    // DT 0: the signal starts 0.5 s in (as jt9)
+    bestP = tone_power(x, n, bestStart, bestF, tones, ntones, nsym, spacing, 1, sample_rate);
+    *dt = (float)((double)bestStart / sample_rate - 0.5);    // DT 0: the signal starts 0.5 s in (as jt9)
     *startOut = bestStart;
     *freqOut = bestF;
     double noise = base && base->ok ? baseline_power(base, bestF + spacing * (ft4 ? 1.5 : 3.5)) : 0;
@@ -430,93 +523,222 @@ static void measure(int protocol, const float* x, int n, const qs_base_t* base, 
 
 static void gfsk_pulse(int n_spsym, float bt, int offset, float* pulse);
 
-/// Moving average of a complex sequence over `w` samples (centered; shorter at the ends).
-static void smooth(float* re, float* im, int n, int w, float* tr, float* ti)
+/// Moving average of a complex sequence over a centered window, shorter at the ends.
+static void smooth(const kiss_fft_cpx* in, kiss_fft_cpx* out, int n, int w, int stride)
 {
     double sr = 0, si = 0;
-    int h = w / 2, lo = 0, hi = -1;          // window [lo, hi]
-    for (int k = 0; k < n; ++k) {
+    int h = w / 2, lo = 0, hi = 0;          // window [lo, hi)
+    for (int k = 0; k < n; k += stride) {
+        // Once the full window fits, slide it by one without edge checks.
+        if (stride == 1 && k > h && k + h < n) {
+            const double scale = 1.0 / (2 * h + 1);
+            for (; k + h < n; ++k) {
+                sr += in[hi].r; si += in[hi].i; ++hi;
+                sr -= in[lo].r; si -= in[lo].i; ++lo;
+                out[k].r = (float)(sr * scale);
+                out[k].i = (float)(si * scale);
+            }
+            if (k == n) break;
+        }
         int a = k - h < 0 ? 0 : k - h, b = k + h >= n ? n - 1 : k + h;
-        while (hi < b) { ++hi; sr += re[hi]; si += im[hi]; }
-        while (lo < a) { sr -= re[lo]; si -= im[lo]; ++lo; }
-        int cnt = hi - lo + 1;
-        tr[k] = (float)(sr / cnt); ti[k] = (float)(si / cnt);
+        while (hi <= b) { sr += in[hi].r; si += in[hi].i; ++hi; }
+        while (lo < a) { sr -= in[lo].r; si -= in[lo].i; ++lo; }
+        out[k].r = (float)(sr / (hi - lo));
+        out[k].i = (float)(si / (hi - lo));
     }
-    memcpy(re, tr, sizeof(float) * n);
-    memcpy(im, ti, sizeof(float) * n);
 }
 
-/// The phase of the transmitted GFSK waveform (as qs_synth makes it), tone 0 at f0.
-static void gfsk_phase(int protocol, const uint8_t* tones, int ntones, int nsym, double f0, double* phase)
+// A GFSK pulse spans three symbols. Each tone's contribution to the phase
+// increment is fixed, independent of the carrier and the surrounding tones.
+// Keep the rotations in double precision over the full 12.64 s FT8 signal.
+static phasor_t* gfsk_steps(int ft4, int nsym, int ft2)
 {
-    float bt = protocol == QS_FT4 ? 1.0f : 2.0f;
-    int n_wave = ntones * nsym, n_dphi = n_wave + 2 * nsym;
-    double* dphi = malloc(sizeof(double) * n_dphi);
-    float* pulse = malloc(sizeof(float) * 3 * nsym);
-    if (!dphi || !pulse) { free(dphi); free(pulse); memset(phase, 0, sizeof(double) * n_wave); return; }
-    double dphi_peak = 2 * M_PI / nsym;
-    for (int i = 0; i < n_dphi; ++i) dphi[i] = 2 * M_PI * f0 / 12000.0;
-    gfsk_pulse(nsym, bt, 0, pulse);
-    for (int i = 0; i < ntones; ++i)
-        for (int j = 0; j < 3 * nsym; ++j) dphi[j + i * nsym] += dphi_peak * tones[i] * pulse[j];
-    for (int j = 0; j < 2 * nsym; ++j) {
-        dphi[j] += dphi_peak * pulse[j + nsym] * tones[0];
-        dphi[j + ntones * nsym] += dphi_peak * pulse[j] * tones[ntones - 1];
-    }
-    double phi = 0;
-    for (int k = 0; k < n_wave; ++k) { phase[k] = phi; phi = fmod(phi + dphi[k + nsym], 2 * M_PI); }
-    free(dphi);
+    int len = 3 * nsym, count = ft4 ? 4 : 8;
+    float* pulse = malloc(sizeof(float) * len);
+    phasor_t* steps = malloc(sizeof(phasor_t) * count * len);
+    if (!pulse || !steps) { free(pulse); free(steps); return NULL; }
+    gfsk_pulse(nsym, ft4 ? 1.0f : 2.0f, ft2, pulse);
+    for (int t = 0; t < count; ++t)
+        for (int j = 0; j < len; ++j)
+            steps[t * len + j] = phasor(2 * M_PI / nsym * t * pulse[j]);
     free(pulse);
+    return steps;
 }
 
-/// Removes a decoded signal from the audio, as WSJT-X's subtractft8 does: the exact GFSK
-/// waveform is rebuilt, its complex amplitude is followed through the slot with a slow filter
-/// (about two symbols), and that is subtracted. The frequency is first refined from how the
-/// amplitude's phase turns. Weaker signals under a strong one survive this.
-static void subtract(float* x, int n, int start, double f0, const uint8_t* tones, int ntones, int nsym, double spacing, int protocol)
+/// Rebuild the GFSK phase as in qs_synth, including the extended
+/// first and last tones. Adding phase increments multiplies their rotations.
+static void gfsk_reference(const phasor_t* steps, const uint8_t* tones, int ntones, int nsym, double f0, int sample_rate, kiss_fft_cpx* ref)
 {
-    (void)spacing;
+    phasor_t carrier = phasor(2 * M_PI * f0 / sample_rate), p = { 1, 0 };
+    for (int i = 0; i < ntones; ++i) {
+        const phasor_t* prev = steps + (3 * tones[i > 0 ? i - 1 : i] + 2) * nsym;
+        const phasor_t* cur = steps + (3 * tones[i] + 1) * nsym;
+        const phasor_t* next = steps + 3 * tones[i + 1 < ntones ? i + 1 : i] * nsym;
+        for (int j = 0; j < nsym; ++j) {
+            ref->r = (float)p.r;
+            ref->i = (float)p.i;
+            ++ref;
+            phasor_t step = rotate(rotate(carrier, cur[j]), rotate(prev[j], next[j]));
+            p = rotate(p, step);
+        }
+    }
+}
+
+/// Refine FT4 or FT2 tone 0 against the decoded GFSK sequence. Eight-symbol coherent
+/// sums separate the decoded signal from a nearby, stronger FSK transmission.
+static double ft4_refine_frequency(const float* x, int n, int start, double f0, int rate,
+                                   const uint8_t* tones, const phasor_t* steps)
+{
+    enum { NSUM = 32, NBLOCKS = QS_FT4_TONES * 4 };
+    const int sps = rate * 48 / 1000, block = sps / 4;
+    kiss_fft_cpx* ref = malloc(sizeof(*ref) * QS_FT4_TONES * sps);
+    if (!ref) return f0;
+    gfsk_reference(steps, tones, QS_FT4_TONES, sps, f0, rate, ref);
+    phasor_t sums[NBLOCKS];
+    for (int k = 0; k < NBLOCKS; ++k) {
+        int lo = k * block, hi = lo + block;
+        if (lo + start < 0) lo = -start;
+        if (hi + start > n) hi = n - start;
+        phasor_t sum = { 0, 0 };
+        for (int i = lo; i < hi; ++i) {
+            sum.r += x[start + i] * ref[i].r;
+            sum.i -= x[start + i] * ref[i].i;
+        }
+        sums[k] = sum;
+    }
+    free(ref);
+
+    double best = 0, best_power = -1;
+    for (int i = -24; i <= 24; ++i) {
+        double df = i * 0.5;
+        phasor_t step = phasor(-2 * M_PI * df * block / rate);
+        phasor_t rot[NSUM] = { { 1, 0 } };
+        for (int k = 1; k < NSUM; ++k) rot[k] = rotate(rot[k - 1], step);
+        double power = 0;
+        for (int a = 0; a < NBLOCKS; a += NSUM) {
+            phasor_t sum = { 0, 0 };
+            for (int k = 0; k < NSUM && a + k < NBLOCKS; ++k) {
+                phasor_t z = rotate(sums[a + k], rot[k]);
+                sum.r += z.r;
+                sum.i += z.i;
+            }
+            power += sum.r * sum.r + sum.i * sum.i;
+        }
+        if (power > best_power) { best_power = power; best = df; }
+    }
+    return f0 + best;
+}
+
+// A carrier correction changes only the phase ramp, so keep the original
+// GFSK waveform. The waveform contains a whole number of blocks.
+static void shift_reference(kiss_fft_cpx* ref, int n, double df, int sample_rate)
+{
+    enum { MAX_BLOCK = 64 };
+    const int block_size = sample_rate == 6000 ? 32 : MAX_BLOCK;
+    phasor_t step = phasor(2 * M_PI * df / sample_rate), p = { 1, 0 }, phase[MAX_BLOCK];
+    for (int k = 0; k < block_size; ++k) {
+        phase[k] = p;
+        p = rotate(p, step);
+    }
+    phasor_t block = { 1, 0 };
+    for (int i = 0; i < n; i += block_size) {
+        for (int k = 0; k < block_size; ++k) {
+            phasor_t a = { ref[i + k].r, ref[i + k].i };
+            a = rotate(a, rotate(phase[k], block));
+            ref[i + k].r = (float)a.r;
+            ref[i + k].i = (float)a.i;
+        }
+        block = rotate(block, p);
+    }
+}
+
+// First align the decoded modulation. Summing short coherent blocks
+// accommodates fading and residual frequency error across the transmission.
+static int ft8_subtraction_start(const float* x, int n, int start, const kiss_fft_cpx* ref)
+{
+    enum { NSYM = 1920, STRIDE = 19, STEP = NSYM / 24, RADIUS = 6 };
+    float power[2 * RADIUS + 1];
+    int best = RADIUS;
+    int lo = start < RADIUS * STEP ? RADIUS * STEP - start : 0;
+    int hi = n - start - RADIUS * STEP;
+    if (hi > QS_FT8_TONES * NSYM) hi = QS_FT8_TONES * NSYM;
+    if (hi <= lo) return start;
+    for (int j = 0; j < 2 * RADIUS + 1; ++j) {
+        const float* shifted = x + (start + (j - RADIUS) * STEP + lo);
+        float total = 0;
+        for (int b = lo; b < hi; b += 3 * NSYM) {
+            int end = b + 3 * NSYM < hi ? b + 3 * NSYM : hi;
+            float r = 0, i = 0;
+            for (int k = b; k < end; k += STRIDE) {
+                float v = shifted[k - lo];
+                r += v * ref[k].r;
+                i += v * ref[k].i;
+            }
+            total += r * r + i * i;
+        }
+        power[j] = total;
+    }
+    for (int j = 0; j < 2 * RADIUS + 1; ++j)
+        if (power[j] > power[best]) best = j;
+    if (best == 0 || best == 2 * RADIUS) return start;
+    float side = power[best - 1] + power[best + 1] - 2 * power[best];
+    float frac = side < 0 ? (power[best - 1] - power[best + 1]) / (2 * side) : 0;
+    return start + (best - RADIUS) * STEP + (int)lroundf(frac * STEP);
+}
+
+/// Remove one decoded signal, following its complex amplitude through the slot.
+/// Each amplitude estimate uses the residual left by the previous signal.
+static void subtract(float* x, int n, int start, double f0, const uint8_t* tones, int ntones, int nsym,
+                     int window, int sample_rate, const phasor_t* steps, kiss_fft_cpx* scratch, bool align_start)
+{
     int nw = ntones * nsym;
-    double* ph = malloc(sizeof(double) * nw);
-    float *cr = malloc(sizeof(float) * nw), *ci = malloc(sizeof(float) * nw);
-    float *tr = malloc(sizeof(float) * nw), *ti = malloc(sizeof(float) * nw);
-    if (!ph || !cr || !ci || !tr || !ti) goto done;
+    kiss_fft_cpx *ref = scratch, *amp = ref + nw, *tmp = amp + nw;
+    gfsk_reference(steps, tones, ntones, nsym, f0, sample_rate, ref);
+    if (align_start) start = ft8_subtraction_start(x, n, start, ref);
     for (int round = 0; round < 2; ++round) {
-        gfsk_phase(protocol, tones, ntones, nsym, f0, ph);
         for (int k = 0; k < nw; ++k) {
             int a = start + k;
             float v = (a >= 0 && a < n) ? x[a] : 0;
-            cr[k] = v * (float)cos(ph[k]);
-            ci[k] = -v * (float)sin(ph[k]);
+            amp[k].r = v * ref[k].r;
+            amp[k].i = -v * ref[k].i;
         }
         if (round == 1) break;
         // Frequency error from the phase turn between amplitudes 4 symbols apart.
-        smooth(cr, ci, nw, nsym, tr, ti);
+        smooth(amp, tmp, nw, nsym, nsym / 4);
         double zr = 0, zi = 0;
         int lag = 4 * nsym;
         for (int k = 0; k + lag < nw; k += nsym / 4) {
-            zr += cr[k + lag] * cr[k] + ci[k + lag] * ci[k];
-            zi += ci[k + lag] * cr[k] - cr[k + lag] * ci[k];
+            zr += tmp[k + lag].r * tmp[k].r + tmp[k + lag].i * tmp[k].i;
+            zi += tmp[k + lag].i * tmp[k].r - tmp[k + lag].r * tmp[k].i;
         }
-        double df = atan2(zi, zr) / (2 * M_PI * lag / 12000.0);
-        if (fabs(df) > 1.0) break;            // not trustworthy: keep f0 (camp is still valid)
-        f0 += df;
-    }
-    {
-        int w = protocol == QS_FT4 ? 700 : 2000;
-        smooth(cr, ci, nw, w, tr, ti);
-        smooth(cr, ci, nw, w, tr, ti);        // twice: a triangle about two symbols long
-        for (int k = 0; k < nw; ++k) {
-            int a = start + k;
-            if (a < 0 || a >= n) continue;
-            x[a] -= 2.0f * (cr[k] * (float)cos(ph[k]) - ci[k] * (float)sin(ph[k]));
+        double df = atan2(zi, zr) / (2 * M_PI * lag / sample_rate);
+        if (fabs(df) > 1.0) {
+            // Untrustworthy correction: retain the original smoothed amplitude.
+            smooth(amp, tmp, nw, nsym, 1);
+            kiss_fft_cpx* swap = amp; amp = tmp; tmp = swap;
+            break;
         }
+        shift_reference(ref, nw, df, sample_rate);
     }
-done:
-    free(ph); free(cr); free(ci); free(tr); free(ti);
+    smooth(amp, tmp, nw, window, 1);
+    smooth(tmp, amp, nw, window, 1);    // two centered averages form a triangular window
+    for (int k = 0; k < nw; ++k) {
+        int a = start + k;
+        if (a < 0 || a >= n) continue;
+        x[a] -= 2.0f * (amp[k].r * ref[k].r - amp[k].i * ref[k].i);
+    }
 }
 
-typedef struct { int ok, ap, ldpc_errors, osd, osd_herr; float osd_dmin; ftx_message_t msg; } cand_res_t;
+typedef struct {
+    int ok, ap, ldpc_errors, osd, osd_herr;
+    float osd_dmin;
+    double drift_midpoint, demod_start;
+    ftx_message_t msg;
+    int start;
+    double freq;
+    uint8_t tones[QS_FT4_TONES];
+    qs_decode_t* output;
+} cand_res_t;
 
 /// A callsign as the ITU allocates them: a prefix (letter-letter, letter-digit, digit-letter, or
 /// one letter), a digit, 1-4 letters; optionally /P, /R, /QRP-style suffixes or a prefix/.
@@ -547,15 +769,21 @@ static int plausible_call(const char* s, size_t n)
     return isupper((unsigned char)base[0]) || isupper((unsigned char)base[1]);
 }
 
-/// A decode found by OSD must read as an ordinary QSO message: CQ/calls then a grid, report,
-/// R-report or sign-off. OSD searches hard enough to find CRC-valid noise now and then; those
-/// read as gibberish (free text, impossible calls) and are dropped.
-static int plausible_osd(const char* text)
+/// Check that a supplemental decode reads as an ordinary QSO message: CQ/calls then a
+/// grid, report, R-report or sign-off. Drop CRC-valid gibberish that a wider search can find.
+static int plausible_standard_message(const char* text)
 {
     char buf[64];
     strncpy(buf, text, sizeof buf - 1); buf[sizeof buf - 1] = 0;
-    char* tok[8]; int nt = 0;
-    for (char* t = strtok(buf, " "); t && nt < 8; t = strtok(NULL, " ")) tok[nt++] = t;
+    char* tok[5]; int nt = 0;
+    // Candidate workers run concurrently. Keep tokenization local to this stack.
+    for (char* t = buf; *t && nt < 5; ) {
+        t += strspn(t, " ");
+        if (!*t) break;
+        tok[nt++] = t;
+        t += strcspn(t, " ");
+        if (*t) *t++ = 0;
+    }
     if (nt < 2 || nt > 4) return 0;
     int i = 0;
     if (!strcmp(tok[0], "CQ")) {
@@ -584,17 +812,82 @@ typedef struct {
     monitor_t* mon;
     const ftx_candidate_t* cands;
     cand_res_t* res;
-    int ldpc_iterations, depth, ap_limit, ap_max_hard_errors;
+    int ldpc_iterations, depth, ap_limit, ap_max_hard_errors, overlap_retry, sync_retry;
 } cand_ctx_t;
+
+// Validate before publishing a callsign or suppressing a later candidate.
+static void ignore_hash(const char* call, uint32_t hash) { (void)call; (void)hash; }
+
+static ftx_callsign_hash_interface_t lookup_only = { .lookup_hash = hash_lookup, .save_hash = ignore_hash };
+
+static int valid_standard_message(const ftx_message_t* msg)
+{
+    int i3 = ftx_message_get_i3(msg);
+    if (i3 != 1 && i3 != 2) return 0;
+    char text[FTX_MAX_MESSAGE_LENGTH + 8];
+    ftx_message_offsets_t offsets;
+    return ftx_message_decode(msg, &lookup_only, text, &offsets) == FTX_MESSAGE_RC_OK && plausible_standard_message(text);
+}
+
+// The second field is the transmitting station, including for directed CQ.
+static int history_call(const char* text, const ftx_message_offsets_t* offsets, char* call)
+{
+    int start = offsets->offsets[1];
+    if (start < 0 || !plausible_standard_message(text)) return 0;
+    const char* p = text + start;
+    size_t len = strcspn(p, " ");
+    // Require a fully transmitted callsign, rather than a possibly ambiguous hash lookup.
+    if (*p == '<' || len >= sizeof(((signal_track_t*)0)->call) || !plausible_call(p, len)) return 0;
+    memcpy(call, p, len);
+    call[len] = 0;
+    return 1;
+}
+
+static void remember_track(signal_track_t* tracks, unsigned slot, const char* call, const cand_res_t* sig)
+{
+    signal_track_t* target = tracks;
+    for (int k = 0; k < HISTORY_SIZE; ++k) {
+        signal_track_t* p = &tracks[k];
+        if (!strcmp(p->call, call) && fabs(p->freq - sig->freq) < 8
+            && (slot - p->slot) % 2 == 0) {
+            target = p;
+            break;
+        }
+        if (!p->call[0] || (target->call[0] && slot - p->slot > slot - target->slot))
+            target = p;
+    }
+    strcpy(target->call, call);
+    payload_bits(&sig->msg, target->bits);
+    memset(target->bits + 58, 0, 16);
+    target->start = (float)(sig->start / 12000.0);
+    target->freq = (float)sig->freq;
+    target->slot = slot;
+}
+
+static void history_remember(qs_decoder_t* d, const cand_res_t* sig)
+{
+    int i3 = ftx_message_get_i3(&sig->msg);
+    if (!sig->output || sig->ap || sig->drift_midpoint || (i3 != 1 && i3 != 2)) return;
+    char call[sizeof d->history[0].call], text[FTX_MAX_MESSAGE_LENGTH + 8];
+    ftx_message_offsets_t offsets;
+    if (ftx_message_decode(&sig->msg, &lookup_only, text, &offsets) != FTX_MESSAGE_RC_OK
+        || !history_call(text, &offsets, call)) return;
+
+    // A validated, unaided OSD result may guide the read-only pass. Keep
+    // the original FT8 retry independent of those additional tracks.
+    if (d->protocol == QS_FT8 && !sig->osd)
+        remember_track(d->history, d->history_slot, call, sig);
+    remember_track(d->guided, d->history_slot, call, sig);
+}
 
 static float osd_thr = -1, osd_herr = -1;
 static int osd_order2 = -1;
 static qs_once_t g_osd_once = QS_ONCE_INIT;
 static void osd_settings(void)
 {
-    osd_thr = getenv("QS_OSD_THR") ? (float)atof(getenv("QS_OSD_THR")) : 50.0f;
-    osd_herr = getenv("QS_OSD_HERR") ? (float)atof(getenv("QS_OSD_HERR")) : 36.0f;
-    osd_order2 = getenv("QS_OSD_ORDER2") ? atoi(getenv("QS_OSD_ORDER2")) : -1;   // off: jt9 is the main decoder
+    osd_thr = getenv("QS_OSD_THR") ? (float)atof(getenv("QS_OSD_THR")) : 42.0f;
+    osd_herr = getenv("QS_OSD_HERR") ? (float)atof(getenv("QS_OSD_HERR")) : 29.0f;
+    osd_order2 = getenv("QS_OSD_ORDER2") ? atoi(getenv("QS_OSD_ORDER2")) : 8;
 }
 
 /// Decodes candidate i into ctx->res[i]: WSJT-X-style demodulation, then ft8_lib's decoder, then
@@ -611,25 +904,61 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
     memset(&status, 0, sizeof status);
     float fc = (mon->min_bin + c->freq_offset + (float)c->freq_sub / mon->wf.freq_osr) / mon->symbol_period;
     double tc = (c->time_offset + (double)c->time_sub / mon->wf.time_osr) * mon->symbol_period;
-    const int ft4 = d->protocol == QS_FT4;
+    const int ft4 = uses_ft4(d->protocol);
     if (!ft4) tc -= QS_DT_BIAS;              // the waterfall's start times run late (FT4: searched)
+    if (ctx->sync_retry) {
+        if (!dm) return;
+        double freq = fc, start = tc - QS_DT_BIAS * 0.3;
+        int length;
+        const kiss_fft_cpx* band = qs_ft4demod_track(dm, &freq, &length);
+        if (qs_ft4_sync_decode(band, length, &freq, &start, &r->msg) && valid_standard_message(&r->msg)) {
+            r->freq = freq;
+            r->demod_start = start;
+            r->ok = r->osd = 1;
+        }
+        return;
+    }
+    if (ctx->overlap_retry) {
+        int hard_errors = 0;
+        r->ok = dm && dm_prepare(ft4, dm, fc, tc)
+            && dm_try(ft4, dm, ctx->ldpc_iterations, NULL, NULL, &r->msg, &hard_errors)
+            && hard_errors <= 30 && valid_standard_message(&r->msg);
+        return;
+    }
     int prepared = 0;
     if (dm) {
         prepared = dm_prepare(ft4, dm, fc, tc);
-        if (prepared) r->ok = dm_try(ft4, dm, ctx->ldpc_iterations, NULL, NULL, &r->msg, NULL);
+        if (prepared && d->protocol == QS_FT4 && ctx->depth >= 2)
+            r->freq = qs_ft4demod_frequency(dm);
+        if (prepared && d->protocol == QS_FT2)
+            r->ok = qs_ft4demod_try(dm, ctx->ldpc_iterations, NULL, NULL, &r->msg, NULL, &r->freq, &r->demod_start);
+        else if (prepared)
+            r->ok = dm_try(ft4, dm, ctx->ldpc_iterations, NULL, NULL, &r->msg, NULL);
     }
     if (!r->ok) {
         r->ok = ftx_decode_candidate(&mon->wf, c, ctx->ldpc_iterations, &r->msg, &status);
         r->ldpc_errors = status.ldpc_errors;
     }
-    if (r->ok || ctx->depth < 2 || i >= ctx->ap_limit || (dm && !prepared)) return;
-    // Deep: ordered-statistics decoding when BP failed (WSJT-X's osd174_91), accepted only when
-    // close to what was received: hard errors plus weighted distance under a limit.
+    if (r->ok || ctx->depth < 2 || i >= ctx->ap_limit) return;
+    // A failed sync check leaves downsampled audio but no soft bits. Only
+    // the searches that recompute sync and metrics can use that buffer.
+    const int deep = ctx->depth >= 3;
+    if (dm && !prepared) goto refine;
+    // Only retry the better synchronized candidates, before assuming any AP bits.
+    if (prepared && (ft4 ? qs_ft4demod_retry(dm, ctx->ldpc_iterations, &r->msg)
+                         : qs_ft8demod_retry(dm, ctx->ldpc_iterations, &r->msg))) {
+        r->ok = 1;
+        r->ldpc_errors = 0;
+        return;
+    }
+    // Try single flips on well synchronized FT8 candidates at normal depth.
+    // Deep also tries pairs among a small set of least reliable positions.
     qs_once(&g_osd_once, osd_settings);     // read once (candidates run on several threads)
-    if (dm && ctx->depth >= 3 && osd_order2 >= 0) {
+    if (dm && osd_order2 >= 0 && (deep ? c->score >= 8 : !ft4 && c->score >= 10)) {
         int herr = 0;
         float dmin = 0;
-        if (dm_try_osd(ft4, dm, osd_order2, NULL, NULL, &r->msg, &herr, &dmin) && herr <= osd_herr && herr + dmin < osd_thr) {
+        if (dm_try_osd(ft4, dm, deep ? osd_order2 : 0, NULL, NULL, &r->msg, &herr, &dmin)
+            && herr <= osd_herr && herr + dmin < osd_thr && valid_standard_message(&r->msg)) {
             r->ok = 1;
             r->osd = 1; r->osd_herr = herr; r->osd_dmin = dmin;
             return;
@@ -646,14 +975,40 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
         if (!got || herr > ctx->ap_max_hard_errors) continue;
         char chk[FTX_MAX_MESSAGE_LENGTH + 8];
         ftx_message_offsets_t o;
-        if (ftx_message_decode(&r->msg, &g_hash_if, chk, &o) != FTX_MESSAGE_RC_OK) continue;
+        if (ftx_message_decode(&r->msg, &lookup_only, chk, &o) != FTX_MESSAGE_RC_OK) continue;
         if (!ap_consistent(type, chk, d->ap_my, d->ap_dx)) continue;
         // "CQ" was assumed, the rest found: noise that passes the CRC reads as an impossible call
         // or exchange (as for OSD).
-        if (type == 1 && !plausible_osd(chk)) continue;
+        if (type == 1 && !plausible_standard_message(chk)) continue;
         r->ok = 1;
         r->ap = type;
         return;
+    }
+refine:
+    if (!dm || !deep || d->protocol == QS_FT2 || i >= 240) return;
+    qs_once(&g_osd_once, osd_settings);
+    if (prepared && osd_order2 >= 0 && (ft4 ? qs_ft4demod_recover(dm, &r->msg)
+                                          : qs_ft8demod_recover(dm, &r->msg))
+        && valid_standard_message(&r->msg)) {
+        r->ok = 1;
+        r->osd = 1;
+        return;
+    }
+    if (ft4) {
+        if (!prepared || c->score < 8) return;
+        int got = qs_ft4demod_try_coherent(dm, ctx->ldpc_iterations, osd_order2 >= 0, &r->msg);
+        if (got && valid_standard_message(&r->msg)) {
+            r->ok = 1;
+            r->osd = got == 2;
+        }
+        return;
+    }
+    int coherent = qs_ft8demod_try_coherent(dm, ctx->ldpc_iterations, osd_order2 >= 0, &r->msg);
+    if (coherent == 2 && !valid_standard_message(&r->msg)) coherent = 0;
+    if (coherent || (i < 64 && qs_ft8demod_try_drift(dm, ctx->ldpc_iterations, &r->msg, &r->drift_midpoint))) {
+        r->osd = coherent == 2;
+        r->ok = 1;
+        r->ldpc_errors = 0;
     }
 }
 
@@ -666,17 +1021,328 @@ static void cand_worker(void* p, size_t w)
     for (int i = (int)w; i < par->ncand; i += par->nw) cand_work(par->ctx, i, d->demod ? d->workers[w] : NULL);
 }
 
+enum { MAX_CANDIDATES = 700 };
+
+// Measure accepted signals against the same read-only pass. Keep callsign
+// resolution, output order and subtraction serial, since each depends on
+// the previous signal's result.
+typedef struct {
+    const cand_ctx_t* ctx;
+    const float* samples;
+    const qs_base_t* base;
+    int n, count, nw;
+    int index[MAX_CANDIDATES];
+} measure_pass_t;
+
+static void measure_worker(void* p, size_t w)
+{
+    const measure_pass_t* pass = p;
+    const monitor_t* mon = pass->ctx->mon;
+    for (int k = (int)w; k < pass->count; k += pass->nw) {
+        int i = pass->index[k];
+        const ftx_candidate_t* c = &pass->ctx->cands[i];
+        cand_res_t* sig = &pass->ctx->res[i];
+        qs_decode_t ignored;
+        qs_decode_t* r = sig->output ? sig->output : &ignored;
+        float f0 = (mon->min_bin + c->freq_offset + (float)c->freq_sub / mon->wf.freq_osr) / mon->symbol_period;
+        double t0 = (c->time_offset + (double)c->time_sub / mon->wf.time_osr) * mon->symbol_period;
+        double sync_freq = sig->freq;
+        // Prefer the FT2 demodulator's refined coordinates when it decoded the signal.
+        int protocol = pass->ctx->d->protocol;
+        if ((protocol == QS_FT2 || pass->ctx->sync_retry) && sig->freq > 0) {
+            f0 = (float)sig->freq;
+            t0 = sig->demod_start;
+        } else {
+            // FT4's tone list includes a ramp symbol, so its start bias is smaller.
+            t0 -= QS_DT_BIAS * (uses_ft4(protocol) ? 0.3 : 1.0);
+        }
+        measure(protocol, pass->samples, pass->n, pass->base, &sig->msg, t0, f0,
+                &r->snr, &r->dt, &sig->start, &sig->freq, sig->tones);
+        if ((protocol == QS_FT2 || (protocol == QS_FT4 && pass->ctx->depth >= 3)) && pass->ctx->d->steps)
+            sig->freq = ft4_refine_frequency(pass->samples, pass->n, sig->start, sig->freq, receive_clock(protocol),
+                                            sig->tones, pass->ctx->d->steps);
+        r->freq_hz = (float)(sig->drift_midpoint ? sig->drift_midpoint : sig->freq);
+        // A strong neighbor can pull the frequency fit away from the sync peak.
+        // Correct the displayed Normal result too. A matching Deep message
+        // will be deduplicated and cannot revise that first measurement.
+        // Fall back to the Costas estimate past half the FT4 sync search
+        // radius, or to the original bin if the fit left that search range.
+        if (protocol == QS_FT4 && pass->ctx->depth >= 2) {
+            if (sync_freq > 0 && fabs(sig->freq - sync_freq) > 3.0)
+                r->freq_hz = (float)sync_freq;
+            else if (fabs(sig->freq - f0) > 6.0)
+                r->freq_hz = f0;
+        }
+    }
+}
+
+// Each waterfall worker has its own FFT scratch and fills a contiguous
+// range of rows. The demodulator can transform the whole slot concurrently.
+typedef struct {
+    qs_decoder_t* d;
+    const float* samples;
+    int n, blocks, groups;
+} search_pass_t;
+
+static void prepare_search(void* p, size_t w)
+{
+    search_pass_t* pass = p;
+    qs_decoder_t* d = pass->d;
+    if ((int)w == pass->groups) {
+        dm_load(uses_ft4(d->protocol), d->demod, pass->samples, pass->n);
+        return;
+    }
+    monitor_t* mon = w ? &d->extra_mon[w - 1] : &d->mon;
+    int first = pass->blocks * (int)w / pass->groups;
+    int end = pass->blocks * ((int)w + 1) / pass->groups;
+    monitor_reset(mon);
+    mon->wf.num_blocks = first;
+    // The first group retains the existing overlap. Subsequent groups
+    // begin with the same preceding samples as the serial sliding window.
+    if (w) memcpy(mon->last_frame, pass->samples + first * mon->block_size - mon->nfft,
+                  mon->nfft * sizeof(float));
+    for (int i = first; i < end; ++i)
+        monitor_process(mon, pass->samples + i * mon->block_size);
+}
+
+static void prepare_spectra(qs_decoder_t* d, const float* samples, int n)
+{
+    monitor_t* mon = &d->mon;
+    int blocks = n / mon->block_size;
+    if (blocks > mon->wf.max_blocks) blocks = mon->wf.max_blocks;
+    int groups = blocks / d->nmon * mon->block_size >= mon->nfft ? d->nmon : 1;
+    search_pass_t pass = { d, samples, n, blocks, groups };
+    if (d->nworkers > 1) qs_parallel_apply(groups + (d->demod != NULL), &pass, prepare_search);
+    else {
+        prepare_search(&pass, 0);
+        if (d->demod) prepare_search(&pass, 1);
+    }
+    if (groups > 1) {
+        monitor_t* last = &d->extra_mon[groups - 2];
+        memcpy(mon->last_frame, last->last_frame, mon->nfft * sizeof(float));
+        mon->wf.num_blocks = blocks;
+        for (int i = 0; i < groups - 1; ++i)
+            if (d->extra_mon[i].max_mag > mon->max_mag) mon->max_mag = d->extra_mon[i].max_mag;
+    }
+}
+
+enum { MAX_OVERLAP_TRACKS = 32, MAX_OVERLAP_CANDIDATES = 12 };
+
+// Use the strongest failed Costas candidates from the last ordinary pass.
+// A short amplitude window follows interference left behind by the default
+// subtraction. Retain ordinary decodes before trying this alternative.
+static int retry_overlaps(const monitor_t* mon, ftx_candidate_t* cands, const cand_res_t* res, int ncand,
+                          const cand_res_t* tracks, int ntracks, float* work, int n, const phasor_t* steps,
+                          kiss_fft_cpx* scratch)
+{
+    int removed[MAX_OVERLAP_TRACKS] = { 0 };
+    const double symbol = mon->symbol_period, spacing = 1.0 / symbol;
+    const int nsym = (int)lround(symbol * 12000);
+    int count = 0;
+    for (int i = 0; i < ncand && cands[i].score >= 11 && count < MAX_OVERLAP_CANDIDATES; ++i) {
+        if (res[i].ok) continue;
+        ftx_candidate_t c = cands[i];
+        double f = (mon->min_bin + c.freq_offset + (double)c.freq_sub / mon->wf.freq_osr) / symbol;
+        double t = (c.time_offset + (double)c.time_sub / mon->wf.time_osr) * symbol - QS_DT_BIAS;
+        int overlap = 0;
+        for (int k = 0; k < ntracks; ++k) {
+            const cand_res_t* track = &tracks[k];
+            double separation = fabs(track->freq - f);
+            if (separation < 2 * spacing || separation > 7 * spacing
+                || fabs(track->start / 12000.0 - t) > symbol) continue;
+            overlap = 1;
+            if (!removed[k]) {
+                subtract(work, n, track->start, track->freq, track->tones,
+                         QS_FT8_TONES, nsym, nsym / 3, 12000, steps, scratch, false);
+                removed[k] = 1;
+            }
+        }
+        if (overlap) cands[count++] = c;
+    }
+    return count;
+}
+
+// Try another cancellation fit from the original audio near decoded FT8
+// tracks. Preserve the outputs from the ordinary and short-window passes.
+static int select_aligned_overlaps(const monitor_t* mon, const ftx_candidate_t* cands,
+                                   const cand_res_t* res, int ncand, const cand_res_t* tracks,
+                                   int ntracks, ftx_candidate_t* selected, bool* tracks_to_cancel)
+{
+    int count = 0;
+    const double symbol = mon->symbol_period, spacing = 1.0 / symbol;
+    for (int i = 0; i < ncand && cands[i].score >= 8 && count < MAX_OVERLAP_CANDIDATES; ++i) {
+        if (res[i].ok) continue;
+        ftx_candidate_t c = cands[i];
+        double f = (mon->min_bin + c.freq_offset + (double)c.freq_sub / mon->wf.freq_osr) / symbol;
+        double t = (c.time_offset + (double)c.time_sub / mon->wf.time_osr) * symbol - QS_DT_BIAS;
+        int overlap = 0;
+        for (int k = 0; k < ntracks; ++k) {
+            const cand_res_t* track = &tracks[k];
+            if (fabs(track->freq - f) > 9 * spacing || fabs(track->start / 12000.0 - t) > 1.5 * symbol) continue;
+            tracks_to_cancel[k] = true;
+            overlap = 1;
+        }
+        if (overlap) selected[count++] = c;
+    }
+    return count;
+}
+
+// In the first FT8 retry, history only suggests where to listen. Each result still comes from the
+// current audio with an unassisted LDPC/CRC or OSD decode. Checking the full
+// transmitting callsign and physical track further constrains false decodes.
+static int history_decode(qs_decoder_t* d, const float* samples, int n, const qs_base_t* base,
+                          int iters, qs_decode_t* out, int found, int max_out)
+{
+    int tries = 0;
+    for (unsigned age = 2; age <= FT8_HISTORY_AGE && tries < FT8_HISTORY_TRIES; age += 2) {
+        for (int k = 0; k < HISTORY_SIZE && tries < FT8_HISTORY_TRIES && found < max_out; ++k) {
+            const signal_track_t* p = &d->history[k];
+            if (!p->call[0] || d->history_slot - p->slot != age) continue;
+
+            int occupied = 0;
+            for (int i = 0; i < found; ++i)
+                if (fabsf(out[i].freq_hz - p->freq) < 4 && fabsf(out[i].dt + 0.5f - p->start) < 0.09f) {
+                    occupied = 1;
+                    break;
+                }
+            if (occupied) continue;
+
+            ++tries;
+            qs_ft8demod_t* demod = d->demod;
+            if (!qs_ft8demod_prepare(demod, p->freq, p->start)) continue;
+            ftx_message_t msg;
+            int hard_errors = 0;
+            double freq = p->freq, start = p->start;
+            if (!qs_ft8demod_try(demod, iters, NULL, NULL, &msg, &hard_errors, &freq, &start)) {
+                float distance = 0;
+                qs_once(&g_osd_once, osd_settings);
+                if (osd_order2 < 0) continue;
+                int ordinary = qs_ft8demod_try_osd(demod, osd_order2, NULL, NULL, &msg, &hard_errors, &distance)
+                    && hard_errors <= osd_herr && hard_errors + distance < osd_thr;
+                if (!ordinary && !qs_ft8demod_recover(demod, &msg)) continue;
+            } else if (hard_errors > 30) continue;
+
+            int i3 = ftx_message_get_i3(&msg);
+            if (i3 != 1 && i3 != 2) continue;
+            char text[FTX_MAX_MESSAGE_LENGTH + 8], call[sizeof p->call];
+            ftx_message_offsets_t offsets;
+            if (ftx_message_decode(&msg, &lookup_only, text, &offsets) != FTX_MESSAGE_RC_OK
+                || !history_call(text, &offsets, call) || strcmp(p->call, call)) continue;
+            int duplicate = 0;
+            for (int i = 0; i < found; ++i)
+                if (!strcmp(out[i].text, text)) { duplicate = 1; break; }
+            if (duplicate) continue;
+
+            qs_decode_t* result = &out[found];
+            memset(result, 0, sizeof *result);
+            int measured_start;
+            double measured_freq;
+            uint8_t tones[QS_FT8_TONES];
+            measure(QS_FT8, samples, n, base, &msg, start, freq,
+                    &result->snr, &result->dt, &measured_start, &measured_freq, tones);
+            if (fabs(measured_freq - p->freq) > 5 || fabs(measured_start / 12000.0 - p->start) > 0.10)
+                continue;
+            if (ftx_message_decode(&msg, d->supplemental ? &lookup_only : &g_hash_if, text, &offsets) != FTX_MESSAGE_RC_OK) continue;
+            strncpy(result->text, text, QS_MAX_TEXT - 1);
+            result->freq_hz = (float)measured_freq;
+            ++found;
+        }
+    }
+    return found;
+}
+
+// Only the Deep display can use these AP results. They are never subtracted,
+// put back into history, published as a pass, or added to the callsign cache.
+static int guided_decode(qs_decoder_t* d, const float* samples, int n, const qs_base_t* base,
+                         qs_decode_t* out, int found, int max_out)
+{
+    qs_once(&g_osd_once, osd_settings);
+    if (osd_order2 < 0) return found;
+    const int ft4 = d->protocol == QS_FT4;
+    uint8_t cq[77], mask[77];
+    int have_cq = !ft4 && ap_template("CQ K1ABC FN42", 29, cq, mask);
+    int tries = 0;
+    for (unsigned age = 2; age <= GUIDED_AGE; age += 2) {
+        for (int k = 0; k < HISTORY_SIZE; ++k) {
+            if (tries >= GUIDED_TRIES || found >= max_out) return found;
+            const signal_track_t* p = &d->guided[k];
+            if (!p->call[0] || d->history_slot - p->slot != age) continue;
+            int occupied = 0;
+            for (int i = 0; i < found; ++i) {
+                if (fabsf(out[i].freq_hz - p->freq) < (ft4 ? 7 : 4) && fabsf(out[i].dt + 0.5f - p->start) < 0.09f) {
+                    occupied = 1;
+                    break;
+                }
+            }
+            if (occupied) continue;
+            ++tries;
+            double tuned = p->freq;
+            int length;
+            const kiss_fft_cpx* band = ft4 ? qs_ft4demod_track(d->demod, &tuned, &length)
+                                           : qs_ft8demod_track(d->demod, &tuned, &length);
+            // A station may still be on frequency after changing contacts.
+            // Also try a return to CQ after a directed exchange. Only the
+            // transmitter and type come from history, never the old grid.
+            int was_cq = have_cq && !memcmp(p->bits, cq, 29);
+            qs_track_hint_t hints[] = { was_cq ? QS_TRACK_CQ : QS_TRACK_PAIR, QS_TRACK_TX, QS_TRACK_CQ };
+            int attempts = have_cq && !was_cq ? 3 : 2;
+            for (int attempt = 0; attempt < attempts; ++attempt) {
+                const uint8_t* bits = p->bits;
+                if (attempt == 2) {
+                    memcpy(cq + 29, p->bits + 29, 77 - 29);
+                    bits = cq;
+                }
+                double freq = tuned, start = p->start;
+                ftx_message_t msg;
+                if (!qs_track_decode(band, length, ft4, bits, hints[attempt], &freq, &start, &msg)) continue;
+                char text[FTX_MAX_MESSAGE_LENGTH + 8], call[sizeof p->call];
+                ftx_message_offsets_t offsets;
+                if (ftx_message_decode(&msg, &lookup_only, text, &offsets) != FTX_MESSAGE_RC_OK
+                    || !history_call(text, &offsets, call) || strcmp(p->call, call)) continue;
+                int duplicate = 0;
+                for (int i = 0; i < found; ++i)
+                    if (!strcmp(out[i].text, text)) { duplicate = 1; break; }
+                if (duplicate) break;
+
+                qs_decode_t* result = &out[found];
+                memset(result, 0, sizeof *result);
+                int measured_start;
+                double measured_freq;
+                uint8_t tones[QS_FT4_TONES];
+                measure(d->protocol, samples, n, base, &msg, start, freq,
+                        &result->snr, &result->dt, &measured_start, &measured_freq, tones);
+                if (fabs(measured_freq - p->freq) > (ft4 ? 8 : 5)
+                    || fabs(measured_start / 12000.0 - p->start) > 0.10) continue;
+                strncpy(result->text, text, QS_MAX_TEXT - 1);
+                result->freq_hz = (float)freq;
+                result->ap = QS_AP_HISTORY;
+                ++found;
+                break;
+            }
+        }
+    }
+    return found;
+}
+
 int qs_decode(qs_decoder_t* d, const float* samples, int n, int depth, qs_decode_t* out, int max_out)
+{
+    return qs_decode_with_progress(d, samples, n, depth, out, max_out, NULL, NULL);
+}
+
+int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int depth,
+                            qs_decode_t* out, int max_out, qs_pass_fn progress, void* context)
 {
     if (!d || !samples || !out || max_out <= 0 || n <= 0) return 0;
     monitor_t* mon = &d->mon;
-    const int ft4 = d->protocol == QS_FT4;
-    const int nsym = ft4 ? 576 : 1920, ntones = ft4 ? QS_FT4_TONES : QS_FT8_TONES;
-    const double spacing = 12000.0 / nsym;
-    const int max_candidates = depth >= 3 ? 700 : (depth == 2 ? 250 : 140);
+    const int ft4 = uses_ft4(d->protocol);
+    const int sample_rate = receive_clock(d->protocol);
+    const int nsym = ft4 ? sample_rate * 48 / 1000 : 1920, ntones = ft4 ? QS_FT4_TONES : QS_FT8_TONES;
+    kiss_fft_cpx* scratch = NULL;
+    const int max_candidates = depth >= 3 ? MAX_CANDIDATES : (depth == 2 ? 250 : 140);
     const int min_score = depth >= 3 ? 3 : (depth == 2 ? 7 : 10);
     const int ldpc_iterations = depth >= 3 ? 80 : (depth == 2 ? 30 : 20);
-    const int passes = depth >= 3 ? 3 : (depth == 2 ? 2 : 1);
+    enum { FT8_PASSES = 4, FT8_RESCAN_PASSES = 2, FT8_RESCAN_CANDIDATES = 120, FT8_CROWDED_SIGNALS = 10 };
+    int passes = depth >= 3 ? (ft4 ? 3 : FT8_PASSES) : (depth == 2 ? 2 : 1);
     const int ap_limit = depth >= 3 ? 300 : 120;           // candidates (by score) that get AP tries
     const int ap_max_hard_errors = getenv("QS_AP_HERR") ? atoi(getenv("QS_AP_HERR")) : 36;
 
@@ -687,26 +1353,73 @@ int qs_decode(qs_decoder_t* d, const float* samples, int n, int depth, qs_decode
     memcpy(work, samples, sizeof(float) * n);
 
     qs_base_t base;
-    rect_baseline(samples, n, nsym, 200, 3000, &base);
+    rect_baseline(samples, n, nsym, sample_rate, 200, 3000, &base);
 
+    const int use_history = d->protocol != QS_FT2 && d->demod;
+    if (use_history) ++d->history_slot;
     int found = 0;
     uint16_t seen_hash[256];
     uint8_t seen_payload[256][FTX_PAYLOAD_LENGTH_BYTES];
     int nseen = 0;
-    // Decodes of the current pass, to subtract before the next.
-    int sub_start[256];
-    double sub_freq[256];
-    uint8_t sub_tones[256][QS_FT4_TONES];
 
-    for (int pass = 0; pass < passes && found < max_out; ++pass) {
-        monitor_reset(mon);
-        for (int pos = 0; pos + mon->block_size <= n; pos += mon->block_size) monitor_process(mon, work + pos);
-        if (d->demod) dm_load(d->protocol == QS_FT4, d->demod, work, n);
-        int ncand = ftx_find_candidates(&mon->wf, max_candidates, cands, min_score);
-        int nsub = 0;
+    cand_res_t tracks[MAX_OVERLAP_TRACKS];
+    int ntracks = 0, ncand = 0;
+    const int retry = !ft4 && depth >= 3 && d->demod;
+    const int retry_sync = d->protocol == QS_FT4 && depth >= 3 && d->demod;
+    int naligned = 0;
+    float* residual = NULL;
+    bool tracks_to_cancel[MAX_OVERLAP_TRACKS] = { false };
+    ftx_candidate_t aligned[MAX_OVERLAP_CANDIDATES];
+    for (int pass = 0; pass < passes + 2 * retry + retry_sync && found < max_out; ++pass) {
+        int first = found;
+        const int overlap_retry = retry && pass >= passes;
+        const int sync_retry = retry_sync && pass == passes;
+        if (sync_retry) {
+            // The last ordinary FT4 pass left this residual in the FFT.
+            // Retry the strongest misses using the four sync blocks alone.
+            qs_once(&g_osd_once, osd_settings);
+            if (osd_order2 < 0) break;
+            int count = 0;
+            for (int i = 0; i < ncand && count < 60; ++i)
+                if (!res[i].ok) cands[count++] = cands[i];
+            if (!count) break;
+            ncand = count;
+        } else if (pass == passes + 1) {
+            if (!naligned) break;
+            // The ordinary residual contains its first subtraction fit. Restart from
+            // the original audio so the new fit can remove the entire selected track.
+            // The targeted search needs the residual with all ordinary
+            // tracks removed, even if this alternate fit removes just one.
+            residual = malloc(sizeof(float) * n);
+            if (residual) memcpy(residual, work, sizeof(float) * n);
+            memcpy(work, samples, sizeof(float) * n);
+            for (int k = 0; k < ntracks; ++k) {
+                if (!tracks_to_cancel[k]) continue;
+                const cand_res_t* track = &tracks[k];
+                subtract(work, n, track->start, track->freq, track->tones,
+                         QS_FT8_TONES, nsym, 2000, sample_rate, d->steps, scratch, true);
+            }
+            memcpy(cands, aligned, sizeof(*cands) * naligned);
+            ncand = naligned;
+            dm_load(ft4, d->demod, work, n);
+        } else if (overlap_retry) {
+            if (!ntracks) break;
+            naligned = select_aligned_overlaps(mon, cands, res, ncand, tracks, ntracks,
+                                               aligned, tracks_to_cancel);
+            ncand = retry_overlaps(mon, cands, res, ncand, tracks, ntracks, work, n, d->steps, scratch);
+            if (!ncand) continue;
+            dm_load(ft4, d->demod, work, n);
+        } else {
+            prepare_spectra(d, work, n);
+            // Include late FT2 starts with all data bits present at the 3.2 s cutoff.
+            int limit = retry && pass >= FT8_PASSES ? FT8_RESCAN_CANDIDATES : max_candidates;
+            ncand = ftx_find_candidates(&mon->wf, limit, cands, min_score,
+                                        d->protocol == QS_FT2 ? 4 : 0, depth < 3 ? d->high_guard : 0);
+        }
         // Demodulate and decode every candidate, in parallel; then take the results in order.
-        cand_ctx_t ctx = { d, mon, cands, res, ldpc_iterations, depth, ap_limit, ap_max_hard_errors };
-        // FT8 workers each have a demodulator; FT4 uses ft8_lib's decoder (thread-safe) in parallel.
+        cand_ctx_t ctx = { d, mon, cands, res, ldpc_iterations, depth, ap_limit, ap_max_hard_errors,
+                           overlap_retry, sync_retry };
+        // Workers share the input spectrum but have independent demodulator scratch.
         const int nw = d->nworkers;
         if (nw > 1) {
             cand_par_t par = { &ctx, ncand, nw };
@@ -714,19 +1427,34 @@ int qs_decode(qs_decoder_t* d, const float* samples, int n, int depth, qs_decode
         } else {
             for (int i = 0; i < ncand; ++i) cand_work(&ctx, i, d->demod);
         }
+        measure_pass_t batch = { &ctx, work, &base, n, 0, 1, { 0 } };
+        int copies = 0;
         for (int i = 0; i < ncand && found < max_out; ++i) {
             const ftx_candidate_t* c = &cands[i];
             if (!res[i].ok) continue;
             ftx_message_t msg = res[i].msg;
-            int ap_used = res[i].ap;
-            ftx_decode_status_t status;
-            memset(&status, 0, sizeof status);
-            status.ldpc_errors = res[i].ldpc_errors;
             bool dup = false;
             for (int k = 0; k < nseen; ++k) {
                 if (seen_hash[k] == msg.hash && memcmp(seen_payload[k], msg.payload, FTX_PAYLOAD_LENGTH_BYTES) == 0) { dup = true; break; }
             }
-            if (dup) continue;
+            if (dup) {
+                // A loud transmitter can leave several decodable copies across
+                // the band. Report just one, but remove distant copies too so
+                // they don't mask weaker neighbors on the next pass.
+                if (ft4 || pass || passes == 1 || copies >= 4 || c->score < 10
+                    || res[i].ap || res[i].osd || res[i].drift_midpoint) continue;
+                int distinct = 1;
+                for (int k = 0; k < batch.count; ++k) {
+                    int j = batch.index[k];
+                    if (res[j].msg.hash == msg.hash && abs(c->freq_offset - cands[j].freq_offset) < 8
+                        && !memcmp(res[j].msg.payload, msg.payload, FTX_PAYLOAD_LENGTH_BYTES)) {
+                        distinct = 0;
+                        break;
+                    }
+                }
+                if (distinct) { batch.index[batch.count++] = i; ++copies; }
+                continue;
+            }
             if (nseen < 256) {
                 seen_hash[nseen] = msg.hash;
                 memcpy(seen_payload[nseen], msg.payload, FTX_PAYLOAD_LENGTH_BYTES);
@@ -734,39 +1462,81 @@ int qs_decode(qs_decoder_t* d, const float* samples, int n, int depth, qs_decode
             }
             char text[FTX_MAX_MESSAGE_LENGTH + 8];
             ftx_message_offsets_t offsets;
-            if (ftx_message_decode(&msg, &g_hash_if, text, &offsets) != FTX_MESSAGE_RC_OK) continue;
+            if (ftx_message_decode(&msg, d->supplemental ? &lookup_only : &g_hash_if, text, &offsets) != FTX_MESSAGE_RC_OK) continue;
             qs_decode_t* r = &out[found++];
             memset(r, 0, sizeof(*r));
-            if (res[i].osd && !plausible_osd(text)) { found--; continue; }
             strncpy(r->text, text, QS_MAX_TEXT - 1);
-            if (res[i].osd && getenv("QS_OSD_LOG"))
+            if (res[i].osd && res[i].osd_herr && getenv("QS_OSD_LOG"))
                 fprintf(stderr, "OSD herr %2d dmin %5.1f sum %5.1f score %2d | %s\n", res[i].osd_herr, res[i].osd_dmin,
                         res[i].osd_herr + res[i].osd_dmin, c->score, text);
-            float f0 = (mon->min_bin + c->freq_offset + (float)c->freq_sub / mon->wf.freq_osr) / mon->symbol_period;
-            double t0 = (c->time_offset + (double)c->time_sub / mon->wf.time_osr) * mon->symbol_period;
-            int st = 0;
-            double fr = f0;
-            uint8_t tones[QS_FT4_TONES];
-            // SNR and DT are measured on the original audio (nothing subtracted from it yet at pass 0).
-            measure(d->protocol, pass == 0 ? samples : work, n, &base, &msg, t0, f0, &r->snr, &r->dt, &st, &fr, tones);
-            r->freq_hz = (float)fr;
             r->score = c->score;
-            r->ldpc_errors = status.ldpc_errors;
-            r->ap = ap_used;
-            if (nsub < 256) {
-                sub_start[nsub] = st; sub_freq[nsub] = fr;
-                memcpy(sub_tones[nsub], tones, ntones);
-                nsub++;
+            r->ldpc_errors = res[i].ldpc_errors;
+            r->ap = res[i].ap;
+            res[i].output = r;
+            batch.index[batch.count++] = i;
+        }
+        if (!batch.count) {
+            if (overlap_retry || sync_retry) continue;
+            if (!ntracks && !retry_sync) break;
+            pass = passes - 1;   // Skip to the targeted retry when ordinary subtraction stalls.
+            continue;
+        }
+        if (ft4 && (d->protocol == QS_FT2 || depth >= 3) && !d->steps)
+            d->steps = gfsk_steps(ft4, nsym, d->protocol == QS_FT2);
+        batch.nw = batch.count < nw ? batch.count : nw;
+        if (batch.nw > 1) qs_parallel_apply((size_t)batch.nw, &batch, measure_worker);
+        else measure_worker(&batch, 0);
+        // No later pass revises a published measurement. Duplicate copies
+        // used only for subtraction have no output row.
+        if (progress && found > first) progress(context, out + first, found - first);
+        if (use_history && !overlap_retry)
+            for (int k = 0; k < batch.count; ++k)
+                history_remember(d, &res[batch.index[k]]);
+        // If cancellation still exposed decodes on the last pass of a busy
+        // FT8 slot, search the new residual with a smaller candidate budget.
+        if (retry && pass == FT8_PASSES - 1 && found >= FT8_CROWDED_SIGNALS)
+            passes += FT8_RESCAN_PASSES;
+        if (pass + 1 < passes && found < max_out) {
+            if (!d->steps) d->steps = gfsk_steps(ft4, nsym, d->protocol == QS_FT2);
+            if (!scratch) scratch = malloc(sizeof(*scratch) * 3 * ntones * nsym);
+            if (!d->steps || !scratch) break; // retain the decodes we already have
+            int nsub = 0;
+            for (int k = 0; k < batch.count; ++k) {
+                const cand_res_t* sig = &res[batch.index[k]];
+                // A flat reference would remove unrelated energy along a drifting track.
+                if (sig->drift_midpoint) continue;
+                bool unaided_ft8 = retry && !sig->ap && !sig->osd && sig->output;
+                if (unaided_ft8 && sig->output->snr >= -12 && pass == 0 && ntracks < MAX_OVERLAP_TRACKS)
+                    tracks[ntracks++] = *sig;
+                int window = ft4 ? 700 : 2000;
+                // Use a short amplitude fit only for the strongest signals.
+                // On weaker tracks it can also remove a nearby station.
+                if (unaided_ft8 && sig->output->snr >= -6)
+                    window = 3 * nsym / 4;
+                // FT2 has half the samples per symbol. Average over two symbols
+                // for weaker tracks so the fit follows less of a neighbor's energy.
+                if (d->protocol == QS_FT2)
+                    window = sig->output && sig->output->snr >= 2 ? 350 : 2 * nsym;
+                subtract(work, n, sig->start, sig->freq, sig->tones, ntones, nsym, window, sample_rate, d->steps, scratch, false);
+                ++nsub;
+            }
+            if (!nsub) {
+                if (!retry || pass < FT8_PASSES - 1) break;
+                pass = passes - 1;
             }
         }
-        if (nsub == 0) break;
-        if (pass + 1 < passes)
-            for (int k = 0; k < nsub; ++k) subtract(work, n, sub_start[k], sub_freq[k], sub_tones[k], ntones, nsym, spacing, d->protocol);
     }
+    if (use_history && depth >= 3 && found < max_out) {
+        if (!ft4) found = history_decode(d, work, n, &base, ldpc_iterations, out, found, max_out);
+        if (residual) dm_load(ft4, d->demod, residual, n);
+        found = guided_decode(d, residual ? residual : work, n, &base, out, found, max_out);
+    }
+    free(scratch);
+    free(residual);
     free(work);
     free(cands);
     free(res);
-    hash_age(40); // about 10 minutes of FT8 slots
+    if (!d->supplemental) hash_age(40); // about 10 minutes of FT8 slots
     return found;
 }
 
@@ -789,7 +1559,7 @@ int qs_encode(int protocol, const char* text, uint8_t* tones, char* normalized)
             normalized[0] = '\0';
         }
     }
-    if (protocol == QS_FT4) { ft4_encode(msg.payload, tones); return QS_FT4_TONES; }
+    if (uses_ft4(protocol)) { ft4_encode(msg.payload, tones); return QS_FT4_TONES; }
     ft8_encode(msg.payload, tones);
     return QS_FT8_TONES;
 }
@@ -806,7 +1576,7 @@ static void gfsk_pulse(int n_spsym, float bt, int offset, float* pulse)
 int qs_synth(int protocol, const uint8_t* tones, int ntones, float f0, int sample_rate, float* out, int max_out)
 {
     if (!tones || ntones <= 0 || !out || sample_rate <= 0) return 0;
-    const int ft2 = protocol == QS_FT2_SYNTH;
+    const int ft2 = protocol == QS_FT2;
     const int ft4 = protocol == QS_FT4;
     float period = ft2 ? 0.5f * FT4_SYMBOL_PERIOD : (ft4 ? FT4_SYMBOL_PERIOD : FT8_SYMBOL_PERIOD);
     float bt = ft2 || ft4 ? 1.0f : 2.0f;

@@ -15,6 +15,10 @@ const TIME_PAD: usize = 576;
 const TOTAL_SAMPLES: usize = 120 * 12_000;
 const MIN_SYNC: f32 = 4.3;
 const MAX_CANDIDATES: usize = 48;
+const QUICK_PATHS: usize = 18_000;
+const RECOVERY_PATHS: usize = 220_000;
+const MIN_RECOVERY_SYNC: f32 = 6.0;
+const MAX_RECOVERY_CANDIDATES: usize = 3;
 
 #[derive(Clone, Copy, Default)]
 struct Complex {
@@ -165,12 +169,43 @@ fn sync_weights() -> [f32; SYMBOLS] {
 }
 
 fn candidates(spectra: &[[f32; FFT_SIZE]], sync: &[f32; SYMBOLS]) -> Vec<Candidate> {
-    const SYMBOL_HOPS: usize = SYMBOL_SAMPLES / HOP;
-    let mut selected = Vec::new();
-    let first_bin = FFT_SIZE / 2 - (100.0 / BIN_HZ) as usize - 3;
-    let last_bin = FFT_SIZE / 2 + (100.0 / BIN_HZ) as usize - 3;
+    const START_STEP: usize = 2;
+    // UTC starts from -1.5 to about +5 s are examined in two-hop steps.
+    const STARTS: usize = 76 / START_STEP + 1;
+    const SYMBOL_STEP: usize = SYMBOL_SAMPLES / HOP / START_STEP;
+    const ROWS: usize = (SYMBOLS - 1) * SYMBOL_STEP + STARTS;
+    const MAX_DRIFT_BINS: isize = 8;
+
     // The first-tone FFT bin is integral. The corresponding center has
     // another three FFT bins (one and a half symbols of tone spacing).
+    let first_bin = FFT_SIZE / 2 - (100.0 / BIN_HZ) as usize - 3;
+    let last_bin = FFT_SIZE / 2 + (100.0 / BIN_HZ) as usize - 3;
+    let half_drift = MAX_DRIFT_BINS as usize / 2;
+    let first_track_bin = first_bin - half_drift;
+    let last_track_bin = last_bin + half_drift;
+
+    // A contrast is shared by all hypotheses that visit the same time and
+    // frequency. Store it by frequency so adjacent start times are contiguous.
+    let mut contrasts = Vec::with_capacity((last_track_bin - first_track_bin + 1) * ROWS);
+    for bin in first_track_bin..=last_track_bin {
+        contrasts.extend(
+            spectra
+                .iter()
+                .step_by(START_STEP)
+                .take(ROWS)
+                .map(|row| row[bin] - row[bin + 2] + row[bin + 4] - row[bin + 6]),
+        );
+    }
+
+    let tracks: Vec<[isize; SYMBOLS]> = (-MAX_DRIFT_BINS..=MAX_DRIFT_BINS)
+        .map(|drift_bins| {
+            std::array::from_fn(|symbol| {
+                let fraction = symbol as f32 / (SYMBOLS - 1) as f32 - 0.5;
+                (fraction * drift_bins as f32).round() as isize
+            })
+        })
+        .collect();
+    let mut selected = Vec::new();
     for bin in first_bin..=last_bin {
         let mut strongest = Candidate {
             start: 0,
@@ -178,25 +213,26 @@ fn candidates(spectra: &[[f32; FFT_SIZE]], sync: &[f32; SYMBOLS]) -> Vec<Candida
             drift: 0.0,
             score: 0.0,
         };
-        for drift_bins in -8..=8 {
-            let track: [usize; SYMBOLS] = std::array::from_fn(|symbol| {
-                let fraction = (symbol as f32 / (SYMBOLS - 1) as f32) - 0.5;
-                (bin as isize + (fraction * drift_bins as f32).round() as isize) as usize
-            });
-            // UTC starts from -1.5 to about +5 s are examined.
-            for start_hop in (0..=76).step_by(2) {
-                let mut metric = Correlation::default();
-                for (symbol, &base) in track.iter().enumerate() {
-                    let row = &spectra[start_hop + symbol * SYMBOL_HOPS];
-                    metric.add(
-                        row[base] - row[base + 2] + row[base + 4] - row[base + 6],
-                        sync[symbol],
-                    );
+        for (drift_bins, track) in (-MAX_DRIFT_BINS..=MAX_DRIFT_BINS).zip(&tracks) {
+            let mut sums = [0.0; STARTS];
+            let mut squares = [0.0; STARTS];
+            for (symbol, (&offset, &weight)) in track.iter().zip(sync).enumerate() {
+                let track_bin = (bin - first_track_bin).saturating_add_signed(offset);
+                let row = track_bin * ROWS + symbol * SYMBOL_STEP;
+                for ((sum, square), &difference) in sums
+                    .iter_mut()
+                    .zip(&mut squares)
+                    .zip(&contrasts[row..row + STARTS])
+                {
+                    *sum += difference * weight;
+                    *square += difference * difference;
                 }
-                let score = metric.score();
+            }
+            for (start, (sum, squares)) in sums.into_iter().zip(squares).enumerate() {
+                let score = Correlation { sum, squares }.score();
                 if score > strongest.score {
                     strongest = Candidate {
-                        start: start_hop * HOP,
+                        start: start * START_STEP * HOP,
                         center: (bin as f32 + 3.0 - (FFT_SIZE / 2) as f32) * BIN_HZ,
                         drift: drift_bins as f32 * BIN_HZ,
                         score,
@@ -224,20 +260,59 @@ fn correlate_tone(samples: &[Complex], advance: Complex) -> Complex {
 
 type Energies = [[f32; 4]; SYMBOLS];
 
+fn symbol_center(track: Candidate, symbol: usize) -> f32 {
+    let offset = symbol as f32 / (SYMBOLS - 1) as f32 - 0.5;
+    track.center + offset * track.drift
+}
+
+fn symbol_window(samples: &[Complex], track: Candidate, symbol: usize) -> &[Complex] {
+    let start = track.start + symbol * SYMBOL_SAMPLES;
+    &samples[start..start + SYMBOL_SAMPLES]
+}
+
+fn tone_advance(center: f32, tone: usize) -> Complex {
+    let hz = center + (tone as f32 - 1.5) * SYMBOL_RATE as f32;
+    Complex::at(-TAU * hz / RATE)
+}
+
 fn energies(samples: &[Complex], candidate: Candidate) -> Energies {
     std::array::from_fn(|symbol| {
-        let offset = symbol as f32 / (SYMBOLS - 1) as f32 - 0.5;
-        let center = candidate.center + offset * candidate.drift;
-        let start = candidate.start + symbol * SYMBOL_SAMPLES;
-        std::array::from_fn(|tone| {
-            let hz = center + (tone as f32 - 1.5) * SYMBOL_RATE as f32;
+        let center = symbol_center(candidate, symbol);
+        let advances: [Complex; 4] = std::array::from_fn(|tone| tone_advance(center, tone));
+        let advance_re = advances.map(|advance| advance.re);
+        let advance_im = advances.map(|advance| advance.im);
+        let mut osc_re = [1.0; 4];
+        let mut osc_im = [0.0; 4];
+        let mut sum_re = [0.0; 4];
+        let mut sum_im = [0.0; 4];
+        // Independent tone lanes let the compiler vectorize the inner loop
+        // without reordering samples within any one tone correlation.
+        for sample in symbol_window(samples, candidate, symbol) {
+            for tone in 0..4 {
+                let re = osc_re[tone];
+                let im = osc_im[tone];
+                sum_re[tone] += sample.re * re - sample.im * im;
+                sum_im[tone] += sample.re * im + sample.im * re;
+                osc_re[tone] = re * advance_re[tone] - im * advance_im[tone];
+                osc_im[tone] = re * advance_im[tone] + im * advance_re[tone];
+            }
+        }
+        std::array::from_fn(|tone| sum_re[tone] * sum_re[tone] + sum_im[tone] * sum_im[tone])
+    })
+}
+
+fn matched_power(samples: &[Complex], track: Candidate, tones: &[u8; SYMBOLS]) -> f32 {
+    tones
+        .iter()
+        .enumerate()
+        .map(|(symbol, &tone)| {
             correlate_tone(
-                &samples[start..start + SYMBOL_SAMPLES],
-                Complex::at(-TAU * hz / RATE),
+                symbol_window(samples, track, symbol),
+                tone_advance(symbol_center(track, symbol), usize::from(tone)),
             )
             .power()
         })
-    })
+        .sum()
 }
 
 fn correlation(powers: &Energies, sync: &[f32; SYMBOLS]) -> f32 {
@@ -248,14 +323,10 @@ fn correlation(powers: &Energies, sync: &[f32; SYMBOLS]) -> f32 {
     metric.score()
 }
 
-fn refine(
-    samples: &[Complex],
-    coarse: Candidate,
-    measure: impl Fn(&Energies) -> f32,
-) -> (Candidate, Energies) {
+fn refine<T>(coarse: Candidate, measure: impl Fn(Candidate) -> (f32, T)) -> (Candidate, T) {
     let mut best = coarse;
-    let mut powers = energies(samples, best);
-    best.score = measure(&powers);
+    let (score, mut result) = measure(best);
+    best.score = score;
     // Coordinate search avoids the expense of coherently demodulating every
     // combination of fractional frequency, frame timing, and linear drift.
     for (time_step, freq_step, drift_step) in [(24, 0.26, 0.55), (12, 0.13, 0.28), (6, 0.065, 0.14)]
@@ -274,15 +345,15 @@ fn refine(
                 drift: best.drift + dd,
                 score: 0.0,
             };
-            let received = energies(samples, trial);
-            trial.score = measure(&received);
+            let (score, measured) = measure(trial);
+            trial.score = score;
             if trial.score > best.score {
                 best = trial;
-                powers = received;
+                result = measured;
             }
         }
     }
-    (best, powers)
+    (best, result)
 }
 
 /// log I0(x), where I0 is the modified Bessel function in the likelihood
@@ -335,8 +406,7 @@ impl Ord for Path {
 /// A bounded best-first search of the convolutional code tree. The branch
 /// metric is the log likelihood relative to an equiprobable bit, with a
 /// per-step bias that prevents lucky short paths from dominating the queue.
-fn decode_payload(soft: &[f32; SYMBOLS]) -> Option<u64> {
-    const MAX_PATHS: usize = 18_000;
+fn decode_payload(soft: &[f32; SYMBOLS], max_paths: usize) -> Option<u64> {
     const BIAS: f32 = 0.44;
     let mut likelihood = [[0.0; 4]; SYMBOLS / 2];
     let inverse_interleave: Vec<_> = channel::interleave().collect();
@@ -360,7 +430,7 @@ fn decode_payload(soft: &[f32; SYMBOLS]) -> Option<u64> {
         payload: 0,
         depth: 0,
     });
-    for _ in 0..MAX_PATHS {
+    for _ in 0..max_paths {
         let path = paths.pop()?;
         if path.depth == likelihood.len() {
             return Some(path.payload);
@@ -383,7 +453,7 @@ fn decode_payload(soft: &[f32; SYMBOLS]) -> Option<u64> {
     None
 }
 
-fn demodulate(powers: &Energies) -> Option<u64> {
+fn demodulate(powers: &Energies, max_paths: usize) -> Option<u64> {
     let mut expected = 0.0;
     let mut alternate = 0.0;
     for (row, &s) in powers.iter().zip(&channel::SYNC) {
@@ -402,7 +472,7 @@ fn demodulate(powers: &Energies) -> Option<u64> {
         let ll = |tone: usize| log_i0(2.0 * (ratio * powers[i][tone] / noise).sqrt());
         (ll(s + 2) - ll(s)).clamp(-24.0, 24.0)
     });
-    let payload = decode_payload(&soft)?;
+    let payload = decode_payload(&soft, max_paths)?;
     let symbols = channel::symbols(payload);
     let agreement = symbols
         .iter()
@@ -444,12 +514,12 @@ pub(super) fn decode(samples: &[f32]) -> Vec<Spot> {
     debug_assert!(samples.len() >= FRAME_SAMPLES + 80 * HOP);
     let sync = sync_weights();
     let mut spots = Vec::new();
-    let first = search(&samples, &sync, &mut spots);
+    let first = search(&samples, &sync, &mut spots, false);
     if !first.is_empty() {
         for (track, payload) in first {
             subtract_beacon(&mut samples, track, payload);
         }
-        search(&samples, &sync, &mut spots);
+        search(&samples, &sync, &mut spots, true);
     }
     spots.sort_unstable_by(|a, b| a.hz.total_cmp(&b.hz));
     spots
@@ -475,58 +545,110 @@ fn search(
     samples: &[Complex],
     sync: &[f32; SYMBOLS],
     spots: &mut Vec<Spot>,
+    cancelled: bool,
 ) -> Vec<(Candidate, u64)> {
     let spectra = spectrogram(samples);
     let mut tracks = Vec::new();
+    let mut recovery = Vec::new();
     for coarse in candidates(&spectra, sync).into_iter().take(MAX_CANDIDATES) {
-        if spots
-            .iter()
-            .any(|spot| (spot.hz - CENTER - f64::from(coarse.center)).abs() < 0.65)
-        {
+        if already_received(coarse, spots) {
             continue;
         }
-        let (best, powers) = refine(samples, coarse, |energies| correlation(energies, sync));
+        let (best, powers) = refine(coarse, |track| {
+            let powers = energies(samples, track);
+            (correlation(&powers, sync), powers)
+        });
         if best.score < MIN_SYNC {
             continue;
         }
-        let Some(payload) = demodulate(&powers) else {
-            continue;
-        };
-        let Some((call, grid, dbm)) = channel::unpack(payload) else {
-            continue;
-        };
-        let tones = channel::symbols(payload);
-        let matched_power = |powers: &Energies| {
-            powers
-                .iter()
-                .zip(tones)
-                .map(|(row, tone)| row[usize::from(tone)])
-                .sum::<f32>()
-        };
-        let (best, powers) = refine(samples, best, matched_power);
-        let expected = matched_power(&powers) / SYMBOLS as f32;
-        let noise = noise_floor(&spectra, best).max(1.0e-20);
-        let ratio = ((expected - noise) / noise).max(1.0e-20);
-        let snr = (10.0 * (ratio * SYMBOL_RATE as f32 / 2_500.0).log10())
-            .round()
-            .clamp(-60.0, 50.0) as i32;
-        let hz = CENTER + f64::from(best.center);
-        if spots
-            .iter()
-            .any(|spot| spot.call == call && (spot.hz - hz).abs() < 4.0)
-        {
-            continue;
+        if let Some(payload) = demodulate(&powers, QUICK_PATHS) {
+            if let Some(track) = record_spot(samples, &spectra, spots, best, payload) {
+                tracks.push((track, payload));
+            }
+        } else if best.score >= MIN_RECOVERY_SYNC {
+            recovery.push((best, powers));
         }
-        spots.push(Spot {
-            call,
-            grid,
-            dbm,
-            snr,
-            dt: (best.start as f64 - TIME_PAD as f64) / f64::from(RATE) - 1.0,
-            hz,
-            drift: best.drift.round() as i32,
+    }
+
+    // A weak beacon can have reliable synchronization yet still exhaust the
+    // convolutional search. Spend more effort on the best such candidates.
+    // If we have signals to subtract, defer retries to the cleaner pass.
+    if cancelled || tracks.is_empty() {
+        // Residual energy in an already decoded beacon's tone band can
+        // synchronize at an adjacent tone. Try distinct tracks first.
+        let near_received = |track: Candidate| {
+            let dt = time_offset(track);
+            let hz = CENTER + f64::from(track.center);
+            spots.iter().any(|spot| {
+                (spot.dt - dt).abs() <= 2.0 * HOP as f64 / f64::from(RATE)
+                    && (spot.hz - hz).abs() <= 1.5 * SYMBOL_RATE
+            })
+        };
+        recovery.sort_unstable_by(|a, b| {
+            near_received(a.0)
+                .cmp(&near_received(b.0))
+                .then_with(|| b.0.score.total_cmp(&a.0.score))
         });
-        tracks.push((best, payload));
+        let mut remaining = MAX_RECOVERY_CANDIDATES;
+        for (best, powers) in recovery {
+            if already_received(best, spots) {
+                continue;
+            }
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            if let Some(payload) = demodulate(&powers, RECOVERY_PATHS) {
+                if let Some(track) = record_spot(samples, &spectra, spots, best, payload) {
+                    tracks.push((track, payload));
+                }
+            }
+        }
     }
     tracks
+}
+
+fn already_received(track: Candidate, spots: &[Spot]) -> bool {
+    spots
+        .iter()
+        .any(|spot| (spot.hz - CENTER - f64::from(track.center)).abs() < 0.65)
+}
+
+fn time_offset(track: Candidate) -> f64 {
+    (track.start as f64 - TIME_PAD as f64) / f64::from(RATE) - 1.0
+}
+
+fn record_spot(
+    samples: &[Complex],
+    spectra: &[[f32; FFT_SIZE]],
+    spots: &mut Vec<Spot>,
+    track: Candidate,
+    payload: u64,
+) -> Option<Candidate> {
+    let (call, grid, dbm) = channel::unpack(payload)?;
+    let tones = channel::symbols(payload);
+    let (best, ()) = refine(track, |track| (matched_power(samples, track, &tones), ()));
+    let hz = CENTER + f64::from(best.center);
+    if spots
+        .iter()
+        .any(|spot| spot.call == call && (spot.hz - hz).abs() < 4.0)
+    {
+        return None;
+    }
+    let expected = best.score / SYMBOLS as f32;
+    let noise = noise_floor(spectra, best).max(1.0e-20);
+    let ratio = ((expected - noise) / noise).max(1.0e-20);
+    let snr = (10.0 * (ratio * SYMBOL_RATE as f32 / 2_500.0).log10())
+        .round()
+        .clamp(-60.0, 50.0) as i32;
+    spots.push(Spot {
+        call,
+        grid,
+        dbm,
+        snr,
+        dt: time_offset(best),
+        hz,
+        drift: best.drift.round() as i32,
+    });
+    Some(best)
 }

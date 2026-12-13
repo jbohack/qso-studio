@@ -76,7 +76,7 @@ device uses QSO Studio's synthesized chimes.
 | **Dashboard** | Follow the current contact, map, waterfall, spectrum and ranked CQs in one window. |
 | **Live map** | See who's calling you, today's contacts and lines between stations working each other. Toggle the lines with **QSOs**. |
 | **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. |
-| **Decoding** | Run the built-in FT8 and FT4 decoder alone or alongside WSJT-X's `jt9`. |
+| **Decoding** | Select Native, WSJT-X, JTDX CE or Auto for FT8 and FT4. FT2 uses Native. |
 | **Experimental modes** | [FT2](#ft2-operating), [Super Hound](#super-hound) and [WSPR monitoring and beacon](#wspr) use native codecs. |
 | **Radio control** | Use native CAT drivers or Hamlib, with transmit watchdogs and high-SWR protection on radios that report SWR. |
 | **Logging** | Save contacts in ADIF, play an optional sound when logged and queue LoTW uploads while offline. |
@@ -357,7 +357,9 @@ controls remain available.
 ### FT2 and SuperFox reception
 
 The native FT2 decoder uses the first 3.2 seconds of complete 12 kHz audio in each
-period. Signal strength is approximate. Optional external FT2 messages appear separately
+period. It searches the captured samples directly and can recover a late signal
+when its data arrived before the cutoff but its last sync block did not.
+Signal strength is approximate. Optional external FT2 messages appear separately
 in **Band Activity › SuperFox and external decodes**.
 
 Native SuperFox reception runs during idle, connected FT8 listening on even periods
@@ -672,7 +674,28 @@ leaves the power setting alone and omits this imprecise value from the display a
 ## Decoding
 
 QSO Studio starts decoding 13.9 s into an FT8 period or 6.6 s into an FT4 period.
-When `jt9` is available, both decoders run in parallel.
+Stop operation and choose **Settings › Operating › FT8 / FT4 decoder** on the
+station computer. Changing decoders discards work still pending for the previous
+selection. **Decoder in use** shows the last source or a fallback.
+
+| Selection | Behavior |
+|---|---|
+| **Native** | Uses the built-in decoder alone. No extra software is required. |
+| **WSJT-X** | Runs the selected depth of WSJT-X's `jt9` with contact context. |
+| **JTDX CE** | Runs JTDX Contest Edition's `jtdxjt9` at the selected depth with eight workers and no contact hints. Set `QSO_STUDIO_JTDX` to the absolute path of the executable before launch. |
+| **Auto** | The default, including older settings files. Combines Native with WSJT-X when available. Otherwise uses Native. |
+
+With either explicit external choice, a timely result is used alone, even
+when it contains no messages. Missing software falls back to Native. If a
+process fails or is still running after 800 ms on FT8 or 550 ms on FT4,
+QSO Studio starts a built-in fallback at up to Normal depth. The external
+result can still win until 1.1 s on FT8 or 750 ms on FT4. Deep results after
+that cutoff are read-only. JTDX CE must report one complete period in the
+expected mode. Flagged JTDX messages are excluded from live operation.
+
+FT2 always uses the [native FT2 decoder](#ft2-and-superfox-reception) for
+contacts. Deep is available while listening. During operation FT2 caps the
+search at Normal to leave time for a reply.
 
 - **WSJT-X's `jt9`** runs with the same a-priori context WSJT-X gives it:
   - your call and grid;
@@ -681,8 +704,10 @@ When `jt9` is available, both decoders run in parallel.
   - how far the contact has progressed.
 
   Decode time varies with band activity, hardware and depth. QSO Studio waits up to 1.1 s
-  for the `jt9` process on FT8 and 0.75 s on FT4. If it fails or runs late, QSO Studio uses
-  its own decoder for that period. While operating, the deepest setting backs off to depth 2
+  for `jt9` on FT8 and 0.75 s on FT4 before using the native results for replies.
+  With Deep selected, the same process can finish in the background for display.
+  Its total process limit is 14 s on FT8 and 6.5 s on FT4. If it is still busy after
+  a mode change, the next period uses the native decoder without waiting. While operating, the deepest setting backs off to depth 2
   when the previous decode took more than 600 ms. On Windows, live decoding uses fast
   FFT planning to reduce the time needed to start with an empty cache.
 - **QSO Studio's own decoder** (`Sources/FTX`, C) is [ft8_lib](https://github.com/kgoba/ft8_lib)
@@ -692,9 +717,65 @@ When `jt9` is available, both decoders run in parallel.
   - multi-pass signal subtraction;
   - WSJT-X-style SNR.
 
-  It remembers calls between periods, which fills in the hashed calls `jt9` shows as `<...>`.
+  At depth 2 or 3, both modes retry promising signals with a different weighting
+  of the received bits. FT8 can subtract several copies of one strong transmission
+  to uncover a neighbor while displaying that transmission once. Ordered-statistics
+  decoding checks only the closest candidate against the CRC and requires a plausible
+  standard message. Deep FT8 and FT4 also use early parity-check estimates to
+  rank unreliable bits, then check the result against the received signal.
 
-Every decode and transmission is also written to `ALL.TXT` in WSJT-X's format, for comparison.
+  Normal and Deep FT4 use the synchronization frequency when a strong neighbor
+  pulls the estimate away from the signal. Deep also tries coherent windows
+  of seven and nine symbols and refines the frequency against the decoded
+  waveform. If the four FT4 sync blocks agree on a stable carrier phase,
+  Deep uses that phase for one more attempt at reading the data tones.
+  It also retries up to 60 remaining FT4 candidates by aligning the four
+  sync blocks together while allowing a different phase on each block.
+  Deep FT8 combines neighboring symbols over a range of carrier phases, checks
+  timing and frequency across the sync blocks, and tries correcting linear drift.
+  It retries overlapping candidates with a shorter subtraction window and a
+  second fit to the original audio. In busy periods it can rescan the remaining
+  audio up to twice, with at most 120 candidates per scan. Additional phase
+  windows require corroboration in two sync blocks and both halves of the data.
+  It can also estimate the carrier phase between consecutive sync blocks.
+  For strong, unassisted FT8 signals, a shorter subtraction window follows
+  changes in amplitude more closely. Recent transmitter calls, frequencies
+  and timings guide up to 32 unaided searches over the next four periods.
+
+  Deep FT8 and FT4 also look for weak stations after subtracting stronger
+  signals. They check up to 48 recently heard transmitters from the same
+  even or odd period sequence, going back at most 16 periods. Callsigns help
+  locate the signal. FT8 can also try a return to CQ or the common format
+  of reports and acknowledgements. The decoder reads the current report or
+  grid from the audio and checks the CRC and the strength of the remaining
+  data tones. It never copies a previous report or grid.
+  These history-assisted results are **read-only**, even when ready before
+  the reply deadline. They never seed another search. Gaps, retuning and
+  contact changes clear the live track history. The separate callsign cache
+  still resolves hashes that `jt9` shows as `<...>`.
+
+**Preview and Deep results.** With Auto and `jt9` available, or in Native Deep, Band Activity
+can show the initial built-in results as a read-only **Preview**. Deep starts a
+second native search after the Normal pass. Results ready when `jt9` returns
+or times out join the final batch. In native-only Deep, the foreground waits
+up to 550 ms on FT8 or 350 ms on FT4 from the start of decoding, including the
+Normal pass. If the full search is still running at that deadline, unaided
+messages from completed Deep passes can join the final batch. The remaining
+results are display-only. The station skips this wait when operating at
+reduced depth. A busy Deep worker skips a new request instead of building a queue.
+
+Only the final batch can be selected to call, advance a contact, trigger alerts
+or enter the log. If `jt9` fails, the built-in results become final. Late results
+from either decoder can add read-only **Deep** rows until the next decode.
+These include unaided messages, native history-assisted messages and WSJT-X
+`a1` CQ messages, for which only the CQ prefix was assumed. Hints from the
+operator's current contact are excluded. Privacy mode hides both previews
+and read-only Deep messages. Selecting Normal skips the background search.
+
+Set `QSOSTUDIO_OWN_DECODER=1` before launch to use just the built-in decoder
+at the selected depth. Unset it to restore the saved selection.
+
+Every final decode and transmission is also written to `ALL.TXT` in WSJT-X's format, for comparison.
 
 `jt9` is found next to QSO Studio (including local Mac builds that bundle it), in WSJT-X's install, or where
 `QSO_STUDIO_JT9` points.
@@ -705,7 +786,9 @@ appear in Band Activity, but the old batch cannot advance the new contact.
 
 **Experimental FT8 option.** With a compatible `jt9` (tested with WSJT-X 3.0.2 on Windows),
 set `QSO_STUDIO_JT9_MT=1` before launch to try one multithreaded cycle with four workers
-at Normal or Deep depth. It can recover different signals and use more CPU. Fast, FT4,
+at Normal or Deep depth. QSO Studio checks the executable's help at startup and
+keeps the usual arguments if the options are missing. This setting can recover
+different signals and use more CPU. Fast, FT4,
 the reply deadlines and the built-in fallback are unchanged. Compare the timed replay
 below on your machine before using it. Unset the variable and restart to restore the default.
 
@@ -860,9 +943,16 @@ cargo build --locked --release -p qso-studio --no-default-features
 # Compare verified log updates to complete rebuilds on disposable logs
 cargo test --locked --release -p qso-station --lib log_view_latency -- --ignored --nocapture
 
-# Optional synthetic loopback and timed FT8 replay (require jt9)
+# Optional synthetic loopback and timed FT8 replay (use jt9 by default)
 cargo test --locked --release -p qso-ftx --test ota_loopback -- --ignored --nocapture
 cargo test --locked --release -p qso-ftx --test ft8_replay -- --ignored --nocapture
+
+# Seeded FT8 and FT4 signals, including fading, drift, overlap and noise
+cargo test --locked --release -p qso-ftx --test decoder_stress -- --ignored --nocapture
+
+# Repeatable FT2 and WSPR receive benchmarks with synthetic signals
+cargo test --locked --release -p qso-ftx --test ft2_bench -- --ignored --nocapture
+cargo test --locked --release -p qso-ftx --test wspr_tests benchmark_native_receive -- --ignored --nocapture
 ```
 
 - **Engine and sequencing tests** (`crates/ftx/tests`) run the sequencer through each scenario:
@@ -878,12 +968,70 @@ cargo test --locked --release -p qso-ftx --test ft8_replay -- --ignored --nocapt
   3. At the DX end, `jt9` decodes each transmission. For compound calls, it first hears the
      earlier CQ recording so it can resolve a hashed callsign. Only the current reply counts.
 - **Timed FT8 replay** (`crates/ftx/tests/ft8_replay.rs`) runs nine recordings three times
-  and reports decode times, fallbacks and matches against WSJT-X reference messages.
+  and reports when local rows were ready, final decode times, fallbacks and matches
+  against WSJT-X. The nine recordings contain 90 reference rows and 87 distinct
+  messages. For repeated messages in a slot, the distinct count uses the strongest copy.
   Set `QSO_STUDIO_REPLAY_PASSES` to change the run length or `QSO_STUDIO_REPLAY_DEPTH`
-  to request depth 1, 2 or 3. For replay only, `QSO_STUDIO_REPLAY_LOCAL_DEPTH` overrides
-  the built-in depth independently. The first pass lists missed and additional messages.
-  Check individual signals as well as totals. Additional messages may be genuine signals
-  absent from the reference.
+  to request depth 1, 2 or 3. Set `QSO_STUDIO_REPLAY_LOCAL=1` to time just the built-in
+  decoder at that fixed depth, even without WSJT-X. For replay only,
+  `QSO_STUDIO_REPLAY_LOCAL_DEPTH` overrides the built-in depth independently.
+  The first pass lists missed and additional messages.
+- **Directory replay** uses the same `ft8_replay` command. Set `QSO_STUDIO_REPLAY_DIR`
+  to a folder of single-period WAVs (12 kHz mono, 16-bit PCM), and
+  `QSO_STUDIO_REPLAY_MODE` to `FT8` or `FT4`. For example, unpack one of the
+  on-air suites
+  and point it at the folder containing the 240 recordings. It reads each file once
+  at the live cutoff, padding shorter files with silence. By default it compares
+  the built-in decoder with offline `jt9` at the same depth, without station context.
+  Messages must agree within 5 Hz for FT8 or 8 Hz for FT4. A result unique to one
+  decoder needs independent verification. Use `QSO_STUDIO_REPLAY_LOCAL=1` to skip
+  the external comparison. Unset `QSO_STUDIO_REPLAY_DIR` to return to the nine fixtures.
+- **Three-way comparison** runs QSO Studio, WSJT-X and JTDX Contest Edition
+  against the same recordings at the live audio cutoff. With Python 3.11 or
+  newer, unpack the on-air suites under one directory (`ft8_onair_1h`,
+  `ft4_onair_1h`, optional `crowded_band`). Run from the repository root with
+  the two decoder executables on your path or supply their full paths.
+
+  ```sh
+  python scripts/decoder_compare.py --mode FT8 --suite /path/to/suites --wsjtx jt9 --jtdx jtdxjt9 --output target/compare-ft8
+  ```
+
+  Use `--mode FT4` with a new output directory for FT4. Add `--limit 5` for a
+  smoke test. For a depth comparison, use `--jtdx-preset default --depth 2`
+  for Normal and `--jtdx-preset default --depth 3` for Deep in separate
+  output directories. Depth applies to all three fresh runs. The original
+  `suite` preset adds MaxDec options for JTDX FT8. Archived TSVs retain
+  their original settings. The directory contains per-decoder TSVs and `summary.json`.
+  Reuse matching prior runs with `--wsjtx-tsv`, `--jtdx-tsv` or `--qso-tsv`.
+  Use the same recordings and cutoff. `missing_wsjtx.tsv` lists every in-band
+  WSJT-X message the native decoder missed, weakest first. Add
+  `--require-wsjtx-coverage` to return a failing status for any miss across the
+  selected recordings, or when WSJT-X returned no in-band messages. Extra
+  messages cannot offset a miss. Counts show agreement by message and
+  frequency, with SNR bins from the reference decoder. Native Deep totals
+  include display-only history matches. The native replay clears signal tracks
+  at gaps in the WAV timestamps, between dates and before undated fixtures.
+  Counts measure recovery after the full
+  search finishes, regardless of the reply deadline. Only the crowded files
+  have reference lists. JTDX reports internal receive time. The WSJT-X time
+  includes starting its process for each slot.
+- **Synthetic stress** runs 24 seeded periods per mode at depth 2 by default.
+  Set `QSO_STUDIO_REPLAY_DEPTH` to select depth, `QSO_STUDIO_STRESS_PASSES` to
+  increase the number of seeds and `QSO_STUDIO_STRESS_JT9=1` to compare offline
+  WSJT-X. The test reports recovery by signal level and scenario, latency and
+  unexpected messages. No radio is used.
+- **FT2 reference replay** uses the JTDX CE synthetic FT2 suite.
+  Set `QSO_STUDIO_FT2_REFERENCE` to the directory containing the WAVs and
+  `ft2_periods_truth.tsv`. Set `QSO_STUDIO_FT2_CAPTURE_SAMPLES=38400` for the
+  live cutoff or leave it unset for all 45,000 samples. Run
+  `cargo test --locked --release -p qso-ftx --test ft2_tests decodes_jtdx_reference -- --ignored --nocapture`.
+  The test reports a correction for one manifest entry in `260829_235100.wav`.
+  WSJT-X confirmed the free-text correction on the time-doubled audio.
+- **WSPR cross-checks** use `QSO_STUDIO_WSPR_SAMPLE` pointing to the
+  [WSJT-X sample 150426_0918.wav](https://sourceforge.net/projects/wsjt/files/samples/WSPR/150426_0918.wav/download)
+  and `QSO_STUDIO_WSPRD` pointing to the standalone WSJT-X `wsprd` executable.
+  Run `cargo test --locked --release -p qso-ftx --test wspr_tests -- --include-ignored --nocapture --test-threads=1`
+  to check both directions and time the receiver.
 
 On Windows, use the [station soak test](Tests/Windows-StationSoak.ps1) after building
 the release executable. It uses temporary settings, a simulated station and a free loopback

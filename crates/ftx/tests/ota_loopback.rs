@@ -181,7 +181,15 @@ impl Dx {
             dx_grid: "DM79".into(),
             ..Default::default()
         };
-        let d = jt9.decode_with_history(x, mode, 3, &c, 5.0, earlier.or(self.cq_audio.as_deref())).unwrap_or_default();
+        // The simulated peer runs offline. Allow time for cold FFT planning
+        // and distinguish a process failure from a genuine missed signal.
+        let start = Instant::now();
+        let d = jt9
+            .decode_with_history(x, mode, 3, &c, 20.0, earlier.or(self.cq_audio.as_deref()))
+            .expect("simulated peer's jt9 failed or timed out");
+        if start.elapsed().as_secs() >= 5 {
+            println!("   {mode} offline peer took {:.1} s", start.elapsed().as_secs_f64());
+        }
         for r in d {
             let t: Vec<String> = r.text.split(' ').filter(|s| !s.is_empty()).map(bare).collect();
             self.heard_from_me.push(r.text.clone());

@@ -297,6 +297,7 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
         assert!(remote_control(action, None), "{action}");
     }
     assert!(remote_control("set", Some("depth=2")));
+    assert!(!remote_control("set", Some("decoderChoice=jtdx")));
     assert!(remote_control("refreshPSK", None));
     assert!(!remote_control("refreshPSK", Some("K1ABC")));
     for action in ["goalSave", "goalSaveList", "goalPin", "goalPreview", "goalDelete", "goalRestart", "goalPreference", "historySet", "historyClear"] {
@@ -521,6 +522,7 @@ impl Inner {
                 "scout": self.scout.version,
                 "wspr": if !self.s.privacy_mode { self.wspr_version.wrapping_add(self.wspr_history.version()).wrapping_add(self.wspr_reports.version()) } else { 0 },
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
+                "preview": self.preview_rows(now).iter().map(|r| r.id).max().map(|id| id.to_string()).unwrap_or_default(),
                 "externalDecodes": self.external_rx.as_ref().map_or(0, |rx| rx.version)
                     .wrapping_add(self.superfox_rx.as_ref().map_or(0, |rx| rx.version()))
                     .wrapping_add(self.sfrx.as_ref().map_or(0, |rx| rx.version)),
@@ -613,12 +615,15 @@ impl Inner {
     fn web_decodes(&self) -> Value {
         let rx = self.s.rx_freq;
         let q = self.qso_call();
-        let n = self.rows.len();
+        let preview = self.preview_rows(qso_common::now());
+        let n = self.rows.len() + preview.len();
         let rows: Vec<Value> = self
             .rows
             .iter()
+            .map(|r| (r, false))
+            .chain(preview.iter().map(|r| (r, true)))
             .skip(n.saturating_sub(400))
-            .map(|r| {
+            .map(|(r, pending)| {
                 json!({
                     "id": r.id.to_string(), "slot": r.slot, "utc": r.utc, "band": r.band, "mode": r.mode.name(),
                     "snr": opt(r.snr), "dt": opt(r.dt), "freq": r.freq,
@@ -626,7 +631,7 @@ impl Inner {
                     "country": r.country, "newCountry": r.new_country, "newCountryBand": r.new_country_band, "workedBand": r.worked_band,
                     "dx": self.is_dx(&r.call),
                     "rx": (r.freq - rx).abs() <= 10 || r.kind == Kind::ToMe || r.kind == Kind::Mine || Calls::same(&r.call, &q),
-                    "canCall": r.decode.is_some(),
+                    "canCall": r.decode.is_some(), "preview": pending, "late": pending && self.preview_is_late(),
                 })
             })
             .collect();
@@ -867,10 +872,23 @@ impl Inner {
             )
         };
         let locations = if simulated || !local { Vec::new() } else { qso_data::LoTW::station_locations() };
-        let decoder = if self.decoder_in_use.is_empty() {
-            if qso_ftx::JT9Decoder::executable().is_some() { "WSJT-X (jt9)".to_string() } else { "QSO Studio".into() }
+        use crate::settings::DecoderChoice;
+        let decoder = if self.native_only {
+            "Native (environment override)"
+        } else if self.mode() == FtxMode::Ft2 {
+            "Native (FT2)"
+        } else if self.decoder_in_use.is_empty() {
+            match self.decoder_choice(self.mode()) {
+                DecoderChoice::Native => "Native",
+                DecoderChoice::Jtdx if qso_ftx::JtdxDecoder::executable().is_some() => "JTDX CE",
+                DecoderChoice::Jtdx => "Native (JTDX CE unavailable)",
+                DecoderChoice::Wsjtx if qso_ftx::JT9Decoder::executable().is_some() => "WSJT-X (jt9)",
+                DecoderChoice::Wsjtx => "Native (WSJT-X unavailable)",
+                DecoderChoice::Auto if qso_ftx::JT9Decoder::executable().is_some() => "WSJT-X + Native",
+                DecoderChoice::Auto => "Native",
+            }
         } else {
-            self.decoder_in_use.clone()
+            &self.decoder_in_use
         };
         json!({
             "hostName": host_name(), "local": local,
@@ -885,7 +903,7 @@ impl Inner {
             "operating": {"txFirst": self.s.tx_first, "cqWord": self.s.cq_word, "maxCalls": self.s.max_calls, "maxCallsFT4": self.s.max_calls_ft4, "maxCallsFT2": self.s.max_calls_ft2,
                           "skipWorked": self.s.skip_worked, "dxOnly": self.s.dx_only, "autoClearFreq": self.s.auto_clear_freq, "splitFakeIt": self.s.split_fake_it,
                           "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
-                          "depth": self.s.depth, "decoder": decoder},
+                          "depth": self.s.depth, "decoder": decoder, "decoderChoice": self.s.decoder_choice},
             "log": {"path": if local { files::log_path().display().to_string() } else { String::new() }, "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::names(&self.s.sound_output)},
             "lotw": local.then(|| json!({"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
                      "busy": self.lotw.busy(), "storageFailed": self.lotw.storage_failed(),
@@ -1197,6 +1215,19 @@ impl Inner {
                 let Some(n) = int(1, 3) else { return bad() };
                 self.s.depth = n;
             }
+            "decoderChoice" => {
+                use crate::settings::DecoderChoice;
+                if busy || self.tx_queued() || self.tuner_busy() || self.scout.locked() || self.wspr_locked() || self.super_hound.is_some() {
+                    return ActionResult::fail("Stop operation before switching decoders");
+                }
+                self.set_decoder_choice(match v {
+                    "native" => DecoderChoice::Native,
+                    "wsjtx" => DecoderChoice::Wsjtx,
+                    "jtdx" => DecoderChoice::Jtdx,
+                    "auto" => DecoderChoice::Auto,
+                    _ => return bad(),
+                });
+            }
             "swrLimit" => {
                 let Some(d) = dbl(0.0, 10.0).filter(|d| *d == 0.0 || *d >= 1.5) else {
                     return ActionResult::fail("The SWR limit is 1.5 or more (0: off)");
@@ -1233,6 +1264,7 @@ impl Inner {
             "alertNewCountry" => self.s.alert_new_country = on,
             "privacyMode" => {
                 if on {
+                    self.clear_preview();
                     if self.super_hound.is_some() {
                         self.halt_tx();
                     }

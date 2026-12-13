@@ -46,6 +46,12 @@ impl Default for JT9Context {
 pub struct JT9Decoder {
     dir: PathBuf,
     busy: Mutex<()>,
+    multithread_ft8: bool,
+}
+
+enum Run<'a> {
+    File { timeout: f64, earlier: Option<&'a [f32]> },
+    Station { allow_late: bool },
 }
 
 impl JT9Decoder {
@@ -62,10 +68,23 @@ impl JT9Decoder {
 
     /// None when jt9 isn't available.
     pub fn new() -> Option<JT9Decoder> {
-        Self::executable()?;
-        // A folder per process (jt9 writes its files there), so two copies never share one;
-        // those of processes that are gone are removed.
-        let root = paths::cache_dir().join("jt9");
+        let exe = Self::executable()?;
+        let dir = Self::work_dir("jt9");
+        // Check support on the decode worker before the first live slot.
+        let multithread_ft8 = std::env::var("QSO_STUDIO_JT9_MT").as_deref() == Ok("1")
+            && run_decoder(Command::new(exe).arg("--help"), &dir, 1.0)
+                .is_some_and(|help| supports_multithread_ft8(&help));
+        Some(JT9Decoder {
+            dir,
+            multithread_ft8,
+            busy: Mutex::new(()),
+        })
+    }
+
+    // A separate scratch directory for each program and process. A late
+    // external decode must never overwrite the next backend's input.
+    pub(crate) fn work_dir(program: &str) -> PathBuf {
+        let root = paths::cache_dir().join(program);
         let me = std::process::id();
         if let Ok(rd) = fs::read_dir(&root) {
             for e in rd.flatten() {
@@ -79,10 +98,7 @@ impl JT9Decoder {
         }
         let dir = root.join(me.to_string());
         let _ = fs::create_dir_all(&dir);
-        Some(JT9Decoder {
-            dir,
-            busy: Mutex::new(()),
-        })
+        dir
     }
 
     /// The work folder (one per process).
@@ -116,7 +132,20 @@ impl JT9Decoder {
         depth: i32,
         ctx: &JT9Context,
     ) -> (Vec<Raw>, bool) {
-        self.decode_period_with_depths(own, samples, depth, depth.min(2), ctx)
+        self.decode_live(own, samples, depth, ctx, |_| {})
+    }
+
+    /// Live slot with a display-only callback. Keep the native depth cap here
+    /// so the station and the synthetic peer exercise the same fallback.
+    pub fn decode_live(
+        &self,
+        own: &mut FtxDecoder,
+        samples: &[f32],
+        depth: i32,
+        ctx: &JT9Context,
+        preview: impl FnOnce(&[Raw]),
+    ) -> (Vec<Raw>, bool) {
+        self.decode_period_with_preview(own, samples, depth, depth.min(2), ctx, preview)
     }
 
     /// Use the same timing and merge path for offline comparisons of independent depths.
@@ -128,13 +157,31 @@ impl JT9Decoder {
         local_depth: i32,
         ctx: &JT9Context,
     ) -> (Vec<Raw>, bool) {
+        self.decode_period_with_preview(own, samples, depth, local_depth, ctx, |_| {})
+    }
+
+    /// Observe the built-in pass immediately, before waiting for jt9. The
+    /// callback runs on the decode thread and should return promptly. Only
+    /// the final return value is suitable for logging or sequencing a slot.
+    pub fn decode_period_with_preview(
+        &self,
+        own: &mut FtxDecoder,
+        samples: &[f32],
+        depth: i32,
+        local_depth: i32,
+        ctx: &JT9Context,
+        preview: impl FnOnce(&[Raw]),
+    ) -> (Vec<Raw>, bool) {
         let mode = own.mode();
         if mode == FtxMode::Ft2 {
-            return (own.decode(samples, local_depth.clamp(1, 3)), false);
+            let local = own.decode(samples, local_depth.clamp(1, 3));
+            preview(&local);
+            return (local, false);
         }
         thread::scope(|scope| {
             let jt9 = scope.spawn(|| self.decode(samples, mode, depth, ctx, Self::period_timeout(mode)));
             let local = own.decode(samples, local_depth.clamp(1, 3));
+            preview(&local);
             match jt9.join().ok().flatten() {
                 Some(rows) => (Self::merge(&rows, &local), true),
                 None => (local, false),
@@ -167,11 +214,43 @@ impl JT9Decoder {
         timeout: f64,
         earlier: Option<&[f32]>,
     ) -> Option<Vec<Raw>> {
+        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        self.decode_file(samples, mode, depth, c, Run::File { timeout, earlier })
+    }
+
+    /// Run on a worker. The station independently bounds its foreground wait.
+    /// A previous Deep process may still own this directory after a mode switch.
+    /// Never queue another live period behind it or overwrite its input.
+    pub fn try_decode_station(
+        &self,
+        samples: &[f32],
+        mode: FtxMode,
+        depth: i32,
+        c: &JT9Context,
+        allow_late: bool,
+    ) -> Option<Vec<Raw>> {
+        let _one = self.busy.try_lock().ok()?;
+        self.decode_file(samples, mode, depth, c, Run::Station { allow_late })
+    }
+
+    fn decode_file(
+        &self,
+        samples: &[f32],
+        mode: FtxMode,
+        depth: i32,
+        c: &JT9Context,
+        run: Run<'_>,
+    ) -> Option<Vec<Raw>> {
         if mode == FtxMode::Ft2 {
             return None;
         }
         let exe = Self::executable()?;
-        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Self::period_timeout(mode);
+        let (timeout, earlier, live) = match run {
+            Run::File { timeout, earlier } => (timeout, earlier, earlier.is_none() && timeout == deadline),
+            // Leave one second before the next audio cutoff for cleanup.
+            Run::Station { allow_late } => (if allow_late { mode.period() - 1.0 } else { deadline }, None, true),
+        };
         let full = (mode.period() * 12_000.0) as usize;
         let current = if let Some(prior) = earlier {
             if !Self::write_wav(prior, full, &self.dir.join("000000.wav")) {
@@ -205,16 +284,13 @@ impl JT9Decoder {
         // planning can exhaust the entire live deadline before jt9 saves it,
         // leaving every subsequent slot cold too. Estimate plans for live runs.
         #[cfg(windows)]
-        if timeout <= Self::period_timeout(mode) {
+        if live || timeout <= deadline {
             args.extend(["-w".into(), "0".into()]);
         }
-        // Opt in only with a jt9 build that supports the multithreaded FT8
-        // decoder. The simulated peer and offline history use standard decoding.
-        if mode == FtxMode::Ft8 && depth >= 2 && earlier.is_none()
-            && timeout == Self::period_timeout(mode)
-            && std::env::var("QSO_STUDIO_JT9_MT").as_deref() == Ok("1")
-        {
-            args.extend(["-M", "-C", "1", "-N", "4", "-U", "-E", "2"].map(String::from));
+        // Keep the normal argument list for history, offline and peer decoding.
+        if live {
+            let extra = live_multithread_ft8_args(self.multithread_ft8, mode, depth);
+            args.extend(extra.iter().map(|arg| (*arg).to_owned()));
         }
         if Calls::is_callsign(&c.my_call) {
             args.extend(["-c".into(), c.my_call.to_uppercase()]);
@@ -332,7 +408,7 @@ impl JT9Decoder {
             .filter(|o| {
                 !named
                     .iter()
-                    .any(|n| n.freq.abs_diff(o.freq) <= 20 && compatible(&n.text, &o.text))
+                    .any(|n| Self::same_signal(o, n.freq, &n.text))
             })
             .cloned()
             .collect();
@@ -346,6 +422,11 @@ impl JT9Decoder {
         let mut all = named;
         all.extend(extra);
         all
+    }
+
+    /// Use the live merge tolerance for supplemental read-only results too.
+    pub fn same_signal(row: &Raw, frequency: i32, message: &str) -> bool {
+        row.freq.abs_diff(frequency) <= 20 && compatible(&row.text, message)
     }
 
     pub fn resolve_hashes(jt9: &[Raw], own: &[Raw]) -> Vec<Raw> {
@@ -390,6 +471,27 @@ fn compatible(a: &str, b: &str) -> bool {
         }
     }
     words.next().is_none()
+}
+
+// Bound decoder work per slot to one cycle and four worker threads.
+const MULTITHREAD_FT8_ARGS: &[&str] = &["-M", "-C", "1", "-N", "4", "-U", "-E", "2"];
+
+fn live_multithread_ft8_args(enabled: bool, mode: FtxMode, depth: i32) -> &'static [&'static str] {
+    if enabled && mode == FtxMode::Ft8 && depth >= 2 {
+        MULTITHREAD_FT8_ARGS
+    } else {
+        &[]
+    }
+}
+
+fn supports_multithread_ft8(help: &str) -> bool {
+    MULTITHREAD_FT8_ARGS
+        .iter()
+        .filter(|arg| arg.starts_with('-'))
+        .all(|flag| {
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(*flag))
+        })
 }
 
 fn prefix4(s: &str) -> String {
@@ -531,4 +633,42 @@ fn process_gone(pid: u32) -> bool {
 #[cfg(not(any(unix, windows)))]
 fn process_gone(_pid: u32) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_period_cannot_enter_a_busy_work_folder() {
+        let decoder = JT9Decoder {
+            dir: PathBuf::new(),
+            busy: Mutex::new(()),
+            multithread_ft8: false,
+        };
+        let _busy = decoder.busy.lock().unwrap();
+        assert!(decoder.try_decode_station(&[], FtxMode::Ft8, 3, &JT9Context::default(), true).is_none());
+    }
+
+    #[test]
+    fn multithread_requires_all_advertised_flags() {
+        let help = " OPTIONS:\n -M\n -C CYCLES\n -N NUMTHREADS\n -U\n -E SENSITIVITY";
+        assert!(supports_multithread_ft8(help));
+        assert!(!supports_multithread_ft8(&help.replace("-N", "-n")));
+        assert!(!supports_multithread_ft8("use -M -C -N -U -E"));
+    }
+
+    #[test]
+    fn multithread_args_are_only_for_eligible_live_periods() {
+        assert!(live_multithread_ft8_args(false, FtxMode::Ft8, 3).is_empty());
+        assert!(live_multithread_ft8_args(true, FtxMode::Ft8, 1).is_empty());
+        assert!(live_multithread_ft8_args(true, FtxMode::Ft4, 3).is_empty());
+        assert!(live_multithread_ft8_args(true, FtxMode::Ft2, 3).is_empty());
+        for depth in [2, 3] {
+            assert_eq!(
+                live_multithread_ft8_args(true, FtxMode::Ft8, depth),
+                ["-M", "-C", "1", "-N", "4", "-U", "-E", "2"]
+            );
+        }
+    }
 }

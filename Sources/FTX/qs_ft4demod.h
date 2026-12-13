@@ -7,18 +7,21 @@
 
 typedef struct qs_ft4demod qs_ft4demod_t;
 
-qs_ft4demod_t* qs_ft4demod_new(void);
+qs_ft4demod_t* qs_ft4demod_new(int ft2);
 void qs_ft4demod_free(qs_ft4demod_t* d);
 
 /// A demodulator for another thread that works on `parent`'s loaded slot (its own scratch).
 qs_ft4demod_t* qs_ft4demod_new_worker(const qs_ft4demod_t* parent);
 
-/// Takes the slot's audio (12000 Hz, up to 6.3 s) for the candidates that follow.
+/// Takes up to 6.6 s of audio on the FT4 clock (6000 Hz for FT2, 12000 Hz for FT4) for the candidates that follow.
 void qs_ft4demod_load(qs_ft4demod_t* d, const float* x, int n);
 
 /// Demodulates the signal with tone 0 near f0 Hz starting near t0 s (from the start of the
 /// audio): fine sync and soft bits. Returns 0 when it doesn't look like an FT8 signal.
 int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0);
+
+/// Carrier estimate from the last successful synchronization.
+double qs_ft4demod_frequency(const qs_ft4demod_t* d);
 
 /// LDPC on the prepared signal. ap_bits/ap_mask (77 payload bits, may be NULL) are known bits
 /// for AP decoding. On success fills msg (payload and hash), the hard errors among the non-AP
@@ -26,9 +29,18 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0);
 int qs_ft4demod_try(qs_ft4demod_t* d, int iters, const uint8_t* ap_bits, const uint8_t* ap_mask,
                     ftx_message_t* msg, int* hard_errors, double* f_out, double* t_out);
 
+/// Higher likelihood scale on the single- and four-symbol metrics.
+int qs_ft4demod_retry(const qs_ft4demod_t* d, int iters, ftx_message_t* msg);
+
 /// Ordered-statistics decoding of the prepared signal (after try fails): order 1, and order 2
 /// over the `order2` least reliable bits. Also returns the weighted distance (dmin) to judge it.
 int qs_ft4demod_try_osd(qs_ft4demod_t* d, int order2, const uint8_t* ap_bits, const uint8_t* ap_mask,
                     ftx_message_t* msg, int* hard_errors, float* dmin);
+
+/// Coherent Deep retry on prepared FT4 symbols. Returns 1 for LDPC, 2 for OSD, 0 on failure.
+int qs_ft4demod_try_coherent(const qs_ft4demod_t* d, int iters, int osd, ftx_message_t* msg);
+
+/// Deep retry with LDPC-assisted ordered statistics. Requires successful preparation.
+int qs_ft4demod_recover(const qs_ft4demod_t* d, ftx_message_t* msg);
 
 #endif
