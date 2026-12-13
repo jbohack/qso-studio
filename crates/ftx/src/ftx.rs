@@ -147,7 +147,7 @@ pub(crate) fn trim_ws(s: &str) -> &str {
 }
 
 /// The engine's protocol number for a mode.
-fn tone_protocol(mode: FtxMode) -> i32 {
+pub(crate) fn tone_protocol(mode: FtxMode) -> i32 {
     match mode {
         FtxMode::Ft8 => ffi::QS_FT8,
         FtxMode::Ft4 => ffi::QS_FT4,
@@ -222,6 +222,31 @@ impl FtxDecoder {
         match &mut self.decoder {
             Decoder::Native(d) => d.decode_with_frequency_scale(samples, depth, 1.0),
             Decoder::Ft2(d) => d.decode(samples, depth),
+        }
+    }
+
+    /// Decode like [Self::decode] and also return every FT8/FT4 search candidate, for
+    /// offline diagnostics. FT2 returns no candidates.
+    pub fn decode_traced(&mut self, samples: &[f32], depth: i32) -> (Vec<Raw>, Vec<crate::diag::CandidateTrace>) {
+        match &mut self.decoder {
+            Decoder::Native(d) => {
+                let mut traces = Vec::new();
+                // SAFETY: valid decoder reached through an exclusive reference. The callback
+                // runs only during the decode below, while `traces` is alive and otherwise
+                // unborrowed, and the trace is removed before `traces` is used again.
+                unsafe {
+                    ffi::qs_decoder_set_trace(
+                        d.ptr,
+                        Some(crate::diag::collect_traces),
+                        std::ptr::from_mut(&mut traces).cast(),
+                    );
+                }
+                let rows = d.decode_with_frequency_scale(samples, depth, 1.0);
+                // SAFETY: as above.
+                unsafe { ffi::qs_decoder_set_trace(d.ptr, None, std::ptr::null_mut()) };
+                (rows, traces)
+            }
+            Decoder::Ft2(d) => (d.decode(samples, depth), Vec::new()),
         }
     }
 
@@ -322,7 +347,7 @@ impl Drop for NativeDecoder {
 }
 
 /// A fixed C char buffer as text: up to the NUL, invalid UTF-8 repaired.
-fn text_of(buf: &[c_char]) -> String {
+pub(crate) fn text_of(buf: &[c_char]) -> String {
     // c_char is i8 on x86 and macOS but u8 on ARM Linux, where the cast is a no-op.
     #[allow(clippy::unnecessary_cast)]
     let bytes: Vec<u8> = buf.iter().map(|&c| c as u8).collect();

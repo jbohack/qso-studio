@@ -4,23 +4,8 @@
 mod recordings;
 
 use qso_ftx::{FtxDecoder, FtxMode, JT9Context, JT9Decoder};
+use recordings::recording_slot;
 use std::{env, fs, time::Instant};
-
-// WAV names round FT4's half-second boundaries to whole UTC seconds.
-// Keep the date separate so unrelated days cannot share a signal track.
-fn recording_slot(name: &str, mode: FtxMode) -> Option<(u32, i64)> {
-    let (day, time) = name.split_once('_')?;
-    if day.len() != 6 || time.len() != 6 || !name.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
-        return None;
-    }
-    let time: u32 = time.parse().ok()?;
-    let (h, m, s) = (time / 10000, time / 100 % 100, time % 100);
-    if h >= 24 || m >= 60 || s >= 60 {
-        return None;
-    }
-    let seconds = f64::from(3600 * h + 60 * m + s);
-    Some((day.parse().ok()?, mode.slot(seconds + 0.5)))
-}
 
 #[test]
 fn replay_distinguishes_a_missing_ft4_period_from_consecutive_ft8() {

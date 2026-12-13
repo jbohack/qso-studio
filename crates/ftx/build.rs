@@ -9,6 +9,7 @@ const SOURCES: &[&str] = &[
     "qs_ft4demod.c",
     "qs_osd.c",
     "qs_track.c",
+    "qs_diag.c",
     "ft8/constants.c",
     "ft8/crc.c",
     "ft8/decode.c",

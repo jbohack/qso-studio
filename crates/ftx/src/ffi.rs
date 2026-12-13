@@ -51,6 +51,46 @@ pub struct qs_decoder_t {
     _private: [u8; 0],
 }
 
+/// One candidate of a search pass (Sources/FTX/qs_diag.h). Offline diagnostics only.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct qs_trace_t {
+    pub pass: c_int,
+    pub kind: c_int,
+    pub rank: c_int,
+    pub score: c_int,
+    pub freq_hz: c_float,
+    pub start_s: c_float,
+    pub stage: c_int,
+    pub method: c_int,
+    pub gated: c_int,
+    pub output: c_int,
+    pub rejected: c_int,
+    pub text: [c_char; QS_MAX_TEXT],
+}
+
+/// A known-message probe result (Sources/FTX/qs_diag.h).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct qs_probe_t {
+    pub encoded: c_int,
+    pub freq_hz: c_float,
+    pub start_s: c_float,
+    pub sync_contrast: c_float,
+    pub data_contrast: c_float,
+    pub sync_ok: c_int,
+    pub level: c_int,
+    pub same: c_int,
+}
+
+/// Opaque known-message prober.
+#[repr(C)]
+pub struct qs_prober_t {
+    _private: [u8; 0],
+}
+
+pub type qs_trace_fn = unsafe extern "C" fn(*mut c_void, *const qs_trace_t, c_int);
+
 extern "C" {
     /// A decoder for 12000 Hz audio between f_min and f_max Hz.
     pub fn qs_decoder_new(protocol: c_int, f_min: c_float, f_max: c_float) -> *mut qs_decoder_t;
@@ -102,6 +142,21 @@ extern "C" {
         sample_rate: c_int,
         out: *mut c_float,
         max_out: c_int,
+    ) -> c_int;
+    /// Reports every candidate after each search pass on the decoding thread. None removes it.
+    pub fn qs_decoder_set_trace(d: *mut qs_decoder_t, trace: Option<qs_trace_fn>, context: *mut c_void);
+    /// FT8 or FT4 known-message probes; NULL for another protocol or when out of memory.
+    pub fn qs_prober_new(protocol: c_int) -> *mut qs_prober_t;
+    pub fn qs_prober_free(p: *mut qs_prober_t);
+    /// Takes one slot of 12000 Hz audio for the probes that follow.
+    pub fn qs_prober_load(p: *mut qs_prober_t, samples: *const c_float, n: c_int);
+    /// Aligns `text` near `freq_hz` ± `radius_hz` and runs the unassisted Deep attempts there.
+    pub fn qs_probe(
+        p: *mut qs_prober_t,
+        text: *const c_char,
+        freq_hz: c_float,
+        radius_hz: c_float,
+        out: *mut qs_probe_t,
     ) -> c_int;
     /// Remembers a full callsign so hashed references (<...>) to it can be resolved.
     pub fn qs_remember_call(call: *const c_char);
