@@ -2,11 +2,12 @@
 
 #![allow(non_camel_case_types)]
 
-use std::os::raw::{c_char, c_float, c_int};
+use std::os::raw::{c_char, c_float, c_int, c_void};
 
 pub const QS_FT8: c_int = 0;
 pub const QS_FT4: c_int = 1;
-pub const QS_FT2_SYNTH: c_int = 2;
+pub const QS_FT2: c_int = 2;
+pub const QS_AP_HISTORY: c_int = 4;
 pub const QS_MAX_TEXT: usize = 40;
 #[allow(dead_code)]
 pub const QS_FT8_TONES: usize = 79;
@@ -26,7 +27,7 @@ pub struct qs_decode_t {
     /// Sync score of the candidate.
     pub score: c_int,
     pub ldpc_errors: c_int,
-    /// 0: plain decode; 1: AP with CQ, 2: with your call, 3: with your call and theirs.
+    /// 0 plain, 1 CQ, 2 own call, 3 both calls, 4 read-only history match.
     pub ap: c_int,
 }
 
@@ -54,6 +55,8 @@ extern "C" {
     /// A decoder for 12000 Hz audio between f_min and f_max Hz.
     pub fn qs_decoder_new(protocol: c_int, f_min: c_float, f_max: c_float) -> *mut qs_decoder_t;
     pub fn qs_decoder_free(d: *mut qs_decoder_t);
+    pub fn qs_decoder_set_supplemental(d: *mut qs_decoder_t);
+    pub fn qs_decoder_clear_history(d: *mut qs_decoder_t);
     /// A-priori decoding: `mycall` enables weak messages to you (and weak CQs); `dxcall` (may be
     /// NULL or "") and `dx_freq` (<= 0: anywhere) add the station you're working.
     pub fn qs_set_ap(
@@ -71,6 +74,16 @@ extern "C" {
         depth: c_int,
         out: *mut qs_decode_t,
         max_out: c_int,
+    ) -> c_int;
+    pub fn qs_decode_with_progress(
+        d: *mut qs_decoder_t,
+        samples: *const c_float,
+        n: c_int,
+        depth: c_int,
+        out: *mut qs_decode_t,
+        max_out: c_int,
+        progress: unsafe extern "C" fn(*mut c_void, *const qs_decode_t, c_int),
+        context: *mut c_void,
     ) -> c_int;
     /// Encodes `text` to channel tones; writes the message as it will be received to
     /// `normalized` (QS_MAX_TEXT bytes). Returns the tone count, or a negative error.
@@ -92,4 +105,69 @@ extern "C" {
     ) -> c_int;
     /// Remembers a full callsign so hashed references (<...>) to it can be resolved.
     pub fn qs_remember_call(call: *const c_char);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FtxEncoder, FtxMode};
+
+    extern "C" {
+        fn qs_osd174(
+            llr: *const c_float,
+            mask: *const u8,
+            order2: c_int,
+            cw: *mut u8,
+            errors: *mut c_int,
+            distance: *mut c_float,
+        ) -> c_int;
+    }
+
+    #[test]
+    fn osd_recovers_pairs_across_word_boundaries_and_respects_forced_bits() {
+        // Invert the FT8 tone mapping to obtain an independent valid codeword.
+        let (tones, _) = FtxEncoder::tones("CQ KD0TST DM79", FtxMode::Ft8).unwrap();
+        let mut expected = [0u8; 174];
+        let gray = [0, 1, 3, 2, 5, 6, 4, 7];
+        let (symbols, _) = expected.as_chunks_mut::<3>();
+        for (chunk, tone) in symbols
+            .iter_mut()
+            .zip(tones[7..36].iter().chain(&tones[43..72]))
+        {
+            let index = gray.iter().position(|x| x == tone).unwrap() as u8;
+            *chunk = [index >> 2, (index >> 1) & 1, index & 1];
+        }
+        // Tied reliabilities leave the first 91 information columns in order.
+        // Hard decisions on the parity bits are all correct.
+        for (a, b) in [(63, 64), (22, 90), (76, 88)] {
+            let mut llr = expected.map(|bit| if bit == 1 { 1.0 } else { -1.0 });
+            llr[a] *= -1.0;
+            llr[b] *= -1.0;
+            for protected in [false, true] {
+                let mut mask = [0u8; 77];
+                mask[a] = u8::from(protected);
+                let mut actual = [0u8; 174];
+                let (mut errors, mut distance) = (0, 0.0);
+                // SAFETY: qs_osd.h requires 174 finite weights and output bits,
+                // a 77-bit mask, and writable integer and float outputs.
+                let valid = unsafe {
+                    qs_osd174(
+                        llr.as_ptr(),
+                        mask.as_ptr(),
+                        76,
+                        actual.as_mut_ptr(),
+                        &mut errors,
+                        &mut distance,
+                    )
+                };
+                if protected {
+                    assert_eq!(valid, 0);
+                } else {
+                    assert_eq!(valid, 1);
+                    assert_eq!(actual, expected);
+                    assert_eq!((errors, distance), (2, 2.0));
+                }
+            }
+        }
+    }
 }

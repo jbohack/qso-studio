@@ -6,7 +6,7 @@
 mod recordings;
 use recordings::{fixtures, load_wav};
 
-use qso_ftx::{FtxEncoder, FtxMode, JT9Context, JT9Decoder};
+use qso_ftx::{FtxDecoder, FtxEncoder, FtxMode, JT9Context, JT9Decoder};
 
 fn check_compound_history(jt9: &JT9Decoder) {
     let mode = FtxMode::Ft4;
@@ -64,10 +64,31 @@ fn jt9_decodes_recordings() {
             );
         }
     }
+    // The display extension keeps the real live flags and can finish a weak slot.
+    let (wav, refs) = &fixtures()[0];
+    let extended = jt9.try_decode_station(&load_wav(wav), FtxMode::Ft8, 3, &ctx, true).unwrap();
+    assert!(refs.iter().all(|r| extended.iter().any(|g| g.text == r.text && g.freq.abs_diff(r.freq) <= 2)));
     // Out of time: None (and jt9 is stopped).
     assert!(jt9
         .decode(&load_wav(&fixtures()[5].0), FtxMode::Ft8, 3, &ctx, 0.0)
         .is_none());
     check_compound_history(&jt9);
+
+    // Failure to write jt9's input still returns the built-in live decodes.
+    std::fs::remove_dir_all(jt9.dir()).unwrap();
+    let mode = FtxMode::Ft8;
+    let mut own = FtxDecoder::new(mode);
+    let (tones, _) = FtxEncoder::tones("CQ KD0TST DM79", mode).unwrap();
+    let mut samples = vec![0.0; (FtxMode::TX_START * 12_000.0) as usize];
+    samples.extend(FtxEncoder::audio(&tones, mode, 1500.0, 12_000.0));
+    samples.resize((mode.decode_at() * 12_000.0) as usize, 0.0);
+    let mut first = Vec::new();
+    let (got, completed) = jt9.decode_period_with_preview(&mut own, &samples, 2, 2, &ctx, |rows| {
+        first = rows.to_vec();
+    });
+    assert!(!completed);
+    assert_eq!(first, got);
+    assert!(got.iter().any(|r| r.text == "CQ KD0TST DM79"), "{got:?}");
+
     let _ = std::fs::remove_dir_all(&data);
 }

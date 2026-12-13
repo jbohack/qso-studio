@@ -3,12 +3,14 @@
 //! requests, and jobs posted back from the decoder, the PTT timer and background loads. PTT itself
 //! never waits for that lock: it runs on the timing thread (timer.rs).
 
+mod deep;
+
 use crate::diagnostics::{DiagnosticEvent, Diagnostics};
 use crate::files::{self, simulate};
 use crate::local_log::{LocalLog, Update as LogUpdate};
 use crate::log_views;
 use crate::receive::{Period, Receiver as ReceiveIdentity, Reception};
-use crate::settings::{Origin, Settings, OPERATING_KEYS};
+use crate::settings::{DecoderChoice, Origin, Settings, OPERATING_KEYS};
 use crate::timer::{self, WorkItem};
 use crate::{fmt, sound, superhound};
 use qso_audio::{ExactPlayback, RxAudio, RxState, TxAudio};
@@ -268,6 +270,17 @@ struct DecodeStamp {
 }
 
 impl DecodeStamp {
+    fn to_decode(self, r: &qso_ftx::Raw) -> Decode {
+        let p = self.period;
+        let mut d = Decode::new(p.slot, p.receiver.mode, r.snr, r.dt, r.freq, r.text.clone(), p.receiver.dial);
+        d.ap = r.ap;
+        d
+    }
+
+    fn to_decodes(self, raw: &[qso_ftx::Raw]) -> Vec<Decode> {
+        raw.iter().map(|r| self.to_decode(r)).collect()
+    }
+
     /// A later period may already have been processed, including one without a decode job.
     fn can_sequence(self, now: f64) -> bool {
         let mode = self.period.receiver.mode;
@@ -286,11 +299,12 @@ struct DecodeJob {
     samples: Vec<f32>,
     stamp: DecodeStamp,
     depth: i32,
+    deep: bool,
     me: String,
     dx: String,
     dx_freq: Option<i32>,
     ctx: Jt9Context,
-    use_jt9: bool,
+    decoder: DecoderChoice,
     sfrx_generation: Option<u64>,
 }
 
@@ -333,6 +347,8 @@ pub struct Inner {
     decode_tx: SyncSender<DecodeJob>,
     /// Retunes and receive source changes invalidate even an empty decode batch.
     reception: Reception,
+    /// At most one provisional built-in pass, outside the actionable row history.
+    preview: Option<(DecodeStamp, Vec<DecodeRow>, bool)>, // true for late, display-only results
     /// Operator actions can invalidate sequencing while leaving received messages valid.
     sequence_epoch: u64,
 
@@ -363,7 +379,7 @@ pub struct Inner {
     pub phase: String,
     pub running: bool,
     pub decoder_in_use: String,
-    use_jt9: bool,
+    pub(crate) native_only: bool,
     pub transmitting: bool,
     pub tx_text: String,
     pub tuning: bool,
@@ -470,6 +486,7 @@ impl Inner {
             jobs,
             decode_tx,
             reception: Reception::default(),
+            preview: None,
             sequence_epoch: 0,
             last_tx_at: None,
             settings_version: 0,
@@ -493,8 +510,7 @@ impl Inner {
             phase: "Stopped".into(),
             running: false,
             decoder_in_use: String::new(),
-            // WSJT-X's jt9 decodes when it's available (QSOSTUDIO_OWN_DECODER=1: our own only).
-            use_jt9: std::env::var_os("QSOSTUDIO_OWN_DECODER").is_none(),
+            native_only: std::env::var_os("QSOSTUDIO_OWN_DECODER").is_some(),
             transmitting: false,
             tx_text: String::new(),
             tuning: false,
@@ -1644,7 +1660,25 @@ impl Inner {
         if self.super_hound.is_some() {
             self.halt_tx();
         }
+        self.preview = None;
         self.reception.invalidate();
+    }
+
+    pub(crate) fn decoder_choice(&self, mode: FtxMode) -> DecoderChoice {
+        if self.native_only || mode == FtxMode::Ft2 {
+            DecoderChoice::Native
+        } else {
+            self.s.decoder_choice
+        }
+    }
+
+    pub(crate) fn set_decoder_choice(&mut self, choice: DecoderChoice) {
+        if self.s.decoder_choice != choice {
+            self.s.decoder_choice = choice;
+            self.decoder_in_use.clear();
+            self.last_decode_ms = 0;
+            self.invalidate_receive();
+        }
     }
 
     pub(crate) fn receive_identity(&self) -> ReceiveIdentity {
@@ -1764,11 +1798,12 @@ impl Inner {
             samples,
             stamp,
             depth,
+            deep: self.s.depth >= 3 && m != FtxMode::Ft2 && period.scout.is_none() && period.excluded.is_none(),
             me: self.s.my_call.clone(),
             dx: target.as_ref().map(|t| t.call.clone()).unwrap_or_default(),
             dx_freq: target.as_ref().map(|t| t.freq),
             ctx,
-            use_jt9: self.use_jt9,
+            decoder: self.decoder_choice(m),
             sfrx_generation: self.sfrx.as_ref().filter(|_| self.superfox_permitted(period)).map(|rx| rx.generation),
         };
         if self.decode_tx.try_send(job).is_err() {
@@ -1786,8 +1821,75 @@ impl Inner {
         DecodeStamp { period, sequence_epoch: self.sequence_epoch }
     }
 
+    fn preview_allowed(&self, stamp: DecodeStamp, now: f64, late: bool) -> bool {
+        let p = stamp.period;
+        p.scout.is_none() && p.excluded.is_none() && p.receiver.mode != FtxMode::Ft2
+            && !self.shutting_down && !self.s.privacy_mode && !self.scout_capturing() && self.wspr.is_none()
+            && stamp.sequence_epoch == self.sequence_epoch && stamp.can_sequence(now)
+            && if late {
+                self.reception.delivered(&p, self.receive_identity())
+            } else {
+                self.reception.pending(&p, self.receive_identity())
+            }
+    }
+
+    pub(crate) fn preview_rows(&self, now: f64) -> &[DecodeRow] {
+        match &self.preview {
+            Some((stamp, rows, late)) if self.preview_allowed(*stamp, now, *late) => rows,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn clear_preview(&mut self) {
+        self.preview = None;
+    }
+
+    fn preview_decodes(&mut self, stamp: DecodeStamp, mut decodes: Vec<Decode>, now: f64) {
+        if !self.preview_allowed(stamp, now, false) || decodes.is_empty() {
+            return;
+        }
+        decodes.sort_by_key(|d| d.freq);
+        let rows = decodes.iter().map(|d| self.classify(d, true)).collect();
+        self.preview = Some((stamp, rows, false));
+    }
+
+    pub(crate) fn preview_is_late(&self) -> bool {
+        matches!(self.preview, Some((_, _, true)))
+    }
+
+    fn late_decodes(&mut self, stamp: DecodeStamp, source: deep::Source, raw: Vec<qso_ftx::Raw>, now: f64) {
+        if !self.preview_allowed(stamp, now, true) {
+            return;
+        }
+        // Native Deep and jt9 can finish in either order. A new preview, even
+        // for a period with no final messages yet, must never be overwritten.
+        let p = stamp.period;
+        let mut rows = match &mut self.preview {
+            Some((previous, rows, true)) if previous.period.epoch == p.epoch
+                && previous.period.slot == p.slot && previous.sequence_epoch == stamp.sequence_epoch => std::mem::take(rows),
+            Some(_) => return,
+            None => Vec::new(),
+        };
+        // Never run the engine twice or submit late rows to the roster, log or reporters.
+        for r in raw.iter().filter(|r| source.displayable(r)) {
+            if rows.iter().chain(self.rows.iter().rev().take_while(|row| row.slot >= p.slot))
+                .any(|row| row.slot == p.slot && row.mode == p.receiver.mode
+                    && Jt9Decoder::same_signal(r, row.freq, &row.message)) {
+                continue;
+            }
+            rows.push(self.classify(&stamp.to_decode(r), true));
+        }
+        if !rows.is_empty() {
+            rows.sort_by_key(|r| r.freq);
+            self.preview = Some((stamp, rows, true));
+        }
+    }
+
     fn decoded(&mut self, stamp: DecodeStamp, mut decodes: Vec<Decode>, ms: i64, by: &str, now: f64, samples: Option<(u64, Vec<f32>)>) {
         let period = stamp.period;
+        if self.preview.as_ref().is_some_and(|(s, _, _)| s.period.epoch == period.epoch && s.period.slot <= period.slot) {
+            self.preview = None;
+        }
         self.diagnostics.decoded(period.receiver.mode, ms.max(0) as u64, by == "own-late");
         let same_sequence = stamp.sequence_epoch == self.sequence_epoch;
         if !same_sequence {
@@ -1801,7 +1903,9 @@ impl Inner {
         self.last_decode_ms = ms;
         let name = match by {
             "jt9" => "WSJT-X (jt9)",
-            "own-late" => "QSO Studio (jt9 failed or ran late)",
+            "jtdx" => "JTDX CE",
+            "auto" => "WSJT-X + Native",
+            "own-late" => "Native (external decoder unavailable or late)",
             _ => "QSO Studio",
         };
         if name != self.decoder_in_use {
@@ -1825,7 +1929,7 @@ impl Inner {
 
     // MARK: Decodes, roster, alerts
 
-    fn classify(&mut self, d: &Decode) -> DecodeRow {
+    fn classify(&mut self, d: &Decode, preview: bool) -> DecodeRow {
         let t = d.tokens();
         let mut kind = Kind::Other;
         let mut call = String::new();
@@ -1843,13 +1947,15 @@ impl Inner {
         } else if t.len() >= 2 {
             call = Calls::clean(&t[1]);
         }
-        if let Some(g) = grid {
-            self.grid_cache.insert(call.clone(), g.chars().take(4).collect());
+        if !preview {
+            if let Some(g) = grid {
+                self.grid_cache.insert(call.clone(), g.chars().take(4).collect());
+            }
         }
         let b = d.band();
         let mut r = DecodeRow {
             id: next_id(),
-            decode: Some(d.clone()),
+            decode: (!preview).then(|| d.clone()),
             slot: d.slot,
             mode: d.mode,
             utc: d.utc(),
@@ -1905,7 +2011,7 @@ impl Inner {
         Self::write_received(decodes);
         let mut sorted: Vec<&Decode> = decodes.iter().collect();
         sorted.sort_by_key(|d| d.freq);
-        let new: Vec<DecodeRow> = sorted.into_iter().map(|d| self.classify(d)).collect();
+        let new: Vec<DecodeRow> = sorted.into_iter().map(|d| self.classify(d, false)).collect();
         self.rows.extend(new.iter().cloned());
         while self.rows.len() > 1500 {
             self.rows.pop_front();
@@ -2767,6 +2873,7 @@ impl Inner {
             return;
         }
         self.s.mode = m.name().into();
+        self.decoder_in_use.clear();
         self.invalidate_receive();
         self.goals.reset_preference();
         self.save("mode");
@@ -4047,39 +4154,83 @@ fn grid4(g: &str) -> String {
     g.chars().take(4).collect::<String>().to_uppercase()
 }
 
-/// Decodes each period: WSJT-X's jt9 (if installed) and QSO Studio's own decoder side by side on
-/// the same audio, our own naming hashed calls jt9 shows as <...> and standing in if jt9 fails or
-/// runs late.
+/// Auto preserves the existing parallel pass. Explicit external choices only
+/// run a native fallback on failure or when the reply deadline approaches.
 fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
     std::thread::Builder::new()
         .name("decode".into())
         .spawn(move || {
             let mut decoders: HashMap<FtxMode, FtxDecoder> = HashMap::new();
-            let jt9 = Jt9Decoder::new();
+            let jt9 = std::sync::OnceLock::new();
+            let jtdx = std::sync::OnceLock::new();
+            let deep_worker = deep::spawn(jobs.clone());
             for job in rx {
                 let stamp = job.stamp;
                 let t0 = Instant::now();
                 let period = stamp.period;
                 let m = period.receiver.mode;
-                let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
-                dec.set_ap(&job.me, &job.dx, job.dx_freq);
-                let (raw, by) = if let Some(j) = jt9.as_ref().filter(|_| job.use_jt9 && m != FtxMode::Ft2) {
-                    let (raw, completed) = j.decode_period(dec, &job.samples, job.depth, &job.ctx);
-                    (raw, if completed { "jt9" } else { "own-late" })
+                let program = match job.decoder {
+                    DecoderChoice::Native => None,
+                    DecoderChoice::Auto | DecoderChoice::Wsjtx => jt9.get_or_init(|| Jt9Decoder::new().map(Arc::new))
+                        .clone().map(deep::Program::Wsjtx),
+                    DecoderChoice::Jtdx => jtdx.get_or_init(|| qso_ftx::JtdxDecoder::new().map(Arc::new))
+                        .clone().map(deep::Program::Jtdx),
+                };
+                let external = program.is_some();
+                let reply = program.and_then(|p| deep::start_external(p, &jobs, &job));
+                let explicit = matches!(job.decoder, DecoderChoice::Wsjtx | DecoderChoice::Jtdx);
+                let mut native = |depth| {
+                    let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
+                    dec.set_ap(&job.me, &job.dx, job.dx_freq);
+                    dec.decode(&job.samples, depth)
+                };
+                let mut history = Vec::new();
+                let mut pending = None;
+                let (raw, by) = if explicit && external {
+                    let (rows, success) = deep::standalone(reply.as_ref(), m, t0, || native(job.depth.min(2)));
+                    let name = if !success { "own-late" } else if job.decoder == DecoderChoice::Jtdx { "jtdx" } else { "jt9" };
+                    (rows, name)
                 } else {
-                    (dec.decode(&job.samples, job.depth), "own")
+                    let initial_depth = if external { job.depth.min(2) } else if job.deep { 2 } else { job.depth };
+                    let mut raw = native(initial_depth);
+                    // A direct Deep request (e.g. a scout capture) may include history.
+                    // Never include those rows in previews, sequencing or reporting.
+                    history = deep::take_history(&mut raw);
+                    if (external || job.deep) && !raw.is_empty()
+                        && period.scout.is_none() && period.excluded.is_none()
+                    {
+                        let early = stamp.to_decodes(&raw);
+                        let _ = jobs.send(Box::new(move |me| me.preview_decodes(stamp, early, qso_common::now())));
+                    }
+                    if job.deep {
+                        pending = deep::start(&deep_worker, &job, !external && job.depth >= 3);
+                    }
+                    let by = if let Some(rows) = reply.as_ref().and_then(|rx| deep::external_ready(rx, m, t0.elapsed())) {
+                        raw = Jt9Decoder::merge(&rows, &raw);
+                        "auto"
+                    } else if external || explicit {
+                        "own-late"
+                    } else {
+                        "own"
+                    };
+                    if let Some(mut extra) = pending.as_ref().and_then(|rx| deep::ready(rx, m, t0)) {
+                        history.extend(deep::take_history(&mut extra));
+                        raw = Jt9Decoder::merge(&raw, &extra);
+                    }
+                    (raw, by)
                 };
                 let ms = t0.elapsed().as_millis() as i64;
-                let decodes: Vec<Decode> = raw
-                    .iter()
-                    .map(|r| {
-                        let mut d = Decode::new(period.slot, m, r.snr, r.dt, r.freq, r.text.clone(), period.receiver.dial);
-                        d.ap = r.ap;
-                        d
-                    })
-                    .collect();
+                let decodes = stamp.to_decodes(&raw);
                 let audio = job.sfrx_generation.map(|generation| (generation, job.samples));
-                let _ = jobs.send(Box::new(move |me: &mut Inner| me.decoded(stamp, decodes, ms, by, qso_common::now(), audio)));
+                let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                    let now = qso_common::now();
+                    me.decoded(stamp, decodes, ms, by, now, audio);
+                    if !history.is_empty() {
+                        me.late_decodes(stamp, deep::Source::Native, history, now);
+                    }
+                }));
+                drop(pending);
+                drop(reply);
             }
         })
         .expect("decode thread");
@@ -4114,6 +4265,37 @@ mod tests {
             return false;
         }
         true
+    }
+
+    #[test]
+    fn decoder_selection_is_local_and_invalidates_pending_audio() {
+        if !in_simulated_child("core::tests::decoder_selection_is_local_and_invalidates_pending_audio") {
+            return;
+        }
+        let (jobs, _posted) = mpsc::channel();
+        let (tx, _decode) = mpsc::sync_channel(1);
+        let (settings, origin) = Settings::load();
+        let mut station = Inner::new(settings, origin, jobs, tx);
+        station.native_only = false;
+        let stamp = station.decode_stamp(5, FtxMode::Ft8);
+        assert!(!station.web_perform("set", Some("decoderChoice=unknown")).ok);
+        assert_eq!(station.s.decoder_choice, DecoderChoice::Auto);
+        for (key, choice) in [
+            ("jtdx", DecoderChoice::Jtdx), ("wsjtx", DecoderChoice::Wsjtx),
+            ("native", DecoderChoice::Native), ("auto", DecoderChoice::Auto),
+        ] {
+            let kv = format!("decoderChoice={key}");
+            assert!(station.web_perform("set", Some(&kv)).ok);
+            assert_eq!(station.decoder_choice(FtxMode::Ft8), choice);
+            assert_eq!(station.decoder_choice(FtxMode::Ft4), choice);
+            assert_eq!(station.decoder_choice(FtxMode::Ft2), DecoderChoice::Native);
+        }
+        assert!(!station.reception.pending(&stamp.period, station.receive_identity()));
+        station.native_only = true;
+        assert_eq!(station.decoder_choice(FtxMode::Ft8), DecoderChoice::Native);
+        station.running = true;
+        assert!(!station.web_perform("set", Some("decoderChoice=jtdx")).ok);
+        assert_eq!(station.s.decoder_choice, DecoderChoice::Auto);
     }
 
     #[test]
@@ -5083,6 +5265,189 @@ mod tests {
         assert!(station.super_hound.is_none());
         assert!(!station.is_tx_slot(slot + 1));
         assert!(station.super_hound_call(Some(id), now).is_err());
+    }
+
+    #[test]
+    fn native_preview_is_read_only_and_replaced_by_one_final_batch() {
+        if !in_simulated_child("core::tests::native_preview_is_read_only_and_replaced_by_one_final_batch") {
+            return;
+        }
+        use crate::web::Handler;
+        let (jobs, _rx) = mpsc::channel();
+        let (tx, _jobs) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        settings.privacy_mode = false;
+        let mut station = Inner::new(settings, origin, jobs, tx);
+        let mode = station.mode();
+        let now = qso_common::now();
+        let slot = mode.slot(now);
+        station.reception.observe(station.receive_identity(), mode.start_of_slot(slot), false);
+        let stamp = station.decode_stamp(slot, mode);
+        let local = Decode::new(slot, mode, -18, 0.1, 1200, "CQ KD0TST DM79", stamp.period.receiver.dial);
+        let diagnostics = station.diagnostics.clone();
+        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)), diagnostics };
+        let get = |path| serde_json::from_slice::<serde_json::Value>(&api.api(path, &HashMap::new(), true).unwrap()).unwrap();
+        let before = get("state")["versions"].clone();
+        {
+            let mut me = api.inner.lock().unwrap();
+            me.preview_decodes(stamp, vec![local.clone()], now);
+            assert!(me.rows.is_empty() && me.roster.is_empty() && me.qsos.is_empty());
+            assert!(!me.grid_cache.contains_key("KD0TST"));
+            assert!(me.engine.plan().is_none() && me.engine.target().is_none());
+        }
+        let rows = get("decodes");
+        let row = &rows["rows"][0];
+        let during = get("state")["versions"].clone();
+        assert_eq!(during["rows"], before["rows"]);
+        assert_eq!(during["preview"], row["id"]);
+        assert_eq!(row["message"], "CQ KD0TST DM79");
+        assert_eq!(row["preview"], true);
+        assert_eq!(row["canCall"], false);
+        assert!(!api.perform("call", row["id"].as_str(), true).ok);
+        {
+            let mut me = api.inner.lock().unwrap();
+            let mut final_row = local.clone();
+            final_row.snr = -16;
+            let other = Decode::new(slot, mode, -12, 0.0, 1400, "CQ DX KD0TST DM79", stamp.period.receiver.dial);
+            me.decoded(stamp, vec![final_row, other], 850, "jt9", now, None);
+            me.preview_decodes(stamp, vec![local.clone()], now);
+            me.decoded(stamp, vec![local], 900, "own-late", now, None);
+            assert_eq!(me.rows.len(), 2);
+            assert_eq!(me.last_decode_ms, 850);
+            assert_eq!(me.grid_cache["KD0TST"], "DM79");
+        }
+        let after = get("state")["versions"].clone();
+        assert_eq!(after["preview"], "");
+        assert_ne!(after["rows"], before["rows"]);
+        let rows = get("decodes");
+        let final_rows = rows["rows"].as_array().unwrap();
+        assert_eq!(final_rows.len(), 2);
+        assert_eq!(final_rows[0]["snr"], -16);
+        assert!(final_rows.iter().all(|r| r["preview"] == false && r["canCall"] == true));
+    }
+
+    #[test]
+    fn native_preview_checks_receiver_contact_and_privacy_before_display() {
+        if !in_simulated_child("core::tests::native_preview_checks_receiver_contact_and_privacy_before_display") {
+            return;
+        }
+        let (jobs, _rx) = mpsc::channel();
+        let (tx, _jobs) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.privacy_mode = false;
+        let mut me = Inner::new(settings, origin, jobs, tx);
+        me.set_mode(FtxMode::Ft4);
+        let mode = me.mode();
+        let slot = 1200;
+        let now = mode.start_of_slot(slot) + mode.decode_at();
+        me.reception.observe(me.receive_identity(), mode.start_of_slot(slot), false);
+        let stamp = me.decode_stamp(slot, mode);
+        let local = Decode::new(slot, mode, -13, 0.0, 1250, "CQ KD0TST DM79", stamp.period.receiver.dial);
+        let mut scout = stamp;
+        scout.period.scout = Some((3, 0));
+        me.preview_decodes(scout, vec![local.clone()], now);
+        assert!(me.preview_rows(now).is_empty());
+        me.preview_decodes(stamp, vec![local.clone()], now);
+        assert_eq!(me.preview_rows(now).len(), 1);
+        assert!(me.preview_rows(now + mode.period()).is_empty());
+        me.halt_tx();
+        me.preview_decodes(stamp, vec![local.clone()], now);
+        assert!(me.preview_rows(now).is_empty());
+        let stamp = me.decode_stamp(slot, mode);
+        me.preview_decodes(stamp, vec![local.clone()], now);
+        assert_eq!(me.preview_rows(now).len(), 1);
+        assert!(me.web_perform("set", Some("privacyMode=1")).ok);
+        me.preview_decodes(stamp, vec![local.clone()], now);
+        assert!(me.preview_rows(now).is_empty());
+        assert!(me.web_perform("set", Some("privacyMode=0")).ok);
+        assert!(me.preview_rows(now).is_empty());
+        me.preview_decodes(stamp, vec![local.clone()], now);
+        me.set_band("40m");
+        me.set_band("20m");
+        me.preview_decodes(stamp, vec![local.clone()], now);
+        me.decoded(stamp, vec![local], 800, "own-late", now, None);
+        assert!(me.rows.is_empty() && me.preview_rows(now).is_empty());
+    }
+
+    #[test]
+    fn deep_supplements_are_unique_read_only_and_bound_to_the_delivered_period() {
+        if !in_simulated_child("core::tests::deep_supplements_are_unique_read_only_and_bound_to_the_delivered_period") {
+            return;
+        }
+        let (jobs, _rx) = mpsc::channel();
+        let (tx, _jobs) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        settings.privacy_mode = false;
+        let mut me = Inner::new(settings, origin, jobs, tx);
+        let mode = me.mode();
+        let now = qso_common::now();
+        let slot = mode.slot(now);
+        me.reception.observe(me.receive_identity(), mode.start_of_slot(slot), false);
+        let stamp = me.decode_stamp(slot, mode);
+        let row = |text: &str, freq, ap| qso_ftx::Raw { text: text.to_owned(), freq, snr: -21, dt: 0.1, ap };
+        let first = row("CQ KD0TST", 1200, 0);
+        let extra = row("CQ KD0TST DM79", 1300, 0);
+        me.late_decodes(stamp, deep::Source::Native, vec![extra.clone()], now);
+        assert!(me.preview.is_none());
+        me.decoded(stamp, stamp.to_decodes(&[first]), 65, "own", now, None);
+        let counts = (me.rows.len(), me.roster.len(), me.qsos.len());
+        me.late_decodes(stamp, deep::Source::Native, vec![
+            row("CQ KD0TST", 1202, 0), row("K1ABC KD0TST -14", 1400, 2), extra.clone()
+        ], now);
+        let preview = me.preview_rows(now);
+        assert_eq!(preview.len(), 1);
+        assert!(preview[0].decode.is_none());
+        assert_eq!(preview[0].message, extra.text);
+        let first_id = preview[0].id;
+        let lower = row("CQ DX KD0TST DM79", 900, 0);
+        me.late_decodes(stamp, deep::Source::Native, vec![extra.clone(), lower.clone(), lower.clone(), row("CQ TEST KD0TST DM79", 800, 1)], now);
+        let preview = me.preview_rows(now);
+        assert_eq!(preview.len(), 2);
+        assert_eq!(preview[0].message, lower.text);
+        assert!(preview[0].id > first_id && preview[1].id == first_id);
+        me.late_decodes(stamp, deep::Source::Jt9, vec![
+            row("CQ TEST KD0TST DM79", 800, 1), row("K1ABC KD0TST -09", 700, 1),
+            row("CQ POTA KD0TST DM79", 600, 2), lower,
+        ], now);
+        let preview = me.preview_rows(now);
+        assert_eq!(preview.len(), 3);
+        assert_eq!(preview[0].message, "CQ TEST KD0TST DM79");
+        // A history match returned before the deadline must still take
+        // exactly the same read-only path as a late match.
+        let guided = row("K1ABC KD0TST R-08", 1460, qso_ftx::Raw::NATIVE_HISTORY);
+        let mut batch = vec![extra.clone(), guided.clone()];
+        let display = deep::take_history(&mut batch);
+        assert_eq!(batch, vec![extra.clone()]);
+        assert_eq!(display, vec![guided.clone()]);
+        me.late_decodes(stamp, deep::Source::Jt9, display.clone(), now);
+        assert_eq!(me.preview_rows(now).len(), 3);
+        me.late_decodes(stamp, deep::Source::Native, display, now);
+        let preview = me.preview_rows(now);
+        assert_eq!(preview.len(), 4);
+        assert!(preview.iter().any(|row| row.message == guided.text));
+        assert!(preview.iter().all(|row| row.decode.is_none()));
+        assert!(me.preview_is_late());
+        assert!(!me.grid_cache.contains_key("KD0TST"));
+        assert_eq!((me.rows.len(), me.roster.len(), me.qsos.len()), counts);
+        assert_eq!(me.last_decode_ms, 65);
+        assert!(me.engine.plan().is_none() && me.engine.target().is_none());
+        assert!(me.preview_rows(now + 2.0 * mode.period()).is_empty());
+        me.s.privacy_mode = true;
+        assert!(me.preview_rows(now).is_empty());
+        me.s.privacy_mode = false;
+        me.sequence_epoch += 1;
+        assert!(me.preview_rows(now).is_empty());
+        me.clear_preview();
+        me.late_decodes(stamp, deep::Source::Native, vec![extra.clone()], now);
+        assert!(me.preview.is_none());
+        let next = me.decode_stamp(slot, mode);
+        me.invalidate_receive();
+        me.late_decodes(next, deep::Source::Native, vec![extra], now);
+        assert!(me.preview.is_none());
     }
 
     #[test]

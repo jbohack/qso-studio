@@ -313,6 +313,7 @@ async function refreshState() {
       syncPeriodAnimation();
     }
     if (privacyChanged) {
+      clearBandDecodes();
       clearPrivateGoalState();
       clearPrivateAwardState();
       clearPrivatePathState();
@@ -426,7 +427,10 @@ function fetchForPage(force = false) {
   if (!S) return;
   const v = S.versions;
   const changed = (k, ver) => { if (force || seen[k] !== ver) { seen[k] = ver; return true; } return false; };
-  if (page === "band" && changed("decodes", v.rows)) loadDecodes();
+  if (page === "band") {
+    if (changed("decodes", v.rows + "|" + v.preview + "|" + S.privacy)) loadDecodes();
+    scheduleBandRefresh();
+  }
   if (page === "band" && $("externalDecodes").open && changed("externalDecodes", v.externalDecodes + "|" + S.privacy)) loadExternalDecodes();
   if (page === "roster" && changed("roster", goalRowsKey())) loadRoster();
   if (page === "goals" && changed("goals", goalsKey())) loadGoals();
@@ -1458,10 +1462,40 @@ function drawFullMap() {
 
 // ---------------------------------------------------------------- Band Activity
 
-let DECODES = null;
+let DECODES = null, decodeRequest = 0, bandRefresh;
+// The usual 1 s poll can miss the entire native pass. Request state just
+// after the expected cutoff and while a preview is waiting for the merge.
+function scheduleBandRefresh() {
+  clearTimeout(bandRefresh);
+  if (S.privacy || S.mode.name === "FT2" || S.scout?.locked || wsprLocked() ||
+      document.hidden || fieldBatterySaver()) return;
+  const now = Date.now();
+  const phase = ((now + clockOffset) / 1000) % S.mode.period;
+  const until = S.mode.decodeAt + 0.16 - phase;
+  if (until > 1 || (until < -0.25 && !S.versions.preview)) return;
+  const delay = Math.max(1000 * until, reqStart + 200 - now, 50);
+  if (phase + delay / 1000 >= S.mode.period) return;
+  bandRefresh = setTimeout(() => {
+    if (page === "band" && !document.hidden && !fieldBatterySaver()) refreshState();
+  }, delay);
+}
+function clearBandDecodes() {
+  ++decodeRequest;
+  DECODES = null;
+  delete seen.decodes;
+  for (const id of ["decAll", "decRx"]) {
+    $(id).replaceChildren();
+    $(id)._sig = null;
+  }
+}
 async function loadDecodes() {
-  try { DECODES = await getJSON("/api/decodes"); } catch { delete seen.decodes; return; }
-  renderDecodes();
+  const request = ++decodeRequest;
+  try {
+    const data = await getJSON("/api/decodes");
+    if (request !== decodeRequest) return;
+    DECODES = data;
+    renderDecodes();
+  } catch { if (request === decodeRequest) delete seen.decodes; }
 }
 
 function modeControls(el, locked) {
@@ -1667,8 +1701,11 @@ function renderDecodes() {
   if (!DECODES || !S) return;
   const rx = S.rxFreq, q = S.qsoCall;
   const isRx = (r) => Math.abs(r.freq - rx) <= 10 || r.kind === "toMe" || r.kind === "mine" || (q && r.call === q);
-  const all = DECODES.rows.filter((r) => r.kind !== "mine" && dxKeep(r) && callMatch(r.call, r.message));
-  const rxs = DECODES.rows.filter(isRx);
+  // Late batches are merged in frequency order, so the newest ID can be anywhere in the preview.
+  const rows = DECODES.rows.some((r) => r.preview && r.id === S.versions.preview)
+    ? DECODES.rows : DECODES.rows.filter((r) => !r.preview);
+  const all = rows.filter((r) => r.kind !== "mine" && dxKeep(r) && callMatch(r.call, r.message));
+  const rxs = rows.filter(isRx);
   $("allCount").textContent = `${all.length} lines`;
   $("rxCount").textContent = `${rx} Hz ±10`;
   decodeList($("decAll"), all, callQ ? `Nothing heard with “${callQ}” yet. It shows here when heard.` : "Decodes appear here at the end of each period.");
@@ -1684,7 +1721,8 @@ function decodeList(el, rows, emptyText) {
     for (const r of rows) {
       if (r.slot !== lastSlot) {
         lastSlot = r.slot;
-        out.push(h("div", { class: "dsep", text: `${r.utc.slice(0, 2)}:${r.utc.slice(2, 4)}:${r.utc.slice(4, 6)} · ${r.band} ${r.mode}` }));
+        const status = r.preview && !r.late ? " · Preview · decoding" : "";
+        out.push(h("div", { class: "dsep", text: `${r.utc.slice(0, 2)}:${r.utc.slice(2, 4)}:${r.utc.slice(4, 6)} · ${r.band} ${r.mode}${status}` }));
       }
       const bold = r.kind === "toMe" || r.kind === "mine";
       out.push(h("div", {
@@ -1696,6 +1734,7 @@ function decodeList(el, rows, emptyText) {
         h("span", { class: "n df", text: r.freq }),
         h("span", { class: "bar", style: "background:" + (HUE[r.kind] || HUE.other) }),
         h("span", { class: "m" + (bold ? " b" : "") + (r.workedBand && r.kind === "cq" ? " worked" : ""), text: r.message }),
+        r.late ? h("span", { class: "badge", text: "Deep", title: "Late decode · read-only" }) : null,
         r.newCountry || r.newCountryBand ? h("span", { class: "badge " + (r.newCountry ? "NEW" : "BAND"), text: r.newCountry ? "NEW" : "BAND" }) : null,
         h("span", { class: "ctry", text: r.country })));
     }
@@ -4331,8 +4370,13 @@ async function loadSettings() {
       step("Tx watchdog", "watchdogMinutes", o.watchdogMinutes, 0, 60, 5, (v) => (v === 0 ? "Off" : `${v} min`)),
       step("Keep stations in the roster", "rosterMinutes", o.rosterMinutes, 1, 15, 1, (v) => `${v} min`),
       seg("Decoding", "depth", o.depth, [[1, "Fast"], [2, "Normal"], [3, "Deep"]]),
-      ro("Decoder", o.decoder),
-      h("div", { class: "set-note", text: "WSJT-X's own decoder (jt9) decodes each period when it's installed, so you see what WSJT-X would. QSO Studio's decoder runs alongside: it names hashed calls (<...>) and adds the few weak signals jt9 misses." }),
+      d.local ? row("FT8 / FT4 decoder", pick("decoderChoice", o.decoderChoice, [
+        { id: "auto", label: "Auto" }, { id: "native", label: "Native" },
+        { id: "wsjtx", label: "WSJT-X" }, { id: "jtdx", label: "JTDX CE" },
+      ])) : null,
+      ro("Decoder in use", o.decoder),
+      h("div", { class: "set-note", text: "Auto runs Native alongside WSJT-X when available. Choose Native to use only the built-in decoder. WSJT-X and JTDX CE fall back to Native if unavailable or late. FT2 always uses Native." }),
+      o.decoderChoice === "jtdx" && d.local ? h("div", { class: "set-note", text: "Set QSO_STUDIO_JTDX to the full path of jtdxjt9 and restart QSO Studio." }) : null,
     ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
     section("Power", [
       row("Field battery saver", d.local ? h("label", { class: "switch" },

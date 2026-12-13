@@ -37,7 +37,6 @@ typedef struct
     float max_mag;       ///< Maximum detected magnitude (debug stats)
 
     // KISS FFT housekeeping variables
-    void* fft_work;        ///< Work area required by Kiss FFT
     kiss_fftr_cfg fft_cfg; ///< Kiss FFT housekeeping object
     kiss_fft_scalar* timedata; ///< FFT input scratch (nfft samples)
     kiss_fft_cpx* freqdata;    ///< FFT output scratch (nfft / 2 + 1 bins)
@@ -48,7 +47,10 @@ typedef struct
 #endif
 } monitor_t;
 
-void monitor_init(monitor_t* me, const monitor_config_t* cfg);
+int monitor_init(monitor_t* me, const monitor_config_t* cfg);
+// Workers share the window and disjoint rows of the owner's waterfall.
+int monitor_init_worker(monitor_t* me, const monitor_t* owner);
+void monitor_free_worker(monitor_t* me);
 void monitor_reset(monitor_t* me);
 void monitor_process(monitor_t* me, const float* frame);
 void monitor_free(monitor_t* me);

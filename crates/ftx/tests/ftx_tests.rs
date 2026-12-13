@@ -84,6 +84,44 @@ fn decodes_recordings_like_wsjtx() {
 }
 
 #[test]
+fn weak_ft8_at_live_cutoff() {
+    let mode = FtxMode::Ft8;
+    let mut dec = FtxDecoder::new(mode);
+    let fx = fixtures();
+    // These messages need a second likelihood scale on the shortened
+    // recording. Neither a guessed call nor a full 15 seconds is available.
+    for (index, freq) in [(1, 2479), (4, 2059)] {
+        let text = recordings::reference_at(&fx[index].1, freq);
+        let samples = load_wav(&fx[index].0);
+        let rows = dec.decode(&samples[..(mode.decode_at() * 12_000.0) as usize], 2);
+        assert!(
+            rows.iter()
+                .any(|r| r.text == text && (r.freq - freq).abs() <= 3 && r.ap == 0),
+            "missing reference at {freq} Hz"
+        );
+    }
+}
+
+#[test]
+fn recovers_overlap_and_weak_reply_without_repeating_the_strong_station() {
+    let mode = FtxMode::Ft8;
+    let fx = fixtures();
+    let samples = load_wav(&fx[5].0);
+    let mut dec = FtxDecoder::new(mode);
+    let x = &samples[..(mode.decode_at() * 12_000.0) as usize];
+    for depth in [2, 3] {
+        let rows = dec.decode(x, depth);
+        for freq in [906, 1049, 2727] {
+            let text = recordings::reference_at(&fx[5].1, freq);
+            let mut hits = rows.iter().filter(|row| row.text == text);
+            let row = hits.next().unwrap_or_else(|| panic!("depth {depth} missed reference at {freq} Hz"));
+            assert!((row.freq - freq).abs() <= 5 && row.ap == 0, "incorrect decode at {freq} Hz");
+            assert!(hits.next().is_none(), "duplicate at {freq} Hz at depth {depth}");
+        }
+    }
+}
+
+#[test]
 fn deeper_finds_more() {
     let (wav, _) = &fixtures()[5]; // 110615: a busy period
     let s = load_wav(wav);

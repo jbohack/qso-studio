@@ -43,6 +43,7 @@ fn decodes_ft2_signals_in_one_slot() {
         }
     }
     let got = Ft2Decoder::new().decode(&samples[..38_400], 2);
+    assert_eq!(got.len(), signals.len(), "unexpected decodes: {got:?}");
     for (message, hz, start) in signals {
         let decode = got
             .iter()
@@ -52,6 +53,27 @@ fn decodes_ft2_signals_in_one_slot() {
         let dt = start - Ft2Decoder::NOMINAL_START;
         assert!((decode.dt - dt).abs() <= 0.04, "{decode:?}, want {dt}");
     }
+}
+
+#[test]
+fn decodes_ft2_when_the_capture_omits_the_final_costas_array() {
+    let mut samples = noise();
+    let start = 0.8;
+    let hz = 1987;
+    let (tones, message) = Ft2Encoder::tones("CQ KD0TST DM79").unwrap();
+    let audio = Ft2Encoder::audio(&tones, f64::from(hz), RATE as f64);
+    let offset = (start * RATE as f64).round() as usize;
+    let capture_end = (FtxMode::Ft2.decode_at() * RATE as f64).round() as usize;
+    assert_eq!(capture_end - offset, 100 * 288);
+    for (slot, sample) in samples[offset..capture_end].iter_mut().zip(audio) {
+        *slot += 0.018 * sample;
+    }
+
+    let got = Ft2Decoder::new().decode(&samples[..capture_end], 2);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].text, message);
+    assert!((got[0].freq - hz).abs() <= 5, "{got:?}");
+    assert!((got[0].dt - (start - Ft2Decoder::NOMINAL_START)).abs() <= 0.04, "{got:?}");
 }
 
 #[test]
@@ -161,6 +183,7 @@ fn decodes_jtdx_reference() {
     let mut found = 0;
     let mut errors = Vec::new();
     let mut extras = 0;
+    let mut measurement_errors = 0;
     let mut slots = 0;
     let mut elapsed = std::time::Duration::ZERO;
     for entry in std::fs::read_dir(directory).unwrap() {
@@ -191,6 +214,15 @@ fn decodes_jtdx_reference() {
                 (columns.next()? == name).then(|| {
                     let text = columns.next().unwrap();
                     let frequency = columns.nth(1).unwrap().parse::<f64>().unwrap() as i32;
+                    // The generator encoded this one entry as 13-character free text.
+                    // Confirmed by decoding the time-doubled WAV with WSJT-X jt9 -5.
+                    let text = match (name, frequency) {
+                        ("260829_235100.wav", 1280) if text.ends_with(" R 23D DE") => {
+                            println!("{name} reference correction at {frequency} Hz");
+                            text.trim_end_matches(" R 23D DE")
+                        }
+                        _ => text,
+                    };
                     let snr = columns.nth(1).unwrap().parse::<f64>().unwrap();
                     let dt = columns.next().unwrap().parse::<f64>().unwrap();
                     (text, frequency, snr, dt, columns.next().unwrap())
@@ -203,9 +235,12 @@ fn decodes_jtdx_reference() {
             }
             total += 1;
             if let Some(got) = decodes.iter().find(|d| d.text == *text) {
-                assert!((got.freq - frequency).abs() <= 8, "{name} {got:?}");
                 // JTDX positions its synthetic first Costas 0.15 s into the slot at DT zero.
-                assert!((got.dt - (dt + 0.15 - 0.5)).abs() < 0.04, "{name} {got:?}");
+                let expected_dt = dt + 0.15 - 0.5;
+                if (got.freq - frequency).abs() > 8 || !got.dt.is_finite() || (got.dt - expected_dt).abs() >= 0.04 {
+                    measurement_errors += 1;
+                    println!("{name} expected {frequency} Hz, DT {expected_dt}, decoded {got:?}");
+                }
                 errors.push(got.snr as f64 - snr);
                 found += 1;
             } else {
@@ -220,13 +255,13 @@ fn decodes_jtdx_reference() {
         }
     }
     assert!(slots > 0 && total > 0);
-    println!("depth {depth}, {capture_samples} samples: {found}/{total} messages, {extras} extra, mean {:?}", elapsed / slots);
+    println!("depth {depth}, {capture_samples} samples: {found}/{total} messages, {extras} extra, {measurement_errors} measurement errors, mean {:?}", elapsed / slots);
     assert!(found > 0);
     errors.sort_by(f64::total_cmp);
     let average = errors.iter().sum::<f64>() / found as f64;
     let rms = (errors.iter().map(|e| e * e).sum::<f64>() / found as f64).sqrt();
     println!("SNR mean error {average:.2} dB, median {:.1} dB, RMS {rms:.2} dB", errors[found / 2]);
-    assert_eq!(extras, 0);
+    assert_eq!((extras, measurement_errors), (0, 0), "unexpected decodes and measurement errors");
 }
 
 /// Two sequencers exchange native FT2 audio. Only the decoded results reach their engines.

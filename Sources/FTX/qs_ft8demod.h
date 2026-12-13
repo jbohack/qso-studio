@@ -26,9 +26,23 @@ int qs_ft8demod_prepare(qs_ft8demod_t* d, double f0, double t0);
 int qs_ft8demod_try(qs_ft8demod_t* d, int iters, const uint8_t* ap_bits, const uint8_t* ap_mask,
                     ftx_message_t* msg, int* hard_errors, double* f_out, double* t_out);
 
+/// Retry an unassisted decode at a higher likelihood scale after the standard attempts fail.
+int qs_ft8demod_retry(const qs_ft8demod_t* d, int iters, ftx_message_t* msg);
+
+/// Refine frequency and time from the phase of each seven-symbol sync block.
+/// Returns 1 on ordinary LDPC success, 2 if the extended search needs message validation.
+int qs_ft8demod_try_coherent(qs_ft8demod_t* d, int iters, int recover, ftx_message_t* msg);
+
+/// After prepare, even if flat sync failed, try linear drift correction and
+/// unassisted LDPC + CRC. On success midpoint is the center-time tone-0 Hz.
+int qs_ft8demod_try_drift(qs_ft8demod_t* d, int iters, ftx_message_t* msg, double* midpoint);
+
 /// Ordered-statistics decoding of the prepared signal (after try fails): order 1, and order 2
 /// over the `order2` least reliable bits. Also returns the weighted distance (dmin) to judge it.
 int qs_ft8demod_try_osd(qs_ft8demod_t* d, int order2, const uint8_t* ap_bits, const uint8_t* ap_mask,
                     ftx_message_t* msg, int* hard_errors, float* dmin);
+
+/// Deep retry with LDPC-assisted ordered statistics. Requires successful preparation.
+int qs_ft8demod_recover(const qs_ft8demod_t* d, ftx_message_t* msg);
 
 #endif
