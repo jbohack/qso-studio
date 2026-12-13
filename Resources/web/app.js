@@ -754,7 +754,8 @@ function renderContact(startWhy) {
       propButton("Survey status", () => openPropagation("scout")));
     if (!c.call && wspr) return h("div", { class: "empty" }, "QSO controls are paused during WSPR. ",
       propButton("WSPR status", () => setPage("wspr")));
-    if (!c.call) return h("div", { class: "empty", text: startWhy || s.running ? "Your next contact will appear here."
+    if (!c.call && startWhy) return h("div", { class: "empty", text: startWhy });
+    if (!c.call) return h("div", { class: "empty", text: s.running ? "Your next contact will appear here."
       : s.manual ? "Choose Call next to a CQ to work that station." : "Press Start to begin. Your contact will appear here." });
     const kids = [h("div", { class: "c-call" }, h("b", null, qrzLink(c.call)), h("span", { class: "where", text: join(c.country, c.region) }))];
     if (c.working) {
