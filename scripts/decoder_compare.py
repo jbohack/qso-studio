@@ -145,8 +145,8 @@ def run_jtdx(args, scratch, prepared):
         slots = read_tsv(path.read_text(encoding="utf-8-sig"), prepared)
         return slots, {"archive": str(path), "sha256": file_hash(path),
                        "timing": "archived jtdxjt9 RX phase markers"}, None
-    preset, preset_flags = PRESET[args.mode]
-    base = [str(args.jtdx), "-" + args.mode[-1], "-d", "3", "-j", str(args.threads),
+    preset, preset_flags = PRESET[args.mode] if args.jtdx_preset == "suite" else ("default", [])
+    base = [str(args.jtdx), "-" + args.mode[-1], "-d", str(args.depth), "-j", str(args.threads),
             "-L", str(LOW_HZ), "-H", str(HIGH_HZ), "-a", ".", "-t", ".", "-r", "."]
     if args.mycall:
         base.extend(["-c", args.mycall, "-G", args.mygrid])
@@ -170,7 +170,7 @@ def run_jtdx(args, scratch, prepared):
         slots.update(parse_jtdx(output, names, args.mode))
         logs.append(output)
         wall += seconds
-    metadata = {"preset": preset, "threads": args.threads, "arguments": base[1:] + preset_flags,
+    metadata = {"preset": preset, "depth": args.depth, "threads": args.threads, "arguments": base[1:] + preset_flags,
                 "executable": str(args.jtdx), "executable_sha256": file_hash(args.jtdx),
                 "environment": {"JTDX_STOPHINT": "1"}, "processes": len(groups),
                 "process_wall_s": round(wall, 3), "timing": "jtdxjt9 RX phase markers"}
@@ -394,7 +394,9 @@ def main():
     wsjt.add_argument("--wsjtx-tsv", type=Path, help="reuse WSJT-X T/R results for the same WAVs and cutoff")
     parser.add_argument("--output", required=True, type=Path, help="new directory for summary and raw results")
     parser.add_argument("--cargo", default=shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo"))
-    parser.add_argument("--depth", type=int, choices=(1, 2, 3), default=3, help="fresh QSO and WSJT-X depth")
+    parser.add_argument("--depth", type=int, choices=(1, 2, 3), default=3, help="depth for all fresh runs (2 Normal, 3 Deep)")
+    parser.add_argument("--jtdx-preset", choices=("default", "suite"), default="suite",
+                        help="default for a depth-only comparison, suite for the original FT8 MaxDec reference")
     parser.add_argument("--threads", type=positive, default=12, help="JTDX threads")
     parser.add_argument("--require-wsjtx-coverage", action="store_true",
                         help="fail after writing the report if any in-band WSJT-X result is missing")

@@ -3,15 +3,34 @@
 import io
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import wave
 
 from decoder_compare import (
-    Decode, Slot, pair, pair_summary, parse_jtdx, prepare_wav, read_tsv, require_complete, write_tsv,
+    Decode, Slot, pair, pair_summary, parse_jtdx, prepare_wav, read_tsv, require_complete, run_jtdx, write_tsv,
 )
 
 
 class CompareTests(unittest.TestCase):
+    def test_jtdx_depth_and_maxdec_are_independent(self):
+        for mode, depth, preset, maxdec in [
+            ("FT8", 2, "default", False), ("FT8", 3, "default", False),
+            ("FT8", 3, "suite", True), ("FT4", 2, "suite", False),
+        ]:
+            with self.subTest(mode=mode, depth=depth, preset=preset), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                args = SimpleNamespace(mode=mode, depth=depth, jtdx_preset=preset, jtdx_tsv=None,
+                                       jtdx=Path(__file__), threads=8, mycall=None, timeout=5)
+                with patch("decoder_compare.run", return_value=("<DecodeFinished> 0 0", 0.1)) as run:
+                    _, metadata, _ = run_jtdx(args, root, {"slot": root / "000000.wav"})
+                command = run.call_args.args[0]
+                self.assertEqual(command[command.index("-d") + 1], str(depth))
+                self.assertEqual("-M" in command, maxdec)
+                self.assertEqual(metadata["depth"], depth)
+                self.assertEqual(metadata["preset"], "maxdec" if maxdec else "default")
+
     def test_cutoff_preserves_input_samples_and_pads_with_silence(self):
         with tempfile.TemporaryDirectory() as temp:
             src, dst = Path(temp) / "src.wav", Path(temp) / "dst.wav"
