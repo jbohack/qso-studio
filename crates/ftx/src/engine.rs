@@ -166,7 +166,19 @@ impl Default for EngineContext {
 
 /// Classify a CQ against the station's Hunt rules. Live sequencing also
 /// considers the period and temporarily skipped or ignored calls.
+///
+/// An AP decode (`d.ap != 0`) is never eligible here: the decoder assumed the "CQ", and such a
+/// decode of a call never heard without that help is often false. The sequencer, which knows the
+/// calls heard unaided lately, answers those it trusts.
 pub fn eligible_cq(d: &Decode, settings: &EngineSettings, ctx: &EngineContext) -> Option<CqInfo> {
+    if d.ap != 0 {
+        return None;
+    }
+    cq_rules(d, settings, ctx)
+}
+
+/// The Hunt rules for a CQ, however it was decoded.
+fn cq_rules(d: &Decode, settings: &EngineSettings, ctx: &EngineContext) -> Option<CqInfo> {
     let cq = CqInfo::parse(&d.message)?;
     let call = Calls::clean(&cq.call);
     if Calls::same(&call, &settings.my_call) || d.snr < settings.min_snr {
@@ -512,6 +524,12 @@ impl QSOEngine {
     }
     pub fn last_qso(&self) -> Option<&QSORecord> {
         self.last_qso.as_ref()
+    }
+
+    /// Decoded without a-priori help in the last 30 minutes (an AP decode of a call never heard
+    /// that way is usually false: the decoder assumed part of it).
+    fn heard_unaided(&self, call: &str, now: f64) -> bool {
+        self.heard_at.get(&Calls::base(call)).is_some_and(|t| now - t <= 1800.0)
     }
 
     pub fn is_fox(&self, call: &str, now: f64) -> bool {
@@ -871,14 +889,7 @@ impl QSOEngine {
                     .as_ref()
                     .map(|t| t.call.clone())
                     .unwrap_or_default();
-                if d.ap != 0
-                    && !Calls::same(&m.from, &target_call)
-                    && self
-                        .heard_at
-                        .get(&Calls::base(&m.from))
-                        .map(|t| now - t > 1800.0)
-                        .unwrap_or(true)
-                {
+                if d.ap != 0 && !Calls::same(&m.from, &target_call) && !self.heard_unaided(&m.from, now) {
                     continue;
                 }
                 FtxEncoder::remember(&m.from);
@@ -1285,6 +1296,11 @@ impl QSOEngine {
         if w.is_empty() && self.settings.dx_only {
             w = "DX".into();
         }
+        // A nonstandard call (PJ4/K1ABC) goes in full only in a type 4 CQ, which has room for
+        // neither a directed word nor a grid: "CQ PJ4/K1ABC", as WSJT-X sends it.
+        if !self.my_call_standard() {
+            return format!("CQ {}", self.settings.my_call);
+        }
         let mut parts: Vec<String> = vec!["CQ".to_string()];
         if !w.is_empty() {
             parts.push(w);
@@ -1292,6 +1308,12 @@ impl QSOEngine {
         parts.push(self.settings.my_call.clone());
         parts.push(self.settings.grid4());
         parts.join(" ")
+    }
+
+    /// Our call fits standard messages (no call set counts as standard).
+    fn my_call_standard(&self) -> bool {
+        let me = trim_ws(&self.settings.my_call);
+        me.is_empty() || FtxEncoder::is_standard_call(me)
     }
 
     fn pick_next(
@@ -1364,9 +1386,13 @@ impl QSOEngine {
                 if d.slot != slot {
                     return None;
                 }
-                let cq = eligible_cq(d, &self.settings, ctx)?;
+                let cq = cq_rules(d, &self.settings, ctx)?;
                 let call = Calls::clean(&cq.call);
                 if self.skip_until.contains_key(&call) || self.ignore_until.contains_key(&call) {
+                    return None;
+                }
+                // An AP CQ ("CQ" assumed) from a call not heard unaided lately: likely false.
+                if d.ap != 0 && !self.heard_unaided(&call, now) {
                     return None;
                 }
                 let tier = (ctx.tier)(&call, cq.grid.as_deref());
@@ -1610,14 +1636,50 @@ impl QSOEngine {
         Some(rec)
     }
 
+    /// The message for the target's step: WSJT-X's Tx1–Tx5.
+    ///
+    /// With a nonstandard call on either side (PJ4/K1ABC, YW18FIFA), as WSJT-X's genStdMsgs: each
+    /// message carries one call in full and the other hashed (`<...>`). A type 4 message carries a
+    /// nonstandard call in full but no grid or report; type 1 carries the reports with it hashed.
+    /// Ours nonstandard (KD0TST/4 working K1ABC):
+    ///   `<K1ABC> KD0TST/4`, `K1ABC <KD0TST/4> -05`, `K1ABC <KD0TST/4> R-05`,
+    ///   `<K1ABC> KD0TST/4 RR73`, `<K1ABC> KD0TST/4 73`.
+    /// Theirs (KD0TST working VP2V/WE9G):
+    ///   `<VP2V/WE9G> KD0TST FN42`, `<VP2V/WE9G> KD0TST -05`, `<VP2V/WE9G> KD0TST R-05`,
+    ///   `VP2V/WE9G <KD0TST> RR73`, `VP2V/WE9G <KD0TST> 73`.
+    /// Both nonstandard: our call in full where a type 4 message can go, both hashed in reports.
     pub fn message_for(&self, t: &Target) -> Option<String> {
         let me = &self.settings.my_call;
+        let them = &t.call;
+        let mine_std = self.my_call_standard();
+        let theirs_std = FtxEncoder::is_standard_call(them);
+        if mine_std && theirs_std {
+            return Some(match t.step {
+                Step::Calling => format!("{} {} {}", them, me, self.settings.grid4()),
+                Step::Report => format!("{} {} {}", them, me, t.sent),
+                Step::RogerReport => format!("{} {} R{}", them, me, t.sent),
+                Step::Rr73 => format!("{} {} RR73", them, me),
+                Step::SeventyThree => format!("{} {} 73", them, me),
+            });
+        }
+        // WSJT-X's t0a (their call hashed, ours in full) and t0b (theirs in full, ours hashed).
+        let t0a = format!("<{them}> {me}");
+        let t0b = format!("{them} <{me}>");
+        // A report goes in a type 1 message: each nonstandard call hashed.
+        let reports = match (mine_std, theirs_std) {
+            (false, true) => t0b.clone(),
+            (true, false) => t0a.clone(),
+            _ => format!("<{them}> <{me}>"),
+        };
+        // A sign-off goes in a type 4 message, the nonstandard call in full (ours, if both are).
+        let signoff = if mine_std { &t0b } else { &t0a };
         Some(match t.step {
-            Step::Calling => format!("{} {} {}", t.call, me, self.settings.grid4()),
-            Step::Report => format!("{} {} {}", t.call, me, t.sent),
-            Step::RogerReport => format!("{} {} R{}", t.call, me, t.sent),
-            Step::Rr73 => format!("{} {} RR73", t.call, me),
-            Step::SeventyThree => format!("{} {} 73", t.call, me),
+            Step::Calling if mine_std => format!("{} {}", t0a, self.settings.grid4()),
+            Step::Calling => t0a,
+            Step::Report => format!("{} {}", reports, t.sent),
+            Step::RogerReport => format!("{} R{}", reports, t.sent),
+            Step::Rr73 => format!("{} RR73", signoff),
+            Step::SeventyThree => format!("{} 73", signoff),
         })
     }
 

@@ -92,4 +92,7 @@ extern "C" {
     ) -> c_int;
     /// Remembers a full callsign so hashed references (<...>) to it can be resolved.
     pub fn qs_remember_call(call: *const c_char);
+    /// 1 if standard (type 1/2) messages carry `call` in full (a standard base call, optionally
+    /// /P or /R); 0 for a nonstandard call, which goes in full only in type 4 messages.
+    pub fn qs_call_is_standard(call: *const c_char) -> c_int;
 }

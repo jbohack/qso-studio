@@ -33,6 +33,8 @@ void qs_decoder_free(qs_decoder_t* d);
 /// A-priori (AP) decoding, as WSJT-X does: what's known about messages worth hearing. `mycall`
 /// enables decoding of weak messages to you (and weak CQs); `dxcall` (may be NULL or "") and
 /// `dx_freq` (<= 0: anywhere) add the station you're working, near its frequency.
+/// Both calls are also looked up first when hashed calls are resolved (by every decoder), so a
+/// hash collision never turns a message to you into one to someone else.
 void qs_set_ap(qs_decoder_t* d, const char* mycall, const char* dxcall, float dx_freq);
 
 /// Decodes one slot: `samples` are 12000 Hz mono audio starting at the slot boundary. Returns the
@@ -50,6 +52,10 @@ int qs_synth(int protocol, const uint8_t* tones, int ntones, float f0, int sampl
 
 /// Remembers a full callsign so hashed references (<...>) to it can be resolved.
 void qs_remember_call(const char* call);
+
+/// 1 if standard messages (type 1/2) carry `call` in full: a standard base call, optionally with
+/// /P or /R. Others (PJ4/K1ABC, YW18FIFA) go in full only in type 4 messages.
+int qs_call_is_standard(const char* call);
 
 #ifdef __cplusplus
 }

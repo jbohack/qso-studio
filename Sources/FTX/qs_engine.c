@@ -35,18 +35,28 @@ static int dm_try(int ft4, void* d, int iters, const uint8_t* b, const uint8_t* 
 // MARK: - Callsign hash table (resolves <...> references), shared by decoding and encoding
 
 #define HASH_SIZE 1024
-typedef struct { char call[12]; uint32_t hash; } hash_entry_t;
+/// `seq`: when the call was last saved (a counter). A 10- or 12-bit hash matches several calls once
+/// a few hundred are known; the latest one heard is the likely one (WSJT-X keeps the last writer).
+typedef struct { char call[12]; uint32_t hash; uint32_t seq; } hash_entry_t;
 static hash_entry_t g_hash[HASH_SIZE]; // hash: 8 MSB age, 22 LSB hash
 static int g_hash_count = 0;
+static uint32_t g_hash_seq = 0;
+/// Our own call and the station we're working (qs_set_ap): looked up before the table, as WSJT-X
+/// checks mycall13 and dxcall13 first, so an RR73 to us never reads as a colliding call.
+typedef struct { char call[12]; uint32_t n22; } hash_pin_t;
+static hash_pin_t g_pin_my, g_pin_dx;
 static qs_mutex_t g_hash_lock = QS_MUTEX_INIT;
+
+static int hash_home(uint32_t n22) { return (int)((((n22 >> 12) & 0x3FFu) * 23u) % HASH_SIZE); }
 
 static void hash_save(const char* call, uint32_t hash)
 {
     qs_mutex_lock(&g_hash_lock);
-    int idx = (int)((((hash >> 12) & 0x3FFu) * 23u) % HASH_SIZE);
+    int idx = hash_home(hash);
     for (int probes = 0; probes < HASH_SIZE && g_hash[idx].call[0] != '\0'; ++probes) {
         if ((g_hash[idx].hash & 0x3FFFFFu) == hash && strcmp(g_hash[idx].call, call) == 0) {
             g_hash[idx].hash &= 0x3FFFFFu; // seen again: age 0
+            g_hash[idx].seq = ++g_hash_seq;
             qs_mutex_unlock(&g_hash_lock);
             return;
         }
@@ -56,6 +66,7 @@ static void hash_save(const char* call, uint32_t hash)
         strncpy(g_hash[idx].call, call, 11);
         g_hash[idx].call[11] = '\0';
         g_hash[idx].hash = hash & 0x3FFFFFu;
+        g_hash[idx].seq = ++g_hash_seq;
         g_hash_count++;
     }
     qs_mutex_unlock(&g_hash_lock);
@@ -65,18 +76,38 @@ static bool hash_lookup(ftx_callsign_hash_type_t type, uint32_t hash, char* call
 {
     uint8_t shift = (type == FTX_CALLSIGN_HASH_10_BITS) ? 12 : (type == FTX_CALLSIGN_HASH_12_BITS ? 10 : 0);
     qs_mutex_lock(&g_hash_lock);
-    int idx = (int)((((hash >> (12 - shift)) & 0x3FFu) * 23u) % HASH_SIZE);
-    for (int probes = 0; probes < HASH_SIZE && g_hash[idx].call[0] != '\0'; ++probes) {
-        if (((g_hash[idx].hash & 0x3FFFFFu) >> shift) == hash) {
-            strcpy(call, g_hash[idx].call);
+    const hash_pin_t* pins[2] = { &g_pin_my, &g_pin_dx };
+    for (int k = 0; k < 2; ++k) {
+        if (pins[k]->call[0] && (pins[k]->n22 >> shift) == hash) {
+            strcpy(call, pins[k]->call);
             qs_mutex_unlock(&g_hash_lock);
             return true;
         }
+    }
+    // Every call with this hash has the same 10 top bits, so the same home slot: they're all in
+    // the probe chain from there to the first empty slot. The most recently saved one wins.
+    int idx = (int)((((hash >> (12 - shift)) & 0x3FFu) * 23u) % HASH_SIZE), best = -1;
+    for (int probes = 0; probes < HASH_SIZE && g_hash[idx].call[0] != '\0'; ++probes) {
+        if (((g_hash[idx].hash & 0x3FFFFFu) >> shift) == hash && (best < 0 || g_hash[idx].seq - g_hash[best].seq < 0x80000000u))
+            best = idx;
         idx = (idx + 1) % HASH_SIZE;
     }
+    if (best >= 0) strcpy(call, g_hash[best].call);
+    else call[0] = '\0';
     qs_mutex_unlock(&g_hash_lock);
-    call[0] = '\0';
-    return false;
+    return best >= 0;
+}
+
+/// Pins our call and the DX call (either may be NULL or "": none).
+static void hash_pin(const char* mycall, const char* dxcall)
+{
+    hash_pin_t my = { { 0 }, 0 }, dx = { { 0 }, 0 };
+    if (mycall && strlen(mycall) < sizeof my.call && ftx_callsign_hash22(mycall, &my.n22)) strcpy(my.call, mycall);
+    if (dxcall && strlen(dxcall) < sizeof dx.call && ftx_callsign_hash22(dxcall, &dx.n22)) strcpy(dx.call, dxcall);
+    qs_mutex_lock(&g_hash_lock);
+    g_pin_my = my;
+    g_pin_dx = dx;
+    qs_mutex_unlock(&g_hash_lock);
 }
 
 /// Ages every entry by one slot; drops those not seen for max_age slots. The table is rebuilt
@@ -91,14 +122,14 @@ static void hash_age(uint8_t max_age)
         if (g_hash[i].call[0] == '\0') continue;
         uint8_t age = (uint8_t)(g_hash[i].hash >> 24);
         if (age > max_age) continue;
-        memcpy(keep[nkeep].call, g_hash[i].call, sizeof keep[nkeep].call);
+        keep[nkeep] = g_hash[i];
         keep[nkeep].hash = (((uint32_t)age + 1u) << 24) | (g_hash[i].hash & 0x3FFFFFu);
         nkeep++;
     }
     memset(g_hash, 0, sizeof g_hash);
     g_hash_count = 0;
     for (int k = 0; k < nkeep; ++k) {
-        int idx = (int)((((keep[k].hash & 0x3FFFFFu) >> 12) & 0x3FFu) * 23u % HASH_SIZE);
+        int idx = hash_home(keep[k].hash & 0x3FFFFFu);
         while (g_hash[idx].call[0] != '\0') idx = (idx + 1) % HASH_SIZE;
         g_hash[idx] = keep[k];
         g_hash_count++;
@@ -116,6 +147,11 @@ void qs_remember_call(const char* call)
     ftx_message_t msg;
     ftx_message_init(&msg);
     ftx_message_encode(&msg, &g_hash_if, text); // saves the call's hash as a side effect
+}
+
+int qs_call_is_standard(const char* call)
+{
+    return call && ftx_callsign_is_standard(call);
 }
 
 // MARK: - Decoding
@@ -158,20 +194,31 @@ static int ap_template(const char* text, int nbits, uint8_t* bits, uint8_t* mask
     return 1;
 }
 
+/// A call as type 1 messages carry it: in full if standard, else hashed ("<PJ4/K1ABC>").
+static void ap_call(char* out, size_t size, const char* call)
+{
+    snprintf(out, size, ftx_callsign_is_standard(call) ? "%s" : "<%s>", call);
+}
+
 void qs_set_ap(qs_decoder_t* d, const char* mycall, const char* dxcall, float dx_freq)
 {
     if (!d) return;
-    char t[64];
+    char t[64], my[24], dx[24];
     memset(d->ap_ok, 0, sizeof(d->ap_ok));
     d->ap_my[0] = d->ap_dx[0] = 0;
+    // Hashed calls to us (and from the DX) resolve to them first.
+    hash_pin(mycall, dxcall);
     d->ap_ok[0] = ap_template("CQ K1ABC FN42", 29, d->ap_bits[0], d->ap_mask[0]);
     if (mycall && *mycall && strlen(mycall) < sizeof(d->ap_my)) {
-        snprintf(t, sizeof t, "%s K1ABC FN42", mycall);
-        if (strcmp(mycall, "K1ABC") == 0) snprintf(t, sizeof t, "%s W9XYZ FN42", mycall);
+        // A nonstandard call of ours reaches us hashed: "<KD0TST/4> K1ABC -05".
+        ap_call(my, sizeof my, mycall);
+        snprintf(t, sizeof t, "%s K1ABC FN42", my);
+        if (strcmp(mycall, "K1ABC") == 0) snprintf(t, sizeof t, "%s W9XYZ FN42", my);
         d->ap_ok[1] = ap_template(t, 29, d->ap_bits[1], d->ap_mask[1]);
         if (d->ap_ok[1]) strcpy(d->ap_my, mycall);
         if (d->ap_ok[1] && dxcall && *dxcall && strlen(dxcall) < sizeof(d->ap_dx)) {
-            snprintf(t, sizeof t, "%s %s FN42", mycall, dxcall);
+            ap_call(dx, sizeof dx, dxcall);
+            snprintf(t, sizeof t, "%s %s FN42", my, dx);
             d->ap_ok[2] = ap_template(t, 58, d->ap_bits[2], d->ap_mask[2]);
             if (d->ap_ok[2]) strcpy(d->ap_dx, dxcall);
         }
@@ -179,23 +226,27 @@ void qs_set_ap(qs_decoder_t* d, const char* mycall, const char* dxcall, float dx
     d->ap_dx_freq = dx_freq;
 }
 
+/// `text` starts with `call`, bracketed or not (a nonstandard call is sent hashed and decodes as
+/// <W1AW/4>), then a space or the end. Returns what follows it, or NULL.
+static const char* starts_with_call(const char* text, const char* call)
+{
+    int br = *text == '<';
+    const char* p = text + br;
+    size_t m = strlen(call);
+    if (m == 0 || strncmp(p, call, m) != 0) return NULL;
+    p += m;
+    if (br && *p++ != '>') return NULL;
+    if (*p != ' ' && *p != 0) return NULL;
+    return *p ? p + 1 : p;
+}
+
 /// The decoded text fits what AP assumed (guards against false AP decodes).
 static int ap_consistent(int type, const char* text, const char* my, const char* dx)
 {
     if (type == 1) return strncmp(text, "CQ ", 3) == 0;
-    size_t n = strlen(my);
-    if (strncmp(text, my, n) != 0 || text[n] != ' ') return 0;
-    if (type == 3) {
-        // A compound DX call (W1AW/4) is sent hashed and decodes as <W1AW/4>.
-        const char* p = text + n + 1;
-        int br = *p == '<';
-        p += br;
-        size_t m = strlen(dx);
-        if (strncmp(p, dx, m) != 0) return 0;
-        p += m;
-        if (br && *p++ != '>') return 0;
-        if (*p != ' ' && *p != 0) return 0;
-    }
+    const char* p = starts_with_call(text, my);
+    if (!p) return 0;
+    if (type == 3 && !starts_with_call(p, dx)) return 0;
     return 1;
 }
 
@@ -597,6 +648,9 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
         ftx_message_offsets_t o;
         if (ftx_message_decode(&r->msg, &g_hash_if, chk, &o) != FTX_MESSAGE_RC_OK) continue;
         if (!ap_consistent(type, chk, d->ap_my, d->ap_dx)) continue;
+        // "CQ" was assumed, the rest found: noise that passes the CRC reads as an impossible call
+        // or exchange (as for OSD).
+        if (type == 1 && !plausible_osd(chk)) continue;
         r->ok = 1;
         r->ap = type;
         return;
@@ -780,11 +834,14 @@ int qs_synth(int protocol, const uint8_t* tones, int ntones, float f0, int sampl
         out[k] = (float)sin(phi);
         phi = fmod(phi + dphi[k + n_spsym], 2 * M_PI);
     }
-    int n_ramp = ft2 ? n_spsym : n_spsym / 8;        // soft start and end: no key clicks
+    // Soft start and end: no key clicks. FT4 and FT2 shape their whole first and last (ramp)
+    // symbols, as WSJT-X's gen_ft4wave does; FT8 the first and last eighth of a symbol.
+    int whole = ft2 || ft4;
+    int n_ramp = whole ? n_spsym : n_spsym / 8;
     for (int i = 0; i < n_ramp; ++i) {
         float env = (1 - cosf((float)(2 * M_PI * i / (2 * n_ramp)))) / 2;
         out[i] *= env;
-        if (ft2) {
+        if (whole) {
             float end = (1 + cosf((float)(M_PI * i / n_ramp))) / 2;
             out[n_wave - n_ramp + i] *= end;
         } else {

@@ -309,6 +309,15 @@ impl FtxEncoder {
         out
     }
 
+    /// Whether standard FT8/FT4 messages carry `call` in full: a standard base call, optionally
+    /// with /P or /R. A nonstandard call (`PJ4/K1ABC`, `YW18FIFA`) goes in full only in WSJT-X's
+    /// type 4 messages (`CQ PJ4/K1ABC`, `<K1ABC> PJ4/K1ABC RR73`), hashed (`<PJ4/K1ABC>`) in the
+    /// others.
+    pub fn is_standard_call(call: &str) -> bool {
+        // SAFETY: NUL-terminated string, only read.
+        c_upper(call).is_some_and(|c| unsafe { ffi::qs_call_is_standard(c.as_ptr()) } != 0)
+    }
+
     /// Lets hashed calls (`<K1ABC>`) be resolved and sent.
     pub fn remember(call: &str) {
         if let Some(c) = c_upper(call) {

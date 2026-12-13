@@ -122,6 +122,14 @@ ftx_message_type_t ftx_message_get_type(const ftx_message_t* msg);
 /// Alternatively, ftx_message_encode_std() itself fails when one of the callsigns cannot be packed this way.
 int32_t pack_basecall(const char* callsign, int length);
 
+/// QSO Studio: whether type 1/2 messages can carry this call in full (a standard base call,
+/// optionally with /P or /R). Others go in full only in a type 4 message.
+bool ftx_callsign_is_standard(const char* callsign);
+
+/// QSO Studio: the 22-bit hash of a call ("<K1ABC>" hashes K1ABC); its 12- and 10-bit hashes are
+/// the top bits. False if it can't be hashed (3 to 11 characters of A-Z, 0-9, space and '/').
+bool ftx_callsign_hash22(const char* callsign, uint32_t* n22);
+
 /// Pack (encode) a text message, guessing which message type to use and falling back on failure:
 /// if there are 3 or fewer tokens, try ftx_message_encode_std first,
 /// then ftx_message_encode_nonstd if that fails because of a non-standard callsign;
@@ -132,10 +140,15 @@ ftx_message_rc_t ftx_message_encode(ftx_message_t* msg, ftx_callsign_hash_interf
 /// Pack Type 1 (Standard 77-bit message) or Type 2 (ditto, with a "/P" call) message
 /// Rules of callsign validity:
 /// - call_to can be 'DE', 'CQ', 'QRZ', 'CQ_nnn' (three digits), or 'CQ_abcd' (four letters)
-/// - nonstandard calls within <> brackets are allowed, if they don't contain '/'
+/// - a call within <> brackets is sent as its 22-bit hash
+/// - any other call must be standard (optionally /P or /R): a nonstandard call that isn't
+///   bracketed is refused, so that it can go in full in a type 4 message
 ftx_message_rc_t ftx_message_encode_std(ftx_message_t* msg, ftx_callsign_hash_interface_t* hash_if, const char* call_to, const char* call_de, const char* extra);
 
-/// Pack Type 4 (One nonstandard call and one hashed call) message
+/// Pack Type 4 (One nonstandard call and one hashed call) message, as WSJT-X's pack77_4:
+/// "CQ PJ4/K1ABC", "<K1ABC> PJ4/K1ABC RR73" or "PJ4/K1ABC <K1ABC> 73". The bracketed call is
+/// hashed (with neither bracketed, the nonstandard one goes in full). Only RRR, RR73, 73 or
+/// nothing may follow: a grid or report is an error, never dropped.
 ftx_message_rc_t ftx_message_encode_nonstd(ftx_message_t* msg, ftx_callsign_hash_interface_t* hash_if, const char* call_to, const char* call_de, const char* extra);
 
 /// Pack plain text, up to 13 characters

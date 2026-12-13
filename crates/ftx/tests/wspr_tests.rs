@@ -46,6 +46,18 @@ fn validates_type_one_station_fields() {
     );
 }
 
+/// The beacon fades in and out over 10 ms (a raised cosine): no step at either end.
+#[test]
+fn beacon_ramps_up_and_down() {
+    let a = encode("K1ABC", "FN42", 37, 1500.0, RATE as f64).unwrap();
+    let ramp = RATE / 100;
+    let peak = |s: &[f32]| s.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(a[0].abs() < 0.001 && a[a.len() - 1].abs() < 0.001);
+    assert!(peak(&a[..ramp / 10]) < 0.03, "{}", peak(&a[..ramp / 10]));
+    assert!(peak(&a[a.len() - ramp / 10..]) < 0.03);
+    assert!(peak(&a[ramp..2 * ramp]) > 0.75, "full amplitude after the ramp");
+}
+
 fn mix(slot: &mut [f32], call: &str, grid: &str, dbm: i32, hz: f64, start: f64, gain: f32) {
     let audio = encode(call, grid, dbm, hz, RATE as f64).unwrap();
     let start = (start * RATE as f64).round() as usize;
