@@ -851,8 +851,8 @@ a.qrz:hover, a.qrz:focus-visible { color: var(--accent); text-decoration: underl
 #awardContext .award-evidence { max-height: 240px; overflow: auto; }
 #awardContext summary { cursor: pointer; }
 .award-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
-.award-filters label, .award-download label { display: flex; flex-direction: column; gap: 4px; font-size: .88em; font-weight: 600; min-width: 0; }
-.award-filters select, .award-filters input, .award-download input {
+.award-filters label, .award-credential-grid label { display: flex; flex-direction: column; gap: 4px; font-size: .88em; font-weight: 600; min-width: 0; }
+.award-filters select, .award-filters input, .award-credential-grid input {
   width: 100%; min-height: 44px; min-width: 0; margin: 0; padding: 6px 9px; font-size: 16px;
   background: var(--card2); border: 1px solid var(--line); border-radius: 8px;
 }
@@ -876,17 +876,41 @@ a.qrz:hover, a.qrz:focus-visible { color: var(--accent); text-decoration: underl
 .award-contacts li span:not(.award-qsl) { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
 .award-settings > p:first-child { margin-top: 0; }
 .award-settings [role=status]:not(:empty) { margin-top: 8px; }
+.award-settings [role=status].warn { color: var(--warn); }
 .award-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.award-download, .award-preview { margin-top: 12px; }
+.award-totals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.award-totals > div { display: grid; justify-items: start; align-content: start; gap: 3px; padding: 10px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--card2); }
+.award-totals strong { font-size: clamp(1.1em, 4vw, 1.4em); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.award-totals span { color: var(--muted); font-size: .83em; overflow-wrap: anywhere; }
+.award-gains { color: var(--good); font-weight: 600; }
+.award-sync { border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.award-sync p { margin: 0 0 6px; }
+.award-sync p:empty { display: none; }
+.award-option { display: flex; align-items: center; gap: 8px; min-height: 36px; width: fit-content; }
+.award-option input { accent-color: var(--accent); flex: 0 0 auto; width: 16px; height: 16px; margin: 0; }
+.award-download, .award-preview, .award-account, .award-file-import, .award-exclusion-details { margin-top: 12px; }
+.award-account summary, .award-exclusion-details summary { cursor: pointer; min-height: 32px; align-content: center; }
+.award-account .award-download { margin-top: 4px; }
+.award-file-import p { margin: 0 0 8px; }
+.award-exclusion-details > ul { padding-inline-start: 22px; }
+.award-exclusions { list-style: none; margin: 0; padding: 0; max-height: min(50vh, 340px); overflow: auto; }
+.award-exclusions li { border-top: 1px solid var(--line); padding: 8px 4px; overflow-wrap: anywhere; }
+.award-exclusions span { display: block; margin-top: 3px; color: var(--muted); font-size: .9em; }
+.award-exclusions p { margin: 4px 0 0; }
+@media (pointer: coarse) {
+  .award-option, .award-account summary, .award-exclusion-details summary { min-height: 44px; }
+}
 .award-download fieldset, .award-preview { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-inline: 0; min-width: 0; }
 .award-download legend, .award-preview h5 { font-size: .95em; font-weight: 650; }
 .award-download p, .award-preview h5 { margin: 0 0 8px; }
+.award-download .award-action-help { margin: 8px 0 0; }
 .award-credential-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr)); gap: 8px; margin-bottom: 8px; }
 .award-preview dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 16px; margin-block: 8px; }
 .award-preview dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; font-weight: 650; }
 :root:not(.desk) .award-tabs button { min-height: 44px; }
 .desk .award-filters { grid-template-columns: repeat(3, minmax(105px, 1fr)) minmax(140px, 2fr); }
-.desk .award-filters select, .desk .award-filters input, .desk .award-download input { font-size: 13px; min-height: 30px; }
+.desk .award-filters select, .desk .award-filters input, .desk .award-credential-grid input { font-size: 13px; min-height: 30px; }
 .desk .award-cards { display: none; }
 .desk .award-table-wrap {
   display: block; max-height: min(62vh, 680px); overflow: auto;

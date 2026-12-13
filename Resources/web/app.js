@@ -101,6 +101,7 @@ async function getJSON(path, ms = 6000) {
 let toastTimer = 0;
 function toast(msg) {
   const t = $("toast");
+  delete t.dataset.lotw;
   t.textContent = msg; t.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (t.hidden = true), 3200);
@@ -121,7 +122,7 @@ async function act(action, value = null, confirm = null, report = toast) {
     return false;
   }
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), ["awardDownload", "catalogImport"].includes(action) ? 35000 : 8000);
+  const timer = setTimeout(() => ctl.abort(), ["awardDownload", "awardSync", "catalogImport"].includes(action) ? 35000 : 8000);
   try {
     const r = await fetch("/api/action", {
       method: "POST", cache: "no-store", signal: ctl.signal,
@@ -317,8 +318,10 @@ async function refreshState() {
       clearWsprData();
     }
     if (atlasAccessChanged) clearPrivateAtlasState();
+    if (atlasAccessChanged && !privacyChanged) clearPrivateAwardState();
     if (newGoalNotice && !s.privacy && !s.swrAlert && !s.notice && $("toast").hidden) toast(s.goal.notice);
     setOffline(false);
+    renderLotwNotice(s);
   } catch {
     checkOffline();
     return;
@@ -344,6 +347,7 @@ function setOffline(off) {
   document.body.classList.toggle("stale", off);
   sheetUpdate?.();
   if (page === "goals") renderGoals();
+  if (page === "settings") renderAwardSettings();
   if (page === "prop" && propView === "scout") renderScout();
   if (page === "prop" && propView === "station") renderPaths();
   if (page === "wspr") renderWspr();
@@ -2856,13 +2860,15 @@ let awardSubview = (awardViewLink || pref("statsView", "overview")) === "awards"
 let awardData = null, awardDataKey = "", awardLoadSeq = 0, awardDetailSeq = 0;
 let awardMessage = "", awardMessageError = false, awardBusy = false;
 let awardDetailSheet = false, awardLoadFailed = false, awardWriteKey = "";
+let awardForm = null, awardDataStation = "", lastLotwNotice = "";
 const awardStates = { unworked: "Unworked", worked: "Worked", confirmed: "Confirmed", review: "Review" };
 const awardEvidenceNote = {
   entity: "Award eligibility depends on the entity and contact date.",
   state: "Official Worked All States review includes operating-location eligibility.",
   grid: "Counts valid four-character grid squares in the selected scope.",
 };
-const awardKey = () => JSON.stringify([S?.versions.awards, S?.versions.log, S?.versions.settings, S?.privacy, S?.local]);
+const awardKey = () => JSON.stringify([S?.versions.awards, S?.versions.log, S?.versions.settings, S?.station, S?.privacy, S?.local]);
+const awardStationKey = () => JSON.stringify([S?.station?.call, S?.station?.grid]);
 const awardMode = () => $("awardMode").value;
 const awardScopeKey = () => JSON.stringify([awardKey(), page, page === "stats" ? awardMode() : "all"]);
 const awardButton = (label, onclick, disabled = false, primary = false) => h("button", {
@@ -2878,13 +2884,14 @@ function invalidateAwardView() {
   awardDataKey = "";
   delete seen.awards;
   if (awardDetailSheet && sheetDone) closeSheet(false);
-  const credentials = $("awardSettings").querySelector("form");
-  if (credentials) credentials.reset();
+  if (awardForm) awardForm.form.reset();
+  awardForm = null;
 }
 
 function clearPrivateAwardState() {
   invalidateAwardView();
   awardData = null;
+  awardDataStation = "";
   awardMessage = "";
   awardWriteKey = "";
   for (const id of ["awardContext", "awardSummary", "awardMatrix", "awardSettings", "statsBody", "logList"]) {
@@ -2894,6 +2901,12 @@ function clearPrivateAwardState() {
   }
   $("logCaption").textContent = "";
   $("awardSearch").value = "";
+  const notice = $("toast");
+  if (notice.dataset.lotw) {
+    notice.hidden = true;
+    notice.textContent = "";
+    delete notice.dataset.lotw;
+  }
   delete seen.log;
   delete seen.stats;
 }
@@ -2930,19 +2943,20 @@ $("awardMode").addEventListener("change", () => {
 $("awardSearch").addEventListener("input", renderAwards);
 
 async function loadAwards() {
-  const seq = ++awardLoadSeq, key = awardScopeKey();
+  const seq = ++awardLoadSeq, key = awardScopeKey(), station = awardStationKey();
   const mode = page === "stats" ? awardMode() : "all";
   try {
     const data = await getJSON(mode === "all" ? "/api/awards" : "/api/awards?" + new URLSearchParams({ mode }));
-    if (seq !== awardLoadSeq || key !== awardScopeKey()) return false;
+    if (seq !== awardLoadSeq || key !== awardScopeKey() || station !== awardStationKey()) return false;
     awardData = data;
     awardDataKey = key;
+    awardDataStation = station;
     awardLoadFailed = false;
     if (page === "stats") renderAwards();
     if (page === "settings") renderAwardSettings();
     return true;
   } catch {
-    if (seq !== awardLoadSeq || key !== awardScopeKey()) return false;
+    if (seq !== awardLoadSeq || key !== awardScopeKey() || station !== awardStationKey()) return false;
     delete seen.awards;
     awardLoadFailed = true;
     if (page === "stats") renderAwards();
@@ -3147,27 +3161,65 @@ async function showAwardCell(program, row, band) {
   });
 }
 
-function canWriteAwards(data) {
-  return S?.local && loopbackPage && !S.privacy && !S.swrAlert && $("offline").hidden && !document.body.classList.contains("stale")
-    && data?.local && !data.hidden && !data.loading && !data.readOnly && !data.busy && typeof data.revision === "string"
-    && awardDataKey === awardScopeKey();
+function awardGainLabels(gains) {
+  return [
+    [gains?.confirmations, "confirmation"], [gains?.entities, "DXCC entity", "DXCC entities"],
+    [gains?.states, "US state"], [gains?.grids, "grid square"],
+  ].filter(([count]) => Number.isSafeInteger(count) && count > 0).map(([count, singular, many]) =>
+    `${count.toLocaleString()} new ${count === 1 ? singular : many || singular + "s"}`);
+}
+
+function renderLotwNotice(state) {
+  const notice = state.lotwNotice;
+  if (!state.local || !loopbackPage || state.privacy || !notice?.id || notice.id === lastLotwNotice) return;
+  if (state.swrAlert || !$("toast").hidden) return;
+  lastLotwNotice = notice.id;
+  const labels = awardGainLabels(notice);
+  if (labels.length) {
+    toast(join("LoTW", ...labels));
+    $("toast").dataset.lotw = "1";
+  }
+}
+
+function awardActionEnabled(action, data) {
+  if (!S?.local || !loopbackPage || S.privacy || S.swrAlert || !$("offline").hidden
+      || document.body.classList.contains("stale") || page !== "settings"
+      || !data?.local || data.hidden || data.busy || data.previewLoading || awardBusy
+      || typeof data.revision !== "string" || awardDataKey !== awardScopeKey()) return false;
+  if (action === "awardOpenImports") return true;
+  if (action === "awardForget") return data.sync?.saved === true;
+  if (action === "awardAuto" && data.sync?.automatic) return true;
+  if (action === "awardCancelImport") return !!data.preview;
+  if (data.readOnly || data.loading || data.available === false) return false;
+  if (action === "awardApplyImport") {
+    return data.preview?.revision === data.revision && data.preview?.canApply !== false;
+  }
+  if (action === "awardSync") return data.downloadEnabled === true && !data.simulated && !data.preview;
+  if (action === "awardDownload") return data.downloadEnabled === true && !data.simulated;
+  if (action === "awardAuto") return data.sync?.saved === true && data.sync.available === true && !data.simulated;
+  return true;
 }
 
 async function writeAwards(action, payload, pending, done) {
-  if (awardBusy || !canWriteAwards(awardData)) return;
+  if (!awardActionEnabled(action, awardData)) return;
+  const station = awardStationKey();
   const key = awardWriteKey = awardScopeKey();
   awardBusy = true;
   awardMessage = pending;
   awardMessageError = false;
   renderAwardSettings();
   let message = done;
-  const succeeded = await act(action, payload == null ? null : JSON.stringify(payload), null, (msg, ok) => {
-    // Download diagnostics come from the server only after sanitization. Keep provider and
-    // transport errors generic in the UI as well.
-    message = action === "awardDownload" && !ok ? "LoTW could not stage a preview. Check the credentials and date, then retry." : msg;
+  const succeeded = await act(action, payload == null ? null : JSON.stringify(payload), null, (msg) => {
+    // The award actions return server-generated messages. Provider responses and credentials
+    // are never included in those messages.
+    message = msg;
   });
   awardBusy = false;
-  if (awardWriteKey !== key || page !== "settings" || S.privacy) return;
+  if (awardWriteKey !== key || page !== "settings" || S.privacy || station !== awardStationKey()) return;
+  if (succeeded && action === "awardForget" && awardForm) {
+    awardForm.form.reset();
+    awardForm = null;
+  }
   awardMessage = message;
   awardMessageError = !succeeded;
   // An action may have succeeded even if the browser timed out. Refresh before another write.
@@ -3177,82 +3229,215 @@ async function writeAwards(action, payload, pending, done) {
   await loadAwards();
 }
 
+function syncLoTW(values = {}) {
+  if (!values.login && !awardData?.sync?.available) return;
+  return writeAwards("awardSync", { ...values, expectedRevision: awardData?.revision },
+    "Downloading and applying confirmations…", "LoTW confirmations synchronized.");
+}
+
+function buildAwardForm(station) {
+  const initialSince = "2000-01-01";
+  const login = h("input", { type: "text", maxlength: "128", required: true, autocomplete: "off",
+    spellcheck: "false", autocapitalize: "none" });
+  const password = h("input", { type: "password", maxlength: "512", required: true, autocomplete: "off" });
+  const since = h("input", { type: "date", required: true, value: initialSince, "aria-describedby": "awardDateHelp" });
+  const remember = h("input", { type: "checkbox", autocomplete: "off" });
+  const rememberLabel = h("label", { class: "award-option" }, remember, "Remember in system credential manager when I choose Sync now");
+  const credentialHelp = h("p", { class: "award-meta", id: "awardDateHelp",
+    text: "Use your LoTW website login. The date filters when LoTW confirmed the contact." });
+  const replacement = h("p", { class: "award-meta", hidden: true,
+    text: "Saving this login replaces the credentials for this callsign and grid and turns automatic sync off." });
+  const download = h("button", { type: "submit", class: "btn", value: "preview", "data-award-action": "awardDownload" },
+    "Download preview");
+  const sync = h("button", { type: "submit", class: "btn primary", value: "sync", "data-award-action": "awardSync" }, "Sync now");
+  const form = h("form", { class: "award-download", autocomplete: "off", onsubmit: (event) => {
+    event.preventDefault();
+    const direct = event.submitter?.value === "sync";
+    if (!awardActionEnabled(direct ? "awardSync" : "awardDownload", awardData)) return;
+    const values = { login: login.value.trim(), password: password.value, since: since.value };
+    if (!values.login || !values.password || !values.since) return;
+    const saveLogin = !remember.disabled && remember.checked;
+    password.value = "";
+    remember.checked = false;
+    if (direct) {
+      void syncLoTW({ ...values, remember: saveLogin });
+    } else {
+      void writeAwards("awardDownload", { ...values, expectedRevision: awardData.revision },
+        "Downloading and checking the LoTW report…", "LoTW preview ready.");
+    }
+  } }, h("fieldset", null,
+    h("legend", { text: "Download from LoTW" }), credentialHelp,
+    h("div", { class: "award-credential-grid" },
+      h("label", null, "LoTW username", login),
+      h("label", null, "Password", password),
+      h("label", null, "Confirmed since (UTC)", since)),
+    rememberLabel, replacement,
+    h("div", { class: "award-actions" }, download, sync),
+    h("p", { class: "award-meta award-action-help", text: "Sync now applies matches immediately. Download preview lets you review them first." })));
+  remember.addEventListener("change", () => {
+    replacement.hidden = !remember.checked || awardData?.sync?.saved !== true;
+  });
+  return { station, form, since, remember, rememberLabel, replacement, defaultSince: initialSince };
+}
+
+function updateAwardForm(form, data) {
+  const { since, remember, rememberLabel, replacement } = form;
+  const today = new Date().toISOString().slice(0, 10);
+  if (since.max !== today) since.max = today;
+  const suggested = data.sync?.since;
+  if (suggested && suggested <= since.max && since.value === form.defaultSince) since.value = suggested;
+  form.defaultSince = suggested || form.defaultSince;
+  const vault = data.sync?.available === true;
+  rememberLabel.hidden = !vault;
+  remember.disabled = !vault;
+  if (!vault) remember.checked = false;
+  replacement.hidden = !remember.checked || !data.sync?.saved;
+}
+
+async function loadAwardExclusions(event) {
+  const box = event.currentTarget, list = box.lastElementChild, key = awardScopeKey();
+  if (!box.open || !box.isConnected || !S?.local || !loopbackPage || S.privacy || awardDataKey !== key) return;
+  list.textContent = "Loading excluded contacts…";
+  const current = () => box.open && box.isConnected && page === "settings" && S?.local && !S.privacy
+    && awardDataKey === key && awardScopeKey() === key;
+  try {
+    const result = await getJSON("/api/awards?exclusions=1");
+    if (!current() || result.hidden) return;
+    list.replaceChildren(
+      h("p", { class: "award-meta", text: join(result.count ? plural(result.count, "excluded record") : "No excluded contacts",
+        result.truncated ? `First ${result.entries.length} shown` : "") }));
+    if (!result.entries.length) return;
+    list.append(h("ul", { class: "award-exclusions" }, result.entries.map((row) =>
+      h("li", null,
+        h("strong", { text: row.call || "Unknown contact" }),
+        h("span", { text: join(row.band, row.mode, awardTimestamp(row.utc)) }),
+        h("span", { text: join(row.source, row.stationCall, row.stationGrid) }),
+        h("p", { text: row.reason })))));
+  } catch {
+    if (current()) list.textContent = "Couldn’t load excluded contacts. Reopen to retry.";
+  }
+}
+
 function renderAwardSettings() {
   const root = $("awardSettings");
-  const data = awardDataKey === awardScopeKey() ? awardData : null;
-  const ready = canWriteAwards(data);
+  const key = awardScopeKey(), station = awardStationKey();
+  const data = awardDataStation === station ? awardData : null;
   const stage = data?.preview;
   const staleStage = stage && stage.revision !== data.revision;
   const usableStage = stage && !staleStage && stage.canApply !== false;
-  const pending = awardBusy || data?.busy || data?.previewLoading;
   const offline = !$("offline").hidden || document.body.classList.contains("stale");
-  const restricted = !S?.local || !loopbackPage ? "Preview and apply confirmations on the station computer."
+  const restricted = !S?.local || !loopbackPage ? "Manage confirmations on the station computer."
     : S.privacy || data?.hidden ? "Confirmation import is hidden in Privacy mode."
     : offline ? "Waiting for the station to reconnect…"
-    : awardLoadFailed ? "Couldn't load LoTW confirmations. Retrying…" : "";
-  const signature = JSON.stringify([restricted, stage, usableStage, data?.previewLoading, data?.simulated, data?.downloadEnabled,
-    data?.error, data?.lastUpdateUtc, data?.issues || [], data?.loading, data?.revision != null, data?.readOnly]);
+    : awardLoadFailed ? "Couldn’t load LoTW confirmations. Retrying…" : "";
+  if (awardForm && (awardForm.station !== station || !loopbackPage || !S?.local || S.privacy)) {
+    awardForm.form.reset();
+    awardForm = null;
+    awardMessage = "";
+    awardWriteKey = "";
+  }
+  const focused = awardForm?.form.contains(document.activeElement) ? document.activeElement : null;
+  const hadSavedFormOpen = root.querySelector("[data-award-login]")?.open === true;
+  const hadExclusionsOpen = root.querySelector("[data-award-exclusions]")?.open === true;
+  const exclusionKey = data?.excluded && awardDataKey === key ? key : "";
+  const signature = JSON.stringify([restricted, station, stage, usableStage, data?.simulated, data?.downloadEnabled,
+    data?.error, data?.lastUpdateUtc, data?.issues, data?.excluded, exclusionKey, data?.readOnly, data?.available,
+    data?.scope, data?.totals, data?.sync]);
   fill(root, signature, () => {
     const title = h("h4", { text: "LoTW confirmations", tabindex: "-1" });
     if (restricted) return [title, h("div", { class: "card", text: restricted })];
-    const last = awardTimestamp(data?.lastUpdateUtc);
+    if (!data) return [title, h("div", { class: "card", text: "Loading station confirmations…" })];
+    const saved = data.sync?.saved === true;
+    const last = awardTimestamp(data.lastUpdateUtc);
+    const lastSync = awardTimestamp(data.sync?.lastUtc), nextSync = awardTimestamp(data.sync?.nextUtc);
+    const scope = join(data.scope?.call, data.scope?.grid);
+    const totals = data.totals;
+    const gains = awardGainLabels(data.sync?.gains);
     const stats = stage ? [
       ["Matched", stage.matched], ["Unchanged", stage.unchanged], ["Updated", stage.updated],
       ["Unmatched", stage.unmatched], ["Ambiguous", stage.ambiguous], ["Invalid", stage.invalid],
     ] : [];
     const run = (action, payload, pending, done) => () => writeAwards(action, payload, pending, done);
-    const login = h("input", { type: "text", maxlength: "64", required: true, autocomplete: "off",
-      autocapitalize: "characters", spellcheck: "false" });
-    const password = h("input", { type: "password", maxlength: "128", required: true, autocomplete: "off" });
-    const since = h("input", { type: "date", required: true, max: new Date().toISOString().slice(0, 10) });
-    const download = data?.downloadEnabled === true && !data.simulated ? h("form", {
-      class: "award-download", autocomplete: "off", onsubmit: (event) => {
-        event.preventDefault();
-        if (!canWriteAwards(awardData) || awardBusy || awardData.downloadEnabled !== true || awardData.simulated) return;
-        const values = { login: login.value.trim(), password: password.value, since: since.value, expectedRevision: awardData.revision };
-        password.value = "";
-        if (!values.login || !values.password || !values.since) return;
-        writeAwards("awardDownload", values, "Downloading and checking the LoTW report…", "LoTW report requested.");
-      },
-    }, h("fieldset", null,
-      h("legend", { text: "Download from LoTW" }),
-      h("p", { text: "Enter the earliest confirmation date to include. Your password is used for this request." }),
-      h("div", { class: "award-credential-grid" },
-        h("label", null, "LoTW username", login), h("label", null, "Password", password),
-        h("label", null, "Confirmed since (UTC)", since)),
-      h("button", { type: "submit", class: "btn", "data-award-write": true }, "Download preview"))) : null;
+    const button = (action, label, onClick, primary = false) => {
+      const result = awardButton(label, onClick, false, primary);
+      result.dataset.awardAction = action;
+      return result;
+    };
+    const automatic = data.sync?.automatic === true;
+    const savedSync = button("awardSync", "Sync now", () => syncLoTW(), true);
+    savedSync.dataset.awardSavedSync = "1";
+    const syncControls = saved ? h("section", { class: "award-sync", "aria-label": "Saved LoTW login" },
+      h("p", { text: `LoTW login saved for ${scope || "this callsign and grid"}.` }),
+      h("p", { class: "award-meta", text: join(lastSync ? "Last sync " + lastSync : "",
+        nextSync && automatic ? "Next check " + nextSync : "",
+        data.sync?.since ? "Next download starts " + data.sync.since + " UTC" : "") }),
+      h("div", { class: "award-actions" },
+        savedSync,
+        button("awardForget", "Forget saved login", () => writeAwards("awardForget", { expectedRevision: awardData?.revision },
+          "Removing saved login…", "Saved login removed."))),
+      h("label", { class: "award-option" },
+        h("input", { type: "checkbox", checked: automatic, "data-award-action": "awardAuto", onchange: (event) => {
+          const enabled = event.target.checked;
+          event.target.checked = automatic;
+          void writeAwards("awardAuto", { expectedRevision: awardData?.revision, enabled },
+            enabled ? "Enabling automatic sync…" : "Disabling automatic sync…",
+            enabled ? "Automatic sync enabled." : "Automatic sync disabled.");
+        } }), "Automatically sync every 6 hours while QSO Studio is open and idle")) : null;
+    let download = null;
+    if (data.downloadEnabled && !data.simulated) {
+      awardForm ??= buildAwardForm(station);
+      download = saved ? h("details", { class: "award-account", "data-award-login": true, open: hadSavedFormOpen },
+        h("summary", { text: "Use a different LoTW login or date" }), awardForm.form) : awardForm.form;
+    }
     return [title, h("div", { class: "card award-settings" },
-      h("p", { text: last ? "Last successful update · " + last : "No confirmation report has been applied." }),
-      h("p", { text: "Place a downloaded LoTW confirmation report named lotw.adi in the imports folder, then preview its matches." }),
-      h("div", { class: "award-actions", "data-award-controls": true },
-        awardButton("Open imports folder", run("awardOpenImports", null, "Opening imports…", "Imports folder opened.")),
-        awardButton("Preview import", run("awardPreviewImport", null, "Checking the report…", "Import preview ready."))),
-      download,
-      data?.simulated ? h("p", { class: "award-meta", text: "LoTW download is unavailable in a dry run. You can preview a local report." }) : null,
-      data?.readOnly ? awardNotice("Confirmation evidence is read-only. Restore the evidence file before importing reports.") : null,
+      totals ? h("div", { class: "award-totals", "aria-label": "Station confirmation summary" },
+        h("div", null, h("strong", { text: totals.worked.toLocaleString() }), h("span", { text: "Worked" })),
+        h("div", null, h("strong", { text: totals.confirmed.toLocaleString() }), h("span", { text: "Confirmed" })),
+        h("div", null, h("strong", { text: totals.worked ? totals.percent.toLocaleString() + "%" : "—" }),
+          h("span", { text: "Confirmation rate" }))) : null,
+      h("p", { class: "award-meta", text: join(scope, last ? "Last applied " + last : "No confirmation report applied") }),
+      gains.length ? h("p", { class: "award-gains", text: join("Last update", ...gains) }) : null,
+      syncControls, download,
+      data.downloadEnabled && data.sync?.available === false
+        ? h("p", { class: "award-meta", text: "System credential storage is unavailable. You can use your LoTW login for a single request." }) : null,
+      data.simulated ? h("p", { class: "award-meta", text: "In a dry run, use Preview import to check a local report." }) : null,
+      data.readOnly ? awardNotice("Confirmation evidence is read-only. Restore the evidence file before importing reports.") : null,
       h("div", { "data-award-message": true, role: "status", class: "award-meta" }),
-      data?.error ? awardNotice(data.error) : null,
+      data.error ? awardNotice(data.error) : null,
       stage ? h("section", { class: "award-preview", "aria-label": "LoTW import preview" },
         h("h5", { text: "Review matches" }), h("dl", null, stats.flatMap(([label, value]) =>
           [h("dt", { text: label }), h("dd", { text: value ?? "—" })])),
-        h("p", { text: "Unmatched and ambiguous reports can be checked again when the station log changes." }),
+        h("p", { text: "Unmatched and ambiguous reports can be checked again when the station log changes. Apply or discard this preview before syncing." }),
         staleStage ? awardNotice("The log or scope changed. Preview the report again before applying.")
           : !usableStage ? awardNotice("This report has no eligible confirmation evidence to apply.") : null,
-        h("div", { class: "award-actions", "data-award-controls": true },
-          awardButton("Apply confirmations", run("awardApplyImport", { id: stage.id, revision: stage.revision },
-            "Saving confirmations…", "Confirmations applied."), !usableStage, true),
-          awardButton("Discard preview", run("awardCancelImport", null, "Discarding preview…", "Preview discarded.")))) : null,
-      data?.issues?.length ? h("details", null, h("summary", { text: "Review exclusions" }), h("ul", null,
-        data.issues.map((issue) => h("li", { text: issue })))) : null)];
+        h("div", { class: "award-actions" },
+          button("awardApplyImport", "Apply confirmations", run("awardApplyImport", { id: stage.id, revision: stage.revision },
+            "Saving confirmations…", "Confirmations applied."), true),
+          button("awardCancelImport", "Discard preview", run("awardCancelImport", null, "Discarding preview…", "Preview discarded.")))) : null,
+      h("div", { class: "award-file-import" },
+        h("p", { text: "To import manually, save an LoTW confirmation report named lotw.adi in the imports folder." }),
+        h("div", { class: "award-actions" },
+          button("awardOpenImports", "Open imports folder", run("awardOpenImports", null, "Opening imports…", "Imports folder opened.")),
+          button("awardPreviewImport", "Preview import", run("awardPreviewImport", null, "Checking the report…", "Import preview ready.")))),
+      data.excluded || data.issues?.length ? h("details", { class: "award-exclusion-details", "data-award-exclusions": true,
+        open: hadExclusionsOpen, ontoggle: data.excluded ? loadAwardExclusions : null },
+        h("summary", { text: data.excluded ? `Review exclusions (${data.excluded.toLocaleString()})` : "Review exclusions" }),
+        data.issues?.length ? h("ul", null, data.issues.map((issue) => h("li", { text: issue }))) : null,
+        h("div")) : null)];
   });
+  if (data && awardForm?.form.isConnected) updateAwardForm(awardForm, data);
+  if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
   const status = root.querySelector("[data-award-message]");
   if (status) {
-    const message = data?.previewLoading ? "Preparing a confirmation preview…" : awardMessage || (data?.loading ? "Loading station evidence…" : "");
+    const message = awardBusy ? awardMessage : data?.busy ? "Checking LoTW confirmations…"
+      : awardMessageError ? join(awardMessage, awardMessage.startsWith("Confirmations applied.") ? data?.sync?.error : "")
+      : data?.sync?.error || awardMessage || (data?.loading ? "Loading station evidence…" : "");
     if (status.textContent !== message) status.textContent = message;
-    status.classList.toggle("warn", awardMessageError);
+    status.classList.toggle("warn", !awardBusy && !data?.busy && (awardMessageError || !!data?.sync?.error));
   }
-  for (const button of root.querySelectorAll("[data-award-controls] button, [data-award-write]")) {
-    button.disabled = !ready || pending || (button.textContent === "Apply confirmations" && !usableStage);
+  for (const control of root.querySelectorAll("[data-award-action]")) {
+    control.disabled = !awardActionEnabled(control.dataset.awardAction, data)
+      || (control.dataset.awardSavedSync === "1" && !data?.sync?.available);
   }
 }
 
