@@ -83,6 +83,26 @@ pub struct qs_probe_t {
     pub same: c_int,
 }
 
+pub const QS_SOFT_METRICS: usize = 5;
+
+/// Soft-bit quality against a probed message's codeword (Sources/FTX/qs_diag.h).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct qs_softbits_t {
+    pub valid: c_int,
+    pub freq_hz: c_float,
+    pub start_s: c_float,
+    pub hard_errors: [c_int; QS_SOFT_METRICS],
+    pub block_errors: [[c_int; 3]; QS_SOFT_METRICS],
+    pub info: [c_float; QS_SOFT_METRICS],
+    pub best_scale: [c_float; QS_SOFT_METRICS],
+    pub best_info: [c_float; QS_SOFT_METRICS],
+    pub rescaled_decodes: [c_int; QS_SOFT_METRICS],
+    pub forced_level: c_int,
+    pub forced_info: [c_float; QS_SOFT_METRICS],
+    pub forced_best_info: [c_float; QS_SOFT_METRICS],
+}
+
 /// Opaque known-message prober.
 #[repr(C)]
 pub struct qs_prober_t {
@@ -151,12 +171,14 @@ extern "C" {
     /// Takes one slot of 12000 Hz audio for the probes that follow.
     pub fn qs_prober_load(p: *mut qs_prober_t, samples: *const c_float, n: c_int);
     /// Aligns `text` near `freq_hz` ± `radius_hz` and runs the unassisted Deep attempts there.
+    /// `soft` (may be NULL) receives the soft bits there against the message's codeword.
     pub fn qs_probe(
         p: *mut qs_prober_t,
         text: *const c_char,
         freq_hz: c_float,
         radius_hz: c_float,
         out: *mut qs_probe_t,
+        soft: *mut qs_softbits_t,
     ) -> c_int;
     /// Remembers a full callsign so hashed references (<...>) to it can be resolved.
     pub fn qs_remember_call(call: *const c_char);

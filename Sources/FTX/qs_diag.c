@@ -9,7 +9,9 @@
 #include <string.h>
 #include "qs_port.h"
 #include <fft/kiss_fft.h>
+#include <ft8/constants.h>
 #include <ft8/encode.h>
+#include <ft8/ldpc.h>
 #include <ft8/message.h>
 #include "qs_diag.h"
 #include "qs_ft8demod.h"
@@ -149,7 +151,7 @@ static int decode_ladder(qs_prober_t* p, double freq, double start, ftx_message_
     float dmin = 0;
     if (p->ft4) {
         qs_ft4demod_t* d = p->demod;
-        *sync_ok = qs_ft4demod_prepare(d, freq, start);
+        *sync_ok = *sync_ok < 0 ? qs_ft4demod_prepare_at(d, freq, start) : qs_ft4demod_prepare(d, freq, start);
         if (!*sync_ok) return 0;
         if (qs_ft4demod_try(d, ITERATIONS, NULL, NULL, msg, NULL, NULL, NULL)) return QS_METHOD_LDPC;
         if (qs_ft4demod_retry(d, ITERATIONS, msg)) return QS_METHOD_RETRY;
@@ -175,8 +177,98 @@ static int decode_ladder(qs_prober_t* p, double freq, double start, ftx_message_
     return 0;
 }
 
-int qs_probe(qs_prober_t* p, const char* text, float freq_hz, float radius_hz, qs_probe_t* out)
+// The transmitted codeword (174 bits, 0/1) from the channel tones: the data symbols in
+// order, each the Gray-coded bits MSB first. For FT4 this is after the scrambling.
+static void codeword_bits(int ft4, const uint8_t* tones, uint8_t* bits)
 {
+    const int nbits = ft4 ? 2 : 3, ntones = ft4 ? QS_FT4_TONES : QS_FT8_TONES;
+    const uint8_t* gray = ft4 ? kFT4_Gray_map : kFT8_Gray_map;
+    int k = 0;
+    for (int j = 0; j < ntones && k < FTX_LDPC_N; ++j) {
+        if ((ft4 && (j == 0 || j == ntones - 1)) || is_sync(ft4, j)) continue;
+        int value = 0;
+        while (gray[value] != tones[j]) ++value;
+        for (int b = nbits - 1; b >= 0; --b) bits[k++] = (uint8_t)((value >> b) & 1);
+    }
+}
+
+// Mean information per bit, 1 - E[log2(1 + exp(-s L))], for soft bits L scaled by `scale`
+// and true signs s: about the capacity the decoder sees if the soft bits are calibrated.
+static float bit_information(const float* llr, const uint8_t* truth, float scale)
+{
+    double loss = 0;
+    for (int i = 0; i < FTX_LDPC_N; ++i) {
+        const double x = -(truth[i] ? 1.0 : -1.0) * scale * llr[i];
+        loss += (x > 0 ? x : 0) + log1p(exp(-fabs(x)));
+    }
+    return (float)(1 - loss / FTX_LDPC_N / log(2.0));
+}
+
+// The soft-bit metrics of the last prepare, plus the mean of single- and multi-symbol.
+static void soft_metrics(const qs_prober_t* p, const float* metric[QS_SOFT_METRICS], float* mean)
+{
+    for (int m = 0; m < 4; ++m)
+        metric[m] = p->ft4 ? qs_ft4demod_metrics(p->demod, m) : qs_ft8demod_metrics(p->demod, m);
+    for (int i = 0; i < FTX_LDPC_N; ++i) mean[i] = 0.5f * (metric[0][i] + metric[2][i]);
+    metric[4] = mean;
+}
+
+static float best_information(const float* llr, const uint8_t* truth, float* best_scale)
+{
+    float best = bit_information(llr, truth, 1);
+    *best_scale = 1;
+    for (int step = 1; step <= 100; ++step) {
+        const float scale = 0.05f * step, info = bit_information(llr, truth, scale);
+        if (info > best) {
+            best = info;
+            *best_scale = scale;
+        }
+    }
+    return best;
+}
+
+static void measure_softbits(const qs_prober_t* p, const uint8_t* tones, qs_softbits_t* soft)
+{
+    const int ft4 = p->ft4;
+    uint8_t truth[FTX_LDPC_N];
+    codeword_bits(ft4, tones, truth);
+    double freq, start;
+    if (ft4) qs_ft4demod_position(p->demod, &freq, &start);
+    else qs_ft8demod_position(p->demod, &freq, &start);
+    soft->valid = 1;
+    soft->freq_hz = (float)freq;
+    soft->start_s = (float)start;
+    const float* metric[QS_SOFT_METRICS];
+    float mean[FTX_LDPC_N];
+    soft_metrics(p, metric, mean);
+    const int block = ft4 ? 58 : 87;
+    for (int m = 0; m < QS_SOFT_METRICS; ++m) {
+        if (!metric[m]) {
+            soft->hard_errors[m] = -1;
+            continue;
+        }
+        const float* llr = metric[m];
+        for (int i = 0; i < FTX_LDPC_N; ++i) {
+            if ((llr[i] > 0) != (truth[i] != 0)) {
+                soft->hard_errors[m]++;
+                soft->block_errors[m][i / block]++;
+            }
+        }
+        soft->info[m] = bit_information(llr, truth, 1);
+        soft->best_info[m] = best_information(llr, truth, &soft->best_scale[m]);
+        float scaled[FTX_LDPC_N];
+        uint8_t plain[FTX_LDPC_N];
+        for (int i = 0; i < FTX_LDPC_N; ++i) scaled[i] = soft->best_scale[m] * llr[i];
+        int errors = 0;
+        bp_decode(scaled, ITERATIONS, plain, &errors);
+        soft->rescaled_decodes[m] = errors == 0 && !memcmp(plain, truth, FTX_LDPC_N);
+    }
+}
+
+int qs_probe(qs_prober_t* p, const char* text, float freq_hz, float radius_hz, qs_probe_t* out,
+             qs_softbits_t* soft)
+{
+    if (soft) memset(soft, 0, sizeof *soft);
     if (!out) return 0;
     memset(out, 0, sizeof *out);
     if (!p || !text) return 0;
@@ -231,5 +323,26 @@ int qs_probe(qs_prober_t* p, const char* text, float freq_hz, float radius_hz, q
     memset(&msg, 0, sizeof msg);
     out->level = decode_ladder(p, best_hz, best_pos / rate, &msg, &out->sync_ok);
     out->same = out->level && same_payload(&msg, &ref);
+    // Every attempt after prepare works on copies, so its soft bits are still current.
+    if (soft) {
+        soft->forced_level = -1;
+        if (out->sync_ok) measure_softbits(p, tones, soft);
+        if (ft4) {
+            // The same from exactly the probe's alignment, with no search or sync check.
+            int forced = -1;
+            soft->forced_level = decode_ladder(p, best_hz, best_pos / rate, &msg, &forced);
+            if (soft->forced_level && !same_payload(&msg, &ref)) soft->forced_level = 0;
+            uint8_t truth[FTX_LDPC_N];
+            codeword_bits(ft4, tones, truth);
+            const float* metric[QS_SOFT_METRICS];
+            float mean[FTX_LDPC_N], scale;
+            soft_metrics(p, metric, mean);
+            for (int m = 0; m < QS_SOFT_METRICS; ++m) {
+                if (!metric[m]) continue;
+                soft->forced_info[m] = bit_information(metric[m], truth, 1);
+                soft->forced_best_info[m] = best_information(metric[m], truth, &scale);
+            }
+        }
+    }
     return 1;
 }

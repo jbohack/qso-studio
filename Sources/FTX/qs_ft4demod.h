@@ -46,4 +46,13 @@ int qs_ft4demod_try_coherent(const qs_ft4demod_t* d, int iters, int osd, ftx_mes
 /// Deep retry with LDPC-assisted ordered statistics. Requires successful preparation.
 int qs_ft4demod_recover(const qs_ft4demod_t* d, ftx_message_t* msg);
 
+/// Diagnostics: the 174 soft bits (positive: bit 1, after the FT4 scrambling) of the last
+/// successful prepare. Metric 0 single-symbol, 1 two-symbol, 2 four-symbol.
+const float* qs_ft4demod_metrics(const qs_ft4demod_t* d, int metric);
+/// Diagnostics: prepare at exactly this tone-0 frequency and ramp start, with no search or
+/// sync check.
+int qs_ft4demod_prepare_at(qs_ft4demod_t* d, double f0, double t0);
+/// Diagnostics: tone-0 frequency (Hz) and start of the ramp symbol (s) of the last prepare.
+void qs_ft4demod_position(const qs_ft4demod_t* d, double* freq, double* start);
+
 #endif

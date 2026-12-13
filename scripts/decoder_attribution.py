@@ -16,8 +16,11 @@ every miss:
   decode failed            synchronized, every attempted decode failed
 
 and adds what the demodulator does when started from the probe's alignment on the
-original audio ("oracle"). The raw replay and --details name real stations: keep them
-private. The printed summary contains counts only.
+original audio ("oracle"). Where it synchronizes there, the soft bits are compared with
+the message's true codeword: wrong-sign bits, the information they carry at the
+decoder's scale and at the best scale, and whether LDPC then decodes. Misses that
+synchronize but do not decode are compared with decoded references. The raw replay and
+--details name real stations: keep them private. The printed summary contains counts only.
 """
 
 import argparse
@@ -77,11 +80,56 @@ class Probe:
 
 
 @dataclass
+class SoftMetric:
+    hard_errors: int
+    block_errors: tuple
+    info: float
+    best_scale: float
+    best_info: float
+    rescaled_decodes: bool
+
+
+@dataclass
+class SoftBits:
+    freq: float
+    start: float
+    metrics: list  # SoftMetric or None, in SOFT_METRICS order
+    forced: object = None  # FT4: Forced at the probe's exact alignment
+
+
+@dataclass
+class Forced:
+    level: int  # the method that decodes there, 0 none
+    info: list
+    best_info: list
+
+
+SOFT_METRICS = ("single", "two", "three/four", "normalized", "mean")
+
+
+def parse_forced(field):
+    if field == "-":
+        return None
+    level, *pairs = field.split(",")
+    info = [tuple(float(x) for x in pair.split("/")) for pair in pairs]
+    return Forced(int(level), [a for a, _ in info], [b for _, b in info])
+
+
+@dataclass
 class Replay:
     ms: float
     native: list
     candidates: list
     probes: dict
+    soft: dict = None
+
+
+def parse_soft_metric(field):
+    if field == "-":
+        return None
+    v = field.split(",")
+    return SoftMetric(int(v[0]), tuple(int(x) for x in v[1:4]), float(v[4]), float(v[5]), float(v[6]),
+                      v[7] == "1")
 
 
 def parse_raw(text):
@@ -91,7 +139,7 @@ def parse_raw(text):
         if f[0] == "I":
             info = {"mode": f[1], "cutoff": int(f[2]), "depth": int(f[3])}
         elif f[0] == "T":
-            slots[f[1]] = Replay(float(f[2]), [], [], {})
+            slots[f[1]] = Replay(float(f[2]), [], [], {}, {})
         elif f[0] == "N":
             slots[f[1]].native.append((dc.Decode(int(f[2]), int(f[3]), " ".join(f[5].split())), int(f[4])))
         elif f[0] == "C":
@@ -102,6 +150,10 @@ def parse_raw(text):
             slots[f[1]].probes[(int(f[2]), " ".join(f[11].split()))] = Probe(
                 f[3] == "1", float(f[4]), float(f[5]), float(f[6]), float(f[7]), f[8] == "1", int(f[9]),
                 f[10] == "1")
+        elif f[0] == "S":
+            forced = parse_forced(f[10]) if len(f) > 11 else None
+            slots[f[1]].soft[(int(f[2]), " ".join(f[-1].split()))] = SoftBits(
+                float(f[3]), float(f[4]), [parse_soft_metric(x) for x in f[5:10]], forced)
     if not info or not slots:
         raise ValueError("no attribution replay in the raw output")
     return info, slots
@@ -180,6 +232,65 @@ def percentiles(values, points=(5, 25, 50)):
     return {f"p{p}": round(cuts[p - 1], 2) for p in points}
 
 
+def median(values):
+    return round(statistics.median(values), 3) if values else None
+
+
+def soft_summary(mode, rows):
+    """Soft-bit quality for (probe, soft bits) pairs, per metric and for the best metric."""
+    if not rows:
+        return {"count": 0}
+    out = {"count": len(rows)}
+    for m, name in enumerate(SOFT_METRICS):
+        metrics = [soft.metrics[m] for _, soft in rows if soft.metrics[m]]
+        if not metrics:
+            continue
+        out[name] = {
+            "hard_errors": median([x.hard_errors for x in metrics]),
+            "info": median([x.info for x in metrics]),
+            "best_info": median([x.best_info for x in metrics]),
+            "best_scale": median([x.best_scale for x in metrics]),
+            "rescaled_decodes": round(sum(x.rescaled_decodes for x in metrics) / len(metrics), 3),
+        }
+    best = [max((x for x in soft.metrics if x), key=lambda x: x.best_info) for _, soft in rows]
+    out["best_metric"] = {
+        "best_info": percentiles([x.best_info for x in best], (5, 25, 50, 75)),
+        "hard_errors": percentiles([x.hard_errors for x in best], (25, 50, 75)),
+        # The code rate is 91/174 = 0.52 bits per bit; OSD and retries reach a little below.
+        "at_least": {t: round(sum(x.best_info >= t for x in best) / len(rows), 3) for t in (0.4, 0.45, 0.5)},
+    }
+    out["any_rescaled_decodes"] = round(
+        sum(any(x and x.rescaled_decodes for x in soft.metrics) for _, soft in rows) / len(rows), 3)
+    # Uneven blocks point to fading or a partial signal, a large offset to a sync error.
+    uneven = 0
+    for _, soft in rows:
+        single = soft.metrics[0]
+        blocks = [b for b in single.block_errors[:3 if mode == "FT4" else 2]]
+        if single.hard_errors >= 10 and max(blocks) >= 2 * min(blocks) + 5:
+            uneven += 1
+    out["uneven_blocks"] = round(uneven / len(rows), 3)
+    forced = [soft.forced for _, soft in rows if soft.forced]
+    if forced:
+        # What the demodulator does from the probe's alignment instead of its own sync.
+        methods = Counter(METHODS.get(x.level, str(x.level)) for x in forced if x.level)
+        own = [max(x.best_info for x in soft.metrics if x) for _, soft in rows if soft.forced]
+        at_probe = [max(x.best_info) for x in forced]
+        out["forced"] = {
+            "decodes": round(sum(x.level > 0 for x in forced) / len(forced), 3),
+            "methods": dict(methods.most_common()),
+            "best_info_own_sync": median(own),
+            "best_info_at_probe": median(at_probe),
+            "gains_over_0.05": round(sum(b - a > 0.05 for a, b in zip(own, at_probe)) / len(forced), 3),
+        }
+    shift_hz = [abs(soft.freq - probe.freq) for probe, soft in rows]
+    shift_s = [abs(soft.start - probe.start) for probe, soft in rows]
+    symbol = 0.16 if mode == "FT8" else 0.048
+    out["sync_offset"] = {"median_hz": median(shift_hz), "median_s": median(shift_s),
+                          "over_1hz": round(sum(x > 1 for x in shift_hz) / len(rows), 3),
+                          "over_eighth_symbol": round(sum(x > symbol / 8 for x in shift_s) / len(rows), 3)}
+    return out
+
+
 def candidate_summary(mode, slots):
     per_kind, duplicates, decoded_repeats = Counter(), 0, 0
     first_pass = 0
@@ -218,6 +329,7 @@ def attribute(mode, slots, label, ref_text, tags, min_contrast, details):
     oracles = Counter()
     gated = Counter()
     contrast = {"hit": [], "miss": []}
+    soft_rows = {"decoded": [], "undecodable": []}
     for name in names:
         replay = slots[name]
         indexed = [(i, r) for i, r in enumerate(refs[name].rows) if dc.LOW_HZ <= r.hz <= dc.HIGH_HZ]
@@ -234,6 +346,9 @@ def attribute(mode, slots, label, ref_text, tags, min_contrast, details):
                 totals[("hit", band)] += 1
                 if probe and probe.encoded:
                     contrast["hit"].append(probe.data_contrast)
+                    soft = replay.soft.get((row.hz, row.message))
+                    if soft and probe.level and probe.same:
+                        soft_rows["decoded"].append((probe, soft))
                 if tag:
                     by_tag[(tag, band, "hit")] += 1
                 continue
@@ -244,6 +359,9 @@ def attribute(mode, slots, label, ref_text, tags, min_contrast, details):
                 gated[category] += 1
             if probe and probe.encoded:
                 contrast["miss"].append(probe.data_contrast)
+                soft = replay.soft.get((row.hz, row.message))
+                if soft and verdict == "syncs only" and category != "not confirmed in audio":
+                    soft_rows["undecodable"].append((probe, soft))
             if tag:
                 by_tag[(tag, band, category)] += 1
             if details is not None:
@@ -260,6 +378,7 @@ def attribute(mode, slots, label, ref_text, tags, min_contrast, details):
         "oracle": {c: {v: n for (cc, v), n in sorted(oracles.items()) if cc == c} for c in CATEGORIES},
         "gated_misses": dict(gated),
         "data_contrast": {k: percentiles(v) for k, v in contrast.items()},
+        "soft_bits": {k: soft_summary(mode, v) for k, v in soft_rows.items()},
     }
     if by_tag:
         result["by_jtdx_annotation"] = {
@@ -290,6 +409,7 @@ def print_summary(mode, info, candidates, results):
         if r["gated_misses"]:
             print(f"    misses with a budget- or score-gated candidate: {r['gated_misses']}")
         print(f"    probe data contrast: hits {r['data_contrast'].get('hit')}, misses {r['data_contrast'].get('miss')}")
+        print_soft(r["soft_bits"])
         if "by_jtdx_annotation" in r:
             for tag, bands in r["by_jtdx_annotation"].items():
                 weak = bands["weak"]
@@ -297,6 +417,32 @@ def print_summary(mode, info, candidates, results):
                 total = sum(weak.values())
                 if total:
                     print(f"    JTDX '{tag}' weak rows: {matched} / {total} matched")
+
+
+def print_soft(soft):
+    decoded, missed = soft["decoded"], soft["undecodable"]
+    if not missed.get("count"):
+        return
+    print(f"    soft bits vs the true codeword: {decoded['count']} decoded references, "
+          f"{missed['count']} misses that synchronize but do not decode")
+    print(f"      {'metric':<12}{'errors':>14}{'info':>14}{'best info':>14}{'best scale':>14}{'LDPC rescaled':>16}")
+    for name in SOFT_METRICS:
+        if name not in missed:
+            continue
+        a, b = decoded.get(name, {}), missed[name]
+        pair = lambda k: f"{a.get(k)}/{b.get(k)}"
+        print(f"      {name:<12}{pair('hard_errors'):>14}{pair('info'):>14}{pair('best_info'):>14}"
+              f"{pair('best_scale'):>14}{pair('rescaled_decodes'):>16}")
+    print(f"      best metric information, decoded {decoded.get('best_metric', {}).get('best_info')}")
+    print(f"      best metric information, misses  {missed['best_metric']['best_info']}")
+    print(f"      share with best information at least 0.40/0.45/0.50: decoded "
+          f"{decoded.get('best_metric', {}).get('at_least')}, misses {missed['best_metric']['at_least']}")
+    print(f"      misses LDPC decodes at the best scale with any metric: {missed['any_rescaled_decodes']:.1%}; "
+          f"uneven blocks {missed['uneven_blocks']:.1%} (decoded {decoded.get('uneven_blocks')}); "
+          f"sync offset {missed['sync_offset']} (decoded {decoded.get('sync_offset')})")
+    if "forced" in missed:
+        print(f"      from the probe's exact alignment, no sync search: misses {missed['forced']}")
+        print(f"                                                     decoded {decoded.get('forced')}")
 
 
 def run_replay(args, raw):

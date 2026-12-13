@@ -1035,8 +1035,13 @@ cargo test --locked --release -p qso-ftx --test wspr_tests benchmark_native_rece
   demodulator from the best match. Each miss is labeled with the first stage
   that lost it: no nearby candidate, failed sync, failed decode, or a correct
   message rejected by the message checks. The label also says whether the
-  message decodes when started from the best match. Pass the archived
-  reference TSVs and, for JTDX, its raw output to count its annotations.
+  message decodes when started from the best match. For misses that
+  synchronize but don't decode, it compares the soft bits with the message's
+  true codeword. It reports wrong-sign bits and the information each bit
+  carries, both at the decoder's scale and at the best scale. It also reports
+  whether LDPC then decodes, side by side with decoded messages. Pass the
+  archived reference TSVs and, for JTDX, its raw output to count its
+  annotations.
 
   ```sh
   python scripts/decoder_attribution.py --mode FT8 --wavs /path/to/suites/ft8_onair_1h --wsjtx-tsv wsjtx.tsv --jtdx-tsv jtdx.tsv --jtdx-log jtdx.log --raw target/attrib/ft8-raw.tsv --summary target/attrib/ft8.json

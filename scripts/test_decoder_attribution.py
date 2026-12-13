@@ -2,7 +2,7 @@
 
 import unittest
 
-from decoder_attribution import attribute, classify, jtdx_annotations, parse_raw
+from decoder_attribution import attribute, classify, jtdx_annotations, parse_raw, soft_summary
 
 CQ, REPORT = "CQ KD0TST DM79", "KD0TST K1ABC -15"
 
@@ -63,6 +63,22 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual(result["eligible"], {"weak": 1, "other": 1})
         self.assertEqual(result["hits"], {"weak": 0, "other": 1})
         self.assertEqual(result["misses"]["sync check failed"], {"weak": 1, "other": 0})
+
+    def test_soft_bits_parse_and_summarize_against_the_true_codeword(self):
+        good = "10,4,6,0,0.6000,1.50,0.6500,1"
+        bad = "40,10,30,0,0.1000,0.80,0.1500,0"
+        text = raw([], [probe(1000, CQ)]) + f"\nS\t260101_000000\t1000\t1000.6\t0.6300\t{good}\t{bad}\t{bad}\t-\t{bad}\t{CQ}"
+        _, slots = parse_raw(text)
+        replay = slots["260101_000000"]
+        soft = replay.soft[(1000, CQ)]
+        self.assertIsNone(soft.metrics[3])
+        self.assertEqual((soft.metrics[0].hard_errors, soft.metrics[0].block_errors), (10, (4, 6, 0)))
+        summary = soft_summary("FT8", [(replay.probes[(1000, CQ)], soft)])
+        self.assertEqual(summary["count"], 1)
+        self.assertEqual(summary["single"]["rescaled_decodes"], 1.0)
+        self.assertEqual(summary["any_rescaled_decodes"], 1.0)
+        self.assertEqual(summary["uneven_blocks"], 0.0)
+        self.assertNotIn("normalized", summary)
 
     def test_jtdx_annotations_align_with_archived_rows_or_are_dropped(self):
         tsv = "T\t260101_000000\t0\t2\nR\t260101_000000\t1000\t-21\tCQ KD0TST DM79\n" \

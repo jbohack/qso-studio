@@ -1,5 +1,6 @@
 //! Raw data for scripts/decoder_attribution.py: Native output, every search candidate,
-//! and a known-message probe of each reference decode, for a directory of recordings.
+//! and a known-message probe of each reference decode with its soft bits against the
+//! true codeword, for a directory of recordings.
 //! The output names real stations, so it goes to a file the caller keeps private.
 
 #[allow(dead_code)]
@@ -111,16 +112,48 @@ fn attribution() {
             .map(|(hz, message)| (*hz, message.as_str()))
             .collect();
         for (hz, message) in wanted {
-            match prober.probe(message, hz as f32, radius) {
-                Some(p) => writeln!(
-                    out,
-                    "P\t{name}\t{hz}\t1\t{:.3}\t{:.4}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{message}",
-                    p.freq, p.start, p.sync_contrast, p.data_contrast, u8::from(p.sync_ok), p.level,
-                    u8::from(p.same)
-                ),
-                None => writeln!(out, "P\t{name}\t{hz}\t0\t0\t0\t0\t0\t0\t0\t0\t{message}"),
-            }
+            let Some(p) = prober.probe(message, hz as f32, radius) else {
+                writeln!(out, "P\t{name}\t{hz}\t0\t0\t0\t0\t0\t0\t0\t0\t{message}").unwrap();
+                probes += 1;
+                continue;
+            };
+            writeln!(
+                out,
+                "P\t{name}\t{hz}\t1\t{:.3}\t{:.4}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{message}",
+                p.freq, p.start, p.sync_contrast, p.data_contrast, u8::from(p.sync_ok), p.level,
+                u8::from(p.same)
+            )
             .unwrap();
+            if let Some(soft) = p.soft {
+                // One field per metric: errors, block errors, information, best scale and
+                // information there, and whether LDPC then finds the codeword; "-" if unmeasured.
+                let fields: Vec<String> = soft
+                    .metrics
+                    .iter()
+                    .map(|m| match m {
+                        Some(m) => format!(
+                            "{},{},{},{},{:.4},{:.2},{:.4},{}",
+                            m.hard_errors, m.block_errors[0], m.block_errors[1], m.block_errors[2],
+                            m.info, m.best_scale, m.best_info, u8::from(m.rescaled_decodes)
+                        ),
+                        None => "-".to_string(),
+                    })
+                    .collect();
+                // FT4: the method that decodes from the probe's exact alignment, and the
+                // information there per metric at the decoder's and the best scale.
+                let forced = soft.forced.map_or("-".to_string(), |f| {
+                    let info: Vec<String> = (0..5)
+                        .map(|m| format!("{:.4}/{:.4}", f.info[m], f.best_info[m]))
+                        .collect();
+                    format!("{},{}", f.level, info.join(","))
+                });
+                writeln!(
+                    out,
+                    "S\t{name}\t{hz}\t{:.3}\t{:.4}\t{}\t{forced}\t{message}",
+                    soft.freq, soft.start, fields.join("\t")
+                )
+                .unwrap();
+            }
             probes += 1;
         }
         slots += 1;

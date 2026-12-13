@@ -100,6 +100,73 @@ pub struct Probe {
     pub level: i32,
     /// That decode is the probed message.
     pub same: bool,
+    /// The soft bits where the demodulator synchronized, if it did.
+    pub soft: Option<SoftBits>,
+}
+
+/// Soft bits of one metric against the true codeword.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoftMetric {
+    /// Wrong-sign bits of 174.
+    pub hard_errors: i32,
+    /// Wrong-sign bits in each data block between Costas arrays (FT8 uses two).
+    pub block_errors: [i32; 3],
+    /// Mean information per bit at the decoder's scale (1 is perfect, 0 none).
+    pub info: f32,
+    /// The scale that maximizes it, chosen knowing the codeword.
+    pub best_scale: f32,
+    pub best_info: f32,
+    /// Belief propagation finds the codeword at that scale.
+    pub rescaled_decodes: bool,
+}
+
+/// Soft-bit quality where the demodulator synchronized on a probed message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SoftBits {
+    /// Where the demodulator synchronized, as [Probe].
+    pub freq: f32,
+    pub start: f32,
+    /// Single-symbol, two-symbol, three-symbol (FT4: four), normalized single-symbol
+    /// (FT8 only) and the mean of the single- and multi-symbol metrics.
+    pub metrics: [Option<SoftMetric>; 5],
+    /// FT4 only: decoding from exactly the probe's alignment, with no sync search.
+    pub forced: Option<Forced>,
+}
+
+/// Decoding and soft-bit information at exactly a probe's alignment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Forced {
+    /// The method that decodes the probed message there, as [method]; 0 if none.
+    pub level: i32,
+    /// Information per bit for each metric, at the decoder's scale and the best scale.
+    pub info: [f32; 5],
+    pub best_info: [f32; 5],
+}
+
+impl SoftBits {
+    pub const NAMES: [&'static str; 5] = ["single", "two", "three/four", "normalized", "mean"];
+
+    fn from_ffi(s: &ffi::qs_softbits_t) -> Option<Self> {
+        (s.valid != 0).then(|| Self {
+            freq: s.freq_hz,
+            start: s.start_s,
+            metrics: std::array::from_fn(|m| {
+                (s.hard_errors[m] >= 0).then_some(SoftMetric {
+                    hard_errors: s.hard_errors[m],
+                    block_errors: s.block_errors[m],
+                    info: s.info[m],
+                    best_scale: s.best_scale[m],
+                    best_info: s.best_info[m],
+                    rescaled_decodes: s.rescaled_decodes[m] != 0,
+                })
+            }),
+            forced: (s.forced_level >= 0).then_some(Forced {
+                level: s.forced_level,
+                info: s.forced_info,
+                best_info: s.forced_best_info,
+            }),
+        })
+    }
 }
 
 /// Known-message probes for one mode, on one loaded slot at a time.
@@ -129,8 +196,10 @@ impl Prober {
     pub fn probe(&mut self, text: &str, freq: f32, radius: f32) -> Option<Probe> {
         let text = CString::new(text).ok()?;
         let mut out = ffi::qs_probe_t::default();
-        // SAFETY: valid prober and NUL-terminated text; `out` is writable for the call.
-        let encoded = unsafe { ffi::qs_probe(self.ptr, text.as_ptr(), freq, radius, &mut out) };
+        let mut soft = ffi::qs_softbits_t::default();
+        // SAFETY: valid prober and NUL-terminated text; both outputs are writable for the call.
+        let encoded =
+            unsafe { ffi::qs_probe(self.ptr, text.as_ptr(), freq, radius, &mut out, &mut soft) };
         (encoded != 0).then_some(Probe {
             freq: out.freq_hz,
             start: out.start_s,
@@ -139,6 +208,7 @@ impl Prober {
             sync_ok: out.sync_ok != 0,
             level: out.level,
             same: out.same != 0,
+            soft: SoftBits::from_ffi(&soft),
         })
     }
 }
@@ -196,9 +266,25 @@ mod tests {
             assert!((hit.start - 0.5).abs() <= symbol / 4.0, "{mode}: {hit:?}");
             assert!(hit.sync_ok && hit.level == method::LDPC && hit.same, "{mode}: {hit:?}");
             assert!(hit.data_contrast > 3.0, "{mode}: {hit:?}");
+            let soft = hit.soft.unwrap();
+            assert!((soft.freq - hit.freq).abs() <= 1.0, "{mode}: {soft:?}");
+            assert_eq!(soft.metrics[3].is_none(), mode == FtxMode::Ft4);
+            assert_eq!(soft.forced.is_some(), mode == FtxMode::Ft4);
+            if let Some(forced) = soft.forced {
+                assert!(forced.level > 0 && forced.best_info[0] > 0.5, "{mode}: {forced:?}");
+            }
+            for metric in soft.metrics.iter().flatten() {
+                assert!(metric.hard_errors <= 20 && metric.rescaled_decodes, "{mode}: {metric:?}");
+                assert_eq!(metric.block_errors.iter().sum::<i32>(), metric.hard_errors);
+                assert!(metric.best_info >= metric.info && metric.best_info > 0.5, "{mode}: {metric:?}");
+            }
 
             let miss = prober.probe("CQ K1ABC FN42", 1800.0, 5.0).unwrap();
             assert!(!miss.same && miss.data_contrast < 2.0, "{mode}: {miss:?}");
+            // Noise that passes the sync check still carries no information on the codeword.
+            for metric in miss.soft.iter().flat_map(|s| s.metrics.iter().flatten()) {
+                assert!(metric.best_info < 0.2 && !metric.rescaled_decodes, "{mode}: {metric:?}");
+            }
             assert!(prober.probe("CQ <...> FN42", 1000.0, 5.0).is_none());
         }
     }

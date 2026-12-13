@@ -68,6 +68,27 @@ typedef struct {
     int same;             ///< that decode is the probed message
 } qs_probe_t;
 
+/// Soft-bit quality against the probed message's true codeword. Metrics: 0 single-symbol,
+/// 1 two-symbol, 2 three-symbol (FT4: four-symbol), 3 normalized single-symbol (FT8 only;
+/// FT4 reports -1 errors), 4 the mean of metrics 0 and 2.
+enum { QS_SOFT_METRICS = 5 };
+typedef struct {
+    int valid;                         ///< the demodulator synchronized and measured soft bits
+    float freq_hz;                     ///< where it synchronized: tone-0 frequency
+    float start_s;                     ///< and start, as qs_probe_t
+    int hard_errors[QS_SOFT_METRICS];  ///< wrong-sign bits of 174, or -1 if not measured
+    int block_errors[QS_SOFT_METRICS][3]; ///< per data block between Costas arrays (FT8: 2)
+    float info[QS_SOFT_METRICS];       ///< mean information per bit at the decoder's scale
+    float best_scale[QS_SOFT_METRICS]; ///< the scale that maximizes it, knowing the codeword
+    float best_info[QS_SOFT_METRICS];  ///< the information at that scale
+    int rescaled_decodes[QS_SOFT_METRICS]; ///< LDPC finds the codeword at the best scale
+    /// FT4 only: the same at exactly the probe's alignment, with no sync search. The method
+    /// that decodes there (QS_METHOD_*, 0 none, -1 not measured), and the information.
+    int forced_level;
+    float forced_info[QS_SOFT_METRICS];
+    float forced_best_info[QS_SOFT_METRICS];
+} qs_softbits_t;
+
 typedef struct qs_prober qs_prober_t;
 
 /// FT8 or FT4 probes on 12000 Hz audio.
@@ -76,8 +97,10 @@ void qs_prober_free(qs_prober_t* p);
 /// Takes one slot of audio for the probes that follow.
 void qs_prober_load(qs_prober_t* p, const float* samples, int n);
 /// Searches the full start range and freq_hz ± radius_hz for `text`, then runs the
-/// Deep unassisted decode attempts from that alignment. Returns `out->encoded`.
-int qs_probe(qs_prober_t* p, const char* text, float freq_hz, float radius_hz, qs_probe_t* out);
+/// Deep unassisted decode attempts from that alignment. With `soft` (may be NULL), also
+/// measures the soft bits there against the message's codeword. Returns `out->encoded`.
+int qs_probe(qs_prober_t* p, const char* text, float freq_hz, float radius_hz, qs_probe_t* out,
+             qs_softbits_t* soft);
 
 #ifdef __cplusplus
 }

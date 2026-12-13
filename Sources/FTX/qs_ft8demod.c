@@ -669,3 +669,14 @@ int qs_ft8demod_recover(const qs_ft8demod_t* d, ftx_message_t* msg)
         if (qs_osd_recover(d->bmet[j], 0, msg)) return 1;
     return 0;
 }
+
+const float* qs_ft8demod_metrics(const qs_ft8demod_t* d, int metric)
+{
+    return metric >= 0 && metric < 4 ? d->bmet[metric] : NULL;
+}
+
+void qs_ft8demod_position(const qs_ft8demod_t* d, double* freq, double* start)
+{
+    *freq = d->f1;
+    *start = d->t1;
+}

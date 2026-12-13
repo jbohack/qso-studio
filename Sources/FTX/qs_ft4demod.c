@@ -346,6 +346,8 @@ static void symbol_spectrum(qs_ft4demod_t* d, int start, int valid, kiss_fft_cpx
         sym_corr(d, start, d->tone[t], &cs[t].r, &cs[t].i);
 }
 
+static int measure(qs_ft4demod_t* d, double f1, int ibest, int check);
+
 static int prepare(qs_ft4demod_t* d, double f0, double t0, int joint)
 {
     // 1. Find a coarse start, refine sync within ±6 Hz, then refine time at the new frequency.
@@ -403,7 +405,19 @@ static int prepare(qs_ft4demod_t* d, double f0, double t0, int joint)
         if (s > smax) { smax = s; i2 = i; }
     }
     ibest = i2;
+    return measure(d, f1, ibest, 1);
+}
 
+int qs_ft4demod_prepare_at(qs_ft4demod_t* d, double f0, double t0)
+{
+    downsample(d, f0);
+    return measure(d, f0, (int)lround(t0 * FS2) + NSS, 0);
+}
+
+// Symbol spectra and soft bits with tone 0 at f1 (already downsampled) and the first Costas
+// symbol at sample ibest. With `check`, fails unless the Costas symbols mostly agree.
+static int measure(qs_ft4demod_t* d, double f1, int ibest, int check)
+{
     // 2. Check the Costas symbols before computing the data spectra.
     kiss_fft_cpx (*cs)[4] = d->symbols;
     const int valid_samples = d->parent ? d->parent->valid_samples : d->valid_samples;
@@ -424,7 +438,7 @@ static int prepare(qs_ft4demod_t* d, double f0, double t0, int joint)
             }
             if (best == kCostas4[m][s]) nsync++;
         }
-    if (available < 12 || 2 * nsync < available) return 0;
+    if (check && (available < 12 || 2 * nsync < available)) return 0;
     for (int m = 0; m < 3; ++m)
         for (int k = kSyncAt[m] + 4; k < kSyncAt[m + 1]; ++k)
             symbol_spectrum(d, ibest + k * NSS, valid_samples, cs[k]);
@@ -707,4 +721,15 @@ int qs_ft4demod_try_coherent(const qs_ft4demod_t* d, int iters, int osd, ftx_mes
         if (osd && qs_osd_recover(llr, 1, msg)) return 2;
     }
     return try_pilot_phase(d, iters, osd, msg);
+}
+
+const float* qs_ft4demod_metrics(const qs_ft4demod_t* d, int metric)
+{
+    return metric >= 0 && metric < 3 ? d->bmet[metric] : NULL;
+}
+
+void qs_ft4demod_position(const qs_ft4demod_t* d, double* freq, double* start)
+{
+    *freq = d->f1;
+    *start = d->t1;
 }

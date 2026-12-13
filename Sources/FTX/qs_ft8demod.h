@@ -45,4 +45,10 @@ int qs_ft8demod_try_osd(qs_ft8demod_t* d, int order2, const uint8_t* ap_bits, co
 /// Retry with LDPC-assisted ordered statistics. Requires successful preparation.
 int qs_ft8demod_recover(const qs_ft8demod_t* d, ftx_message_t* msg);
 
+/// Diagnostics: the 174 soft bits (positive: bit 1) of the last successful prepare.
+/// Metric 0 single-symbol, 1 two-symbol, 2 three-symbol, 3 normalized single-symbol.
+const float* qs_ft8demod_metrics(const qs_ft8demod_t* d, int metric);
+/// Diagnostics: tone-0 frequency (Hz) and start (s) where the last prepare synchronized.
+void qs_ft8demod_position(const qs_ft8demod_t* d, double* freq, double* start);
+
 #endif
