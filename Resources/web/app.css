@@ -407,7 +407,6 @@ fieldset:disabled :is(.btn, .seg button, .stepper button, .select, .search, inpu
    on a computer (a fixed width left an empty stretch of track beside them). */
 .prop-views { margin-bottom: 14px; }
 .desk .prop-views { display: inline-flex; width: auto; }
-.prop-views button { min-height: var(--control); white-space: normal; }
 .prop-heading, .prop-controls, .prop-actions {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
 }
