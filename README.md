@@ -730,8 +730,12 @@ search at Normal to leave time for a reply.
   standard message. FT8 at Normal or Deep and FT4 at Deep use early parity-check
   estimates to rank unreliable bits, then check the result against the received signal.
 
-  Normal and Deep FT4 use the synchronization frequency when a strong neighbor
-  pulls the estimate away from the signal. Deep also tries coherent windows
+  FT4 refines time and frequency together across the four synchronization
+  blocks to recover weak signals whose timing shifts with frequency error.
+  Normal and Deep also retry up to 30 promising misses per pass with the
+  original timing held fixed during the frequency search. They use the
+  synchronization frequency when a strong neighbor pulls the estimate away
+  from the signal. Deep also tries coherent windows
   of seven and nine symbols and refines the frequency against the decoded
   waveform. If the four FT4 sync blocks agree on a stable carrier phase,
   Deep uses that phase for one more attempt at reading the data tones.

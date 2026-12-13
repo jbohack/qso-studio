@@ -17,8 +17,11 @@ qs_ft4demod_t* qs_ft4demod_new_worker(const qs_ft4demod_t* parent);
 void qs_ft4demod_load(qs_ft4demod_t* d, const float* x, int n);
 
 /// Demodulates the signal with tone 0 near f0 Hz starting near t0 s (from the start of the
-/// audio): fine sync and soft bits. Returns 0 when it doesn't look like an FT8 signal.
+/// audio): fine sync and soft bits. Returns 0 when the sync check fails.
 int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0);
+
+/// Retry an FT4 candidate with frequency estimated at the coarse start.
+int qs_ft4demod_prepare_fixed(qs_ft4demod_t* d, double f0, double t0);
 
 /// Carrier estimate from the last successful synchronization.
 double qs_ft4demod_frequency(const qs_ft4demod_t* d);

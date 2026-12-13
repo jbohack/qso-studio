@@ -982,7 +982,7 @@ static void osd_settings(void)
 /// Decodes candidate i into ctx->res[i]: WSJT-X-style demodulation, then ft8_lib's decoder, then
 /// AP (strongest assumption first, for the better candidates only). Safe to run in parallel,
 /// one demodulator each.
-static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
+static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_start)
 {
     qs_decoder_t* d = ctx->d;
     monitor_t* mon = ctx->mon;
@@ -1016,7 +1016,7 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
     }
     int prepared = 0;
     if (dm) {
-        prepared = dm_prepare(ft4, dm, fc, tc);
+        prepared = fixed_start ? qs_ft4demod_prepare_fixed(dm, fc, tc) : dm_prepare(ft4, dm, fc, tc);
         if (prepared && d->protocol == QS_FT4 && ctx->depth >= 2)
             r->freq = qs_ft4demod_frequency(dm);
         if (prepared && d->protocol == QS_FT2)
@@ -1024,7 +1024,7 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
         else if (prepared)
             r->ok = dm_try(ft4, dm, ctx->ldpc_iterations, NULL, NULL, &r->msg, NULL);
     }
-    if (!r->ok) {
+    if (!r->ok && !fixed_start) {
         r->ok = ftx_decode_candidate(&mon->wf, c, ctx->ldpc_iterations, &r->msg, &status);
         r->ldpc_errors = status.ldpc_errors;
     }
@@ -1104,6 +1104,17 @@ refine:
         r->ok = 1;
         r->ldpc_errors = 0;
     }
+}
+
+static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
+{
+    cand_attempt(ctx, i, dm, false);
+    // A competing sync peak can pull the joint search off a weak track.
+    // Give only the strongest failed FT4 candidates the original alignment
+    // as a second chance. The waterfall result is independent of alignment.
+    if (ctx->d->protocol == QS_FT4 && dm && ctx->depth >= 2 && !ctx->sync_retry
+        && !ctx->res[i].ok && i < 30 && ctx->cands[i].score >= 8)
+        cand_attempt(ctx, i, dm, true);
 }
 
 /// Worker w of a parallel pass: candidates w, w + nw, w + 2 nw...
