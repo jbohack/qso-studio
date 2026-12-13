@@ -136,6 +136,15 @@ pub(crate) fn notice(me: &Inner, local: bool) -> Option<Value> {
     Some(message)
 }
 
+/// The saved LoTW login for the station call sign: this grid's, else another grid's.
+pub(crate) fn saved_login(me: &Inner) -> Option<String> {
+    let profiles = me.awards.sync.profiles.as_ref().ok()?;
+    let call = me.s.my_call.trim().to_ascii_uppercase();
+    profiles.0.get(&scope_key(me)).and_then(|p| p.key.clone()).or_else(|| {
+        profiles.0.iter().filter(|(id, _)| id.split_once(':').is_some_and(|(c, _)| c == call)).find_map(|(_, p)| p.key.clone())
+    })
+}
+
 pub(super) fn scope_key(me: &Inner) -> String {
     Ledger::key(&me.s.my_call.trim().to_ascii_uppercase(), &me.s.operating_grid().trim().to_ascii_uppercase())
 }

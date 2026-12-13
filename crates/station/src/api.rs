@@ -235,6 +235,10 @@ impl Handler for Api {
             if !local { return ActionResult::fail("Use the station computer to manage confirmations."); }
             return crate::awards::perform(&self.inner, me, action, value);
         }
+        if action.starts_with("qrz") {
+            if !local { return ActionResult::fail("Use the station computer to manage QRZ sync."); }
+            return crate::qrz::perform(&self.inner, me, action, value);
+        }
         if action.starts_with("pota") {
             return me.pota_action(action, value);
         }
@@ -911,6 +915,7 @@ impl Inner {
                      "locations": locations.into_iter()
                         .map(|l| json!({"id": l.name, "label": if l.call.is_empty() { l.name.clone() } else { format!("{} · {}", l.name, l.call) }}))
                         .collect::<Vec<_>>()})),
+            "qrz": local.then(|| self.qrz.snapshot()),
             "alerts": {"alertNewCountry": self.s.alert_new_country, "privacyMode": self.s.privacy_mode},
             "web": {"urls": self.web_urls, "enabled": self.s.web_enabled},
             "fieldBatterySaver": self.s.field_battery_saver,

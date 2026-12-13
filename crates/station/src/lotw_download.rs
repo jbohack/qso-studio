@@ -36,7 +36,7 @@ fn validate(login: &str, password: &str, since: &str, today: NaiveDate) -> Resul
     Ok(())
 }
 
-fn read_report(status: u16, reader: impl Read) -> Result<Report, &'static str> {
+fn read_body(status: u16, reader: impl Read) -> Result<Vec<u8>, &'static str> {
     match status {
         200 => {}
         401 | 403 => return Err("LoTW rejected this login. Check your account details."),
@@ -60,27 +60,86 @@ fn read_report(status: u16, reader: impl Read) -> Result<Report, &'static str> {
     if !has_header && body[..body.len().min(1024)].windows(5).any(|s| s.eq_ignore_ascii_case(b"<html")) {
         return Err("LoTW returned no ADIF report. Check your login and try again later.");
     }
-    Report::parse(&body, true)
+    Ok(body)
 }
+
+fn read_report(status: u16, reader: impl Read) -> Result<Report, &'static str> {
+    Report::parse(&read_body(status, reader)?, true)
+}
+
+/// How many records a LoTW report holds, for one call sign and any mode.
+pub(crate) struct QsoReport {
+    pub count: usize,
+}
+
+fn read_qsos(status: u16, reader: impl Read) -> Result<QsoReport, &'static str> {
+    let body = read_body(status, reader)?;
+    let mut count = 0;
+    let header = qso_common::adif::strict_report(&body, qso_data::confirmations::MAX_REPORT_RECORDS, |_, _| count += 1)?;
+    if !header.get("programid").is_some_and(|p| p.trim().eq_ignore_ascii_case("LoTW")) {
+        return Err("The response is missing the LoTW report identity.");
+    }
+    Ok(QsoReport { count })
+}
+
+/// All windows and the scheduler share one cooldown. Never retry within a request.
+fn paced<T>(run: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
+    let mut next = NEXT.try_lock().map_err(|_| BUSY)?;
+    if next.is_some_and(|at| at > Instant::now()) {
+        return Err(COOLING);
+    }
+    *next = Some(Instant::now() + COOLDOWN);
+    let result = run();
+    // Downloads can last minutes: keep the cooldown between the end of one and the start of the next.
+    *next = Some(Instant::now() + COOLDOWN);
+    result
+}
+
+pub(crate) const BUSY: &str = "A LoTW download is already in progress.";
+pub(crate) const COOLING: &str = "Wait a minute between LoTW downloads.";
 
 pub(crate) fn fetch(login: &str, password: &str, since: &str) -> Result<Report, &'static str> {
     if crate::files::simulate() {
         return Err("LoTW download is disabled in a dry run.");
     }
     validate(login, password, since, Utc::now().date_naive())?;
-    // All windows and the scheduler share one cooldown. Never retry within a request.
-    let mut next = NEXT.try_lock().map_err(|_| "A LoTW download is already in progress.")?;
-    if next.is_some_and(|at| at > Instant::now()) {
-        return Err("Wait a minute between LoTW downloads.");
-    }
-    *next = Some(Instant::now() + COOLDOWN);
-    let result = request(login, password, since);
-    // Downloads can last minutes: keep the cooldown between the end of one and the start of the next.
-    *next = Some(Instant::now() + COOLDOWN);
-    result
+    paced(|| {
+        let query = [("qso_qsl", "yes"), ("qso_withown", "yes"), ("qso_qsldetail", "yes"), ("qso_mydetail", "yes"), ("qso_qslsince", since)];
+        request(login, password, &query, read_report)
+    })
 }
 
-fn request(login: &str, password: &str, since: &str) -> Result<Report, &'static str> {
+/// Which LoTW records to count: QSOs LoTW received, or confirmations it made, since a time.
+#[derive(Clone, Copy)]
+pub(crate) enum Since<'a> {
+    Received(&'a str),
+    Confirmed(&'a str),
+}
+
+/// How many records LoTW has for `own_call`, all modes. A time is "YYYY-MM-DD" or
+/// "YYYY-MM-DD HH:MM:SS" (UTC).
+pub(crate) fn fetch_qsos(login: &str, password: &str, own_call: &str, since: Since) -> Result<QsoReport, &'static str> {
+    if crate::files::simulate() {
+        return Err("LoTW download is disabled in a dry run.");
+    }
+    let (qsl, field, at) = match since {
+        Since::Received(at) => ("no", "qso_qsorxsince", at),
+        Since::Confirmed(at) => ("yes", "qso_qslsince", at),
+    };
+    validate(login, password, at.get(..10).unwrap_or(""), Utc::now().date_naive())?;
+    if at.len() != 10 && chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S").is_err() {
+        return Err("Choose a valid starting date no later than today (UTC).");
+    }
+    if !qso_common::Calls::is_callsign(own_call) || own_call.split('/').any(str::is_empty) {
+        return Err("Set the station call sign first.");
+    }
+    paced(|| {
+        let query = [("qso_qsl", qsl), ("qso_owncall", own_call), (field, at)];
+        request(login, password, &query, read_qsos)
+    })
+}
+
+fn request<T>(login: &str, password: &str, query: &[(&str, &str)], read: impl FnOnce(u16, Box<dyn Read + Send + Sync>) -> Result<T, &'static str>) -> Result<T, &'static str> {
     let agent = ureq::AgentBuilder::new()
         .https_only(true)
         .redirects(0)
@@ -88,19 +147,16 @@ fn request(login: &str, password: &str, since: &str) -> Result<Report, &'static 
         .timeout(DOWNLOAD_LIMIT)
         .user_agent(qso_data::util::USER_AGENT)
         .build();
-    let result = agent
+    let mut call = agent
         .get(ENDPOINT)
         .set("Cache-Control", "no-store")
         .query("login", login.trim())
         .query("password", password)
-        .query("qso_query", "1")
-        .query("qso_qsl", "yes")
-        .query("qso_withown", "yes")
-        .query("qso_qsldetail", "yes")
-        .query("qso_mydetail", "yes")
-        .query("qso_qslsince", since)
-        .call();
-    let response = match result {
+        .query("qso_query", "1");
+    for (name, value) in query {
+        call = call.query(name, value);
+    }
+    let response = match call.call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
         Err(ureq::Error::Transport(error)) => {
             // Never format the transport error. It may include the credential-bearing URL.
@@ -116,7 +172,7 @@ fn request(login: &str, password: &str, since: &str) -> Result<Report, &'static 
             });
         }
     };
-    read_report(response.status(), response.into_reader())
+    read(response.status(), response.into_reader())
 }
 
 #[cfg(test)]

@@ -22,6 +22,7 @@ mod receive;
 mod scout;
 mod pota;
 mod pota_spots;
+mod qrz;
 pub mod settings;
 pub mod sound;
 mod sfrx;
