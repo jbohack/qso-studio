@@ -715,7 +715,13 @@ search at Normal to leave time for a reply.
   - coherent demodulation over 1, 2 and 3 symbols (1, 2 and 4 for FT4);
   - a-priori decoding;
   - multi-pass signal subtraction;
-  - WSJT-X-style SNR.
+  - SNR referenced to 2500 Hz of noise.
+
+  Native FT8 estimates the noise floor across 100–3100 Hz and excludes
+  sharply attenuated filter edges from the fit. This can produce different
+  reports from WSJT-X near the edges of a receiver's passband. The calibrated
+  SNR is used for signal reports and minimum SNR settings. Deep uses a
+  separate measure of signal strength for subtraction and overlap recovery.
 
   At depth 2 or 3, both modes retry promising signals with a different weighting
   of the received bits. FT8 can subtract several copies of one strong transmission
