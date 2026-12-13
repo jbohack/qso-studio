@@ -151,6 +151,7 @@ pub fn strict_report(
     let mut header = None;
     let mut count = 0;
     loop {
+        let gap = pos;
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
         }
@@ -158,7 +159,16 @@ pub fn strict_report(
             break;
         }
         if bytes[pos] != b'<' {
-            return Err("Unexpected text between ADIF fields.");
+            // ADIF ignores text outside data specifiers, and LoTW's detailed reports annotate
+            // values this way, e.g. "<CQZ:2>05 // CQ Zone". Text right after a value, with no
+            // space, means a wrong field length: still reject it.
+            if pos == gap {
+                return Err("Unexpected text between ADIF fields.");
+            }
+            while pos < bytes.len() && bytes[pos] != b'<' {
+                pos += 1;
+            }
+            continue;
         }
         let tag_start = pos + 1;
         let tag_end = tag_start + bytes[tag_start..].iter().take(128).position(|&b| b == b'>').ok_or("Invalid ADIF tag.")?;
@@ -182,7 +192,13 @@ pub fn strict_report(
         }
         let mut parts = tag.split(':');
         let name = parts.next().unwrap_or_default().to_ascii_lowercase();
-        let length = parts.next().ok_or("ADIF field length is missing.")?;
+        let Some(length) = parts.next() else {
+            // LoTW ends its reports with <APP_LoTW_EOF>, a marker without a length.
+            if name == "app_lotw_eof" && fields.is_empty() {
+                continue;
+            }
+            return Err("ADIF field length is missing.");
+        };
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             || matches!(name.as_str(), "eor" | "eoh")
             || length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit())
@@ -226,6 +242,28 @@ mod tests {
         assert_eq!(strict.len(), 1);
         assert_eq!(strict[0]["comment"], "<eor>");
         assert_eq!(parse(bytes)[1]["call"], "W2XYZ");
+    }
+
+    #[test]
+    fn strict_report_ignores_text_between_fields() {
+        let bytes = b"ARRL Logbook of the World Status Report\n<PROGRAMID:4>LoTW\n<APP_LoTW_NUMREC:1>1\n<eoh>\n\
+            <CALL:5>K1ABC\n<CQZ:2>05 // CQ Zone\n<APP_LoTW_RXQSL:19>2026-01-02 03:04:05 // QSL record matched/modified at LoTW\n<eor>\n<APP_LoTW_EOF>\n";
+        let mut records = Vec::new();
+        let header = strict_report(bytes, 10, |_, r| records.push(r)).unwrap();
+        assert_eq!(header["app_lotw_numrec"], "1");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["cqz"], "05");
+        assert_eq!(records[0]["app_lotw_rxqsl"], "2026-01-02 03:04:05");
+
+        // A field length shorter than its value, a stray <eoh> or an unknown bare tag still fails.
+        for bad in [
+            &b"<programid:4>LoTW<eoh><call:4>K1ABC <eor>"[..],
+            b"<programid:4>LoTW<eoh><call:5>K1ABC<eoh><qsl_rcvd:1>Y<eor>",
+            b"<programid:4>LoTW<eoh><call:5>K1ABC<eor><other_marker>",
+            b"<programid:4>LoTW<eoh><call:5>K1ABC<app_lotw_eof><eor>",
+        ] {
+            assert!(strict_report(bad, 10, |_, _| {}).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
     }
 
     #[test]

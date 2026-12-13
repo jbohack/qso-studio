@@ -9,6 +9,16 @@ use std::time::{Duration, Instant};
 
 const ENDPOINT: &str = "https://lotw.arrl.org/lotwuser/lotwreport.adi";
 const COOLDOWN: Duration = Duration::from_secs(60);
+/// LoTW answers at once, then streams the report while it queries; a full history with QSL
+/// details takes a minute or more. This bounds the whole request, the body included.
+/// TIMED_OUT names this limit, and app.js waits a little longer for award actions.
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(300);
+const _: () = assert!(DOWNLOAD_LIMIT.as_secs() == 300, "update TIMED_OUT and app.js");
+const TIMED_OUT: &str = "LoTW took more than 5 minutes to send the report. Choose a more recent starting date. Prior evidence was kept.";
+
+fn timed_out(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+}
 static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn validate(login: &str, password: &str, since: &str, today: NaiveDate) -> Result<(), &'static str> {
@@ -36,7 +46,8 @@ fn read_report(status: u16, reader: impl Read) -> Result<Report, &'static str> {
         _ => return Err("LoTW did not supply a report. Try again later."),
     }
     let mut body = Vec::new();
-    reader.take(MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut body).map_err(|_| "LoTW download interrupted. Prior evidence was kept.")?;
+    reader.take(MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut body)
+        .map_err(|error| if timed_out(&error) { TIMED_OUT } else { "LoTW download interrupted. Prior evidence was kept." })?;
     if body.len() > MAX_IMPORT_BYTES {
         return Err("LoTW download exceeds 32 MiB. Choose a more recent starting date.");
     }
@@ -61,11 +72,18 @@ pub(crate) fn fetch(login: &str, password: &str, since: &str) -> Result<Report, 
         return Err("Wait a minute between LoTW downloads.");
     }
     *next = Some(Instant::now() + COOLDOWN);
+    let result = request(login, password, since);
+    // Downloads can last minutes: keep the cooldown between the end of one and the start of the next.
+    *next = Some(Instant::now() + COOLDOWN);
+    result
+}
+
+fn request(login: &str, password: &str, since: &str) -> Result<Report, &'static str> {
     let agent = ureq::AgentBuilder::new()
         .https_only(true)
         .redirects(0)
         .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
+        .timeout(DOWNLOAD_LIMIT)
         .user_agent(qso_data::util::USER_AGENT)
         .build();
     let result = agent
@@ -90,6 +108,8 @@ pub(crate) fn fetch(login: &str, password: &str, since: &str) -> Result<Report, 
                 ErrorKind::ProxyConnect | ErrorKind::InvalidProxyUrl | ErrorKind::ProxyUnauthorized =>
                     "The network proxy could not connect to LoTW. Check your proxy settings.",
                 ErrorKind::ConnectionFailed => "Could not connect to LoTW. Check your connection and try again later.",
+                ErrorKind::Io if std::error::Error::source(&error)
+                    .and_then(|e| e.downcast_ref::<std::io::Error>()).is_some_and(timed_out) => TIMED_OUT,
                 _ => "Could not complete the secure LoTW connection. Retry or import a local report.",
             });
         }
