@@ -58,6 +58,7 @@ const ICON = {
   roster: svg('<circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><circle cx="17" cy="9" r="2.6"/><path d="M16 14.2c2.9.2 5 2.6 5 5.8"/>'),
   goals: svg('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>'),
   map: svg('<path d="M9 4 3 6.5v13.5l6-2.5 6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>'),
+  peaks: svg('<path d="m2 20 8-16 5 10 3-6 5 12H2Zm5-10 3 2 3-2m2 4 3 6"/>'),
   psk: svg('<circle cx="12" cy="12" r="1.6"/><path d="M12 13.6V21M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8"/>'),
   prop: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/>'),
   log: svg('<path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/>'),
@@ -235,7 +236,7 @@ const PAGES = [
   { id: "roster", title: "Call Roster", icon: "roster", tab: "Roster" },
   { id: "goals", title: "Goals", icon: "goals" },
   { id: "map", title: "Map", icon: "map" },
-  { id: "pota", title: "POTA / SOTA", icon: "map" },
+  { id: "pota", title: "POTA / SOTA", icon: "peaks" },
   { id: "prop", title: "Propagation", icon: "prop" },
   { id: "wspr", title: "WSPR", icon: "antenna" },
   { id: "psk", title: "PSK Reporter", icon: "psk" },
@@ -475,6 +476,7 @@ function renderShell() {
   for (const b of document.querySelectorAll(".dx-toggle")) {
     b.disabled = !!s.scout?.locked || wsprLocked();
     b.classList.toggle("on", dx);
+    b.setAttribute("aria-pressed", String(dx));
     b.title = `Show and hunt only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
   if (renderShell._dx !== dx) {
@@ -497,7 +499,7 @@ function renderShell() {
   b.className = "txbadge " + cls;
   b.replaceChildren(h("span", { class: "dot" }), text);
   // Halt and Skip on every page, as in the Mac toolbar (the touch Dashboard has its own, bigger
-  // ones); on a computer, Auto Zoom there too.
+  // ones); on a computer, Auto zoom there too.
   const onDash = page === "dash" && !desk();
   $("top").classList.toggle("scout-active", !!s.scout?.locked);
   $("top").classList.toggle("wspr-active", wsprLocked());
@@ -506,9 +508,10 @@ function renderShell() {
   $("topWsprStop").hidden = !wsprLocked();
   $("topWsprStop").disabled = wsprPending || !propagationOnline();
   setText($("topWsprStop"), s.beacon ? "Stop beacon" : "Stop WSPR");
+  $("topWsprStop").title = s.beacon ? "Stop the WSPR beacon session" : "Stop listening for WSPR signals";
   $("topHalt").hidden = onDash && !s.scout?.locked && !wsprLocked();
   $("topZoom").hidden = !(desk() && page === "dash") || !!s.scout?.locked || wsprLocked();
-  $("topZoom").classList.toggle("on", pref("autoZoom", true));
+  renderAutoZoom();
   $("topHalt").disabled = !s.connected;
   const sk = $("topSkip"), skip = s.running && s.contact.working && s.qsoCall;
   sk.hidden = onDash || !skip;
@@ -520,7 +523,7 @@ function renderShell() {
   fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
       h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
-    !canConnect || r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect Radio…"),
+    !canConnect || r.state === "connected" ? null : h("button", { class: "btn small ss-btn", onclick: () => act("connect") }, "Connect radio"),
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (au.ok ? "ok" : "bad") }),
       h("div", null, h("b", { text: au.name || "Audio" }),
         h("small", { text: au.ok ? join(`${Math.round(au.level)} dBFS`, s.decodeMs > 0 ? `decode ${s.decodeMs} ms` : "") : "Check Settings › Audio" }))),
@@ -573,8 +576,8 @@ function segment(el, items, current, onPick, disabled) {
   const sig = JSON.stringify([items, current, disabled]);
   if (el._sig !== sig) {
     el._sig = sig;
-    el.replaceChildren(...items.map(([v, label]) => h("button", {
-      class: v === current ? "on" : "", disabled: disabled, onclick: () => v !== current && onPick(v),
+    el.replaceChildren(...items.map(([v, label, title]) => h("button", {
+      class: v === current ? "on" : "", "aria-pressed": String(v === current), title, disabled, onclick: () => v !== current && onPick(v),
     }, label)));
   }
 }
@@ -584,8 +587,6 @@ function renderDash() {
   const superHound = !!s.superHound?.enabled;
   const canConfigure = can && !superHound;
   renderNotices($("dNotices"));
-  $("wsprDash").classList.toggle("wspr-active", wspr);
-  setText($("wsprDash"), s.beacon ? "WSPR · Beacon session" : s.wspr ? "WSPR · Monitor session" : "WSPR");
   $("pCanvas").closest(".periodbar").hidden = wspr;
 
   // Status
@@ -618,9 +619,12 @@ function renderDash() {
   }
 
   // Automatic / Manual, strategy, Start / Stop / Call CQ, Halt
-  segment($("ctlMode"), [[false, "Automatic"], [true, "Manual"]], s.manual, (v) => act("manual", v ? "1" : "0"), !canConfigure);
+  segment($("ctlMode"), [
+    [false, "Automatic", "Use the selected strategy to work stations after you press Start."],
+    [true, "Manual", "Choose a station or call CQ. Stop after one contact."],
+  ], s.manual, (v) => act("manual", v ? "1" : "0"), !canConfigure);
   $("autoRow").hidden = s.manual;
-  segment($("strategy"), s.opModes.map((m) => [m.id, m.label]), s.opMode, (v) => act("strategy", v), !canConfigure);
+  segment($("strategy"), s.opModes.map((m) => [m.id, m.label, m.detail]), s.opMode, (v) => act("strategy", v), !canConfigure);
   $("strategyHint").textContent = (s.opModes.find((m) => m.id === s.opMode) || {}).detail || "";
   $("strategyHint").hidden = s.running;
   const go = $("goBtn");
@@ -631,7 +635,16 @@ function renderDash() {
     go.textContent = goKind === "stop" ? "Stop" : goKind === "cq" ? "Call CQ" : "Start";
   }
   go.disabled = !can || (!s.running && !s.canStart);
-  go.title = s.running ? "" : s.startWhy;
+  const goHint = s.running ? "Stop operating. Use Halt Tx to interrupt a transmission immediately."
+    : s.manual ? "Call CQ until someone answers, then work one contact."
+    : "Start the selected strategy. The radio may transmit.";
+  const startWhy = s.running ? "" : s.scout?.locked ? "Finish Band Scout before operating"
+    : s.tuning ? "Stop tuning before operating" : s.startWhy;
+  go.title = startWhy || `${goHint} (${KEYS.go})`;
+  const hint = $("controlHint");
+  const guidance = join(startWhy, s.followingWSJTX ? "Change the band and mode in WSJT-X" : "");
+  setText(hint, guidance);
+  hint.hidden = !guidance;
   $("haltBtn").disabled = !s.connected;
 
   // Mode, band, Tx
@@ -640,36 +653,37 @@ function renderDash() {
   bandSelect($("bandSel"), lockBand);
   stepper($("txStep"), "Tx", s.txFreq, "txFreq", !canConfigure);
   $("clearSpot").disabled = !canConfigure;
-  const goal = !s.privacy && s.goal;
-  const goalButton = $("dashGoal");
-  const goalName = goal ? `Goal · ${goal.label}` : "Goals";
-  setText(goalButton, goalName);
-  goalButton.dataset.compact = goal ? `Goal${goal.matches ? " · " + goal.matches : ""}` : "Goals";
-  goalButton.classList.toggle("goal-active", !!goal);
-  goalButton.title = goal ? join(goalName, goal.status, goal.prefer ? "Prefer in Hunt" : "Watch") : "Open Goals";
-  goalButton.setAttribute("aria-label", goalButton.title);
+  renderDashGoal(!s.privacy && s.goal);
   tuneButtons($("dashTune"), $("dashAtu"), canConfigure);
   $("metaMeters").textContent = s.meters;
   const cd = s.clockDT, dtBad = cd && Math.abs(cd.dt) > 1 ? " bad" : cd && Math.abs(cd.dt) > 0.5 ? " warn" : "";
   fill($("metaCounts"), JSON.stringify([s.counts.today, s.counts.session, s.counts.lastHour, cd && cd.dt.toFixed(1), cd && cd.count, dtBad]), () => [
     h("span", { text: `Today ${s.counts.today} · Session ${s.counts.session} · Last hour ${s.counts.lastHour}` }),
     cd ? h("span", { class: "clockdt" + dtBad, text: ` · DT ${cd.dt >= 0 ? "+" : "−"}${Math.abs(cd.dt).toFixed(1)} s`,
-      title: `Time offset: the median DT of the ${cd.count} stations heard in the latest period. Near 0 means the Mac's clock is right.` }) : null,
+      title: `Median time offset of the ${cd.count} stations heard in the latest period. Near zero means the station clock is in sync.` }) : null,
   ]);
 
   if (!fieldBatterySaver()) drawPeriod();
   if (periodAnimation === null && periodTimer === null) syncPeriodAnimation();
-  renderContact();
+  renderContact(startWhy);
   renderCQs();
   renderWFHeader();
   drawWF(fieldBatterySaver());
-  $("autoZoom").classList.toggle("on", pref("autoZoom", true));
+}
+
+function renderDashGoal(goal) {
+  const button = $("dashGoal");
+  button.hidden = !goal;
+  setText(button, goal ? `Goal · ${goal.label}` : "");
+  button.dataset.compact = goal ? `Goal${goal.matches ? " · " + goal.matches : ""}` : "";
+  button.title = goal ? join("Open Goals", goal.label, goal.status, goal.prefer ? "Prefer in Hunt" : "Watch") : "";
+  button.setAttribute("aria-label", button.title);
 }
 $("dashGoal").addEventListener("click", () => setPage("goals"));
-$("wsprDash").addEventListener("click", () => setPage("wspr"));
 
 function bandSelect(sel, disabled) {
   const s = S;
+  sel.title = "Select the operating band";
   const sig = JSON.stringify([s.bands, s.band, s.bandKnown]);
   if (sel._sig !== sig) {
     sel._sig = sig;
@@ -682,12 +696,17 @@ function stepper(el, label, value, action, disabled) {
   const span = el.querySelector("span");
   if (!el._wired) {
     el._wired = true;
-    for (const b of el.querySelectorAll("button")) b.addEventListener("click", () => {
-      const next = clamp((el._value ?? value) + Number(b.dataset.d), 200, 2900);
-      el._value = next; el._hold = Date.now();
-      span.textContent = `${label} ${next} Hz`;
-      act(action, next);
-    });
+    for (const b of el.querySelectorAll("button")) {
+      const delta = Number(b.dataset.d);
+      b.title = `${delta < 0 ? "Lower" : "Raise"} ${label} frequency by ${Math.abs(delta)} Hz`;
+      b.setAttribute("aria-label", b.title);
+      b.addEventListener("click", () => {
+        const next = clamp((el._value ?? value) + delta, 200, 2900);
+        el._value = next; el._hold = Date.now();
+        span.textContent = `${label} ${next} Hz`;
+        act(action, next);
+      });
+    }
   }
   for (const b of el.querySelectorAll("button")) b.disabled = disabled;
   // Show what was pressed until the Mac reports it back.
@@ -712,18 +731,18 @@ function qrzLink(call) {
     title: `Open ${base} on QRZ.com`, onclick: (e) => e.stopPropagation(), text: call });
 }
 
-function renderContact() {
+function renderContact(startWhy) {
   const s = S, c = s.contact;
   $("cTitle").textContent = c.title;
   const who = s.qsoCall;
   fill($("cTrail"), JSON.stringify([c.working, c.tries, who]), () => c.working ? [
     h("span", { text: `${c.tries} ${c.tries === 1 ? "try" : "tries"}` }),
-    h("button", { class: "btn small", onclick: () => act("skip", who) }, "Skip"),
+    h("button", { class: "btn small", title: $("topSkip").title, onclick: () => act("skip", who) }, "Skip"),
   ] : []);
   const locked = !!s.scout?.locked;
   const wspr = wsprLocked();
   const goal = !s.privacy && !locked && !wspr && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
-  fill($("cBody"), JSON.stringify([c, s.manual, goal, locked, wspr]), () => {
+  fill($("cBody"), JSON.stringify([c, s.manual, s.running, startWhy, goal, locked, wspr]), () => {
     if (goal) return h("div", { class: "contact-goal" },
       h("div", null, h("b", { text: goal.label }), h("div", { class: "hint", text: join(goal.status, matchingCQs(goal.matches)) })),
       goalButton("View path", () => openPropagation("station", GOALS?.items.find((item) => item.id === goal.id))));
@@ -731,8 +750,8 @@ function renderContact() {
       propButton("Survey status", () => openPropagation("scout")));
     if (!c.call && wspr) return h("div", { class: "empty" }, "QSO controls are paused during WSPR. ",
       propButton("WSPR status", () => setPage("wspr")));
-    if (!c.call) return h("div", { class: "empty", text: s.manual ? "Tap Call next to a CQ (or any decode) to work that station."
-      : s.running ? "No contact yet: the station that answers shows here." : "Press Start: the contact in progress shows here." });
+    if (!c.call) return h("div", { class: "empty", text: startWhy || s.running ? "Your next contact will appear here."
+      : s.manual ? "Choose Call next to a CQ to work that station." : "Press Start to begin. Your contact will appear here." });
     const kids = [h("div", { class: "c-call" }, h("b", null, qrzLink(c.call)), h("span", { class: "where", text: join(c.country, c.region) }))];
     if (c.working) {
       kids.push(h("div", { class: "c-step", text: c.step }));
@@ -778,7 +797,7 @@ function updateCallFilter(value) {
 }
 for (const el of document.querySelectorAll(".callq")) el.addEventListener("input", () => updateCallFilter(el.value));
 
-// DX only (one setting, in the app: it also tells Hunt and Auto to answer only DX). The lists and
+// DX only (one setting, in the app: it also tells Hunt and Adaptive to answer only DX). The lists and
 // maps then show only stations from other countries, but never hide a station calling you, the one
 // you're working, or your own lines.
 const dxOn = () => !!(S && S.dxOnly);
@@ -1267,21 +1286,28 @@ function heardMarker(layer, s, at, big) {
 }
 
 let dashMap = null, dashFramed = null, programmatic = false;
+function renderAutoZoom() {
+  const on = pref("autoZoom", true);
+  for (const button of [$("topZoom"), $("autoZoom")]) {
+    button.classList.toggle("on", on);
+    button.setAttribute("aria-pressed", String(on));
+  }
+}
 function ensureDashMap() {
   if (dashMap) return;
   dashMap = newMap($("dMap"));
   tiles(dashMap, pref("mapClean", true));
-  const off = () => { if (!programmatic && pref("autoZoom", true)) { setPref("autoZoom", false); $("autoZoom").classList.remove("on"); $("topZoom").classList.remove("on"); } };
+  const off = () => { if (!programmatic && pref("autoZoom", true)) { setPref("autoZoom", false); renderAutoZoom(); } };
   dashMap.on("dragstart", off);
   dashMap.on("zoomstart", off);
   dashMap.on("moveend", () => (programmatic = false));
   renderDashLegend();
 }
-$("topZoom").addEventListener("click", () => { $("autoZoom").click(); $("topZoom").classList.toggle("on", pref("autoZoom", true)); });
+$("topZoom").addEventListener("click", () => $("autoZoom").click());
 $("autoZoom").addEventListener("click", () => {
   const on = !pref("autoZoom", true);
   setPref("autoZoom", on);
-  $("autoZoom").classList.toggle("on", on);
+  renderAutoZoom();
   if (on) { dashFramed = null; drawDashMap(); }
 });
 function renderDashLegend() {
@@ -1341,7 +1367,7 @@ function drawDashMap() {
   autoFrame(d, target, N);
 }
 
-/** Auto Zoom: working someone, just you, them and the line between; otherwise everyone heard. */
+/** Auto zoom: working someone, just you, them and the line between; otherwise everyone heard. */
 function autoFrame(d, target, N) {
   if (!pref("autoZoom", true) || !d.home) return;
   const home = d.home.at;
@@ -1432,7 +1458,8 @@ async function loadDecodes() {
 }
 
 function modeControls(el, locked) {
-  const options = S.modes.map((m) => [m, m === "FT2" ? "FT2 (experimental)" : m]);
+  const options = S.modes.map((m) => [m, m === "FT2" ? "FT2 (experimental)" : m,
+    m === "FT2" ? "Use experimental FT2. Check the dial in Band Activity." : `Use ${m} for contacts`]);
   segment(el, options, S.mode.name, (v) => act("mode", v), locked);
 }
 
@@ -1552,28 +1579,33 @@ function renderBand() {
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
   tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
-  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? "Stop WSPR to restore station controls." : s.tuning
+  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? "Stop WSPR to restore station controls."
+    : s.scout?.locked ? "Finish Band Scout before tuning." : !s.connected ? "Connect the radio before tuning."
+    : s.tuner.busy || s.tuner.starting ? "Wait for the antenna tuner to finish."
+    : s.transmitting && !s.tuning ? "Wait for the transmission to finish before tuning." : s.tuning
     ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
-    : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most." + (s.tuner.supported ? " Antenna Tuner: the radio's automatic tuner." : " Monitor SWR on the radio.");
+    : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most." + (s.tuner.supported ? " Antenna tuner: the radio's automatic tuner." : " Monitor SWR on the radio.");
   const pane = pref("pane", "all");
-  segment($("paneSeg"), [["all", "Band Activity"], ["rx", "Rx Frequency"]], pane, (v) => { setPref("pane", v); renderBand(); }, false);
+  segment($("paneSeg"), [["all", "Band Activity"], ["rx", "Rx frequency"]], pane, (v) => { setPref("pane", v); renderBand(); }, false);
   $("p-band").querySelector(".panes").className = "panes show-" + pane;
   if (DECODES) renderDecodes();
   renderExternalDecodes();
 }
-/** Tune and Antenna Tuner, on the Dashboard and the Band page alike. */
+/** Tune and Antenna tuner, on the Dashboard and the Band page alike. */
 function tuneButtons(tb, ab, can) {
   const s = S;
-  tb.textContent = s.tuning ? "Stop Tuning" : "Tune";
+  tb.textContent = s.tuning ? "Stop tuning" : "Tune";
+  tb.title = s.tuning ? "Stop transmitting the tuning tone" : "Transmit a steady tone for up to two minutes";
   tb.classList.toggle("danger", s.tuning);
   tb.disabled = !can || !s.connected || (!s.tuning && (s.transmitting || s.tuner.busy || s.tuner.starting));
   ab.hidden = !s.tuner.supported;
+  ab.title = "Start the antenna tuner. The radio will transmit briefly.";
   ab.disabled = !s.tuner.supported || !can || !s.connected || s.transmitting || s.tuning || s.tuner.busy || s.tuner.starting;
-  ab.textContent = s.tuner.busy ? "Tuning…" : s.tuner.starting ? "Starting…" : "Antenna Tuner";
+  ab.textContent = s.tuner.busy ? "Tuning…" : s.tuner.starting ? "Starting…" : "Antenna tuner";
 }
 const tuneClick = () => S && (S.tuning ? act("tune", "0")
   : act("tune", "1", { title: "Transmit a steady tone?", text: `Tune keys the radio with a tone at ${S.txFreq} Hz for up to 2 minutes.`, ok: "Tune", cls: "danger" }));
-const atuClick = () => act("autotune", null, { title: "Start the radio's antenna tuner?", text: "The radio transmits briefly while it tunes. The result and SWR show at the top.", ok: "Start Tuner" });
+const atuClick = () => act("autotune", null, { title: "Start the radio's antenna tuner?", text: "The radio transmits briefly while it tunes. The result and SWR show at the top.", ok: "Start tuner" });
 $("tuneBtn").addEventListener("click", tuneClick);
 $("dashTune").addEventListener("click", tuneClick);
 $("autotuneBtn").addEventListener("click", atuClick);
@@ -1607,7 +1639,10 @@ document.addEventListener("keydown", (e) => {
   if (done) e.preventDefault();
 });
 const KEYS = MAC ? { go: "⌘↩", halt: "⌘." } : { go: "Ctrl+Enter", halt: "Ctrl+." };
-$("haltBtn").title = $("topHalt").title = `Halt Tx (${KEYS.halt})`;
+$("haltBtn").title = $("topHalt").title = `Stop operating and interrupt transmission immediately (${KEYS.halt})`;
+$("topSkip").title = `Skip the current contact (${MAC ? "⇧⌘K" : "Ctrl+Shift+K"})`;
+$("clearSpot").title = $("bClear").title = `Move Tx to a clear frequency (${MAC ? "⇧⌘F" : "Ctrl+Shift+F"})`;
+$("autoZoom").title = $("topZoom").title;
 $("bandSel").addEventListener("change", (e) => e.target.value && act("band", e.target.value));
 $("bBand").addEventListener("change", (e) => e.target.value && act("band", e.target.value));
 $("ft2Dial").addEventListener("click", async () => {
@@ -1693,10 +1728,7 @@ function clearPrivateGoalState() {
     $(id).replaceChildren();
     $(id)._sig = null;
   });
-  $("dashGoal").textContent = "Goals";
-  $("dashGoal").dataset.compact = "Goals";
-  $("dashGoal").title = "Open Goals";
-  $("dashGoal").setAttribute("aria-label", "Open Goals");
+  renderDashGoal(null);
   dashMap?._layer.clearLayers();
   fullMap?._layer.clearLayers();
   fullMap?._grids.clearLayers();
@@ -2039,7 +2071,7 @@ function renderRoster() {
   ]);
   if (!ROSTER) return;
   const f = S.privacy && pref("rFilter", "all") === "list" ? "all" : pref("rFilter", "all");
-  segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ Only"], ["new", "Needed"], ...(!S.privacy ? [["list", "Watchlists"]] : [])], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
+  segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ only"], ["new", "Needed"], ...(!S.privacy ? [["list", "Watchlists"]] : [])], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
   const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : f === "list" ? !!e.watchlists?.length : true)
     && (!matches || e.goalReason) && (!rosterPath || e.country === rosterPath.name) && dxKeep(e) && callMatch(e.call, e.message));
   const caption = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
@@ -2069,7 +2101,7 @@ function renderRoster() {
       list.map((e) => ({ onclick: (event) => !event.target.closest("button") && show(e), cells: [
         h("span", { class: "tcall" + (e.workedBand ? " worked" : "") }, h("i", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }), stationLink(e.call, () => show(e), e.workedBand)),
         e.tag ? h("span", { class: "badge " + (e.newCountry ? "NEW" : e.newCountryBand ? "BAND" : "GRID"), text: e.tag })
-          : h("span", { class: "muted", text: e.workedBand ? "Worked today" : e.workedAny === false ? "New Call" : "" }),
+          : h("span", { class: "muted", text: e.workedBand ? "Worked today" : e.workedAny === false ? "New call" : "" }),
         h("div", { class: "roster-country" }, join(e.country, e.region) || "—", goalBadge(goal && e.goalReason), watchBadge(e), huntBadge(spots, e.call),
           watchInfo(e) || (goal && e.goalReason) ? h("div", { class: "goal-reason", text: join(goal ? e.goalReason : "", watchInfo(e)) }) : null),
         e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
@@ -2094,7 +2126,7 @@ function renderRoster() {
       h("div", { class: "msg", text: e.message })),
     h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: e.heard ? `Last heard ${e.heard}` : "" }),
       // As on the Mac: worked today on this band, or a call never worked anywhere.
-      e.tag ? null : e.workedBand ? h("div", { text: "Worked today" }) : e.workedAny === false ? h("div", { class: "newcall", text: "New Call" }) : null)))
+      e.tag ? null : e.workedBand ? h("div", { text: "Worked today" }) : e.workedAny === false ? h("div", { class: "newcall", text: "New call" }) : null)))
     : empty());
 }
 
@@ -2693,7 +2725,7 @@ async function loadLog() {
   const sort = desk() ? pref("logSort", "-time") : "";
   try { d = await getJSON(`/api/log?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`); } catch { delete seen.log; return; }
   if (mine !== logSeq || page !== "log" || key !== awardKey()) return;
-  segment($("logScope"), [["today", "Today"], ["session", "This Session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false);
+  segment($("logScope"), [["today", "Today"], ["session", "This session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false);
   $("logCaption").textContent = `${d.count} QSO${d.count === 1 ? "" : "s"}` + (d.count > d.entries.length ? ` · showing the latest ${d.entries.length}` : "");
   if (desk()) {
     // On a computer, a table with the Mac log's columns.
@@ -3900,6 +3932,38 @@ async function loadProp() {
 
 // ---------------------------------------------------------------- Settings
 
+// Read the sections that are actually available on this device. Settings and
+// confirmations refresh independently, so resolve the current node on selection.
+const sectionHeadings = () => [...$("p-settings").querySelectorAll(".set-section > h4")];
+function renderSectionJump() {
+  const names = sectionHeadings().map((heading) => heading.textContent);
+  fill($("sectionJump"), JSON.stringify(names), () => [
+    new Option("Jump to section…", ""), ...names.map((name) => new Option(name, name)),
+  ]);
+}
+function goToSection(heading) {
+  if (!heading) return;
+  $("p-settings").style.setProperty("--nav-height", $("settingsNav").offsetHeight + "px");
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  heading.scrollIntoView({ block: "start" });
+}
+$("sectionJump").addEventListener("change", (event) => {
+  const select = event.target;
+  goToSection(sectionHeadings().find((heading) => heading.textContent === select.value));
+  select.value = "";
+});
+$("settingsTop").addEventListener("click", () => {
+  $("main").scrollTop = 0;
+  window.scrollTo(0, 0);
+  $("sectionJump").focus({ preventScroll: true });
+});
+// On phones the sticky station header can wrap while a session is active.
+function sizeSettingsHeader() {
+  $("p-settings").style.setProperty("--header-height", $("top").offsetHeight + "px");
+}
+if (window.ResizeObserver) new ResizeObserver(sizeSettingsHeader).observe($("top"));
+
 let settingsSeq = 0, settingsAt = 0;
 let historyPending = false, historyRevision;
 async function changeHistory(action, payload) {
@@ -3940,6 +4004,8 @@ async function loadSettings() {
   body.classList.remove("busy");
   if (typing && body.contains(typing) && typing.tagName === "INPUT" && typing.type === "text") { delete seen.settings; return; }
   const can = !S?.scout?.locked && !wsprLocked();
+  $("settingsHint").hidden = can;
+  setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${wsprLocked() ? "WSPR" : "Band Scout"}.`);
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
@@ -3997,7 +4063,6 @@ async function loadSettings() {
   const sounds = a.sounds;
   const fx4cr = d.radio.fx4cr;
   $("setBody").replaceChildren(...[
-    !can ? propStatus("Radio and operating settings are paused during " + (wsprLocked() ? "WSPR." : "Band Scout.")) : null,
     d.local ? section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
       d.alerts.privacyMode ? ro("Callsign", d.station.call) : row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),
@@ -4112,20 +4177,18 @@ async function loadSettings() {
             d.lotw.locations.map((x) => (typeof x === "string" ? { id: x, label: x } : x)), "Choose"))
         : ro("TQSL station location", d.lotw.location),
       row(d.lotw.status, h("div", { class: "btn-row" },
-        d.lotw.queued > 0 || d.lotw.storageFailed ? h("button", { class: "btn small", disabled: !can || d.lotw.busy, onclick: () => act("lotwRetry") }, "Retry Now") : null,
+        d.lotw.queued > 0 || d.lotw.storageFailed ? h("button", { class: "btn small", disabled: !can || d.lotw.busy, onclick: () => act("lotwRetry") }, "Retry now") : null,
         h("button", { class: "btn small", disabled: !can || d.lotw.busy || d.lotw.tqsl === false,
-          onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO goes through TQSL, including field contacts. Check the signing location for mixed-location logs. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload Whole Log"))),
-      row("Matched confirmations", h("button", { class: "btn small", onclick: () => {
-        $("awardSettings").scrollIntoView({ block: "start" });
-        $("awardSettings").querySelector("h4")?.focus({ preventScroll: true });
-      } }, "Manage confirmations")),
+          onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO goes through TQSL, including field contacts. Check the signing location for mixed-location logs. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload whole log"))),
+      row("Matched confirmations", h("button", { class: "btn small",
+        onclick: () => goToSection($("awardSettings").querySelector("h4")) }, "Manage confirmations")),
     ], "Signed and uploaded with ARRL's TQSL, like GridTracker does. If TQSL or the internet isn't available, QSOs wait (even across restarts) and are retried every 5 minutes. TQSL skips anything already uploaded, so nothing is sent twice."),
     ...(d.local && d.web ? [section("Web page", [
       row("Web page on the local network", h("label", { class: "switch" },
         h("input", { type: "checkbox", checked: d.web.enabled === true, disabled: !can, onchange: async (e) => {
           const on = e.target.checked;
           const input = e.target;
-          if (on && !(await ask({ title: "Share station controls?", text: "Anyone who can reach this computer on the network can view the log and operate the radio without a password. Only enable sharing on a trusted network.", ok: "Enable Sharing" }))) {
+          if (on && !(await ask({ title: "Share station controls?", text: "Anyone who can reach this computer on the network can view the log and operate the radio without a password. Only enable sharing on a trusted network.", ok: "Enable sharing" }))) {
             input.checked = false;
             return;
           }
@@ -4137,14 +4200,11 @@ async function loadSettings() {
       toggle("Sound when a new country calls CQ", "alertNewCountry", d.alerts.alertNewCountry, `plays on ${host}`),
       d.local ? toggle("Privacy mode", "privacyMode", d.alerts.privacyMode, "hides your call and grid on screen") : null,
     ]),
-    section("Support", [
-      row("QSO Studio is free. If it's earned a place in your shack, you can buy its developer a coffee.",
-        h("a", { class: "btn small kofi", href: "https://ko-fi.com/jbohack", target: "_blank", rel: "noopener noreferrer" }, "♥ Ko-fi")),
-    ]),
   ].filter(Boolean));
+  renderSectionJump();
   if (showOperatingHistory) {
     showOperatingHistory = false;
-    if (page === "settings") $("operatingHistory")?.scrollIntoView({ block: "start" });
+    if (page === "settings") goToSection($("operatingHistory")?.querySelector("h4"));
   }
 }
 

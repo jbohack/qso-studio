@@ -5,6 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use qso_ftx::{Decode, EngineContext, Event, FtxMode, OpMode, QSOEngine, QSORecord, TxKind};
 
+#[test]
+fn adaptive_keeps_the_saved_strategy_id() {
+    assert_eq!(OpMode::from_id("auto"), Some(OpMode::Auto));
+    assert_eq!(OpMode::Auto.id(), "auto");
+    assert_eq!(OpMode::Auto.label(), "Adaptive");
+}
+
 fn d(slot: i64, msg: &str) -> Decode {
     ds(slot, msg, -10)
 }

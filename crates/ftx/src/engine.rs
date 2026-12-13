@@ -42,14 +42,14 @@ impl OpMode {
         match self {
             OpMode::Run => "Run",
             OpMode::Hunt => "Hunt",
-            OpMode::Auto => "Auto",
+            OpMode::Auto => "Adaptive",
         }
     }
     pub fn detail(self) -> &'static str {
         match self {
             OpMode::Run => "Call CQ and work whoever answers.",
             OpMode::Hunt => "Answer other stations' CQs, new countries first, then the best signal.",
-            OpMode::Auto => "Hunts first. When there's nothing worth answering for a while, calls CQ for a few cycles, then goes back to answering. New countries are always answered.",
+            OpMode::Auto => "Hunt first. When the band is quiet, call CQ for a few cycles, then resume hunting.",
         }
     }
 }

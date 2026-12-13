@@ -105,7 +105,9 @@ Pick a strategy and press **Start**. Stay with the station while it operates.
 |---|---|
 | **Hunt** | Answers CQs, best first |
 | **Run** | Calls CQ and works whoever answers |
-| **Auto** | Hunts when there's something worth answering; calls CQ when the band is quiet |
+| **Adaptive** | Hunts first. When the band is quiet, calls CQ for a few cycles and then resumes hunting. |
+
+Adaptive was called Auto in earlier versions. Your saved strategy still works.
 
 ### How stations are chosen
 
@@ -118,7 +120,7 @@ Pick a strategy and press **Start**. Stay with the station while it operates.
 - **Skipped**: stations already worked on this band today (UTC), contest CQs, and CQs directed
   somewhere you're not (`CQ DX` from your own country, `CQ JA` and so on). DX means another
   country, here and for DX only.
-- **DX only** (the button on the Dashboard, Band Activity and Call Roster): Hunt and Auto answer
+- **DX only** (the button on the Dashboard, Band Activity and Call Roster): Hunt and Adaptive answer
   only CQs from other countries than yours, CQs go out as `CQ DX` (unless Settings › Directed CQ
   has a word of its own), and the lists and maps show only DX. A station calling you is still
   shown and answered, whatever its country.
@@ -148,7 +150,8 @@ Pick a strategy and press **Start**. Stay with the station while it operates.
 
 ### Goals
 
-Open **Goals** from the Dashboard, the sidebar or **More** on a phone. On the station
+Open **Goals** from the sidebar or **More** on a phone. An active goal also appears
+on the Dashboard unless privacy mode is on. On the station
 computer, choose **New goal** or open a station's details to watch its call or received grid.
 Choose the bands and modes, then **Preview matches** to count recent CQs. **Save & watch**
 highlights matches and explains them on the Dashboard and in the Call Roster. Only one goal
@@ -172,7 +175,7 @@ can be active. **Matches goal** filters the roster on this screen only.
   on the station computer while connected and idle on a matching band and mode. Press
   **Start** separately. Callers still come first. Among eligible CQs, Hunt considers new
   countries first, then goal matches, then its usual priorities. A match never bypasses
-  exclusions or interrupts a contact. Manual, Auto and Run keep their usual behavior.
+  exclusions or interrupts a contact. Manual, Adaptive and Run keep their usual behavior.
 - Completion or pausing returns Hunt to normal priority. Use **Stop** or **Halt Tx** to stop
   operating. Preference clears on stop, disconnect, sleep, restart, a band or mode change,
   a change of station or goal, or enabling privacy mode. A saved Watch survives restart.
@@ -377,7 +380,7 @@ Privacy mode clears the received rows. FT2 in an imported ADIF submode appears i
 
 ### WSPR
 
-Open **WSPR** from the Dashboard or navigation bar. The native codec supports standard
+Open **WSPR** from the sidebar or **More** on a phone. The native codec supports standard
 Type 1 messages with a callsign, four-character grid and power. Compound calls and hashed
 messages are unsupported. Spots are separate from contacts, awards and LoTW.
 
@@ -434,11 +437,15 @@ Supervise the whole session. It will not resume after a restart.
 | **[Goals](#goals)** | Watch a call, country or grid, follow progress and optionally prefer matching CQs in Hunt |
 | **Map** | Stations on the air and the grids you've worked |
 | **Propagation** | Space weather, personal paths, UTC listening history and receive-only Band Scout |
+| **[WSPR](#wspr)** | Monitor WSPR signals, review spots and manage beacon sessions |
 | **PSK Reporter** | Reception map, signal reports, distances and receivers by band and continent |
 | **Log** | Your log |
 | **Statistics** | Contact counts and other figures |
 | **Activity** | What the app did, and why |
 | **Settings** | Station, radio, audio, operating, LoTW, web page |
+
+In **Settings**, use **Jump to section** to reach any section available on your
+device. **Back to top** returns to Station. Support is below LoTW confirmations.
 
 **Dashboard** can zoom to the station you're working. The waterfall highlights your Tx
 while sending and the other station while listening. The clock check shows the latest
@@ -560,7 +567,7 @@ leaves the power setting alone and omits this imprecise value from the display a
 ## Radio and safety
 
 - **Connecting never starts operating.** Start, Call, Answer and Call CQ can initiate
-  transmissions. **Tune** sends a steady tone for up to two minutes. **Antenna Tuner**
+  transmissions. **Tune** sends a steady tone for up to two minutes. **Antenna tuner**
   can also cause the radio to transmit. Supervise automatic operation and use **Halt Tx**
   to interrupt a transmission.
 - **High SWR** stops transmission and operation after two consecutive readings above the
@@ -676,14 +683,14 @@ below on your machine before using it. Unset the variable and restart to restore
 
 With uploads enabled, QSO Studio uses TQSL to sign and upload logged contacts, except
 when using a different portable field grid. Review mixed-location logs before using
-**Upload Whole Log**, which does include those contacts. If TQSL or the internet is
+**Upload whole log**, which does include those contacts. If TQSL or the internet is
 unavailable, uploads are queued, survive restarts, and are retried every 5 minutes. Pick the TQSL
-station location in **Settings › LoTW**, where Upload Whole Log sends everything (TQSL skips what's
+station location in **Settings › LoTW**, where Upload whole log sends everything (TQSL skips what's
 already there).
 
 If the upload queue cannot be read, QSO Studio leaves the file intact. If a queue update
 cannot be saved, new uploads may be only in memory. Keep the app open, back up and repair
-`lotw_queue.json` or restore write access, then select **Settings › LoTW › Retry Now**.
+`lotw_queue.json` or restore write access, then select **Settings › LoTW › Retry now**.
 With automatic uploads enabled, storage is also retried every five minutes. After an
 interrupted queue update, TQSL may see a previously uploaded contact again.
 
@@ -889,6 +896,7 @@ data=$(mktemp -d) &&
 - **Web page:** `Resources/web` (plain HTML, CSS and JavaScript; no build step; built into the
   app). With `QSOSTUDIO_WEB_DIR=$PWD/Resources/web`, the app serves the files from there, so a
   page reload picks up edits. The data comes from `/api/<name>` (`crates/station/src/api.rs`).
+  See the [interface guide](docs/ui-design.md) for shared controls, labels and layout checks.
 - **Windows CI** runs the release tests, Clippy, a headless build and a C decoder recording
   check on branch pushes and pull requests.
 - **Releases** run through `.github/workflows/build.yml` on version tags. The workflow tests

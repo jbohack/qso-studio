@@ -34,8 +34,8 @@
       </div>
       <div class="top-right">
         <button class="btn small" id="topSkip" hidden></button>
-        <button class="btn small toggle" id="topZoom" hidden title="The map follows the action. Moving the map turns this off.">Auto Zoom</button>
-        <button class="btn small danger-outline" id="topScoutStop" hidden>Stop scout</button>
+        <button class="btn small toggle" id="topZoom" hidden title="The map follows the action. Moving the map turns this off.">Auto zoom</button>
+        <button class="btn small danger-outline" id="topScoutStop" hidden title="Stop the Band Scout survey">Stop scout</button>
         <button class="btn small danger-outline" id="topWsprStop" hidden>Stop WSPR</button>
         <button class="btn small danger-outline" id="topHalt" hidden>Halt Tx</button>
         <span class="txbadge" id="txBadge"></span>
@@ -60,29 +60,27 @@
               <div class="subline" id="stSub"></div>
             </div>
           </div>
-          <div class="seg seg-full" id="ctlMode">
-            <button data-v="0">Automatic</button><button data-v="1">Manual</button>
-          </div>
+          <div class="seg seg-full" id="ctlMode"></div>
           <div id="autoRow">
             <div class="seg seg-full" id="strategy"></div>
             <div class="hint" id="strategyHint"></div>
           </div>
           <div class="bigbtns">
-            <button class="btn big primary" id="goBtn"></button>
+            <button class="btn big primary" id="goBtn" aria-describedby="controlHint"></button>
             <button class="btn big danger-outline" id="haltBtn">Halt Tx</button>
           </div>
           <div class="ctl-row">
+            <div class="hint control-hint" id="controlHint" role="status" hidden></div>
             <div class="seg" id="modeSeg"></div>
-            <select id="bandSel" class="select"></select>
+            <select id="bandSel" class="select" aria-label="Band" aria-describedby="controlHint"></select>
             <div class="stepper" id="txStep">
               <button data-d="-10">−</button><span class="mono">Tx 1500 Hz</span><button data-d="10">+</button>
             </div>
-            <button class="btn small" id="clearSpot">Clear Spot</button>
+            <button class="btn small" id="clearSpot">Clear spot</button>
             <button class="btn small toggle dx-toggle">DX only</button>
-            <button class="btn small" id="dashGoal" data-compact="Goals">Goals</button>
-            <button type="button" class="btn small wspr-dash" id="wsprDash">WSPR</button>
+            <button class="btn small" id="dashGoal" hidden></button>
             <button class="btn small" id="dashTune">Tune</button>
-            <button class="btn small" id="dashAtu">Antenna Tuner</button>
+            <button class="btn small" id="dashAtu">Antenna tuner</button>
             <div class="meta">
               <span id="metaMeters"></span>
               <span id="metaCounts" class="mono-digits"></span>
@@ -133,7 +131,7 @@
           <div class="panel p-map">
             <div class="panel-head">
               <span class="panel-title">Map</span>
-              <span class="panel-trail"><button class="chip-btn" id="autoZoom">Auto Zoom</button></span>
+              <span class="panel-trail"><button class="chip-btn" id="autoZoom">Auto zoom</button></span>
             </div>
             <div class="map" id="dMap"></div>
             <div class="legend" id="dLegend"></div>
@@ -147,17 +145,17 @@
         <div class="card">
           <div class="form-grid">
             <label>Mode</label><div class="seg" id="bMode"></div>
-            <label>Band</label><div><select id="bBand" class="select"></select> <button class="btn small" type="button" id="ft2Dial" hidden>Set FT2 dial</button> <span class="hint" id="bBandHint"></span></div>
+            <label for="bBand">Band</label><div><select id="bBand" class="select" aria-describedby="bBandHint"></select> <button class="btn small" type="button" id="ft2Dial" hidden>Set FT2 dial</button> <span class="hint" id="bBandHint"></span></div>
             <label class="band-operating">Tx / Rx</label>
             <div class="wrap-row band-operating">
               <div class="stepper tx" id="bTx"><button data-d="-10">−</button><span class="mono">Tx</span><button data-d="10">+</button></div>
               <div class="stepper rx" id="bRx"><button data-d="-10">−</button><span class="mono">Rx</span><button data-d="10">+</button></div>
-              <button class="btn small" id="bClear">Clear Spot</button>
+              <button class="btn small" id="bClear">Clear spot</button>
             </div>
             <label class="band-operating">Tune</label>
             <div class="wrap-row band-operating">
-              <button class="btn" id="tuneBtn">Tune</button>
-              <button class="btn" id="autotuneBtn">Antenna Tuner</button>
+              <button class="btn" id="tuneBtn" aria-describedby="tuneHint">Tune</button>
+              <button class="btn" id="autotuneBtn" aria-describedby="tuneHint">Antenna tuner</button>
               <div class="hint" id="tuneHint"></div>
             </div>
           </div>
@@ -175,14 +173,14 @@
           <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
           <button class="btn small toggle dx-toggle">DX only</button>
         </div>
-        <div class="seg seg-full only-narrow" id="paneSeg"><button data-v="all">Band Activity</button><button data-v="rx">Rx Frequency</button></div>
+        <div class="seg seg-full only-narrow" id="paneSeg"><button data-v="all">Band Activity</button><button data-v="rx">Rx frequency</button></div>
         <div class="panes">
           <div class="panel pane" id="paneAll">
             <div class="panel-head"><span class="panel-title">Band Activity</span><span class="panel-trail mono-digits" id="allCount"></span></div>
             <div class="decodes" id="decAll"></div>
           </div>
           <div class="panel pane" id="paneRx">
-            <div class="panel-head"><span class="panel-title">Rx Frequency</span><span class="panel-trail mono-digits" id="rxCount"></span></div>
+            <div class="panel-head"><span class="panel-title">Rx frequency</span><span class="panel-trail mono-digits" id="rxCount"></span></div>
             <div class="decodes" id="decRx"></div>
           </div>
         </div>
@@ -190,7 +188,7 @@
 
       <!-- Call Roster -->
       <section class="page" id="p-roster">
-        <div class="seg seg-full" id="rFilter"><button data-v="all">Everyone</button><button data-v="cq">CQ Only</button><button data-v="new">Needed</button></div>
+        <div class="seg seg-full" id="rFilter"><button data-v="all">Everyone</button><button data-v="cq">CQ only</button><button data-v="new">Needed</button></div>
         <div class="filter-row">
           <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
           <button class="btn small toggle dx-toggle">DX only</button>
@@ -487,7 +485,7 @@
                 <select class="select" id="wsprPreset" disabled></select>
               </label>
               <button class="btn" type="button" id="wsprSetDial" hidden>Set dial</button>
-              <button class="btn primary" type="button" id="wsprListen" disabled>Start listening</button>
+              <button class="btn primary" type="button" id="wsprListen" aria-describedby="wsprGuidance" disabled>Start listening</button>
               <button class="btn danger-outline" type="button" id="wsprStop" hidden>Stop WSPR</button>
             </div>
             <div class="hint" id="wsprGuidance"></div>
@@ -610,7 +608,7 @@
 
       <!-- Log -->
       <section class="page" id="p-log">
-        <div class="seg seg-full" id="logScope"><button data-v="today">Today</button><button data-v="session">This Session</button><button data-v="all">All</button></div>
+        <div class="seg seg-full" id="logScope"><button data-v="today">Today</button><button data-v="session">This session</button><button data-v="all">All</button></div>
         <input type="search" id="logSearch" class="search" placeholder="Search call, grid, country or band" autocomplete="off" autocapitalize="characters" spellcheck="false">
         <div class="caption" id="logCaption"></div>
         <div class="list cards" id="logList"></div>
@@ -653,8 +651,22 @@
 
       <!-- Settings -->
       <section class="page" id="p-settings">
+        <nav class="settings-nav" id="settingsNav" aria-label="Settings sections">
+          <select class="select" id="sectionJump" aria-label="Jump to section"></select>
+          <button class="btn small" id="settingsTop" type="button">Back to top</button>
+          <div class="hint control-hint" id="settingsHint" role="status" hidden></div>
+        </nav>
         <div id="setBody"></div>
         <div id="awardSettings" class="set-section"></div>
+        <footer class="set-section">
+          <h4>Support</h4>
+          <div class="set-group">
+            <div class="set-row">
+              <div class="lab">QSO Studio is free. If it's earned a place in your shack, you can buy its developer a coffee.</div>
+              <a class="btn small kofi" href="https://ko-fi.com/jbohack" target="_blank" rel="noopener noreferrer">♥ Ko-fi</a>
+            </div>
+          </div>
+        </footer>
       </section>
     </main>
 
