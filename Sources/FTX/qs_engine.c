@@ -1451,19 +1451,16 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
                 const cand_res_t* sig = &res[batch.index[k]];
                 // A flat reference would remove unrelated energy along a drifting track.
                 if (sig->drift_midpoint) continue;
-                bool strong_ft8 = retry && !sig->ap && !sig->osd
-                    && sig->output && sig->output->snr >= -12;
-                if (strong_ft8 && pass == 0 && ntracks < MAX_OVERLAP_TRACKS)
+                bool unaided_ft8 = retry && !sig->ap && !sig->osd && sig->output;
+                if (unaided_ft8 && sig->output->snr >= -12 && pass == 0 && ntracks < MAX_OVERLAP_TRACKS)
                     tracks[ntracks++] = *sig;
-                // FT2 has half the samples per symbol. Average over two symbols
-                // for weaker tracks so the fit follows less of a neighbor's
-                // energy. Strong tracks can follow amplitude changes faster.
                 int window = ft4 ? 700 : 2000;
-                // Track the complex amplitude of strong, unassisted FT8 decodes
-                // with a shorter window. Use the longer window for weaker tracks
-                // where a neighbor can dominate the amplitude estimate.
-                if (strong_ft8)
+                // Use a short amplitude fit only for the strongest signals.
+                // On weaker tracks it can also remove a nearby station.
+                if (unaided_ft8 && sig->output->snr >= -6)
                     window = 3 * nsym / 4;
+                // FT2 has half the samples per symbol. Average over two symbols
+                // for weaker tracks so the fit follows less of a neighbor's energy.
                 if (d->protocol == QS_FT2)
                     window = sig->output && sig->output->snr >= 2 ? 350 : 2 * nsym;
                 subtract(work, n, sig->start, sig->freq, sig->tones, ntones, nsym, window, sample_rate, d->steps, scratch, false);
