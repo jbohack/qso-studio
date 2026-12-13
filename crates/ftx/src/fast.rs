@@ -56,7 +56,7 @@ impl Ft2Decoder {
         results.retain(|r| (MIN_HZ..=MAX_HZ).contains(&r.freq));
         for result in &mut results {
             result.dt = (result.dt + 0.5) / 2.0 - Self::NOMINAL_START;
-            // The half-rate clock adds 3 dB of bandwidth correction. The FT4 estimator's
+            // The half-rate clock adds 3 dB of bandwidth correction. The legacy estimator's
             // live-audio calibration then reads 5 dB high on FT2 (4.94 dB mean across
             // 48 JTDX reference signals, also verified with known 2500 Hz noise power).
             result.snr = (result.snr + 3 - 5).clamp(-24, 49);

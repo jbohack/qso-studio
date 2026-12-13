@@ -353,13 +353,13 @@ void qs_decoder_free(qs_decoder_t* d)
 // Estimate noise once on the original slot. Subsequent passes can measure a
 // signal on the residual without treating the removed tracks as quieter noise.
 typedef struct { double coef[6]; double i0, span, df; int ok; } qs_base_t;
-typedef struct { qs_base_t legacy, ft8; } qs_noise_t;
+typedef struct { qs_base_t legacy, report; } qs_noise_t;
 
 static int cmp_float(const void* a, const void* b) { float x = *(const float*)a, y = *(const float*)b; return x < y ? -1 : x > y; }
 
-// Fit the lower envelope in dB across ten frequency segments. The FT8
-// report uses a quartic. Retain the original quintic for cancellation,
-// FT4 and FT2, whose thresholds were tuned with that estimate.
+// Fit the lower envelope in dB across ten frequency segments. FT8 and FT4
+// reports use a quartic. Retain the original quintic for FT8 cancellation
+// and FT2, whose thresholds were tuned with that estimate.
 static void fit_baseline(double* spec, int nb, double df, int fa, int fb, int terms, qs_base_t* b)
 {
     float* tmp = malloc(sizeof(float) * nb);
@@ -432,26 +432,28 @@ done:
     if (cfg) kiss_fftr_free(cfg);
 }
 
-static bool ft8_stopband(const double* spec, int edge, int direction)
+static bool stopband(const double* spec, int edge, int direction, int bins)
 {
-    enum { BINS = 96 };  // 300 Hz at 3.125 Hz per bin
-    float outer[BINS], inner[BINS];
-    for (int i = 0; i < BINS; ++i) {
+    // One 300 Hz segment spans 96 bins in FT8 and about 29 in FT4.
+    enum { MAX_BINS = 96 };
+    if (bins <= 0 || bins > MAX_BINS) return false;
+    float outer[MAX_BINS], inner[MAX_BINS];
+    for (int i = 0; i < bins; ++i) {
         outer[i] = (float)spec[edge + direction * i];
-        inner[i] = (float)spec[edge + direction * (i + BINS)];
+        inner[i] = (float)spec[edge + direction * (i + bins)];
     }
-    qsort(outer, BINS, sizeof(float), cmp_float);
-    qsort(inner, BINS, sizeof(float), cmp_float);
-    return outer[BINS / 10] * 16 < inner[BINS / 10];
+    qsort(outer, bins, sizeof(float), cmp_float);
+    qsort(inner, bins, sizeof(float), cmp_float);
+    return outer[bins / 10] * 16 < inner[bins / 10];
 }
 
-// Use the monitor's 3840-point FFT scratch before the search workers start.
-// A four-term Nuttall window suppresses leakage into the quiet bins. Half-
-// overlapping frames give one 3.125 Hz spectrum per symbol.
-static void ft8_baseline(monitor_t* mon, const float* x, int n, qs_base_t* b)
+// Reuse the monitor's two-symbol FFT before the search workers start.
+// A four-term Nuttall window suppresses leakage into the quiet bins.
+// Half-overlapping frames give one spectrum per symbol in either mode.
+static void windowed_baseline(monitor_t* mon, const float* x, int n, qs_base_t* b)
 {
     const int size = mon->nfft, hop = mon->block_size, nb = size / 2 + 1;
-    if (n < size || size != 3840) return;
+    if (n < size || (size != 3840 && size != 1152)) return;
     double* spec = calloc(nb, sizeof(double));
     float* window = malloc(sizeof(float) * size);
     if (!spec || !window) goto done;
@@ -479,8 +481,9 @@ static void ft8_baseline(monitor_t* mon, const float* x, int n, qs_base_t* b)
     // an edge if its quiet bins are over 12 dB below the next segment.
     int low = 100, high = 3100;
     double df = 12000.0 / size;
-    if (ft8_stopband(spec, (int)(low / df), 1)) low += 300;
-    if (ft8_stopband(spec, (int)(high / df), -1)) high -= 300;
+    int bins = (int)lround(300.0 / df);
+    if (stopband(spec, (int)(low / df), 1, bins)) low += 300;
+    if (stopband(spec, (int)(high / df), -1, bins)) high -= 300;
     fit_baseline(spec, nb, df, low, high, 5, b);
 
     // The lowest tenth of averaged white-noise bins is about 1.75
@@ -593,14 +596,14 @@ static int measure(int protocol, const float* x, int n, const qs_noise_t* base, 
     double center_hz = bestF + spacing * (ft4 ? 1.5 : 3.5);
     double noise = baseline_power(&base->legacy, center_hz);
     // Preserve the score used to select Deep overlap tracks and subtraction
-    // windows. FT4 and FT2 also still report this value.
+    // windows. FT2 also reports this value to its half-rate adapter.
     int legacy = noise > 0 ? rounded_snr(0.5 * bestP / noise - 1.0, spacing, 8.2) : -24;
-    if (ft4) {
+    if (protocol == QS_FT2) {
         *snr = legacy;
     } else {
         // Each DFT bin contains signal plus one bin of noise. Remove that
         // noise before referring the remaining power to a 2500 Hz bandwidth.
-        noise = baseline_power(&base->ft8, bestF);
+        noise = baseline_power(&base->report, ft4 ? center_hz : bestF);
         *snr = noise > 0 ? rounded_snr(bestP / noise - 1.0, spacing, 0) : -24;
     }
     return legacy;
@@ -979,7 +982,7 @@ static void osd_settings(void)
 /// Decodes candidate i into ctx->res[i]: WSJT-X-style demodulation, then ft8_lib's decoder, then
 /// AP (strongest assumption first, for the better candidates only). Safe to run in parallel,
 /// one demodulator each.
-static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
+static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_start)
 {
     qs_decoder_t* d = ctx->d;
     monitor_t* mon = ctx->mon;
@@ -1013,7 +1016,7 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
     }
     int prepared = 0;
     if (dm) {
-        prepared = dm_prepare(ft4, dm, fc, tc);
+        prepared = fixed_start ? qs_ft4demod_prepare_fixed(dm, fc, tc) : dm_prepare(ft4, dm, fc, tc);
         if (prepared && d->protocol == QS_FT4 && ctx->depth >= 2)
             r->freq = qs_ft4demod_frequency(dm);
         if (prepared && d->protocol == QS_FT2)
@@ -1021,7 +1024,7 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
         else if (prepared)
             r->ok = dm_try(ft4, dm, ctx->ldpc_iterations, NULL, NULL, &r->msg, NULL);
     }
-    if (!r->ok) {
+    if (!r->ok && !fixed_start) {
         r->ok = ftx_decode_candidate(&mon->wf, c, ctx->ldpc_iterations, &r->msg, &status);
         r->ldpc_errors = status.ldpc_errors;
     }
@@ -1101,6 +1104,17 @@ refine:
         r->ok = 1;
         r->ldpc_errors = 0;
     }
+}
+
+static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
+{
+    cand_attempt(ctx, i, dm, false);
+    // A competing sync peak can pull the joint search off a weak track.
+    // Give only the strongest failed FT4 candidates the original alignment
+    // as a second chance. The waterfall result is independent of alignment.
+    if (ctx->d->protocol == QS_FT4 && dm && ctx->depth >= 2 && !ctx->sync_retry
+        && !ctx->res[i].ok && i < 30 && ctx->cands[i].score >= 8)
+        cand_attempt(ctx, i, dm, true);
 }
 
 /// Worker w of a parallel pass: candidates w, w + nw, w + 2 nw...
@@ -1445,9 +1459,9 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
     memcpy(work, samples, sizeof(float) * n);
 
     qs_noise_t base = { 0 };
-    if (ft4 || (depth >= 3 && d->demod))
+    if (d->protocol == QS_FT2 || (!ft4 && depth >= 3 && d->demod))
         rect_baseline(samples, n, nsym, sample_rate, &base.legacy);
-    if (d->protocol == QS_FT8) ft8_baseline(mon, samples, n, &base.ft8);
+    if (d->protocol != QS_FT2) windowed_baseline(mon, samples, n, &base.report);
 
     const int use_history = d->protocol != QS_FT2 && d->demod;
     if (use_history) ++d->history_slot;

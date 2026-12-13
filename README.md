@@ -717,10 +717,10 @@ search at Normal to leave time for a reply.
   - multi-pass signal subtraction;
   - SNR referenced to 2500 Hz of noise.
 
-  Native FT8 estimates the noise floor across 100–3100 Hz and excludes
+  Native FT8 and FT4 estimate the noise floor across 100–3100 Hz and exclude
   sharply attenuated filter edges from the fit. This can produce different
   reports from WSJT-X near the edges of a receiver's passband. The calibrated
-  SNR is used for signal reports and minimum SNR settings. Deep uses a
+  SNR is used for signal reports and minimum SNR settings. FT8 Deep uses a
   separate measure of signal strength for subtraction and overlap recovery.
 
   At depth 2 or 3, both modes retry promising signals with a different weighting
@@ -730,8 +730,12 @@ search at Normal to leave time for a reply.
   standard message. FT8 at Normal or Deep and FT4 at Deep use early parity-check
   estimates to rank unreliable bits, then check the result against the received signal.
 
-  Normal and Deep FT4 use the synchronization frequency when a strong neighbor
-  pulls the estimate away from the signal. Deep also tries coherent windows
+  FT4 refines time and frequency together across the four synchronization
+  blocks to recover weak signals whose timing shifts with frequency error.
+  Normal and Deep also retry up to 30 promising misses per pass with the
+  original timing held fixed during the frequency search. They use the
+  synchronization frequency when a strong neighbor pulls the estimate away
+  from the signal. Deep also tries coherent windows
   of seven and nine symbols and refines the frequency against the decoded
   waveform. If the four FT4 sync blocks agree on a stable carrier phase,
   Deep uses that phase for one more attempt at reading the data tones.

@@ -153,6 +153,52 @@ fn synthesize(mode: FtxMode, signals: &[Signal], rng: &mut Rng) -> Vec<f32> {
 }
 
 #[test]
+fn ft4_snr_with_a_strong_neighbour() {
+    let mode = FtxMode::Ft4;
+    let mut sent = calibration_signals([710.0, 1200.0, 1870.0, 2170.0]);
+    // Keep the same noise realization and three fixed signals. Raising the
+    // fourth signal should not raise the fitted noise under its neighbours.
+    sent[0].snr = -12;
+    sent[1].snr = -6;
+    let mut decoder = FtxDecoder::new(mode);
+    for level in [0, 12, 23] {
+        sent[2].snr = level;
+        let samples = synthesize(mode, &sent, &mut Rng(492));
+        let rows = decoder.decode(&samples, 2);
+        for signal in &sent {
+            let row = rows
+                .iter()
+                .find(|r| r.text == signal.message)
+                .expect("FT4 signal");
+            assert!(
+                (row.snr - signal.snr).abs() <= 2,
+                "neighbour {level} dB, expected {} dB at {} Hz, got {}",
+                signal.snr,
+                signal.hz,
+                row.snr
+            );
+        }
+    }
+}
+
+#[test]
+fn ft4_snr_tracks_known_power_in_2500_hz() {
+    let mode = FtxMode::Ft4;
+    let mut decoder = FtxDecoder::new(mode);
+    for (seed, snr) in [(2, -16), (4, -12), (7, -6), (9, 0), (11, 12), (13, 23)] {
+        let mut rng = Rng(seed);
+        let sent = signals(mode, Scenario::Clean, snr, 0, &mut rng);
+        let samples = synthesize(mode, &sent, &mut rng);
+        let rows = decoder.decode(&samples, 2);
+        let row = rows
+            .iter()
+            .find(|r| r.text == sent[0].message)
+            .expect("FT4 signal");
+        assert!((row.snr - snr).abs() <= 1, "expected {snr} dB, got {row:?}");
+    }
+}
+
+#[test]
 fn ft8_snr_tracks_known_power_in_2500_hz() {
     let mode = FtxMode::Ft8;
     let mut decoder = FtxDecoder::new(mode);
@@ -305,6 +351,23 @@ fn deep_ft8_recovers_a_faint_signal_in_a_shared_band() {
             }),
             "{rows:?}"
         );
+    }
+}
+
+#[test]
+fn normal_ft4_resolves_coupled_time_and_frequency_offsets() {
+    // The best frequency at the coarse start can lead away from the peak
+    // that recovers the packet. The first three cases need the joint
+    // search. The last two need the fixed-start retry after a competing peak.
+    let mode = FtxMode::Ft4;
+    for (seed, snr) in [(32, -16), (81, -16), (105, -16), (188, -17), (196, -17)] {
+        let mut rng = Rng(seed);
+        let sent = signals(mode, Scenario::Clean, snr, 0, &mut rng);
+        let samples = synthesize(mode, &sent, &mut rng);
+        let rows = FtxDecoder::new(mode).decode(&samples, 2);
+        assert_eq!(rows.len(), 1, "seed {seed}: {rows:?}");
+        assert_eq!(rows[0].text, sent[0].message);
+        assert!((f64::from(rows[0].freq) - sent[0].hz).abs() <= 5.0);
     }
 }
 

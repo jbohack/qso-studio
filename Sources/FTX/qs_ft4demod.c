@@ -3,7 +3,7 @@
 //   1. Downsample (ft4_downsample): the slot's spectrum is cut to tones 0-3 (plus margins) around
 //      the candidate and brought back to the time domain at 666.7 samples/s (32 per symbol).
 //   2. Fine sync (sync4d): time (1.5 ms steps) and frequency (0.5 Hz steps) that best match the
-//      four Costas arrays, each correlated coherently over its 4 symbols.
+//      four Costas arrays. FT4 searches time and frequency together.
 //   3. Symbol spectra: an exact 32-point DFT, tones 0-3, for each of the 103 symbols.
 //   4. Soft bits (get_ft4_bitmetrics) from single symbols and from 2 and 4 symbols combined
 //      coherently; each is tried with LDPC in turn.
@@ -52,7 +52,8 @@ struct qs_ft4demod {
     kiss_fft_cpx tone[4][NSS];    // e^(+2 pi i t j / 32): tone t over one symbol
 };
 
-static qs_once_t sync_once = QS_ONCE_INIT;
+static qs_once_t sync_once = QS_ONCE_INIT, joint_once = QS_ONCE_INIT;
+static void init_joint_twist(void);
 static kiss_fft_cpx sync_tone[NF][4][4][NSS];
 
 static void init_sync_tones(void)
@@ -107,6 +108,7 @@ static qs_ft4demod_t* make(const qs_ft4demod_t* parent, int nfft)
             d->tone[t][j].r = (float)cos(a); d->tone[t][j].i = (float)sin(a);
         }
     qs_once(&sync_once, init_sync_tones);
+    if (nfft == NFFT1) qs_once(&joint_once, init_joint_twist);
     return d;
 }
 
@@ -193,6 +195,62 @@ static float sync4d(const qs_ft4demod_t* d, int i0, int f)
         if (f >= 0) sync += sqrtf(br * br + bi * bi);
     }
     return sync;
+}
+
+// The joint search's coarse grid: ±JOINT_SPAN samples in steps of 2, and every other
+// frequency tweak (1 Hz steps). Each Costas symbol is correlated in PARTS pieces once per
+// start; a tweak then only rotates the pieces by the phase at their centers.
+enum { JOINT_SPAN = 8, PARTS = 4, PART = NSS / PARTS, NJ = (NF + 1) / 2 };
+static kiss_fft_cpx joint_twist[NJ][4][PARTS];
+
+static void init_joint_twist(void)
+{
+    for (int f = 0; f < NJ; ++f)
+        for (int s = 0; s < 4; ++s)
+            for (int h = 0; h < PARTS; ++h) {
+                const double b = -2 * M_PI * (2 * f - (NF - 1) / 2) * 0.5 / FS2 * (s * NSS + h * PART + (PART - 1) / 2.0);
+                joint_twist[f][s][h].r = (float)cos(b);
+                joint_twist[f][s][h].i = (float)sin(b);
+            }
+}
+
+/// The coarse joint grid at start i0: sync for every other frequency tweak, approximately.
+static void sync4_joint(const qs_ft4demod_t* d, int i0, float sync[NJ])
+{
+    kiss_fft_cpx part[4][4][PARTS];
+    int used[4];
+    for (int m = 0; m < 4; ++m) {
+        const int start = i0 + kSyncAt[m] * NSS;
+        used[m] = start >= 0 && start + 4 * NSS <= NFFT2;
+        if (!used[m]) continue;
+        for (int s = 0; s < 4; ++s) {
+            const kiss_fft_cpx* tone = d->tone[kCostas4[m][s]];
+            const kiss_fft_cpx* x = d->cd + start + s * NSS;
+            for (int h = 0; h < PARTS; ++h) {
+                float zr = 0, zi = 0;
+                for (int j = h * PART; j < (h + 1) * PART; ++j) {
+                    zr += x[j].r * tone[j].r + x[j].i * tone[j].i;
+                    zi += x[j].i * tone[j].r - x[j].r * tone[j].i;
+                }
+                part[m][s][h] = (kiss_fft_cpx){ zr, zi };
+            }
+        }
+    }
+    for (int f = 0; f < NJ; ++f) {
+        float total = 0;
+        for (int m = 0; m < 4; ++m) {
+            if (!used[m]) continue;
+            float br = 0, bi = 0;
+            for (int s = 0; s < 4; ++s)
+                for (int h = 0; h < PARTS; ++h) {
+                    const kiss_fft_cpx z = part[m][s][h], w = joint_twist[f][s][h];
+                    br += z.r * w.r - z.i * w.i;
+                    bi += z.r * w.i + z.i * w.r;
+                }
+            total += sqrtf(br * br + bi * bi);
+        }
+        sync[f] = total;
+    }
 }
 
 enum { COARSE_BEFORE = 166, COARSE_AFTER = 100, COARSE_COUNT = (COARSE_BEFORE + COARSE_AFTER) / 2 + 1 };
@@ -288,10 +346,9 @@ static void symbol_spectrum(qs_ft4demod_t* d, int start, int valid, kiss_fft_cpx
         sym_corr(d, start, d->tone[t], &cs[t].r, &cs[t].i);
 }
 
-int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
+static int prepare(qs_ft4demod_t* d, double f0, double t0, int joint)
 {
-    // 1. Downsample; find the start (from t0 - 0.25 s to t0 + 0.15 s), then the frequency
-    //    (±6 Hz), then the start again, finely.
+    // 1. Find a coarse start, refine sync within ±6 Hz, then refine time at the new frequency.
     downsample(d, f0);
     int ic = (int)lround(t0 * FS2) + NSS;             // t0: start of the ramp symbol before sync
     int ibest = ic;
@@ -306,12 +363,37 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
         float s = sync4d(d, i, -1);
         if (s > smax) { smax = s; ibest = i; }
     }
-    double delbest = 0;
+    int kbest = (NF - 1) / 2;
     smax = -1;
-    for (int k = 0; k < NF; ++k) {
-        float s = sync4d(d, ibest, k);
-        if (s > smax) { smax = s; delbest = (k - (NF - 1) / 2) * 0.5; }
+    if (!joint) {
+        // FT2 and the FT4 fallback hold the coarse start fixed during the frequency search.
+        for (int k = 0; k < NF; ++k) {
+            float score = sync4d(d, ibest, k);
+            if (score > smax) { smax = score; kbest = k; }
+        }
+    } else {
+        // Search frequency and time together: a frequency error shifts the coherent sync peak in
+        // time, so fixing the time first can settle on a ridge away from the true alignment.
+        // Coarsely (1 Hz, 2 samples), then around the best point finely (0.5 Hz, 1 sample).
+        const int i1 = ibest;
+        for (int i = i1 - JOINT_SPAN; i <= i1 + JOINT_SPAN; i += 2) {
+            float sync[NJ];
+            sync4_joint(d, i, sync);
+            for (int f = 0; f < NJ; ++f)
+                if (sync[f] > smax) { smax = sync[f]; kbest = 2 * f; ibest = i; }
+        }
+        // The fine grid uses the exact correlation, including at the coarse best point.
+        const int i2c = ibest, k2c = kbest;
+        smax = -1;
+        for (int i = i2c - 2; i <= i2c + 2; ++i) {
+            for (int k = k2c - 1; k <= k2c + 1; ++k) {
+                if (k < 0 || k >= NF) continue;
+                float s = sync4d(d, i, k);
+                if (s > smax) { smax = s; kbest = k; ibest = i; }
+            }
+        }
     }
+    const double delbest = (kbest - (NF - 1) / 2) * 0.5;
     double f1 = f0 + delbest;
     if (delbest != 0) downsample(d, f1);
     smax = -1;
@@ -405,6 +487,16 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
     d->f1 = f1;
     d->t1 = (ibest - NSS) / FS2;                      // start of the transmission (ramp symbol)
     return 1;
+}
+
+int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
+{
+    return prepare(d, f0, t0, d->nfft == NFFT1);
+}
+
+int qs_ft4demod_prepare_fixed(qs_ft4demod_t* d, double f0, double t0)
+{
+    return prepare(d, f0, t0, 0);
 }
 
 double qs_ft4demod_frequency(const qs_ft4demod_t* d)
