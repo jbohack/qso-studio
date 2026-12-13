@@ -29,7 +29,7 @@
   <div id="body">
     <header id="top">
       <div class="top-left">
-        <div class="top-page" id="topPage">Dashboard</div>
+        <div class="top-page" id="topPage" role="heading" aria-level="1">Dashboard</div>
         <div class="top-station" id="topStation"></div>
       </div>
       <div class="top-right">
@@ -119,7 +119,7 @@
               <span class="panel-title">Waterfall</span>
               <span class="panel-trail">
                 <span class="wf-level" id="wfLevel"></span>
-                <span class="seg seg-small" id="wfTap"><button data-v="tx">Tap: Tx</button><button data-v="rx">Rx</button></span>
+                <span class="seg seg-small" id="wfTap"><button data-v="rx">Tap: Rx</button><button data-v="tx">Tx</button></span>
               </span>
             </div>
             <div class="wf-wrap">
@@ -131,9 +131,10 @@
           <div class="panel p-map">
             <div class="panel-head">
               <span class="panel-title">Map</span>
-              <span class="panel-trail"><button class="chip-btn" id="autoZoom">Auto zoom</button></span>
+              <span class="panel-trail"><button class="btn small toggle" id="autoZoom">Auto zoom</button></span>
             </div>
             <div class="map" id="dMap"></div>
+            <div class="caption" id="mapStatusD" role="status" hidden></div>
             <div class="legend" id="dLegend"></div>
           </div>
         </div>
@@ -144,16 +145,16 @@
         <div class="notices" id="bNotices"></div>
         <div class="card">
           <div class="form-grid">
-            <label>Mode</label><div class="seg" id="bMode"></div>
+            <span class="flab" id="bModeLab">Mode</span><div class="seg" id="bMode" aria-labelledby="bModeLab"></div>
             <label for="bBand">Band</label><div><select id="bBand" class="select" aria-describedby="bBandHint"></select> <button class="btn small" type="button" id="ft2Dial" hidden>Set FT2 dial</button> <span class="hint" id="bBandHint"></span></div>
-            <label class="band-operating">Tx / Rx</label>
-            <div class="wrap-row band-operating">
+            <span class="flab band-operating" id="bTxRxLab">Tx / Rx</span>
+            <div class="wrap-row band-operating" role="group" aria-labelledby="bTxRxLab">
               <div class="stepper tx" id="bTx"><button data-d="-10">−</button><span class="mono">Tx</span><button data-d="10">+</button></div>
               <div class="stepper rx" id="bRx"><button data-d="-10">−</button><span class="mono">Rx</span><button data-d="10">+</button></div>
               <button class="btn small" id="bClear">Clear spot</button>
             </div>
-            <label class="band-operating">Tune</label>
-            <div class="wrap-row band-operating">
+            <span class="flab band-operating" id="bTuneLab">Tune</span>
+            <div class="wrap-row band-operating" role="group" aria-labelledby="bTuneLab">
               <button class="btn" id="tuneBtn" aria-describedby="tuneHint">Tune</button>
               <button class="btn" id="autotuneBtn" aria-describedby="tuneHint">Antenna tuner</button>
               <div class="hint" id="tuneHint"></div>
@@ -220,7 +221,7 @@
                   <input class="search" id="atlasQuery" type="search" maxlength="100" placeholder="US-0123 or W1/HA-001">
                 </label>
                 <label>Program
-                  <select class="search" id="atlasProgram">
+                  <select class="select" id="atlasProgram">
                     <option value="">POTA and SOTA</option>
                     <option value="pota">POTA</option>
                     <option value="sota">SOTA</option>
@@ -269,14 +270,14 @@
               <div class="pota-list" id="atlasResults"></div>
               <details class="atlas-tools">
                 <summary>Import or add references</summary>
-                <p class="hint">Place a regional <code>pota.csv</code> or a SOTA <code>sota.csv</code> summit list in <code>catalog-imports</code> inside QSO Studio’s data folder. Import a file up to 64 MiB to make its references available offline.</p>
+                <p class="hint">Place a regional <code>pota.csv</code> or a SOTA <code>sota.csv</code> summit list in <code>catalog-imports</code> inside QSO Studio's data folder. Import a file up to 64 MiB to make its references available offline.</p>
                 <div class="pota-actions">
                   <button class="btn" id="atlasImportPota" type="button">Import POTA list</button>
                   <button class="btn" id="atlasImportSota" type="button">Import SOTA list</button>
                 </div>
                 <form id="atlasManualForm" class="atlas-fields" autocomplete="off">
                   <label>Program
-                    <select class="search" id="atlasManualProgram">
+                    <select class="select" id="atlasManualProgram">
                       <option value="pota">POTA</option>
                       <option value="sota">SOTA</option>
                     </select>
@@ -383,7 +384,7 @@
               <div class="pota-current" id="potaPartnerStatus" aria-live="polite"></div>
               <form id="potaPartnerForm">
                 <div class="pota-fields">
-                  <label>Callsign heard
+                  <label>Call sign heard
                     <input class="search mono" id="potaPartnerCall" placeholder="K1ABC/P" maxlength="12" required autocomplete="off" autocapitalize="characters" spellcheck="false">
                   </label>
                   <label><span>Known station identity <span class="hint">(optional)</span></span>
@@ -414,15 +415,15 @@
               </div>
               <div class="hint" id="potaSpotsStatus" aria-live="polite"></div>
               <div class="pota-actions">
-                <select class="search" id="huntProgram" aria-label="Spot program">
+                <select class="select" id="huntProgram" aria-label="Spot program">
                   <option value="">Both programs</option><option>POTA</option><option>SOTA</option>
                 </select>
-                <select class="search" id="huntScope" aria-label="Spot filter">
+                <select class="select" id="huntScope" aria-label="Spot filter">
                   <option value="">All spots</option><option value="heard">Heard here</option>
                   <option value="band">Current band</option><option value="new">New references</option>
                 </select>
               </div>
-              <div class="hint">Heard here matches the last two minutes of local decodes. New references use this callsign’s local log. Check the call and reference before confirming.</div>
+              <div class="hint">Heard here matches the last two minutes of local decodes. New references use this call sign's local log. Check the call and reference before confirming.</div>
               <div id="potaSpots"></div>
             </section>
             <section class="card pota-card pota-history-card" aria-labelledby="potaHistoryTitle">
@@ -448,6 +449,7 @@
       <section class="page" id="p-map">
         <div class="map full" id="fMap"></div>
         <div class="legend floating" id="fLegend"></div>
+        <div class="caption" id="mapStatusF" role="status" hidden></div>
       </section>
 
       <!-- Propagation -->
@@ -515,7 +517,7 @@
                 <label class="wspr-check">
                   <input type="checkbox" id="wsprUpload"> Upload spots to WSPRnet for this session
                 </label>
-                <div class="hint">Uploading sends your callsign, grid and decoded spots to WSPRnet.</div>
+                <div class="hint">Uploading sends your call sign, grid and decoded spots to WSPRnet.</div>
               </fieldset>
             </details>
           </section>
@@ -601,7 +603,7 @@
       <section class="page" id="p-psk">
         <div class="ctl-row psk-ctl"><div class="seg seg-small" id="pskWindow"></div><div class="seg seg-small" id="pskScope"></div></div>
         <div id="pskTop"></div>
-        <div class="card map-card"><h3>Who hears you <small>coloured by how well</small></h3><div class="map" id="pskMap"></div>
+        <div class="card map-card"><h3>Who hears you <small>colored by how well</small></h3><div class="map" id="pskMap"></div>
           <div class="psk-key"><span><i class="good"></i>≥ −10 dB</span><span><i class="warn"></i>−11 to −17</span><span><i class="bad"></i>≤ −18</span></div></div>
         <div id="pskBody"></div>
       </section>
@@ -609,7 +611,7 @@
       <!-- Log -->
       <section class="page" id="p-log">
         <div class="seg seg-full" id="logScope"><button data-v="today">Today</button><button data-v="session">This session</button><button data-v="all">All</button></div>
-        <input type="search" id="logSearch" class="search" placeholder="Search call, grid, country or band" autocomplete="off" autocapitalize="characters" spellcheck="false">
+        <input type="search" id="logSearch" class="search" aria-label="Search log" placeholder="Search call, grid, country or band" autocomplete="off" autocapitalize="characters" spellcheck="false">
         <div class="caption" id="logCaption"></div>
         <div class="list cards" id="logList"></div>
       </section>
@@ -624,19 +626,19 @@
         <div id="awardBody" hidden>
           <div id="awardContext" aria-live="polite"></div>
           <div class="card award-filters">
-            <label>Program <select id="awardProgram">
+            <label>Program <select id="awardProgram" class="select">
               <option value="entity">DXCC entities</option>
               <option value="state">US states</option>
               <option value="grid">Grid squares</option>
             </select></label>
-            <label>Band <select id="awardBand"><option value="all">All bands</option></select></label>
-            <label>Mode <select id="awardMode">
+            <label>Band <select id="awardBand" class="select"><option value="all">All bands</option></select></label>
+            <label>Mode <select id="awardMode" class="select">
               <option value="all">All modes</option>
               <option value="FT8">FT8</option>
               <option value="FT4">FT4</option>
               <option value="FT2">FT2</option>
             </select></label>
-            <label>Target <input id="awardSearch" type="search" placeholder="Search targets" autocomplete="off" spellcheck="false"></label>
+            <label>Target <input id="awardSearch" class="search" type="search" placeholder="Search targets" autocomplete="off" spellcheck="false"></label>
           </div>
           <div id="awardSummary"></div>
           <div id="awardMatrix"></div>
@@ -645,7 +647,7 @@
 
       <!-- Activity -->
       <section class="page" id="p-activity">
-        <div class="act-bar"><button class="btn small" id="actCopy">Copy</button> <button class="btn small" id="supportReport" hidden>Copy support report</button></div>
+        <div class="act-bar"><button class="btn small" id="actCopy" disabled>Copy log</button> <button class="btn small" id="supportReport" hidden>Copy support report</button></div>
         <div class="list cards" id="actList"></div>
       </section>
 

@@ -50,6 +50,11 @@ function fill(el, sig, build) {
   return true;
 }
 
+/** The "Loading…" / "Couldn't load … Retrying…" line of a list that has nothing to show yet. */
+const waiting = (el) => !el._sig || String(el._sig).startsWith("wait|");
+const waitMsg = (el, failed, thing) => fill(el, "wait|" + failed, () =>
+  h("div", { class: "empty", role: "status", text: failed ? `Couldn't load ${thing}. Retrying…` : "Loading…" }));
+
 const svg = (body, extra = "") =>
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ${extra}>${body}</svg>`;
 const ICON = {
@@ -316,6 +321,9 @@ async function refreshState() {
       clearPrivatePathState();
       clearExternalDecodes();
       clearWsprData();
+      decodesSeq++; DECODES = null;
+      eventsSeq++; EVENTS = []; eventsLoaded = false; eventsError = false;
+      renderEvents();
     }
     if (atlasAccessChanged) clearPrivateAtlasState();
     if (atlasAccessChanged && !privacyChanged) clearPrivateAwardState();
@@ -375,7 +383,7 @@ function renderSwrAlert() {
     h("div", { class: "alarm-icon", html: ICON.warn }),
     h("div", { id: "swrTitle", class: "alarm-title", text: "High SWR" }),
     h("div", { class: "alarm-value", text: a.swr.toFixed(1) + " : 1" }),
-    h("div", { class: "alarm-text", text: `Transmitting stopped at ${at} on ${a.band}${mhz}: the SWR was over ${a.limit.toFixed(1)}. Operating is stopped too.` }),
+    h("div", { class: "alarm-text", text: `Transmitting stopped at ${at} local time on ${a.band}${mhz}: the SWR was over ${a.limit.toFixed(1)}. Operating is stopped too.` }),
     h("div", { class: "alarm-text", text: "Check the antenna, its feed line and connectors, and the tuner before transmitting again." }),
     h("button", { class: "btn primary", onclick: () => act("dismissSwr") }, "OK")));
   el.hidden = false;
@@ -424,7 +432,7 @@ function fetchForPage(force = false) {
   if (!S) return;
   const v = S.versions;
   const changed = (k, ver) => { if (force || seen[k] !== ver) { seen[k] = ver; return true; } return false; };
-  if (page === "band" && changed("decodes", v.rows)) loadDecodes();
+  if (page === "band" && changed("decodes", v.rows + "|" + S.privacy)) loadDecodes();
   if (page === "band" && $("externalDecodes").open && changed("externalDecodes", v.externalDecodes + "|" + S.privacy)) loadExternalDecodes();
   if (page === "roster" && changed("roster", goalRowsKey())) loadRoster();
   if (page === "goals" && changed("goals", goalsKey())) loadGoals();
@@ -440,7 +448,7 @@ function fetchForPage(force = false) {
     if (awardSubview === "overview" && changed("stats", JSON.stringify([v.log, S.privacy]))) loadStats();
     if (awardSubview === "awards" && changed("awards", awardKey())) loadAwards();
   }
-  if (page === "activity" && changed("events", v.events)) loadEvents();
+  if (page === "activity" && changed("events", v.events + "|" + S.privacy)) loadEvents();
   if (page === "wspr" && changed("wspr", wsprStateKey())) loadWspr();
   if (page === "prop") {
     if (propView === "weather" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
@@ -448,7 +456,7 @@ function fetchForPage(force = false) {
     if (propView === "scout" && changed("scout", scoutKey())) loadScout();
   }
   // New reports, or a minute on (the "ago" times, and it keeps the Mac asking while the page is open).
-  if (page === "psk" && changed("psk", v.psk + "|" + Math.floor(Date.now() / 60000))) loadPSK();
+  if (page === "psk" && changed("psk", v.psk + "|" + S.privacy + "|" + S.band + "|" + Math.floor(Date.now() / 60000))) loadPSK();
   // Also every 3 s while open (as on the Mac): a radio or sound device plugged in shows up, and
   // the radio and LoTW lines stay current. Not while a control here is in use.
   const idle = !$("setBody").contains(document.activeElement);
@@ -481,7 +489,7 @@ function renderShell() {
     b.disabled = !!s.scout?.locked || wsprLocked();
     b.classList.toggle("on", dx);
     b.setAttribute("aria-pressed", String(dx));
-    b.title = `Show and hunt only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
+    b.title = s.scout?.locked ? "Paused during Band Scout" : wsprLocked() ? "Paused during WSPR" : `Show and hunt only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
   if (renderShell._dx !== dx) {
     const changed = renderShell._dx !== undefined;
@@ -576,7 +584,8 @@ function isTx(slot) {
   const i = slot - S.slot + 1;
   return i >= 0 && i < S.txSlots.length ? S.txSlots[i] : false;
 }
-function segment(el, items, current, onPick, disabled) {
+function segment(el, items, current, onPick, disabled, label) {
+  if (label) { el.setAttribute("role", "group"); el.setAttribute("aria-label", label); }
   const sig = JSON.stringify([items, current, disabled]);
   if (el._sig !== sig) {
     el._sig = sig;
@@ -626,9 +635,9 @@ function renderDash() {
   segment($("ctlMode"), [
     [false, "Automatic", "Use the selected strategy to work stations after you press Start."],
     [true, "Manual", "Choose a station or call CQ. Stop after one contact."],
-  ], s.manual, (v) => act("manual", v ? "1" : "0"), !canConfigure);
+  ], s.manual, (v) => act("manual", v ? "1" : "0"), !canConfigure, "Operating style");
   $("autoRow").hidden = s.manual;
-  segment($("strategy"), s.opModes.map((m) => [m.id, m.label, m.detail]), s.opMode, (v) => act("strategy", v), !canConfigure);
+  segment($("strategy"), s.opModes.map((m) => [m.id, m.label, m.detail]), s.opMode, (v) => act("strategy", v), !canConfigure, "Strategy");
   $("strategyHint").textContent = (s.opModes.find((m) => m.id === s.opMode) || {}).detail || "";
   $("strategyHint").hidden = s.running;
   const go = $("goBtn");
@@ -694,6 +703,7 @@ function bandSelect(sel, disabled) {
     sel.replaceChildren(...(s.bandKnown ? [] : [new Option("—", "", true, true)]),
       ...s.bands.map((b) => new Option(b, b, false, b === s.band)));
   }
+  sel.value = s.bandKnown ? s.band : "";          // a rejected change snaps back
   sel.disabled = disabled;
 }
 function stepper(el, label, value, action, disabled) {
@@ -1028,7 +1038,7 @@ function renderWFHeader() {
   lv.textContent = !a.ok || txing ? "" : (wide && a.name ? `${a.name} · ` : "") + `${Math.round(a.level)} dBFS`;
   lv.title = a.name ? `${a.name}: aim for −40 to −20 dBFS` : "Aim for −40 to −20 dBFS";
   lv.className = "wf-level" + (txing ? "" : a.level > -10 ? " hot" : a.level < -60 ? " low" : "");
-  segment($("wfTap"), [["rx", "Tap: Rx"], ["tx", "Tx"]], WF.tap, (v) => { WF.tap = v; setPref("wfTap", v); renderWFHeader(); }, false);
+  segment($("wfTap"), [["rx", "Tap: Rx"], ["tx", "Tx"]], WF.tap, (v) => { WF.tap = v; setPref("wfTap", v); renderWFHeader(); }, false, "Waterfall tap sets");
   const msg = $("wfMsg");
   msg.hidden = a.ok;
   if (!a.ok) fill(msg, a.title, () => h("div", null, h("b", { text: a.title }), h("span", { text: a.detail })));
@@ -1191,16 +1201,24 @@ function myLine(layer, path) {
 }
 let MAPDATA = null, mapSig = "";
 let mapSeq = 0;
+/** "Loading…" or the error, under a map with nothing to draw yet. */
+function mapStatus(failed) {
+  const text = MAPDATA ? "" : failed ? "Couldn't load the map. Retrying…" : "Loading…";
+  for (const el of [$("mapStatusD"), $("mapStatusF")]) { el.textContent = text; el.hidden = !text; }
+}
 async function loadMap() {
   const seq = ++mapSeq, privacy = S?.privacy, mapPage = page;
   let d;
-  try { d = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { if (seq === mapSeq) delete seen.map; return; }
+  mapStatus(false);
+  try { d = await getJSON("/api/map?all=" + (pref("mapAll", false) ? 1 : 0)); } catch { if (seq === mapSeq) { delete seen.map; mapStatus(true); } return; }
   if (seq !== mapSeq || S?.privacy !== privacy || page !== mapPage) return;
+  mapStatus(false);
   if (fieldBatterySaver() && document.hidden) { delete seen.map; return; }
   // The same stations as last time: leave the markers be (no flicker, no work).
   const sig = JSON.stringify(d) + "|" + page;
   if (sig === mapSig) return;
   mapSig = sig; MAPDATA = d;
+  mapStatus(false);
   if (page === "dash") drawDashMap();
   if (page === "map") drawFullMap();
 }
@@ -1315,12 +1333,16 @@ $("autoZoom").addEventListener("click", () => {
   renderAutoZoom();
   if (on) { dashFramed = null; drawDashMap(); }
 });
+/** A small segmented control for a map legend (built with segment(), so it has aria-pressed). */
+function mapSeg(items, current, onPick, label) {
+  const el = h("span", { class: "seg seg-small" });
+  segment(el, items, current, onPick, false, label);
+  return el;
+}
 function renderDashLegend() {
   const clean = pref("mapClean", true), qsos = pref("mapQSOs", true);
   $("dLegend").replaceChildren(
-    h("span", { class: "seg seg-small" },
-      h("button", { class: clean ? "on" : "", onclick: () => { setPref("mapClean", true); tiles(dashMap, true); renderDashLegend(); } }, "Clean"),
-      h("button", { class: clean ? "" : "on", onclick: () => { setPref("mapClean", false); tiles(dashMap, false); renderDashLegend(); } }, "Detailed")),
+    mapSeg([[true, "Clean"], [false, "Detailed"]], clean, (v) => { setPref("mapClean", v); tiles(dashMap, v); renderDashLegend(); }, "Map style"),
     h("span", { class: "key" }, h("i", { class: "line", style: "display:inline-block;width:14px;height:3px;border-radius:2px;background:" + HUE.mine }), "Your QSO"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.toMe }), "Calling you"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.cq }), "CQ"),
@@ -1415,9 +1437,7 @@ function ensureFullMap() {
 function renderFullLegend() {
   const all = pref("mapAll", false), band = MAPDATA ? MAPDATA.band : (S ? S.band : "");
   $("fLegend").replaceChildren(
-    h("span", { class: "seg seg-small" },
-      h("button", { class: all ? "" : "on", onclick: () => { setPref("mapAll", false); renderFullLegend(); loadMap(); } }, `Grids on ${band}`),
-      h("button", { class: all ? "on" : "", onclick: () => { setPref("mapAll", true); renderFullLegend(); loadMap(); } }, "All bands")),
+    mapSeg([[false, `Grids on ${band}`], [true, "All bands"]], all, (v) => { setPref("mapAll", v); renderFullLegend(); loadMap(); }, "Grids shown"),
     h("span", { class: "key" }, h("i", { class: "line", style: "display:inline-block;width:14px;height:3px;border-radius:2px;background:" + HUE.mine }), "Your QSO"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.toMe }), "Calling you"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.cq }), "CQ"),
@@ -1456,16 +1476,20 @@ function drawFullMap() {
 
 // ---------------------------------------------------------------- Band Activity
 
-let DECODES = null;
+let DECODES = null, decodesSeq = 0;
 async function loadDecodes() {
-  try { DECODES = await getJSON("/api/decodes"); } catch { delete seen.decodes; return; }
+  const seq = ++decodesSeq;
+  let d;
+  try { d = await getJSON("/api/decodes"); } catch { if (seq === decodesSeq) delete seen.decodes; return; }
+  if (seq !== decodesSeq) return;
+  DECODES = d;
   renderDecodes();
 }
 
 function modeControls(el, locked) {
   const options = S.modes.map((m) => [m, m === "FT2" ? "FT2 (experimental)" : m,
     m === "FT2" ? "Use experimental FT2. Check the dial in Band Activity." : `Use ${m} for contacts`]);
-  segment(el, options, S.mode.name, (v) => act("mode", v), locked);
+  segment(el, options, S.mode.name, (v) => act("mode", v), locked, "Mode");
 }
 
 $("superHound").addEventListener("click", () => {
@@ -1474,7 +1498,7 @@ $("superHound").addEventListener("click", () => {
   if (!S.superHound?.available) return;
   return act("superHoundEnable", S.receiveDialHz, {
     title: "Enable Super Hound?",
-    text: `Listen on ${dialLabel(S.receiveDialHz)}. A deliberate Call from a local SuperFox decode starts one FT8 contact on the selected Tx offset. SuperFox callsigns are unverified.`,
+    text: `Listen on ${dialLabel(S.receiveDialHz)}. A deliberate Call from a local SuperFox decode starts one FT8 contact on the selected Tx offset. SuperFox call signs are unverified.`,
     ok: "Enable Super Hound",
   });
 });
@@ -1558,7 +1582,7 @@ function renderExternalDecodes() {
         call && status === "available" ? h("button", { type: "button", class: "btn small",
           onclick: () => act("verifyFox", r.superHoundCandidate, {
             title: "Check this SuperFox transmission?", ok: "Verify",
-            text: "DXVerify (9dx.cc) will receive the Fox callsign, UTC time and the verification code from this frame."
+            text: "DXVerify (9dx.cc) will receive the Fox call sign, UTC time and the verification code from this frame."
           }) }, "Verify") : null,
         call ? h("button", { type: "button", class: "btn small", disabled: status === "checking" || status === "invalid",
           onclick: () => act("superHoundCall", r.superHoundCandidate) }, `Call ${call}`)
@@ -1591,7 +1615,7 @@ function renderBand() {
     ? `Transmitting a steady tone at ${s.txFreq} Hz · stops by itself in ${Math.floor(s.tuneLeft / 60)}:${String(s.tuneLeft % 60).padStart(2, "0")}`
     : (s.running ? "Stops the automation first. " : "") + "Tune: a steady tone for adjusting power, 2 minutes at most." + (s.tuner.supported ? " Antenna tuner: the radio's automatic tuner." : " Monitor SWR on the radio.");
   const pane = pref("pane", "all");
-  segment($("paneSeg"), [["all", "Band Activity"], ["rx", "Rx frequency"]], pane, (v) => { setPref("pane", v); renderBand(); }, false);
+  segment($("paneSeg"), [["all", "Band Activity"], ["rx", "Rx frequency"]], pane, (v) => { setPref("pane", v); renderBand(); }, false, "Band Activity pane");
   $("p-band").querySelector(".panes").className = "panes show-" + pane;
   if (DECODES) renderDecodes();
   renderExternalDecodes();
@@ -1786,11 +1810,11 @@ function renderGoals() {
   const live = active && S.goal?.id === active.id ? S.goal : null;
   fill($("goalCurrent"), JSON.stringify([data, busy, live, S.privacy, goalLoadError, !!goalDraft]), () => {
     if (S.privacy) return goalNotice("Goals are hidden while Privacy mode is on.");
-    if (!data) return goalNotice(goalLoadError ? "Can't load goals. Retrying…" : "Loading goals…");
+    if (!data) return goalNotice(goalLoadError ? "Couldn't load goals. Retrying…" : "Loading goals…");
     const cards = [];
     if (data.error) cards.push(goalNotice(data.error));
     if (!data.stationReady) cards.push(goalNotice("Set your station call and grid in Settings to save goals."));
-    if (goalLoadError) cards.push(goalNotice("Can't refresh goals. Retrying…"));
+    if (goalLoadError) cards.push(goalNotice("Couldn't refresh goals. Retrying…"));
     else if (data.busy || goalMutation) cards.push(goalNotice("Updating goals…"));
     if (!active) {
       cards.push(h("div", { class: "panel goal-card goal-current" },
@@ -1842,7 +1866,7 @@ function renderGoals() {
 
 const goalNotice = (text) => h("div", { class: "goal-notice", role: "status", text });
 function goalScope(item) {
-  const expiry = item.expiresUtc ? `Expires ${new Date(item.expiresUtc * 1000).toLocaleString()}` : "";
+  const expiry = item.expiresUtc ? `Expires ${new Date(item.expiresUtc * 1000).toLocaleString()} local time` : "";
   const target = item.targets.join(", ");
   const completion = { watch: "Ongoing watch", worked: "Until worked", confirmed: "Until confirmed" }[item.completion];
   return h("div", { class: "goal-meta", text: join(GOAL_TYPES[item.kind], target, item.bands.join(", "), item.modes.join(" / "), completion, expiry) });
@@ -2042,14 +2066,14 @@ function sendDraft(action) {
 
 // ---------------------------------------------------------------- Call Roster
 
-let ROSTER = null, rosterSeq = 0, rosterGoalId = null, rosterPath = null;
+let ROSTER = null, rosterSeq = 0, rosterGoalId = null, rosterPath = null, rosterError = false;
 async function loadRoster() {
   const seq = ++rosterSeq, key = goalRowsKey();
   try {
     const rows = await getJSON("/api/roster");
     if (seq !== rosterSeq || page !== "roster" || key !== goalRowsKey()) return;
-    ROSTER = rows;
-  } catch { if (seq === rosterSeq) delete seen.roster; return; }
+    ROSTER = rows; rosterError = false;
+  } catch { if (seq === rosterSeq) { delete seen.roster; if (!ROSTER) { rosterError = true; renderRoster(); } } return; }
   renderRoster();
   sheetUpdate?.();
 }
@@ -2074,9 +2098,12 @@ function renderRoster() {
     h("span", { text: `Live roster · ${rosterPath.name} ` }),
     propButton("Clear destination", () => { rosterPath = null; renderRoster(); }),
   ]);
-  if (!ROSTER) return;
+  if (!ROSTER) {
+    waitMsg($("rList"), rosterError, "the roster");
+    return;
+  }
   const f = S.privacy && pref("rFilter", "all") === "list" ? "all" : pref("rFilter", "all");
-  segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ only"], ["new", "Needed"], ...(!S.privacy ? [["list", "Watchlists"]] : [])], f, (v) => { setPref("rFilter", v); renderRoster(); }, false);
+  segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ only"], ["new", "Needed"], ...(!S.privacy ? [["list", "Watchlists"]] : [])], f, (v) => { setPref("rFilter", v); renderRoster(); }, false, "Roster filter");
   const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : f === "list" ? !!e.watchlists?.length : true)
     && (!matches || e.goalReason) && (!rosterPath || e.country === rosterPath.name) && dxKeep(e) && callMatch(e.call, e.message));
   const caption = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
@@ -2087,7 +2114,11 @@ function renderRoster() {
       row.freq === e.freq && row.goalGrid === e.goalGrid && row.goalReason === e.goalReason) });
   const empty = () => {
     if (rosterPath) return h("div", { class: "empty", text: "No live stations from this destination match the current filters." });
-    if (!matches) return h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." });
+    if (!matches) {
+      const active = [f === "cq" ? "CQ only" : f === "new" ? "Needed" : f === "list" ? "Watchlists" : "", callQ ? `“${callQ}”` : "", dxOn() ? "DX only" : ""].filter(Boolean);
+      if (active.length) return h("div", { class: "empty", text: `No stations match ${active.join(" · ")} right now. They show here when heard.` });
+      return h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." });
+    }
     const hidden = ROSTER.entries.filter((e) => !!e.goalReason);
     const hiddenByDx = hidden.length && hidden.every((e) => !dxKeep(e));
     return h("div", { class: "empty goal-filter-empty" },
@@ -2110,7 +2141,7 @@ function renderRoster() {
         h("div", { class: "roster-country" }, join(e.country, e.region) || "—", goalBadge(goal && e.goalReason), watchBadge(e), huntBadge(spots, e.call),
           watchInfo(e) || (goal && e.goalReason) ? h("div", { class: "goal-reason", text: join(goal ? e.goalReason : "", watchInfo(e)) }) : null),
         e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
-        [h("span", { text: String(e.freq), title: e.heard ? `Last heard ${e.heard}` : "" }), "num muted"],
+        [h("span", { text: String(e.freq), title: e.heard ? `Last heard ${e.heard} UTC` : "" }), "num muted"],
         e.lotw ? h("span", { class: "seal", text: "✓", title: "Uses LoTW", "aria-label": "Uses LoTW" }) : "",
         [e.message, "mono"],
       ] })))
@@ -2129,7 +2160,7 @@ function renderRoster() {
       h("div", { class: "sub", text: join(e.country, e.region, goal ? e.goalReason : "", watchInfo(e)) }),
       h("div", { class: "sub", text: join(e.grid, e.dist, e.heading) }),
       h("div", { class: "msg", text: e.message })),
-    h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: e.heard ? `Last heard ${e.heard}` : "" }),
+    h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: e.heard ? `Last heard ${e.heard} UTC` : "" }),
       // As on the Mac: worked today on this band, or a call never worked anywhere.
       e.tag ? null : e.workedBand ? h("div", { text: "Worked today" }) : e.workedAny === false ? h("div", { class: "newcall", text: "New call" }) : null)))
     : empty());
@@ -2298,7 +2329,7 @@ function renderPotaPage() {
   const can = potaOnline();
   const saving = POTA.draftPending ?? S.pota.draftPending;
   const waiting = potaPending.has("potaActivationMessage") || saving;
-  const blocked = !POTA.validCall ? "Set your station callsign in Settings"
+  const blocked = !POTA.validCall ? "Set your station call sign in Settings"
     : S.running || S.tuning || S.transmitting || S.qsoCall ? "Stop operating before changing the activation" : "";
   if (active && !$("potaActivationForm").hidden) resetPortableActivationForm();
   $("potaActivationForm").hidden = active || !!draft;
@@ -2317,7 +2348,7 @@ function renderPotaPage() {
     h("strong", { text: "Saved activation draft" }),
     h("div", { class: "hint", text: join(draft.station.call, draft.grid || draft.station.grid,
       ...draft.parks.map((p) => join(p.park, p.location)), draft.summit) }),
-    h("div", { class: "hint", text: "Verify your callsign, field grid and location before resuming." }),
+    h("div", { class: "hint", text: "Verify your call sign, field grid and location before resuming." }),
   ]);
   fill($("potaCurrent"), JSON.stringify([parks, summit, ready, POTA.target, S.pota.date]), () => active ? [
     h("div", { class: "hint", text: join(S.station.call, POTA.grid || S.pota.grid || S.station.grid,
@@ -2341,7 +2372,7 @@ function renderPotaPage() {
   fill($("potaHistory"), JSON.stringify([POTA.logStatus, lists, can]), () => {
     if (!ready || lists.every((list) => !list.length)) return h("div", { class: "empty", text:
       POTA.logStatus === "error" ? "Couldn't read the station log. Reload it from Settings after restoring access."
-        : !ready ? "Reading the station log…" : "No saved portable contacts for this callsign." });
+        : !ready ? "Reading the station log…" : "No saved portable contacts for this call sign." });
     const rows = [
       ["POTA activations", lists[0], (p) => [join(p.day.park, p.day.location), p.day, "ADIF", `${p.parkToPark} park-to-park`]],
       ["SOTA activations", lists[1], (p) => [p.day.summit, { ...p.day, program: "sota" }, "CSV", `${p.stations} distinct stations`]],
@@ -2609,7 +2640,7 @@ function reviewPotaSpot(spot) {
   const feed = spot.program === "SOTA" ? POTA?.sotaSpots : POTA?.spots;
   if (!feed || spotStale(feed) || !feed.items.some(s => s.call === spot.call && s.reference === spot.reference && s.at === spot.at)) return;
   openPotaPartner(spot.park ? spot : { call: spot.call, summit: spot.reference });
-  toast("Verify the callsign and reference before confirming");
+  toast("Verify the call sign and reference before confirming");
 }
 
 function portableMessage(id, message, ok = false) {
@@ -2728,10 +2759,15 @@ async function loadLog() {
   // On a computer, sorted by the column picked (by the app, so it's the whole log, not just the
   // part sent); the phone's list stays newest first.
   const sort = desk() ? pref("logSort", "-time") : "";
-  try { d = await getJSON(`/api/log?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`); } catch { delete seen.log; return; }
+  if (waiting($("logList"))) waitMsg($("logList"), false, "the log");
+  try { d = await getJSON(`/api/log?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`); } catch {
+    if (mine === logSeq) { delete seen.log; if (waiting($("logList"))) waitMsg($("logList"), true, "the log"); }
+    return;
+  }
   if (mine !== logSeq || page !== "log" || key !== awardKey()) return;
-  segment($("logScope"), [["today", "Today"], ["session", "This session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false);
-  $("logCaption").textContent = `${d.count} QSO${d.count === 1 ? "" : "s"}` + (d.count > d.entries.length ? ` · showing the latest ${d.entries.length}` : "");
+  segment($("logScope"), [["today", "Today"], ["session", "This session"], ["all", "All"]], scope, (v) => { setPref("logScope", v); loadLog(); }, false, "Log scope");
+  $("logCaption").textContent = `${d.count} QSO${d.count === 1 ? "" : "s"}` + (d.count > d.entries.length ? ` · showing the ${!desk() || sort === "-time" ? "latest" : "first"} ${d.entries.length}${!desk() || sort === "-time" ? "" : " in this order"}` : "");
+  const none = q ? `No QSOs match “${q}”.` : `No QSOs logged ${scope === "today" ? "today" : scope === "session" ? "this session" : "yet"}.`;
   if (desk()) {
     // On a computer, a table with the Mac log's columns.
     const key = sort.replace(/^-/, ""), desc = sort.startsWith("-");
@@ -2740,21 +2776,21 @@ async function loadLog() {
       setPref("logSort", k === key ? (desc ? k : "-" + k) : k === "time" ? "-time" : k);
       loadLog();
     } };
-    fill($("logList"), JSON.stringify([d.entries, "t", sort]), () => d.entries.length ? table(
+    fill($("logList"), JSON.stringify([d.entries, "t", sort, d.entries.length ? "" : none]), () => d.entries.length ? table(
       [["Time (UTC)", "", "time"], ["Call", "", "call"], ["Country", "", "country"], ["Grid", "", "grid"], ["Band", "", "band"],
         ["Mode", "", "mode"], ["Sent", "num", "sent"], ["Rcvd", "num", "rcvd"], ["Distance", "num", "dist"], "LoTW QSL"],
       d.entries.map((e) => ({ cells: [[e.time, "muted mono-digits"], h("b", null, qrzLink(e.call)), e.country || "—", e.grid, e.band, e.mode,
         [e.sent, "num"], [e.rcvd, "num"], [e.dist || "—", "num"], awardLogState(e)] })), sorting)
-      : h("div", { class: "empty", text: "No QSOs" }));
+      : h("div", { class: "empty", text: none }));
     return;
   }
-  fill($("logList"), JSON.stringify(d.entries), () => d.entries.length ? d.entries.map((e) => h("div", { class: "r-item" },
+  fill($("logList"), JSON.stringify([d.entries, d.entries.length ? "" : none]), () => d.entries.length ? d.entries.map((e) => h("div", { class: "r-item" },
     h("div", { class: "mid" },
       h("div", { class: "top" }, h("span", { class: "call" }, qrzLink(e.call)), h("span", { class: "sub", text: join(e.band, e.mode) })),
       h("div", { class: "sub", text: join(e.country, e.grid, e.dist) }),
       e.confirmed != null ? awardLogState(e) : null),
     h("div", { class: "right" }, h("div", { text: e.time.slice(5) + " UTC" }), h("div", { text: `↗ ${e.sent}  ↙ ${e.rcvd}`, title: "Sent / received" }))))
-    : h("div", { class: "empty", text: "No QSOs" }));
+    : h("div", { class: "empty", text: none }));
 }
 $("logSearch").addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(loadLog, 300); });
 
@@ -2764,13 +2800,14 @@ $("logSearch").addEventListener("input", () => { clearTimeout(logTimer); logTime
 function table(cols, rows, sorting) {
   const cell = (tag, c) => {
     const [v, cls] = Array.isArray(c) ? c : [c, ""];
-    return h(tag, { class: cls }, v instanceof Node ? v : String(v ?? ""));
+    return h(tag, { class: cls, scope: tag === "th" ? "col" : null }, v instanceof Node ? v : String(v ?? ""));
   };
   const head = (c) => {
     const [title, cls = "", key] = Array.isArray(c) ? c : [c];
     if (!sorting || !key) return cell("th", [title, cls]);
     const on = sorting.key === key;
-    return h("th", { class: `${cls} sortable${on ? " sorted" : ""}`, title: `Sort by ${title}`, onclick: () => sorting.onSort(key),
+    return h("th", { class: `${cls} sortable${on ? " sorted" : ""}`, scope: "col", title: `Sort by ${title}`, tabindex: "0", onclick: () => sorting.onSort(key),
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); sorting.onSort(key); } },
       "aria-sort": on ? (sorting.desc ? "descending" : "ascending") : "none" },
       title, h("span", { class: "sort-arrow", text: on ? (sorting.desc ? " ▼" : " ▲") : "" }));
   };
@@ -3077,7 +3114,7 @@ async function loadAwardReview(event) {
     list.replaceChildren(h("p", { text: data.count ? `${plural(data.count, "item")} across all bands and modes${data.truncated ? " · First 250 shown" : ""}` : "No unresolved evidence." }),
       ...data.entries.map((r) => h("p", { text: join(r.call, r.band, r.mode, awardTimestamp(r.utc), r.reason) })));
   } catch {
-    list.textContent = "Couldn’t load evidence. Reopen to retry.";
+    list.textContent = "Couldn't load evidence. Reopen to retry.";
   }
 }
 
@@ -3247,7 +3284,7 @@ function buildAwardForm(station) {
   const credentialHelp = h("p", { class: "award-meta", id: "awardDateHelp",
     text: "Use your LoTW website login. The date filters when LoTW confirmed the contact." });
   const replacement = h("p", { class: "award-meta", hidden: true,
-    text: "Saving this login replaces the credentials for this callsign and grid and turns automatic sync off." });
+    text: "Saving this login replaces the credentials for this call sign and grid and turns automatic sync off." });
   const download = h("button", { type: "submit", class: "btn", value: "preview", "data-award-action": "awardDownload" },
     "Download preview");
   const sync = h("button", { type: "submit", class: "btn primary", value: "sync", "data-award-action": "awardSync" }, "Sync now");
@@ -3315,7 +3352,7 @@ async function loadAwardExclusions(event) {
         h("span", { text: join(row.source, row.stationCall, row.stationGrid) }),
         h("p", { text: row.reason })))));
   } catch {
-    if (current()) list.textContent = "Couldn’t load excluded contacts. Reopen to retry.";
+    if (current()) list.textContent = "Couldn't load excluded contacts. Reopen to retry.";
   }
 }
 
@@ -3330,7 +3367,7 @@ function renderAwardSettings() {
   const restricted = !S?.local || !loopbackPage ? "Manage confirmations on the station computer."
     : S.privacy || data?.hidden ? "Confirmation import is hidden in Privacy mode."
     : offline ? "Waiting for the station to reconnect…"
-    : awardLoadFailed ? "Couldn’t load LoTW confirmations. Retrying…" : "";
+    : awardLoadFailed ? "Couldn't load LoTW confirmations. Retrying…" : "";
   if (awardForm && (awardForm.station !== station || !loopbackPage || !S?.local || S.privacy)) {
     awardForm.form.reset();
     awardForm = null;
@@ -3368,7 +3405,7 @@ function renderAwardSettings() {
     const savedSync = button("awardSync", "Sync now", () => syncLoTW(), true);
     savedSync.dataset.awardSavedSync = "1";
     const syncControls = saved ? h("section", { class: "award-sync", "aria-label": "Saved LoTW login" },
-      h("p", { text: `LoTW login saved for ${scope || "this callsign and grid"}.` }),
+      h("p", { text: `LoTW login saved for ${scope || "this call sign and grid"}.` }),
       h("p", { class: "award-meta", text: join(lastSync ? "Last sync " + lastSync : "",
         nextSync && automatic ? "Next check " + nextSync : "",
         data.sync?.since ? "Next download starts " + data.sync.since + " UTC" : "") }),
@@ -3443,11 +3480,12 @@ function renderAwardSettings() {
 }
 
 async function loadStats() {
-  const key = seen.stats;
+  const key = seen.stats, el = $("statsBody");
   let d;
-  try { d = await getJSON("/api/stats"); } catch { delete seen.stats; return; }
+  if (waiting(el)) waitMsg(el, false, "statistics");
+  try { d = await getJSON("/api/stats"); } catch { if (key === seen.stats) { delete seen.stats; if (waiting(el)) waitMsg(el, true, "statistics"); } return; }
   if (page !== "stats" || awardSubview !== "overview" || key !== seen.stats) return;
-  const el = $("statsBody");
+  el._sig = "stats";
   if (!d.total) { el.replaceChildren(h("div", { class: "empty", text: "No QSOs logged yet. Statistics come from your log." })); return; }
   const perDay = h("div", { class: "card" }, h("h3", null, "QSOs per day", h("small", { text: `Last ${d.perDay.length} days, UTC` })));
   const byHour = h("div", { class: "card" }, h("h3", null, "Hour of day", h("small", { text: "UTC" })));
@@ -3466,20 +3504,28 @@ async function loadStats() {
 
 // ---------------------------------------------------------------- Activity
 
-let EVENTS = [];
+let EVENTS = [], eventsSeq = 0, eventsLoaded = false, eventsError = false;
+function renderEvents() {
+  $("actCopy").disabled = !EVENTS.length;
+  fill($("actList"), JSON.stringify([EVENTS, eventsLoaded, eventsError]), () => !EVENTS.length
+    ? h("div", { class: "empty", role: "status", text: eventsError ? "Couldn't load activity. Retrying…" : eventsLoaded ? "No activity yet." : "Loading…" })
+    : EVENTS.map((e) => h("div", { class: "a-item" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))));
+}
 async function loadEvents() {
+  const seq = ++eventsSeq;
   let d;
-  try { d = await getJSON("/api/events"); } catch { delete seen.events; return; }
-  EVENTS = d.events;
-  fill($("actList"), JSON.stringify(d.events), () => d.events.map((e) =>
-    h("div", { class: "a-item" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))));
+  try { d = await getJSON("/api/events"); } catch { if (seq === eventsSeq) { delete seen.events; eventsError = true; renderEvents(); } return; }
+  if (seq !== eventsSeq) return;
+  EVENTS = d.events; eventsLoaded = true; eventsError = false;
+  renderEvents();
 }
 
 /** Text to the clipboard: the Clipboard API where the page may use it (this computer), else the
  *  older copy command (a phone on http://). */
 async function copyText(text) {
   try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch {}
-  const t = h("textarea", { value: text, readonly: true, style: "position:fixed;opacity:0;top:0;left:0" });
+  const t = h("textarea", { readonly: true, style: "position:fixed;opacity:0;top:0;left:0" });
+  t.value = text;
   document.body.append(t);
   t.select();
   let ok = false;
@@ -3516,13 +3562,17 @@ const SNR_HUE = (snr) => (snr == null ? "#8e8e93" : snr >= -10 ? STATUS_COLOR.go
 let pskMap = null, pskSeq = 0, pskFramed = "";
 async function loadPSK() {
   const win = pref("pskWindow", 3600), all = pref("pskAll", false), sort = pref("pskSort", "latest");
-  const seq = ++pskSeq;
+  const seq = ++pskSeq, body = $("pskBody");
   let d;
-  try { d = await getJSON(`/api/psk?window=${win}&all=${all ? 1 : 0}`); } catch { delete seen.psk; return; }
+  if (waiting(body)) waitMsg(body, false, "PSK Reporter");
+  try { d = await getJSON(`/api/psk?window=${win}&all=${all ? 1 : 0}`); } catch {
+    if (seq === pskSeq) { delete seen.psk; if (waiting(body)) waitMsg(body, true, "PSK Reporter"); }
+    return;
+  }
   if (seq !== pskSeq || page !== "psk" || (fieldBatterySaver() && document.hidden)) return;
   const redo = () => { delete seen.psk; loadPSK(); };
-  segment($("pskWindow"), d.windows.map((w) => [w.s, w.label]), d.window, (v) => { setPref("pskWindow", +v); redo(); });
-  segment($("pskScope"), [[false, d.band], [true, "All bands"]], d.allBands, (v) => { setPref("pskAll", v === true || v === "true"); redo(); });
+  segment($("pskWindow"), d.windows.map((w) => [w.s, w.label]), d.window, (v) => { setPref("pskWindow", +v); redo(); }, false, "Time window");
+  segment($("pskScope"), [[false, d.band], [true, "All bands"]], d.allBands, (v) => { setPref("pskAll", v === true || v === "true"); redo(); }, false, "Bands");
 
   $("pskTop").replaceChildren(
     h("div", { class: "card" },
@@ -3563,17 +3613,18 @@ async function loadPSK() {
   if (sort === "farthest") list.sort((a, b) => (b.km ?? -1) - (a.km ?? -1));
   if (sort === "strongest") list.sort((a, b) => (b.snr ?? -99) - (a.snr ?? -99));
   const sortSeg = h("div", { class: "seg seg-small" });
-  segment(sortSeg, [["latest", "Latest"], ["farthest", "Farthest"], ["strongest", "Strongest"]], sort, (v) => { setPref("pskSort", v); redo(); });
-  $("pskBody").replaceChildren(
+  segment(sortSeg, [["latest", "Latest"], ["farthest", "Farthest"], ["strongest", "Strongest"]], sort, (v) => { setPref("pskSort", v); redo(); }, false, "Sort receivers");
+  body._sig = "psk";
+  body.replaceChildren(
     h("div", { class: "two" },
       h("div", { class: "card" }, h("h3", { text: "Receivers by band" }), d.byBand.length ? hbars(d.byBand) : h("div", { class: "hint", text: "—" })),
       h("div", { class: "card" }, h("h3", { text: "By continent" }), d.byContinent.length ? hbars(d.byContinent) : h("div", { class: "hint", text: "—" }))),
     h("div", { class: "card" }, h("h3", null, "Both ways", h("small", { text: "them hearing you vs. you hearing them" })),
       h("div", { class: "d", style: "margin-bottom:8px", text: d.compareText }),
       d.pairs.length ? h("table", { class: "pairs" },
-        h("tr", null, h("th", { text: "Station" }), h("th", { text: "They hear you" }), h("th", { text: "You hear them" }), h("th", { text: "Diff" })),
-        d.pairs.map((p) => h("tr", null, h("td", { class: "call", text: p.call }), h("td", { text: p.them + " dB" }), h("td", { text: p.me + " dB" }),
-          h("td", { class: p.them - p.me <= -6 ? "bad" : "", text: (p.them - p.me >= 0 ? "+" : "−") + Math.abs(p.them - p.me) + " dB" })))) : null),
+        h("tr", null, h("th", { scope: "col", text: "Station" }), h("th", { scope: "col", class: "num", text: "They hear you" }), h("th", { scope: "col", class: "num", text: "You hear them" }), h("th", { scope: "col", class: "num", text: "Diff" })),
+        d.pairs.map((p) => h("tr", null, h("td", { class: "call", text: p.call }), h("td", { class: "num", text: p.them + " dB" }), h("td", { class: "num", text: p.me + " dB" }),
+          h("td", { class: "num" + (p.them - p.me <= -6 ? " bad" : ""), text: (p.them - p.me >= 0 ? "+" : "−") + Math.abs(p.them - p.me) + " dB" })))) : null),
     h("div", { class: "psk-listhead" }, h("h3", { text: `Receivers (${d.total})` + (d.total > d.receivers.length ? `, latest ${d.receivers.length}` : "") }), sortSeg),
     h("div", { class: "list cards" }, list.length ? list.map((r) => h("div", { class: "r-item" },
       h("span", { class: "kbar", style: "background:" + SNR_HUE(r.snr) }),
@@ -3747,7 +3798,7 @@ function renderPaths() {
     d && pathDestination && !target ? propNote("No observations for this destination in the selected scope.") : null,
   ] : []);
   fill($("pathEvidence"), JSON.stringify([{ ...d, asOf: null }, band, mode, current, pathDestination, pathError]), () => {
-    if (!d) return propStatus(pathError ? "Can’t load listening evidence. Retrying…" : "Collecting listening evidence…");
+    if (!d) return propStatus(pathError ? "Couldn't load listening evidence. Retrying…" : "Collecting listening evidence…");
     const state = current ? "Recent local listening" : latest ? `Last sampled at ${latest}` : "No monitoring coverage";
     const evidence = target?.active && current ? `${target.name} is active on ${band} ${mode}.`
       : target?.uniqueCalls ? `${target.name} was heard on ${band} ${mode}.`
@@ -3764,7 +3815,7 @@ function renderPaths() {
     const reports = target?.heardYou;
     const otherOpenings = current ? d.openings.filter((o) => o.name !== target?.name) : [];
     return [
-      pathError ? propStatus("Can’t refresh listening evidence. Retrying…") : null,
+      pathError ? propStatus("Couldn't refresh listening evidence. Retrying…") : null,
       h("article", { class: "card prop-overview" },
         h("div", { class: "prop-state", text: state }),
         h("h3", { text: evidence }),
@@ -3870,7 +3921,7 @@ async function showPathHours(target) {
         })))));
     }
   } catch {
-    if (details.isConnected) details.append(propNote("Can’t load the detailed dates."));
+    if (details.isConnected) details.append(propNote("Couldn't load the detailed dates."));
   }
 }
 
@@ -3992,7 +4043,7 @@ function updateScoutSetup() {
 function renderScout() {
   const root = $("scoutBody"), d = scout;
   if (!d) {
-    fill(root, "scout waiting " + scoutError, () => propStatus(scoutError ? "Can’t load Band Scout. Retrying…" : "Loading Band Scout…"));
+    fill(root, "scout waiting " + scoutError, () => propStatus(scoutError ? "Couldn't load Band Scout. Retrying…" : "Loading Band Scout…"));
     return;
   }
   const locked = !!S?.scout?.locked;
@@ -4008,13 +4059,13 @@ function renderScout() {
   fill($("scoutProgress"), JSON.stringify([survey?.phase, survey?.reason, survey?.legIndex, survey?.originalHz, survey?.finalHz,
     survey?.legs[survey?.legIndex]?.dialHz, survey?.legs.length, d.simulated, d.local, scoutPending, propagationOnline(), scoutError]),
   () => {
-    if (!survey) return scoutError ? propStatus("Can’t refresh Band Scout. Retrying…") : [];
+    if (!survey) return scoutError ? propStatus("Couldn't refresh Band Scout. Retrying…") : [];
     const leg = survey.legs[survey.legIndex], phase = survey.phase;
     const guidance = phase === "moving" ? (d.simulated ? `Tuning to ${dialLabel(leg?.dialHz)}` : `Set your radio to ${dialLabel(leg?.dialHz)}`)
       : phase === "returning" || phase === "checkDial" ? (survey.originalHz ? `Return to ${dialLabel(survey.originalHz)}` : "Original dial unavailable")
         : phase === "finished" || phase === "stopped" ? join(survey.finalHz ? dialLabel(survey.finalHz) : "", "Operating stopped") : "";
     return [
-      scoutError ? propStatus("Can’t refresh Band Scout. Retrying…") : null,
+      scoutError ? propStatus("Couldn't refresh Band Scout. Retrying…") : null,
       h("article", { class: "card prop-overview" },
         h("div", { class: "prop-state", role: "status", text: scoutPhase(phase, d.simulated) }),
         h("h3", { text: guidance || (leg && locked ? `${leg.band} · Band ${survey.legIndex + 1} of ${survey.legs.length}` : "Receive-only survey") }),
@@ -4084,7 +4135,7 @@ async function loadProp() {
     h("div", { class: "two" },
       h("div", { class: "card" }, h("h3", { text: "Band conditions" }),
         h("table", { class: "bandtable" },
-          h("tr", null, h("th", { text: "Bands" }), h("th", { class: d.isDay === true ? "now" : "", text: "☀︎ Day" }), h("th", { class: d.isDay === false ? "now" : "", text: "☾ Night" })),
+          h("tr", null, h("th", { scope: "col", text: "Bands" }), h("th", { scope: "col", class: d.isDay === true ? "now" : "", text: "☀︎ Day" }), h("th", { scope: "col", class: d.isDay === false ? "now" : "", text: "☾ Night" })),
           d.bands.map((b) => h("tr", null,
             h("td", null, h("span", { style: b.mine ? "font-weight:600" : "", text: b.group.replace("-", "–") }), b.mine ? h("span", { class: "you", text: "You" }) : null),
             h("td", null, b.day ? chip(bandStatus(b.day), b.day, d.isDay === true) : "—"),
@@ -4201,14 +4252,14 @@ async function loadSettings() {
     h("input", { type: "checkbox", checked: v, disabled: !can && !(wsprLocked() && k === "privacyMode" && !v),
       onchange: (e) => set(k, e.target.checked ? 1 : 0) }), h("span")), small);
   const step = (label, k, v, min, max, by, fmt) => row(label, h("div", { class: "stepper" },
-    h("button", { disabled: !can || v <= min, onclick: () => set(k, Math.round(Math.max(min, v - by) * 100) / 100) }, "−"),
+    h("button", { disabled: !can || v <= min, title: `Lower ${label}`, "aria-label": `Lower ${label}`, onclick: () => set(k, Math.round(Math.max(min, v - by) * 100) / 100) }, "−"),
     h("span", { text: fmt(v) }),
-    h("button", { disabled: !can || v >= max, onclick: () => set(k, Math.round(Math.min(max, v + by) * 100) / 100) }, "+")));
-  const seg = (label, k, v, opts) => row(label, h("div", { class: "seg seg-small" }, opts.map(([ov, ol]) =>
-    h("button", { class: ov === v ? "on" : "", disabled: !can, onclick: () => ov !== v && set(k, ov) }, ol))));
+    h("button", { disabled: !can || v >= max, title: `Raise ${label}`, "aria-label": `Raise ${label}`, onclick: () => set(k, Math.round(Math.min(max, v + by) * 100) / 100) }, "+")));
+  const seg = (label, k, v, opts) => row(label, h("div", { class: "seg seg-small", role: "group", "aria-label": label }, opts.map(([ov, ol]) =>
+    h("button", { class: ov === v ? "on" : "", "aria-pressed": String(ov === v), disabled: !can, onclick: () => ov !== v && set(k, ov) }, ol))));
   const section = (title, rows, foot) => h("div", { class: "set-section" }, h("h4", { text: title }), h("div", { class: "set-group" }, rows), foot ? h("div", { class: "foot", text: foot }) : null);
   // Text that's saved when it's done (Enter or leaving the field), and lists to pick from.
-  const text = (k, v, ph, max) => h("input", { type: "text", value: v || "", placeholder: ph, maxlength: max, disabled: !can,
+  const text = (k, v, ph, max, upper) => h("input", { type: "text", class: upper ? "upper" : null, value: v || "", placeholder: ph, maxlength: max, disabled: !can,
     autocapitalize: "characters", autocorrect: "off", autocomplete: "off", spellcheck: "false",
     onchange: (e) => { e.target.blur(); set(k, e.target.value.trim()); } });
   const pick = (k, v, items, none) => {
@@ -4251,8 +4302,8 @@ async function loadSettings() {
   $("setBody").replaceChildren(...[
     d.local ? section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
-      d.alerts.privacyMode ? ro("Callsign", d.station.call) : row("Callsign", text("myCall", d.station.call, "K1ABC", 12)),
-      d.alerts.privacyMode ? ro("Grid", d.station.grid) : row("Grid", text("myGrid", d.station.grid, "FN42", 6)),
+      d.alerts.privacyMode ? ro("Call sign", d.station.call) : row("Call sign", text("myCall", d.station.call, "K1ABC", 12, true)),
+      d.alerts.privacyMode ? ro("Grid", d.station.grid) : row("Grid", text("myGrid", d.station.grid, "FN42", 6, true)),
       ...(d.wsjtxFound ? [row("Copy station, radio and audio settings from WSJT-X",
         h("button", { class: "btn small", disabled: !can, onclick: () => act("importWSJTX", null, { title: "Copy WSJT-X's settings?", ok: "Copy" }).then(() => setTimeout(loadSettings, 300)) }, "Import"))] : []),
     ]) : section("Station", [ro("Radio", d.radio.text)],
@@ -4271,7 +4322,7 @@ async function loadSettings() {
         ...(r.kind === "rigctld" ? [h("div", { class: "set-note", text: "For a rigctld you run yourself (on this computer or another), or one shared with other programs. QSO Studio doesn't start or stop it." })] : []),
         ...(r.serial ? [
           row("Serial port", pick("serialPort", r.port, ports, "Choose the radio's port"), fx4cr
-            ? "Choose the CH340 USB serial port for CAT. The radio’s USB audio device is selected under Audio."
+            ? "Choose the CH340 USB serial port for CAT. The radio's USB audio device is selected under Audio."
             : r.kind === "auto" || r.kind === "yaesu" ? r.portHint : null),
           row("Baud rate", pick("baud", String(r.baud), r.bauds.map((b) => ({ id: String(b), label: String(b) })))),
         ] : []),
@@ -4280,8 +4331,8 @@ async function loadSettings() {
         seg("PTT", "pttMethod", r.ptt, fx4cr ? [["cat", "CAT"], ["rts", "RTS"]] : [["cat", "CAT"], ["rts", "RTS"], ["dtr", "DTR"], ["vox", "VOX"]]),
         ...(r.ptt === "rts" || r.ptt === "dtr" ? [row("PTT port", pick("pttPort", r.pttPort, (r.pttPort ? [{ id: "", label: "The CAT port" }] : []).concat(ports), "The CAT port"))] : []),
         toggle("Connect at launch, and when WSJT-X quits", "connectAtLaunch", r.connectAtLaunch),
-        fx4cr ? h("div", { class: "set-note", text: "Monitor SWR on the radio. Automatic high-SWR shutdown is unavailable with this profile." }) : row("Stop transmitting at high SWR", h("div", { class: "seg seg-small" }, [[0, "Off"], [2, "2.0"], [2.5, "2.5"], [3, "3.0"]].map(([ov, ol]) =>
-          h("button", { class: ov === r.swrLimit ? "on" : "", disabled: !can, onclick: () => ov !== r.swrLimit && set("swrLimit", ov) }, ol))),
+        fx4cr ? h("div", { class: "set-note", text: "Monitor SWR on the radio. Automatic high-SWR shutdown is unavailable with this profile." }) : row("Stop transmitting at high SWR", h("div", { class: "seg seg-small", role: "group", "aria-label": "Stop transmitting at high SWR" }, [[0, "Off"], [2, "2.0"], [2.5, "2.5"], [3, "3.0"]].map(([ov, ol]) =>
+          h("button", { class: ov === r.swrLimit ? "on" : "", "aria-pressed": String(ov === r.swrLimit), disabled: !can, onclick: () => ov !== r.swrLimit && set("swrLimit", ov) }, ol))),
           "stops, sounds an alarm and shows an alert when the radio reads this SWR twice in a row"),
       ], fx4cr
         ? "Use DATA-U and VFO A with split and RIT/XIT off. For CAT PTT, turn off RTS as PTT on the radio."
@@ -4300,7 +4351,7 @@ async function loadSettings() {
         return h("div", { class: "slider-row" }, r, lab);
       })()),
       step("PTT to audio delay", "txDelay", a.txDelay, 0, 0.5, 0.1, (v) => `${v.toFixed(1)} s`),
-      d.local && fx4cr ? h("div", { class: "set-note", text: "Select the FX-4CR’s USB audio device for radio input and output." }) : null,
+      d.local && fx4cr ? h("div", { class: "set-note", text: "Select the FX-4CR's USB audio device for radio input and output." }) : null,
       sounds ? row("Application sounds", h("div", { class: "sound-output" },
         h("select", { class: "select", "aria-label": "Application sound output", disabled: !can, onchange: (e) => set("soundOutput", e.target.value) },
           new Option(join("System default", sounds.default), "", false, !sounds.output),
@@ -4312,7 +4363,7 @@ async function loadSettings() {
     ]),
     section("Operating", [
       seg("Call CQ on", "txFirst", o.txFirst ? 1 : 0, [[1, "Even (first)"], [0, "Odd (second)"]]),
-      row("Directed CQ", h("input", { type: "text", value: o.cqWord, placeholder: S && S.dxOnly ? "DX (DX only is on)" : "DX, NA, POTA", maxlength: 4, disabled: !can,
+      row("Directed CQ", h("input", { type: "text", class: "upper", value: o.cqWord, placeholder: S && S.dxOnly ? "DX (DX only is on)" : "DX, NA, POTA", maxlength: 4, disabled: !can,
         autocapitalize: "characters", autocorrect: "off", spellcheck: "false",
         onchange: (e) => { e.target.blur(); set("cqWord", e.target.value.trim()); } }), "optional"),
       step("FT8: give up after", "maxCalls", o.maxCalls, 1, 20, 1, (v) => `${v} calls`),
@@ -4322,9 +4373,9 @@ async function loadSettings() {
       toggle("Split operation (Fake It)", "splitFakeIt", o.splitFakeIt, "as in WSJT-X: Tx audio always 1500–2000 Hz. The dial moves in 500 Hz steps while transmitting, so the audio stays where the passband is flat and its harmonics fall outside it."),
       toggle("Move off busy Tx frequencies automatically (before a CQ or a call)", "autoClearFreq", o.autoClearFreq),
       ...(o.splitFakeIt ? [] : [row("Highest Tx audio", h("div", { class: "stepper" },
-        h("button", { disabled: !can || o.txMaxHz <= 1000, onclick: () => set("txMaxHz", o.txMaxHz - 100) }, "−"),
+        h("button", { disabled: !can || o.txMaxHz <= 1000, title: "Lower highest Tx audio", "aria-label": "Lower highest Tx audio", onclick: () => set("txMaxHz", o.txMaxHz - 100) }, "−"),
         h("span", { text: `${o.txMaxHz} Hz` }),
-        h("button", { disabled: !can || o.txMaxHz >= 3000, onclick: () => set("txMaxHz", o.txMaxHz + 100) }, "+")),
+        h("button", { disabled: !can || o.txMaxHz >= 3000, title: "Raise highest Tx audio", "aria-label": "Raise highest Tx audio", onclick: () => set("txMaxHz", o.txMaxHz + 100) }, "+")),
         "without split, moving off a busy frequency stays at or below this. Lower it if the radio loses power on high audio.")]),
       step("Tx watchdog", "watchdogMinutes", o.watchdogMinutes, 0, 60, 5, (v) => (v === 0 ? "Off" : `${v} min`)),
       step("Keep stations in the roster", "rosterMinutes", o.rosterMinutes, 1, 15, 1, (v) => `${v} min`),
@@ -4515,7 +4566,7 @@ async function setWsprDial() {
   const valid = () => wsprCanSetDial(dialHz, fromHz) && dialHz === wsprPreset();
   if (!valid()) return;
   if (await confirmWspr({
-    title: "Set the radio’s WSPR dial?",
+    title: "Set the radio's WSPR dial?",
     text: "Move the dial from " + dialLabel(fromHz) + " to " + dialLabel(dialHz) + ". The station stays stopped.",
     label: "Set dial",
   }, valid)) await changeWspr("wsprDial", { fromHz, dialHz });
@@ -4562,7 +4613,7 @@ async function startWsprBeacon(event) {
     title: wsprData.simulated ? "Simulate a WSPR beacon?" : "Enable WSPR beacon transmissions?",
     text: join(call, grid, dialLabel(dialHz), plan.hz + " Hz audio", plan.dbm + " dBm",
       "Every " + (100 / plan.percent) + " slots", (2 * plan.periods) + " min session"),
-    msg: "Confirm the radio is in USB or data USB, with split, RIT, XIT and VOX off. Set its actual transmit power to match the declared level. QSO Studio leaves the radio’s power setting alone.\n\nThe first period transmits for about 110.6 seconds. The selected interval limits repeats, so a short session can have a higher duty cycle. Check your station can handle that duty, use adequate cooling and supervise the complete session.",
+    msg: "Confirm the radio is in USB or data USB, with split, RIT, XIT and VOX off. Set its actual transmit power to match the declared level. QSO Studio leaves the radio's power setting alone.\n\nThe first period transmits for about 110.6 seconds. The selected interval limits repeats, so a short session can have a higher duty cycle. Check your station can handle that duty, use adequate cooling and supervise the complete session.",
     label: wsprData.simulated ? "Start simulated beacon" : "Confirm and enable beacon", danger: true,
   }, valid)) {
     if (await changeWspr("beaconStart", plan)) $("wsprBeaconPower").value = "";
@@ -4654,10 +4705,10 @@ function renderWspr() {
     plural(rx.periods, "completed slot"), rx.skipped ? plural(rx.skipped, "skipped slot") : "");
   else if (beacon) guidance = "Listening between transmissions. Spots stay local during beacon operation.";
   else if (hidden) guidance = "Turn off Privacy mode to start WSPR.";
-  else if (!d || wsprError) guidance = wsprError ? "Can’t load WSPR status. Retrying…" : "Reading station status…";
+  else if (!d || wsprError) guidance = wsprError ? "Couldn't load WSPR status. Retrying…" : "Reading station status…";
   else if (!d.local) guidance = "Start a listening session on the station computer.";
   else if (plan.dialHz && !wsprVerifiedDial(plan.dialHz)) guidance = join(
-    "Set the radio’s USB dial to " + dialLabel(plan.dialHz) + " and wait for readback.",
+    "Set the radio's USB dial to " + dialLabel(plan.dialHz) + " and wait for readback.",
     $("wsprSetDial").disabled ? d.dialReason : "");
   else if (!d.ready && d.reason) guidance = d.reason;
   else if (!plan.dialHz) guidance = "Choose a band and tune the radio to its WSPR USB dial.";
@@ -4743,20 +4794,20 @@ function renderWsprHistory(history) {
 function renderWsprTable(id, rows, report, empty) {
   fill($(id), JSON.stringify([rows, empty]), () => {
     if (!rows.length) return empty ? propNote(empty) : [];
-    const header = ["Callsign", "Grid", "UTC", "Band", "SNR", "Power", "RF (MHz)"];
-    if (!report) header.push("DT (s)", "Drift");
-    const cell = (text) => h("td", { text: text ?? "—", class: "mono-digits" });
+    const header = ["Call sign", "Grid", "UTC", "Band", ["SNR", "num"], ["Power", "num"], ["RF (MHz)", "num"]];
+    if (!report) header.push(["DT (s)", "num"], ["Drift", "num"]);
+    const cell = (text, num) => h("td", { text: text ?? "—", class: "mono-digits" + (num ? " num" : "") });
     const sorted = rows.slice().sort((a, b) => b.utc - a.utc);
     return h("div", { class: "wspr-table-wrap", tabindex: "0", role: "region",
       "aria-label": report ? "WSPR.live reception reports" : "WSPR stations decoded here" },
       h("table", { class: "wspr-table" },
-        h("thead", null, h("tr", null, header.map((text) => h("th", { scope: "col", text })))),
+        h("thead", null, h("tr", null, header.map((c) => { const [text, cls] = Array.isArray(c) ? c : [c]; return h("th", { scope: "col", class: cls, text }); }))),
         h("tbody", null, sorted.map((row) => h("tr", null,
           h("th", { scope: "row", text: row.call }), cell(row.grid || "—"),
           h("td", { class: "mono-digits", text: utcTime(row.utc).replace(" UTC", ""), title: wsprUtc(row.utc) }),
-          cell(row.band), cell(dB(row.snr)), cell(row.dbm != null ? row.dbm + " dBm" : null),
-          cell(row.hz ? (row.hz / 1e6).toFixed(6) : null),
-          report ? null : cell(row.dt?.toFixed(1)), report ? null : cell(row.drift))))));
+          cell(row.band), cell(dB(row.snr), true), cell(row.dbm != null ? row.dbm + " dBm" : null, true),
+          cell(row.hz ? (row.hz / 1e6).toFixed(6) : null, true),
+          report ? null : cell(row.dt?.toFixed(1), true), report ? null : cell(row.drift, true))))));
   });
 }
 
@@ -4919,7 +4970,7 @@ async function searchAtlas() {
     drawAtlasMap();
   } catch {
     if (seq !== atlasSearchSeq || !atlasAvailable()) return;
-    atlasStatus("atlasSearchStatus", "Could not read the local reference lists. Try searching again.");
+    atlasStatus("atlasSearchStatus", "Couldn't read the local reference lists. Try searching again.");
   }
 }
 
@@ -5101,7 +5152,7 @@ async function changeAtlas(action, value, status) {
   if (session !== atlasSession || !atlasAvailable()) return false;
   atlasBusy = false;
   renderAtlasAvailability();
-  atlasStatus(status, report || (ok ? "Saved." : "Could not save the reference list."));
+  atlasStatus(status, report || (ok ? "Saved." : "Couldn't save the reference list."));
   if (ok) await searchAtlas();
   return session === atlasSession && ok;
 }
@@ -5204,7 +5255,7 @@ function activationOutlookSamples(title, evidence, data) {
 function renderActivationOutlook(data) {
   const messages = {
     invalidGrid: "Enter a valid 4- or 6-character Maidenhead grid.",
-    stationNotReady: "Set your station callsign and grid in Settings first.",
+    stationNotReady: "Set your station call sign and grid in Settings first.",
     loading: "Listening history is loading. Try again in a moment.",
     clearing: "Listening history is being cleared. Try again in a moment.",
     unavailable: "Listening history is unavailable.",
