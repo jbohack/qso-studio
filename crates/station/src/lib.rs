@@ -16,6 +16,7 @@ pub(crate) mod history;
 mod local_log;
 mod log_views;
 mod lotw_download;
+mod lotw_vault;
 pub mod platform;
 mod receive;
 mod scout;

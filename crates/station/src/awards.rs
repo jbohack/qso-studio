@@ -1,5 +1,8 @@
 //! Station-local confirmation import and the read-only awards view.
 
+mod progress;
+pub(crate) mod sync;
+
 use crate::{api, core::Inner, files, web::ActionResult};
 use qso_common::{Bands, FtxMode};
 use qso_data::{
@@ -223,6 +226,8 @@ struct Preview {
     log_generation: u64,
     deadline: Instant,
     counts: MatchCounts,
+    gains: Value,
+    scope: String,
     accept: bool,
     file: Option<Vec<u8>>,
     log_stamp: Arc<LogStamp>,
@@ -231,6 +236,7 @@ struct Preview {
 
 pub(crate) struct Awards {
     data: PathBuf,
+    sync: sync::SyncState,
     pub(crate) ledger: Arc<Ledger>,
     pub(crate) stamp: Option<Arc<LogStamp>>,
     preview: Option<Arc<Preview>>,
@@ -244,6 +250,7 @@ impl Awards {
         let loaded = Ledger::load(&data.join("confirmations-v1.json"));
         Self {
             data: data.to_owned(),
+            sync: sync::SyncState::open(data),
             read_only: loaded.is_err(),
             ledger: Arc::new(loaded.unwrap_or_else(|_| Ledger::empty())),
             preview: None,
@@ -255,6 +262,11 @@ impl Awards {
 
     pub fn revision(&self) -> String {
         self.revision.to_string()
+    }
+
+    pub(crate) fn privacy_changed(&mut self) {
+        self.sync.clear_notice();
+        self.invalidate();
     }
 
     pub fn invalidate(&mut self) {
@@ -291,6 +303,9 @@ fn change(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, action: &str, val
         return Err("Confirmation import is unavailable in privacy mode.");
     }
     let data = me.awards.data.clone();
+    if matches!(action, "awardSync" | "awardAuto" | "awardForget") {
+        return sync::action(inner, me, action, value);
+    }
     if action == "awardOpenImports" && value.is_none() {
         drop(me);
         let path = import_path(&data, true)?;
@@ -348,7 +363,10 @@ fn change(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, action: &str, val
         me.awards.busy = false;
         result?;
         me.awards.ledger = preview.ledger.clone();
-        me.reload_log();
+        if !me.s.privacy_mode && !me.shutting_down && preview.log_generation == me.log_generation {
+            me.awards.sync.record(preview.scope.clone(), preview.gains.clone());
+        }
+        if !me.shutting_down { me.reload_log(); }
         return Ok("Applied LoTW confirmations.");
     }
 
@@ -396,6 +414,8 @@ fn change(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, action: &str, val
             log_generation: generation,
             deadline: Instant::now() + PREVIEW_LIFETIME,
             counts,
+            gains: progress::gains(&log, &ledger.apply((*log).clone())),
+            scope: Ledger::key(&log.station_call, &log.station_grid),
             accept,
             file,
             log_stamp,
@@ -423,6 +443,7 @@ pub(crate) struct View {
     entities: Arc<BTreeSet<String>>,
     ledger: Arc<Ledger>,
     preview: Option<Arc<Preview>>,
+    sync: Option<Value>,
 }
 
 impl View {
@@ -440,6 +461,7 @@ impl View {
             revision: me.awards.revision(),
             ledger: me.awards.ledger.clone(),
             preview: if local { me.awards.preview.clone() } else { None },
+            sync: (local && !me.s.privacy_mode).then(|| me.awards.sync.snapshot(&sync::scope_key(me))),
         }
     }
 
@@ -491,6 +513,12 @@ impl View {
             _ => return json!({"error": "Unsupported mode filter."}),
         };
         let log = self.log.as_deref();
+        if query.get("exclusions").is_some_and(|value| value == "1") {
+            let Some(log) = log.filter(|_| self.local && !self.loading) else {
+                return json!({"entries": [], "count": 0, "truncated": false});
+            };
+            return json!({"entries": log.exclusions, "count": log.excluded, "truncated": log.excluded > log.exclusions.len()});
+        }
         if query.get("review").is_some_and(|value| value == "1") {
             return self.review(log);
         }
@@ -526,8 +554,11 @@ impl View {
             }
             value
         });
+        let station_ready = GoalLog::valid_scope(&self.scope.0, &self.scope.1);
         let error = if self.read_only {
             Some(DAMAGED)
+        } else if !station_ready {
+            Some("Set a valid station callsign and grid in Settings to match LoTW confirmations.")
         } else if log.is_none() && !self.loading {
             Some("Cannot read the local log for this station.")
         } else {
@@ -536,7 +567,6 @@ impl View {
         issues.push(
             "Entity progress uses current ADIF codes with country-file estimates when no code is available. Dated eligibility and official credit require separate award review.".into(),
         );
-        let station_ready = GoalLog::valid_scope(&self.scope.0, &self.scope.1);
         let last_update = self.ledger.scopes.get(&Ledger::key(&self.scope.0, &self.scope.1)).and_then(|scope| scope.last_update_utc);
         json!({
             "available": log.is_some() && station_ready, "loading": self.loading, "hidden": false, "local": self.local,
@@ -544,6 +574,8 @@ impl View {
             "readOnly": self.read_only, "busy": self.busy,
             "revision": self.revision, "scope": {"call": self.scope.0, "grid": self.scope.1, "modes": FtxMode::ALL.map(FtxMode::name)},
             "hasConfirmations": log.is_some_and(|log| log.has_confirmations),
+            "totals": log.map(progress::totals), "sync": self.sync,
+            "excluded": if self.local { log.map_or(0, |log| log.excluded) } else { 0 },
             "lastUpdateUtc": last_update, "error": error, "bands": bands, "programs": programs,
             "preview": preview, "issues": issues, "earliestUtc": log.and_then(|log| log.earliest), "latestUtc": log.and_then(|log| log.latest),
         })

@@ -181,18 +181,47 @@ can be active. **Matches goal** filters the roster on this screen only.
 
 ### Confirmations and awards
 
-In **Settings › LoTW** on the station computer, open the imports folder, save a LoTW
-ADIF report as `lotw.adi` there and choose **Preview import**. Alternatively, enter a login,
-password and date to download one [LoTW confirmation report](https://lotw.arrl.org/lotw-help/developer-query-qsos-qsls/)
-over HTTPS. Credentials are used once. Downloads are manual and unavailable in simulation.
-Reports are limited to 32 MiB. Review the counts, then **Apply confirmations** or discard.
-If the log, file or station changes, preview again. Applying saves evidence separately in
-`confirmations-v1.json`. It never rewrites ADIF or uploads contacts. Repeating an import
-doesn't duplicate contacts. A partial report doesn't revoke previously matched receipts.
+In **Settings › LoTW** on the station computer, enter your LoTW website username
+and password. **Confirmed since (UTC)** filters when LoTW matched or updated a
+confirmation. A contact from last year can appear in today's report. The first
+request starts on January 1, 2000 by default. Choose an earlier date if needed.
+
+- **Sync now** downloads and applies the [LoTW confirmation report](https://lotw.arrl.org/lotw-help/developer-query-qsos-qsls/)
+  immediately. It updates Goals, Statistics › Awards and the Log without changing
+  your ADIF files, uploading contacts or submitting award applications.
+- **Remember in system credential manager** is optional and takes effect with
+  **Sync now**. The login and password go to Windows Credential Manager, macOS
+  Keychain or a Linux Secret Service provider such as GNOME Keyring. Unlock the
+  store if prompted. Without a working store you can still enter a login for one
+  request or use a file. Each callsign and exact station grid has its own setup.
+- With a saved login you can sync in one click or turn on **Automatically sync
+  every 6 hours**. The app checks while open and idle, and defers during a
+  pending preview, Privacy mode, field battery saver or radio operation. Live
+  downloads and credential access are disabled in simulation. Replacing a saved
+  login turns automatic sync off. **Forget saved login** also clears this site's
+  sync schedule and checkpoint, keeping previously applied confirmations.
+- Subsequent syncs include the last reported confirmation day again to catch
+  later updates on that day. A successful empty report advances to the request
+  date. Failed downloads leave the checkpoint alone. Allow a minute between
+  requests. If the report exceeds 32 MiB, choose a later date or import smaller
+  files. For a different account, review the date before starting.
+- For a manual review choose **Download preview**, or use **Open imports folder**
+  and place the report there as `lotw.adi`, then choose **Preview import**.
+  Review the counts and choose **Apply confirmations** or **Discard preview**.
+  Previewing alone never saves a login or changes the automatic schedule. If
+  the log, station or file changes, preview again. Previews expire after five minutes.
+
+The panel shows worked and confirmed contacts for this callsign and grid. A local
+notification reports new confirmations, entities, US states and grid squares.
+**Review exclusions** shows up to 250 excluded local records with their log source
+and reason. Check the station callsign, grid precision, band, mode and UTC start.
+The count covers your logs, independently of the latest download. Applying a report
+stores evidence separately in `confirmations-v1.json`. Repeating an import doesn't
+duplicate contacts. A partial report doesn't revoke previous receipts.
 
 Open **Statistics › Awards** to explore entity, US state and grid progress by band and mode,
 inspect the contacts behind a cell or create a goal for a country or grid. Estimates cover
-FT8 and FT4 from this station call and grid. Matching uses call, band, mode and UTC start,
+FT8, FT4 and experimental FT2 from this station call and grid. Matching uses call, band, mode and UTC start,
 allowing a minute-only timestamp when unambiguous. Review conflicting evidence and unmatched
 receipts in the scope panel. Explicit [ADIF DXCC codes](https://www.adif.org/316/ADIF_316_annotated.htm#DXCC_Entity_Code_Enumeration)
 take precedence over current prefix estimates. Deleted or conflicting codes stay unresolved.
@@ -745,6 +774,7 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `goals-v1.json` | Saved goals, station call and grid, starting points and active selection. If unreadable, back it up and repair it or move it aside before restarting. |
 | `goals-v1.lock` | Coordinates goal updates across instances |
 | `imports/lotw.adi` | Optional LoTW report for local preview and import |
+| `lotw-sync-v1.json` | Per-station sync dates, automatic sync preference and OS credential references. Credentials stay in the system store. |
 | `confirmations-v1.json` | Applied LoTW receipts and per-station update information. Back up before restoring older data. |
 | `wspr-history-v1/` | Local WSPR spots by UTC hour, retained up to seven days. Close the app before removing these files. |
 | `history-v1/` | Optional daily listening aggregates. Manage retention and clearing in Settings. |

@@ -3937,6 +3937,7 @@ impl Station {
             .ok();
         crate::platform::latency_critical();
         spawn_main_loop(inner.clone(), jobs_rx);
+        crate::awards::sync::start(&inner);
         spawn_decoder(jobs_tx, dec_rx);
         let st = Arc::new(Station { inner, _awake: awake, port, shutdown_lock: Mutex::new(()) });
         web.start(listener);
@@ -4669,6 +4670,14 @@ mod tests {
         let apply = |p: &Value, local| {
             api.perform("awardApplyImport", Some(&json!({"id": p["id"], "revision": p["revision"]}).to_string()), local)
         };
+        assert!(get("awards", &[], false)["sync"].is_null());
+        assert!(!api.perform("awardSync", Some("{}"), true).ok);
+        for action in ["awardSync", "awardAuto", "awardForget"] {
+            assert!(!api.perform(action, Some("{}"), false).ok);
+        }
+        let excluded = HashMap::from([("exclusions".to_owned(), "1".to_owned())]);
+        assert!(api.api("awards", &excluded, false).is_none());
+        assert!(get("awards", &[("exclusions", "1")], true)["entries"].is_array());
         let stale = preview();
         assert_eq!(stale["matched"], 1);
         assert!(!apply(&stale, false).ok);
@@ -4692,6 +4701,9 @@ mod tests {
         assert_eq!(details["contacts"][0]["confirmed"], true);
         assert_eq!(details["contacts"][0]["confirmationSources"], json!(["LoTW report"]));
         assert_eq!(get("log", &[("scope", "all")], true)["entries"][0]["confirmed"], true);
+        assert_eq!(get("state", &[], true)["lotwNotice"]["confirmations"], 1);
+        assert!(get("state", &[], false)["lotwNotice"].is_null());
+        assert_eq!(awards()["totals"]["confirmed"], 1);
         assert_eq!(preview()["unchanged"], 1);
         assert_eq!(std::fs::read(&local_log).unwrap(), bits);
         assert_eq!(std::fs::read(&upload_queue).unwrap(), upload_bits);
@@ -4703,7 +4715,12 @@ mod tests {
         }
         wait(&|| api.inner.lock().unwrap().awards.stamp.is_some());
         assert_eq!(get("awards", &[("program", "grid"), ("unit", "PM95")], true)["contacts"][0]["confirmed"], true);
+        crate::awards::sync::tests::exercise(&api.inner, &report, jobs);
+        assert_eq!(std::fs::read(&local_log).unwrap(), bits);
+        assert_eq!(std::fs::read(&upload_queue).unwrap(), upload_bits);
         assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(api.api("awards", &excluded, true).is_none());
+        assert!(get("state", &[], true)["lotwNotice"].is_null());
         assert_eq!(awards()["hidden"], true);
         assert!(get("awards", &[("program", "grid"), ("unit", "PM95")], false)["contacts"].as_array().unwrap().is_empty());
         assert!(get("log", &[("scope", "all")], true)["entries"][0]["confirmed"].is_null());
