@@ -52,8 +52,26 @@ static void waterfall_free(ftx_waterfall_t* me)
     free(me->mag);
 }
 
-void monitor_init(monitor_t* me, const monitor_config_t* cfg)
+static int monitor_init_scratch(monitor_t* me)
 {
+    me->last_frame = (float*)calloc(me->nfft, sizeof(me->last_frame[0]));
+    me->timedata = (kiss_fft_scalar*)malloc(me->nfft * sizeof(me->timedata[0]));
+    me->freqdata = (kiss_fft_cpx*)malloc((me->nfft / 2 + 1) * sizeof(me->freqdata[0]));
+    me->fft_cfg = kiss_fftr_alloc(me->nfft, 0, NULL, NULL);
+    return me->last_frame && me->timedata && me->freqdata && me->fft_cfg;
+}
+
+int monitor_init_worker(monitor_t* me, const monitor_t* owner)
+{
+    *me = *owner;
+    if (monitor_init_scratch(me)) return 1;
+    monitor_free_worker(me);
+    return 0;
+}
+
+int monitor_init(monitor_t* me, const monitor_config_t* cfg)
+{
+    *me = (monitor_t){ 0 };
     float slot_time = (cfg->protocol == FTX_PROTOCOL_FT4) ? FT4_SLOT_TIME : FT8_SLOT_TIME;
     float symbol_period = (cfg->protocol == FTX_PROTOCOL_FT4) ? FT4_SYMBOL_PERIOD : FT8_SYMBOL_PERIOD;
     // Compute DSP parameters that depend on the sample rate
@@ -64,6 +82,7 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
     // const int len_window = 1.8f * me->block_size; // hand-picked and optimized
 
     me->window = (float*)malloc(me->nfft * sizeof(me->window[0]));
+    if (!me->window || !monitor_init_scratch(me)) return 0;
     for (int i = 0; i < me->nfft; ++i)
     {
         // window[i] = 1;
@@ -72,20 +91,11 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
         // me->window[i] = hamming_i(i, me->nfft);
         // me->window[i] = (i < len_window) ? hann_i(i, len_window) : 0;
     }
-    me->last_frame = (float*)calloc(me->nfft, sizeof(me->last_frame[0]));
-    me->timedata = (kiss_fft_scalar*)malloc(me->nfft * sizeof(me->timedata[0]));
-    me->freqdata = (kiss_fft_cpx*)malloc((me->nfft / 2 + 1) * sizeof(me->freqdata[0]));
 
     LOG(LOG_INFO, "Block size = %d\n", me->block_size);
     LOG(LOG_INFO, "Subblock size = %d\n", me->subblock_size);
 
-    size_t fft_work_size = 0;
-    kiss_fftr_alloc(me->nfft, 0, 0, &fft_work_size);
-    me->fft_work = malloc(fft_work_size);
-    me->fft_cfg = kiss_fftr_alloc(me->nfft, 0, me->fft_work, &fft_work_size);
-
     LOG(LOG_INFO, "N_FFT = %d\n", me->nfft);
-    LOG(LOG_DEBUG, "FFT work area = %zu\n", fft_work_size);
 
 #ifdef WATERFALL_USE_PHASE
     me->nifft = 64; // Gives 200 Hz sample rate for FT8 (160ms symbol period)
@@ -112,14 +122,20 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
     me->symbol_period = symbol_period;
 
     me->max_mag = -120.0f;
+    return me->wf.mag != NULL;
 }
 
 void monitor_free(monitor_t* me)
 {
     waterfall_free(&me->wf);
-    free(me->fft_work);
-    free(me->last_frame);
     free(me->window);
+    monitor_free_worker(me);
+}
+
+void monitor_free_worker(monitor_t* me)
+{
+    kiss_fftr_free(me->fft_cfg);
+    free(me->last_frame);
     free(me->timedata);
     free(me->freqdata);
 }

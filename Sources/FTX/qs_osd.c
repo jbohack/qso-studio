@@ -1,8 +1,8 @@
 // QSO Studio: ordered-statistics decoding (OSD) of the (174,91) LDPC code, as WSJT-X's osd174_91
 // does at its deeper decoding depths. When belief propagation gives up on a damaged signal (a
 // neighbour on top of it, a fade, QRM), OSD takes the 91 most reliable bits as the message,
-// re-encodes, and tries flipping the least certain of them; of the codewords that pass the
-// 14-bit CRC, the one closest to what was received wins.
+// re-encodes, and tries flipping the least certain of them. Check the 14-bit CRC only on
+// the closest codeword. Searching farther alternatives for a passing CRC admits noise.
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +10,7 @@
 #include <ft8/constants.h>
 #include <ft8/crc.h>
 #include "qs_osd.h"
+#include <ft8/ldpc.h>
 #include "qs_port.h"
 
 enum { N = FTX_LDPC_N, K = FTX_LDPC_K, W = 3 };            // 174 bits in 3 64-bit words
@@ -61,7 +62,6 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
     static QS_TLS rel_t rel[N];
     static QS_TLS int perm[N];                             // permuted position -> original bit
     static QS_TLS float wt[N];                             // reliability, permuted
-    static QS_TLS uint8_t cw[N];
     qs_once(&g_once, init_gen);
 
     for (int i = 0; i < N; ++i) { rel[i].a = fabsf(llr[i]); rel[i].i = i; }
@@ -129,8 +129,6 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
             while (x) { int b = qs_ctz64(x); d += wt[k * 64 + b]; x &= x - 1; }
         }
         if (d >= best) continue;
-        for (int k = 0; k < N; ++k) cw[perm[k]] = (uint8_t)getb(&c, k);
-        if (!crc_ok(cw)) continue;
         best = d; bestc = c; found = 1;
     }
     if (!found) return 0;
@@ -142,7 +140,47 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
         if (ap_mask && orig < 77 && ap_mask[orig]) continue;
         if (b != getb(&hard, k)) ++e;
     }
+    if (!crc_ok(cw_out)) return 0;
     if (hard_errors) *hard_errors = e;
     if (dmin_out) *dmin_out = best;
     return 1;
+}
+
+static int recover(const float* llr, int ft4, int rounds, ftx_message_t* msg)
+{
+    // The first few rounds expose weak bits that agree with their parity
+    // checks. Summing avoids relying on one noisy iteration or a late stall.
+    float soft[N] = { 0 };
+    uint8_t cw[N];
+    int errors;
+    bp_decode_soft(llr, rounds, cw, &errors, soft);
+    // Bound the search at 76 choose 2 pairs and skip poorly converging
+    // candidates. No assumed message or callsign bits enter the search.
+    if (!errors || errors > 36 || !qs_osd174(soft, NULL, 76, cw, NULL, NULL)) return 0;
+
+    // The decoder's own confidence cannot stand in for evidence in the
+    // original signal. Apply the distance gate to the unmodified metrics.
+    float distance = 0;
+    int hard = 0;
+    for (int i = 0; i < N; ++i) {
+        if ((llr[i] > 0) != (cw[i] != 0)) {
+            distance += fabsf(llr[i]);
+            ++hard;
+        }
+    }
+    if (hard > 30 || hard + distance > 52) return 0;
+    uint8_t packed[FTX_LDPC_K_BYTES] = { 0 };
+    for (int i = 0; i < K; ++i) if (cw[i]) packed[i / 8] |= (uint8_t)(0x80u >> (i % 8));
+    msg->hash = ftx_extract_crc(packed);
+    packed[9] &= 0xf8;
+    for (int i = 0; i < FTX_PAYLOAD_LENGTH_BYTES; ++i)
+        msg->payload[i] = ft4 ? packed[i] ^ kFT4_XOR_sequence[i] : packed[i];
+    return 1;
+}
+
+int qs_osd_recover(const float* llr, int ft4, ftx_message_t* msg)
+{
+    // Start with the most productive estimate. The shorter and longer
+    // prefixes give different rankings for fades and interfering tones.
+    return recover(llr, ft4, 5, msg) || recover(llr, ft4, 2, msg) || recover(llr, ft4, 10, msg);
 }

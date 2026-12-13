@@ -15,15 +15,38 @@
 #include <fft/kiss_fftr.h>
 #include <ft8/constants.h>
 #include <ft8/crc.h>
+#include <ft8/encode.h>
 #include <ft8/ldpc.h>
 #include <ft8/message.h>
 #include "qs_osd.h"
+#include "qs_metrics.h"
 #include "qs_ft8demod.h"
 
 enum { NFFT1 = 192000, NFFT2 = 3200, NSPS2 = 32, NN = 79 };
+enum { DRIFT_CENTER_STEPS = 12, DRIFT_SHIFT_STEPS = 12, TWEAK_ZERO = DRIFT_CENTER_STEPS + DRIFT_SHIFT_STEPS };
 
 static const int kCostas[7] = { 3, 1, 4, 0, 6, 5, 2 };
 static const int kGray[8] = { 0, 1, 3, 2, 5, 6, 4, 7 };
+
+// All candidates share the Costas references, including the frequency offsets.
+static qs_once_t sync_once = QS_ONCE_INIT;
+static kiss_fft_cpx sync_ref[2 * TWEAK_ZERO + 1][7][NSPS2];
+static kiss_fft_cpx rotation[21][7];
+
+static void init_sync(void)
+{
+    for (int f = 0; f <= 2 * TWEAK_ZERO; ++f)
+        for (int i = 0; i < 7; ++i)
+            for (int k = 0; k < NSPS2; ++k) {
+                double phi = 2 * M_PI * (kCostas[i] / (double)NSPS2 + (f - TWEAK_ZERO) * 0.5 / 200.0) * k;
+                sync_ref[f][i][k].r = (float)cos(phi); sync_ref[f][i][k].i = (float)sin(phi);
+            }
+    for (int f = 0; f < 21; ++f)
+        for (int k = 0; k < 7; ++k) {
+            double phi = 2 * M_PI * (f - 10) * 0.25 * k * NSPS2 / 200.0;
+            rotation[f][k].r = (float)cos(phi); rotation[f][k].i = (float)sin(phi);
+        }
+}
 
 struct qs_ft8demod {
     const struct qs_ft8demod* parent; // a worker: uses the parent's slot spectrum
@@ -37,8 +60,6 @@ struct qs_ft8demod {
     // The candidate prepared last: soft bits and where it was found.
     float bmet[4][FTX_LDPC_N];
     double f1, t1;
-    kiss_fft_cpx csync[7][NSPS2]; // Costas tone references
-    kiss_fft_cpx twk[11][NSPS2];  // frequency tweaks, -2.5..2.5 Hz in 0.5 Hz steps
     kiss_fft_cpx dft[8][NSPS2];   // e^(-2 pi i t j / 32)
 };
 
@@ -57,15 +78,7 @@ static qs_ft8demod_t* make(const qs_ft8demod_t* parent)
     d->cd = malloc(sizeof(kiss_fft_cpx) * NFFT2);
     if ((!parent && (!d->fwd || !d->in || !d->X)) || !d->inv || !d->c1 || !d->cd) { qs_ft8demod_free(d); return NULL; }
     for (int i = 0; i <= 100; ++i) d->taper[i] = 0.5f * (1.0f + cosf(i * (float)M_PI / 100));
-    for (int i = 0; i < 7; ++i) {
-        double phi = 0, dphi = 2 * M_PI * kCostas[i] / NSPS2;
-        for (int k = 0; k < NSPS2; ++k) { d->csync[i][k].r = (float)cos(phi); d->csync[i][k].i = (float)sin(phi); phi += dphi; }
-    }
-    for (int f = 0; f < 11; ++f)
-        for (int k = 0; k < NSPS2; ++k) {
-            double phi = 2 * M_PI * (f - 5) * 0.5 / 200.0 * k;
-            d->twk[f][k].r = (float)cos(phi); d->twk[f][k].i = (float)sin(phi);
-        }
+    qs_once(&sync_once, init_sync);
     for (int t = 0; t < 8; ++t)
         for (int j = 0; j < NSPS2; ++j) {
             double a = -2 * M_PI * t * j / NSPS2;
@@ -125,26 +138,29 @@ static void downsample(qs_ft8demod_t* d, double f0)
     for (int i = 0; i < NFFT2; ++i) { d->cd[i].r *= fac; d->cd[i].i *= fac; }
 }
 
-/// Costas correlation power at start sample i0, for frequency tweak f (0..10 = -2.5..2.5 Hz).
-static float sync8d(const qs_ft8demod_t* d, int i0, int f)
+/// Costas correlation power for one seven-symbol block.
+static float block_sync(const kiss_fft_cpx* samples, int i0, int f)
 {
     float sync = 0;
     for (int i = 0; i < 7; ++i) {
-        for (int m = 0; m < 3; ++m) {
-            int start = i0 + (i + 36 * m) * NSPS2;
-            if (start < 0 || start + NSPS2 > NFFT2) continue;
-            float zr = 0, zi = 0;
-            for (int k = 0; k < NSPS2; ++k) {
-                // reference = csync * tweak; accumulate cd * conj(reference)
-                const kiss_fft_cpx a = d->csync[i][k], w = d->twk[f][k];
-                float rr = a.r * w.r - a.i * w.i, ri = a.r * w.i + a.i * w.r;
-                const kiss_fft_cpx c = d->cd[start + k];
-                zr += c.r * rr + c.i * ri;
-                zi += c.i * rr - c.r * ri;
-            }
-            sync += zr * zr + zi * zi;
+        int start = i0 + i * NSPS2;
+        if (start < 0 || start + NSPS2 > NFFT2) continue;
+        float zr = 0, zi = 0;
+        for (int k = 0; k < NSPS2; ++k) {
+            const kiss_fft_cpx a = sync_ref[f][i][k];
+            const kiss_fft_cpx c = samples[start + k];
+            zr += c.r * a.r + c.i * a.i;
+            zi += c.i * a.r - c.r * a.i;
         }
+        sync += zr * zr + zi * zi;
     }
+    return sync;
+}
+
+static float sync8d(const kiss_fft_cpx* samples, int i0, int f)
+{
+    float sync = 0;
+    for (int m = 0; m < 3; ++m) sync += block_sync(samples, i0 + 36 * m * NSPS2, f);
     return sync;
 }
 
@@ -198,68 +214,54 @@ static int try_ldpc(const float* llr_in, int iters, const uint8_t* ap_bits, cons
     return 1;
 }
 
-int qs_ft8demod_prepare(qs_ft8demod_t* d, double f0, double t0)
+// Evaluate a single symbol and return the strongest tone. An incomplete
+// symbol outside the recording contributes zero to all soft bits.
+static int symbol_spectrum(const qs_ft8demod_t* d, const kiss_fft_cpx* samples, int start,
+                           kiss_fft_cpx tones[8])
 {
-    // 1. Downsample and find the best start time (±50 ms) and frequency (±2.5 Hz).
-    downsample(d, f0);
-    int ic = (int)lround(t0 * 200.0);
-    int ibest = ic;
-    float smax = -1;
-    for (int i = ic - 12; i <= ic + 12; ++i) {
-        float s = sync8d(d, i, 5);
-        if (s > smax) { smax = s; ibest = i; }
+    if (start < 0 || start + NSPS2 > NFFT2) {
+        memset(tones, 0, 8 * sizeof(*tones));
+        return 0;
     }
-    double delbest = 0;
-    smax = -1;
-    for (int k = 0; k <= 10; ++k) {
-        float s = sync8d(d, ibest, k);
-        if (s > smax) { smax = s; delbest = (k - 5) * 0.5; }
-    }
-    double f1 = f0 + delbest;
-    if (delbest != 0) downsample(d, f1);
-    smax = -1;
-    int i2 = ibest;
-    for (int i = ibest - 4; i <= ibest + 4; ++i) {
-        float s = sync8d(d, i, 5);
-        if (s > smax) { smax = s; i2 = i; }
-    }
-    ibest = i2;
-
-    // 2. Symbol spectra.
-    static QS_TLS kiss_fft_cpx cs[NN][8];
-    static QS_TLS float s8[NN][8];
-    for (int k = 0; k < NN; ++k) {
-        int i1 = ibest + k * NSPS2;
-        for (int t = 0; t < 8; ++t) {
-            float zr = 0, zi = 0;
-            if (i1 >= 0 && i1 + NSPS2 <= NFFT2) {
-                for (int j = 0; j < NSPS2; ++j) {
-                    float c = d->dft[t][j].r, s = d->dft[t][j].i;
-                    zr += d->cd[i1 + j].r * c - d->cd[i1 + j].i * s;
-                    zi += d->cd[i1 + j].r * s + d->cd[i1 + j].i * c;
-                }
-            }
-            cs[k][t].r = (float)zr; cs[k][t].i = (float)zi;
-            s8[k][t] = sqrtf(zr * zr + zi * zi);
+    float peak = -1;
+    int best = 0;
+    for (int t = 0; t < 8; ++t) {
+        float zr = 0, zi = 0;
+        for (int j = 0; j < NSPS2; ++j) {
+            float c = d->dft[t][j].r, s = d->dft[t][j].i;
+            zr += samples[start + j].r * c - samples[start + j].i * s;
+            zi += samples[start + j].r * s + samples[start + j].i * c;
         }
+        tones[t].r = zr; tones[t].i = zi;
+        float p = zr * zr + zi * zi;
+        if (p > peak) { peak = p; best = t; }
     }
-    // Sync quality: how many Costas symbols are the strongest tone (WSJT-X skips <= 6 of 21).
+    return best;
+}
+
+static int symbol_metrics(const qs_ft8demod_t* d, const kiss_fft_cpx* samples, int ibest,
+                          float bmet[4][FTX_LDPC_N])
+{
+    // 2. Test the 21 Costas symbols before computing 58 data spectra.
+    static QS_TLS kiss_fft_cpx cs[NN][8];
     int nsync = 0;
     for (int m = 0; m < 3; ++m)
         for (int k = 0; k < 7; ++k) {
-            int sym = k + 36 * m, best = 0;
-            for (int t = 1; t < 8; ++t) if (s8[sym][t] > s8[sym][best]) best = t;
+            int sym = k + 36 * m;
+            int best = symbol_spectrum(d, samples, ibest + sym * NSPS2, cs[sym]);
             if (best == kCostas[k]) nsync++;
         }
     if (nsync <= 6) return 0;
+    for (int m = 0; m < 2; ++m)
+        for (int sym = 7 + m * 36; sym < (m + 1) * 36; ++sym)
+            symbol_spectrum(d, samples, ibest + sym * NSPS2, cs[sym]);
 
     // 3. Soft bits.
-    float *bmeta = d->bmet[0], *bmetb = d->bmet[1], *bmetc = d->bmet[2], *bmetd = d->bmet[3];
-    memset(d->bmet, 0, sizeof d->bmet);
+    float *bmeta = bmet[0], *bmetb = bmet[1], *bmetc = bmet[2], *bmetd = bmet[3];
+    memset(bmet, 0, 4 * FTX_LDPC_N * sizeof(float));
     static QS_TLS float s2[512];
     for (int nsym = 1; nsym <= 3; ++nsym) {
         int nt = 1 << (3 * nsym);
-        int ibmax = nsym == 1 ? 2 : nsym == 2 ? 5 : 8;
         for (int ihalf = 0; ihalf < 2; ++ihalf) {
             for (int k = 0; k < 29; k += nsym) {
                 int ks = k + (ihalf == 0 ? 7 : 43);
@@ -277,21 +279,12 @@ int qs_ft8demod_prepare(qs_ft8demod_t* d, double f0, double t0)
                     s2[i] = (float)sqrt(r * r + im * im);
                 }
                 int i32 = k * 3 + ihalf * 87;
-                for (int ib = 0; ib <= ibmax; ++ib) {
-                    if (i32 + ib >= FTX_LDPC_N) continue;
-                    int bit = ibmax - ib;
-                    float m1 = -1e30f, m0 = -1e30f;
-                    for (int i = 0; i < nt; ++i) {
-                        if ((i >> bit) & 1) { if (s2[i] > m1) m1 = s2[i]; }
-                        else if (s2[i] > m0) m0 = s2[i];
-                    }
-                    float bm = m1 - m0;
-                    if (nsym == 1) {
-                        bmeta[i32 + ib] = bm;
-                        float den = fmaxf(m1, m0);
-                        bmetd[i32 + ib] = den > 0 ? bm / den : 0;
-                    } else if (nsym == 2) bmetb[i32 + ib] = bm;
-                    else bmetc[i32 + ib] = bm;
+                float bits[9];
+                float peak = qs_bit_metrics(s2, 3 * nsym, bits);
+                // A final partial group includes a sync symbol. Keep only data bits.
+                for (int ib = 0; ib < 3 * nsym && i32 + ib < (ihalf + 1) * 87; ++ib) {
+                    bmet[nsym - 1][i32 + ib] = bits[ib];
+                    if (nsym == 1) bmetd[i32 + ib] = peak > 0 ? bits[ib] / peak : 0;
                 }
             }
         }
@@ -301,9 +294,39 @@ int qs_ft8demod_prepare(qs_ft8demod_t* d, double f0, double t0)
     const float scalefac = 2.83f;
     for (int i = 0; i < FTX_LDPC_N; ++i) { bmeta[i] *= scalefac; bmetb[i] *= scalefac; bmetc[i] *= scalefac; bmetd[i] *= scalefac; }
 
+    return 1;
+}
+
+int qs_ft8demod_prepare(qs_ft8demod_t* d, double f0, double t0)
+{
+    // 1. Downsample and find the best start time (±50 ms) and frequency (±2.5 Hz).
+    downsample(d, f0);
+    int ic = (int)lround(t0 * 200.0);
+    int ibest = ic;
+    float smax = -1;
+    for (int i = ic - 12; i <= ic + 12; ++i) {
+        float s = sync8d(d->cd, i, TWEAK_ZERO);
+        if (s > smax) { smax = s; ibest = i; }
+    }
+    double delbest = 0;
+    smax = -1;
+    for (int k = 0; k <= 10; ++k) {
+        float s = sync8d(d->cd, ibest, TWEAK_ZERO + k - 5);
+        if (s > smax) { smax = s; delbest = (k - 5) * 0.5; }
+    }
+    double f1 = f0 + delbest;
+    if (delbest != 0) downsample(d, f1);
+    smax = -1;
+    int i2 = ibest;
+    for (int i = ibest - 4; i <= ibest + 4; ++i) {
+        float s = sync8d(d->cd, i, TWEAK_ZERO);
+        if (s > smax) { smax = s; i2 = i; }
+    }
+    ibest = i2;
+
     d->f1 = f1;
     d->t1 = ibest / 200.0;
-    return 1;
+    return symbol_metrics(d, d->cd, ibest, d->bmet);
 }
 
 int qs_ft8demod_try(qs_ft8demod_t* d, int iters, const uint8_t* ap_bits, const uint8_t* ap_mask,
@@ -322,6 +345,207 @@ int qs_ft8demod_try(qs_ft8demod_t* d, int iters, const uint8_t* ap_bits, const u
         }
     }
     return 0;
+}
+
+// A few loud symbols in a fading signal can depress the normalized likelihoods
+// of the rest. Retry the single- and three-symbol metrics at twice the scale.
+// These are ordinary LDPC + CRC attempts, with no assumed message bits.
+int qs_ft8demod_retry(const qs_ft8demod_t* d, int iters, ftx_message_t* msg)
+{
+    float llr[FTX_LDPC_N];
+    for (int metric = 0; metric <= 2; metric += 2) {
+        for (int i = 0; i < FTX_LDPC_N; ++i) llr[i] = 2.0f * d->bmet[metric][i];
+        if (try_ldpc(llr, iters, NULL, NULL, d->bmet[0], msg, NULL)) return 1;
+    }
+    return 0;
+}
+
+// Refined searches always recompute the Costas check. Never mix in AP bits.
+static int try_refined(qs_ft8demod_t* d, int aligned, int iters, ftx_message_t* msg)
+{
+    float bmet[4][FTX_LDPC_N];
+    if (!symbol_metrics(d, d->c1, aligned, bmet)) return 0;
+    for (int j = 0; j < 4; ++j)
+        if (try_ldpc(bmet[j], iters, NULL, NULL, bmet[0], msg, NULL)) return 1;
+    return 0;
+}
+
+// FT8 tones finish an integer number of cycles per symbol. Once the
+// carrier is aligned, neighboring symbols share a slowly varying phase.
+// For each trial phase, maximize the projection over all eight tones at
+// each neighbor (a known Costas tone at the edges). Then maximize over
+// phase separately for each possible tone of the center symbol. This
+// approximates a coherent sequence search without enumerating all possible symbol sequences.
+static int try_window(const qs_ft8demod_t* d, int start, int iters, int radius, ftx_message_t* msg)
+{
+    enum { PHASES = 16 };
+    kiss_fft_cpx cs[NN][8];
+    int strongest[NN];
+    int hits = 0;
+    for (int i = 0; i < NN; ++i) {
+        int t = symbol_spectrum(d, d->c1, start + i * NSPS2, cs[i]);
+        strongest[i] = t;
+        if (i % 36 < 7 && t == kCostas[i % 36]) ++hits;
+    }
+    if (hits < 5) return 0;
+    float best[58][8];
+    for (int k = 0; k < 58; ++k)
+        for (int j = 0; j < 8; ++j) best[k][j] = -1e30f;
+    for (int p = 0; p < PHASES; ++p) {
+        float c = (float)cos(2 * M_PI * p / PHASES), s = (float)sin(2 * M_PI * p / PHASES);
+        float proj[NN][8], peak[NN];
+        for (int i = 0; i < NN; ++i) {
+            peak[i] = -1e30f;
+            for (int j = 0; j < 8; ++j) {
+                proj[i][j] = cs[i][j].r * c + cs[i][j].i * s;
+                if (proj[i][j] > peak[i]) peak[i] = proj[i][j];
+            }
+            if (i % 36 < 7) peak[i] = proj[i][kCostas[i % 36]];
+        }
+        for (int k = 0; k < 58; ++k) {
+            int i = k + (k < 29 ? 7 : 14);
+            float neighbors = 0;
+            for (int t = 1; t <= radius; ++t) neighbors += peak[i - t] + peak[i + t];
+            for (int j = 0; j < 8; ++j) {
+                float value = neighbors + proj[i][kGray[j]];
+                if (value > best[k][j]) best[k][j] = value;
+            }
+        }
+    }
+    float llr[FTX_LDPC_N];
+    for (int k = 0; k < 58; ++k) {
+        for (int j = 0; j < 8; ++j) best[k][j] = fmaxf(0, best[k][j]);
+        qs_bit_metrics(best[k], 3, llr + 3 * k);
+    }
+    normalize(llr, FTX_LDPC_N);
+    for (int i = 0; i < FTX_LDPC_N; ++i) llr[i] *= 2.83f;
+    if (!try_ldpc(llr, iters, NULL, NULL, llr, msg, NULL) && !qs_osd_recover(llr, 0, msg)) return 0;
+    if (radius > 3) {
+        // Overlapping long windows can reinforce a noise peak across many
+        // adjacent bits. Check the re-encoded data against the original
+        // single-symbol peaks, excluding the 21 known sync symbols. Require
+        // at least a third of the 58 data tones (chance agreement is 1/8).
+        uint8_t tones[NN];
+        ft8_encode(msg->payload, tones);
+        int matches = 0;
+        for (int i = 0; i < NN; ++i) {
+            if (i % 36 < 7 || strongest[i] != tones[i]) continue;
+            kiss_fft_cpx z = cs[i][tones[i]];
+            if (z.r != 0 || z.i != 0) ++matches;
+        }
+        if (matches * 3 < 58) return 0;
+    }
+    return 1;
+}
+
+// The usual sync search sums individual tone powers. For a weaker signal,
+// sum the seven complex correlations before taking power. Each of the three
+// blocks can have its own phase, but they must agree on frequency and time.
+int qs_ft8demod_try_coherent(qs_ft8demod_t* d, int iters, int recover, ftx_message_t* msg)
+{
+    int start = (int)lround(d->t1 * 200.0), aligned = start, shift = 0;
+    float best = 0, power = 0;
+    for (int t = start - 12; t <= start + 12; ++t) {
+        float sum[21] = { 0 }, energy = 0;
+        for (int m = 0; m < 3; ++m) {
+            kiss_fft_cpx corr[7] = { 0 };
+            for (int i = 0; i < 7; ++i) {
+                int off = t + (36 * m + i) * NSPS2;
+                if (off < 0 || off + NSPS2 > NFFT2) continue;
+                float r = 0, im = 0;
+                for (int k = 0; k < NSPS2; ++k) {
+                    kiss_fft_cpx a = d->cd[off + k], b = sync_ref[TWEAK_ZERO][i][k];
+                    r += a.r * b.r + a.i * b.i;
+                    im += a.i * b.r - a.r * b.i;
+                }
+                corr[i].r = r; corr[i].i = im;
+                energy += r * r + im * im;
+            }
+            for (int f = 0; f < 21; ++f) {
+                float r = 0, im = 0;
+                for (int i = 0; i < 7; ++i) {
+                    kiss_fft_cpx a = corr[i], b = rotation[f][i];
+                    r += a.r * b.r + a.i * b.i;
+                    im += a.i * b.r - a.r * b.i;
+                }
+                sum[f] += r * r + im * im;
+            }
+        }
+        for (int f = 0; f < 21; ++f) {
+            if (sum[f] > best) { best = sum[f]; aligned = t; shift = f - 10; power = energy; }
+        }
+    }
+    if (best < 2.1f * power) return 0;
+    double angle = -2 * M_PI * shift * 0.25 / 200.0;
+    double c = cos(angle), s = sin(angle), x = 1, y = 0;
+    for (int i = 0; i < NFFT2; ++i) {
+        d->c1[i].r = (float)(d->cd[i].r * x - d->cd[i].i * y);
+        d->c1[i].i = (float)(d->cd[i].r * y + d->cd[i].i * x);
+        double tmp = x * c - y * s;
+        y = x * s + y * c;
+        x = tmp;
+    }
+    float metrics[4][FTX_LDPC_N];
+    int synced = symbol_metrics(d, d->c1, aligned, metrics);
+    if (synced && (shift || aligned != start)) {
+        for (int j = 0; j < 4; ++j)
+            if (try_ldpc(metrics[j], iters, NULL, NULL, metrics[0], msg, NULL)) return 1;
+    }
+    if (!recover) return 0;
+    if (try_window(d, aligned, iters, 3, msg)) return 2;
+    if (synced)
+        for (int j = 0; j < 4; ++j)
+            if (qs_osd_recover(metrics[j], 0, msg)) return 2;
+    // A longer window can help when the carrier remains coherent.
+    if (try_window(d, aligned, iters, 6, msg)) return 2;
+    return 0;
+}
+
+int qs_ft8demod_try_drift(qs_ft8demod_t* d, int iters, ftx_message_t* msg, double* midpoint)
+{
+    const int start = (int)lround(d->t1 * 200.0);
+    float sync[3][2 * TWEAK_ZERO + 1];
+    for (int m = 0; m < 3; ++m)
+        for (int f = 0; f <= 2 * TWEAK_ZERO; ++f)
+            sync[m][f] = block_sync(d->cd, start + 36 * m * NSPS2, f);
+
+    // Score a linear track across the three Costas blocks. The hypotheses
+    // adjust the middle block center by up to 6 Hz and the outer centers by
+    // another 6 Hz (1.04 Hz/s over the 5.76 s between blocks).
+    float flat = 0, best = 0;
+    for (int f = 0; f <= 2 * TWEAK_ZERO; ++f)
+        flat = fmaxf(flat, sync[0][f] + sync[1][f] + sync[2][f]);
+    int center = 0, shift = 0;
+    for (int f = TWEAK_ZERO - DRIFT_CENTER_STEPS; f <= TWEAK_ZERO + DRIFT_CENTER_STEPS; ++f) {
+        for (int df = -DRIFT_SHIFT_STEPS; df <= DRIFT_SHIFT_STEPS; ++df) {
+            if (abs(df) < 2) continue;
+            float score = sync[0][f - df] + sync[1][f] + sync[2][f + df];
+            if (score > best) { best = score; center = f - TWEAK_ZERO; shift = df; }
+        }
+    }
+    // Constant-frequency candidates already had their decode attempts.
+    if (best <= 1.10f * flat) return 0;
+
+    // Remove the winning track, including its accumulated phase so that the
+    // coherent multi-symbol metrics still apply. Keep cd and bmet intact.
+    const double slope = shift * 0.5 * 200.0 / (36 * NSPS2);
+    const double hz = center * 0.5;
+    for (int i = 0; i < NFFT2; ++i) {
+        double t = (i - start - 0.5 * NN * NSPS2) / 200.0;
+        double phase = -2 * M_PI * t * (hz + 0.5 * slope * t);
+        float c = (float)cos(phase), s = (float)sin(phase);
+        d->c1[i].r = d->cd[i].r * c - d->cd[i].i * s;
+        d->c1[i].i = d->cd[i].r * s + d->cd[i].i * c;
+    }
+    int aligned = start;
+    best = -1;
+    for (int i = start - 4; i <= start + 4; ++i) {
+        float score = sync8d(d->c1, i, TWEAK_ZERO);
+        if (score > best) { best = score; aligned = i; }
+    }
+    if (!try_refined(d, aligned, iters, msg)) return 0;
+    *midpoint = d->f1 + hz;
+    return 1;
 }
 
 /// OSD on soft bits that BP couldn't decode (deep decoding). Same results as try.
@@ -351,5 +575,12 @@ int qs_ft8demod_try_osd(qs_ft8demod_t* d, int order2, const uint8_t* ap_bits, co
         if (dmin) *dmin = dm;
         return 1;
     }
+    return 0;
+}
+
+int qs_ft8demod_recover(const qs_ft8demod_t* d, ftx_message_t* msg)
+{
+    for (int j = 0; j < 3; ++j)
+        if (qs_osd_recover(d->bmet[j], 0, msg)) return 1;
     return 0;
 }

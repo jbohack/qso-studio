@@ -14,6 +14,9 @@ extern "C"
 // ok == 87 means success.
 void ldpc_decode(float codeword[], int max_iters, uint8_t plain[], int* ok);
 
+// If non-null, reliability accumulates the posterior log likelihood at each iteration.
+// The caller provides 174 zeroed floats.
+void bp_decode_soft(const float codeword[], int max_iters, uint8_t plain[], int* ok, float* reliability);
 void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok);
 
 #ifdef __cplusplus

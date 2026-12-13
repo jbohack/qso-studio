@@ -112,7 +112,8 @@ pub(crate) fn trim_ws(s: &str) -> &str {
 fn tone_protocol(mode: FtxMode) -> i32 {
     match mode {
         FtxMode::Ft8 => ffi::QS_FT8,
-        FtxMode::Ft4 | FtxMode::Ft2 => ffi::QS_FT4,
+        FtxMode::Ft4 => ffi::QS_FT4,
+        FtxMode::Ft2 => ffi::QS_FT2,
     }
 }
 
@@ -156,6 +157,24 @@ impl FtxDecoder {
         match &mut self.decoder {
             Decoder::Native(d) => d.set_ap(my_call, dx_call, dx_freq),
             Decoder::Ft2(d) => d.set_ap(my_call, dx_call, dx_freq),
+        }
+    }
+
+    /// A second decoder for the same slot. Only the primary updates the shared call cache.
+    pub fn supplemental(mode: FtxMode) -> Self {
+        let mut decoder = Self::new(mode);
+        if let Decoder::Native(d) = &mut decoder.decoder {
+            // SAFETY: the new decoder is exclusively owned, with a valid native handle.
+            unsafe { ffi::qs_decoder_set_supplemental(d.ptr) }
+        }
+        decoder
+    }
+
+    /// Clears FT8 signal tracks after skipped periods or a change of receive source.
+    pub fn clear_history(&mut self) {
+        if let Decoder::Native(d) = &mut self.decoder {
+            // SAFETY: valid decoder reached through an exclusive reference.
+            unsafe { ffi::qs_decoder_clear_history(d.ptr) }
         }
     }
 

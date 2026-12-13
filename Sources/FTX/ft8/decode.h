@@ -77,8 +77,10 @@ typedef struct
 /// @param[in] num_candidates Number of maximum candidates (size of heap array)
 /// @param[in,out] heap Array of ftx_candidate_t type entries (with num_candidates allocated entries)
 /// @param[in] min_score Minimal score allowed for pruning unlikely candidates (can be zero for no effect)
+/// @param[in] high_guard Additional upper bins to omit from the candidate search
+/// @param[in] extra_late_symbols Extra start offsets after the default window
 /// @return Number of candidates filled in the heap
-int ftx_find_candidates(const ftx_waterfall_t* power, int num_candidates, ftx_candidate_t heap[], int min_score);
+int ftx_find_candidates(const ftx_waterfall_t* power, int num_candidates, ftx_candidate_t heap[], int min_score, int extra_late_symbols, int high_guard);
 
 /// Attempt to decode a message candidate. Extracts the bit probabilities, runs LDPC decoder, checks CRC and unpacks the message in plain text.
 /// @param[in] power Waterfall data collected during message slot

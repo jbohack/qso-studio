@@ -6,7 +6,7 @@ use std::os::raw::{c_char, c_float, c_int};
 
 pub const QS_FT8: c_int = 0;
 pub const QS_FT4: c_int = 1;
-pub const QS_FT2_SYNTH: c_int = 2;
+pub const QS_FT2: c_int = 2;
 pub const QS_MAX_TEXT: usize = 40;
 #[allow(dead_code)]
 pub const QS_FT8_TONES: usize = 79;
@@ -54,6 +54,8 @@ extern "C" {
     /// A decoder for 12000 Hz audio between f_min and f_max Hz.
     pub fn qs_decoder_new(protocol: c_int, f_min: c_float, f_max: c_float) -> *mut qs_decoder_t;
     pub fn qs_decoder_free(d: *mut qs_decoder_t);
+    pub fn qs_decoder_set_supplemental(d: *mut qs_decoder_t);
+    pub fn qs_decoder_clear_history(d: *mut qs_decoder_t);
     /// A-priori decoding: `mycall` enables weak messages to you (and weak CQs); `dxcall` (may be
     /// NULL or "") and `dx_freq` (<= 0: anywhere) add the station you're working.
     pub fn qs_set_ap(

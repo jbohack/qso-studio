@@ -10,8 +10,7 @@
 extern "C" {
 #endif
 
-enum { QS_FT8 = 0, QS_FT4 = 1 };
-enum { QS_FT2_SYNTH = 2 }; ///< qs_synth only; FT2 decoding reuses FT4 at half speed.
+enum { QS_FT8 = 0, QS_FT4 = 1, QS_FT2 = 2 };
 enum { QS_MAX_TEXT = 40, QS_FT8_TONES = 79, QS_FT4_TONES = 105 };
 
 typedef struct {
@@ -26,18 +25,23 @@ typedef struct {
 
 typedef struct qs_decoder qs_decoder_t;
 
-/// A decoder for 12000 Hz audio between f_min and f_max Hz.
+/// A decoder for 12000 Hz audio between f_min and f_max Hz. FT2 uses half-frequency bounds.
 qs_decoder_t* qs_decoder_new(int protocol, float f_min, float f_max);
 void qs_decoder_free(qs_decoder_t* d);
+/// A second pass on the same period must not age or populate the shared callsign cache.
+void qs_decoder_set_supplemental(qs_decoder_t* d);
+/// Clear per-period FT8 signal tracks when the input is discontinuous.
+void qs_decoder_clear_history(qs_decoder_t* d);
 
 /// A-priori (AP) decoding, as WSJT-X does: what's known about messages worth hearing. `mycall`
 /// enables decoding of weak messages to you (and weak CQs); `dxcall` (may be NULL or "") and
-/// `dx_freq` (<= 0: anywhere) add the station you're working, near its frequency.
+/// `dx_freq` (<= 0: anywhere) add the station you're working, near its frequency (half the audio frequency for FT2).
 void qs_set_ap(qs_decoder_t* d, const char* mycall, const char* dxcall, float dx_freq);
 
 /// Decodes one slot: `samples` are 12000 Hz mono audio starting at the slot boundary. Returns the
 /// number of messages written to `out` (strongest sync first, no duplicates). `depth` 1-3 trades
-/// time for sensitivity (more candidates and LDPC iterations).
+/// time for sensitivity (more candidates and LDPC iterations). FT2 uses the FT4 reporting clock
+/// (half the actual frequency and double the elapsed time before the DT offset).
 int qs_decode(qs_decoder_t* d, const float* samples, int n, int depth, qs_decode_t* out, int max_out);
 
 /// Encodes `text` to channel tones (79 for FT8, 105 for FT4). Writes the message as it will be

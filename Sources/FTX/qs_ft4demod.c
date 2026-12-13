@@ -20,6 +20,7 @@
 #include <ft8/ldpc.h>
 #include <ft8/message.h>
 #include "qs_osd.h"
+#include "qs_metrics.h"
 #include "qs_ft4demod.h"
 
 // 6.6 s of audio (what the app decodes: DT up to about +1 s) at 12 kHz; downsampled by 18 to 666.7 Hz.
@@ -33,6 +34,8 @@ static const int kGray4[4] = { 0, 1, 3, 2 };
 
 struct qs_ft4demod {
     const struct qs_ft4demod* parent; // a worker: uses the parent's slot spectrum
+    int valid_samples;            // captured samples on the baseband grid
+    int nfft;                     // FT2 uses half the input FFT; the baseband geometry is shared
     kiss_fftr_cfg fwd;
     kiss_fft_cfg inv;
     float* in;
@@ -42,19 +45,21 @@ struct qs_ft4demod {
     float window[NFFT2];          // ft4_downsample's pass band, by c1 index
     float bmet[3][FTX_LDPC_N];
     double f1, t1;
+    kiss_fft_cpx symbols[NN][4];
     kiss_fft_cpx tone[4][NSS];    // e^(+2 pi i t j / 32): tone t over one symbol
     kiss_fft_cpx twk[NF][4 * NSS];// frequency tweaks, -6..6 Hz in 0.5 Hz steps, over 4 symbols
 };
 
-static qs_ft4demod_t* make(const qs_ft4demod_t* parent)
+static qs_ft4demod_t* make(const qs_ft4demod_t* parent, int nfft)
 {
     qs_ft4demod_t* d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->parent = parent;
+    d->nfft = nfft;
     if (!parent) {
-        d->fwd = kiss_fftr_alloc(NFFT1, 0, NULL, NULL);
-        d->in = malloc(sizeof(float) * NFFT1);
-        d->X = malloc(sizeof(kiss_fft_cpx) * (NFFT1 / 2 + 1));
+        d->fwd = kiss_fftr_alloc(nfft, 0, NULL, NULL);
+        d->in = malloc(sizeof(float) * nfft);
+        d->X = malloc(sizeof(kiss_fft_cpx) * (nfft / 2 + 1));
     }
     d->inv = kiss_fft_alloc(NFFT2, 1, NULL, NULL);
     d->c1 = malloc(sizeof(kiss_fft_cpx) * NFFT2);
@@ -84,9 +89,9 @@ static qs_ft4demod_t* make(const qs_ft4demod_t* parent)
     return d;
 }
 
-qs_ft4demod_t* qs_ft4demod_new(void) { return make(NULL); }
+qs_ft4demod_t* qs_ft4demod_new(int ft2) { return make(NULL, ft2 ? NFFT1 / 2 : NFFT1); }
 
-qs_ft4demod_t* qs_ft4demod_new_worker(const qs_ft4demod_t* parent) { return parent ? make(parent) : NULL; }
+qs_ft4demod_t* qs_ft4demod_new_worker(const qs_ft4demod_t* parent) { return parent ? make(parent, parent->nfft) : NULL; }
 
 void qs_ft4demod_free(qs_ft4demod_t* d)
 {
@@ -100,9 +105,10 @@ void qs_ft4demod_free(qs_ft4demod_t* d)
 void qs_ft4demod_load(qs_ft4demod_t* d, const float* x, int n)
 {
     if (d->parent) return;
-    if (n > NFFT1) n = NFFT1;
+    if (n > d->nfft) n = d->nfft;
+    d->valid_samples = d->nfft == NFFT1 ? NFFT2 : (n + NDOWN / 2 - 1) / (NDOWN / 2);
     memcpy(d->in, x, sizeof(float) * n);
-    memset(d->in + n, 0, sizeof(float) * (NFFT1 - n));
+    memset(d->in + n, 0, sizeof(float) * (d->nfft - n));
     kiss_fftr(d->fwd, d->in, d->X);
 }
 
@@ -112,14 +118,15 @@ static void downsample(qs_ft4demod_t* d, double f0)
     const double df = 12000.0 / NFFT1;
     const kiss_fft_cpx* X = d->parent ? d->parent->X : d->X;
     int i0 = (int)lround(f0 / df);
+    const int last_bin = d->nfft / 2;
     memset(d->c1, 0, sizeof(kiss_fft_cpx) * NFFT2);
     for (int i = 0; i <= NFFT2 / 2; ++i) {
-        if (i0 + i <= NFFT1 / 2 && i0 + i >= 0) d->c1[i] = X[i0 + i];
-        if (i > 0 && i0 - i >= 0 && i0 - i <= NFFT1 / 2) d->c1[NFFT2 - i] = X[i0 - i];
+        if (i0 + i <= last_bin && i0 + i >= 0) d->c1[i] = X[i0 + i];
+        if (i > 0 && i0 - i >= 0 && i0 - i <= last_bin) d->c1[NFFT2 - i] = X[i0 - i];
     }
     for (int i = 0; i < NFFT2; ++i) { d->c1[i].r *= d->window[i]; d->c1[i].i *= d->window[i]; }
     kiss_fft(d->inv, d->c1, d->cd);
-    const float fac = 1.0f / sqrtf((float)NFFT1 * NFFT2);
+    const float fac = (NFFT1 / d->nfft) / sqrtf((float)NFFT1 * NFFT2);
     for (int i = 0; i < NFFT2; ++i) { d->cd[i].r *= fac; d->cd[i].i *= fac; }
 }
 
@@ -155,6 +162,37 @@ static float sync4d(const qs_ft4demod_t* d, int i0, int f)
         if (f >= 0) sync += sqrtf(br * br + bi * bi);
     }
     return sync;
+}
+
+enum { COARSE_BEFORE = 166, COARSE_AFTER = 100, COARSE_COUNT = (COARSE_BEFORE + COARSE_AFTER) / 2 + 1 };
+
+/// FT2 searches the same baseband time grid as FT4. Use a sliding DFT for
+/// the overlapping windows at each of the Costas tones on that coarse grid.
+static void sync4_coarse(const qs_ft4demod_t* d, int first, float scores[COARSE_COUNT])
+{
+    for (int m = 0; m < 4; ++m) {
+        int a = first + kSyncAt[m] * NSS;
+        int lo = a < 0 ? (-a + 1) / 2 : 0;
+        int hi = (NFFT2 - 4 * NSS - a) / 2;
+        if (a > NFFT2 - 4 * NSS || lo >= COARSE_COUNT || lo > hi) continue;
+        if (hi >= COARSE_COUNT) hi = COARSE_COUNT - 1;
+        for (int s = 0; s < 4; ++s) {
+            int t = kCostas4[m][s], i = a + 2 * lo + s * NSS;
+            const kiss_fft_cpx u = d->tone[t][1], v = d->tone[t][2];
+            float zr, zi;
+            sym_corr(d, i, t, NULL, &zr, &zi);
+            scores[lo] += sqrtf(zr * zr + zi * zi);
+            for (int k = lo + 1; k <= hi; ++k, i += 2) {
+                float dr = d->cd[i + NSS + 1].r - d->cd[i + 1].r;
+                float di = d->cd[i + NSS + 1].i - d->cd[i + 1].i;
+                float re = zr + d->cd[i + NSS].r - d->cd[i].r + dr * u.r + di * u.i;
+                float im = zi + d->cd[i + NSS].i - d->cd[i].i + di * u.r - dr * u.i;
+                zr = re * v.r - im * v.i;
+                zi = re * v.i + im * v.r;
+                scores[k] += sqrtf(zr * zr + zi * zi);
+            }
+        }
+    }
 }
 
 static void normalize(float* b, int n)
@@ -217,9 +255,18 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
     int ic = (int)lround(t0 * FS2) + NSS;             // t0: start of the ramp symbol before sync
     int ibest = ic;
     float smax = -1;
-    for (int i = ic - 166; i <= ic + 100; i += 2) {
-        float s = sync4d(d, i, -1);
-        if (s > smax) { smax = s; ibest = i; }
+    const int first = ic - COARSE_BEFORE;
+    if (d->nfft != NFFT1) {
+        float scores[COARSE_COUNT] = { 0 };
+        sync4_coarse(d, first, scores);
+        for (int k = 0; k < COARSE_COUNT; ++k) {
+            if (scores[k] > smax) { smax = scores[k]; ibest = first + 2 * k; }
+        }
+    } else {
+        for (int i = first; i <= ic + COARSE_AFTER; i += 2) {
+            float s = sync4d(d, i, -1);
+            if (s > smax) { smax = s; ibest = i; }
+        }
     }
     for (int i = ibest - 1; i <= ibest + 1; i += 2) {
         float s = sync4d(d, i, -1);
@@ -242,20 +289,24 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
     ibest = i2;
 
     // 2. Symbol spectra.
-    static QS_TLS kiss_fft_cpx cs[NN][4];
+    kiss_fft_cpx (*cs)[4] = d->symbols;
+    const int valid_samples = d->parent ? d->parent->valid_samples : d->valid_samples;
     for (int k = 0; k < NN; ++k) {
         int i1 = ibest + k * NSS;
         for (int t = 0; t < 4; ++t) {
             float zr = 0, zi = 0;
-            if (i1 >= 0 && i1 + NSS <= NFFT2) sym_corr(d, i1, t, NULL, &zr, &zi);
+            if (i1 >= 0 && i1 < valid_samples && i1 + NSS <= NFFT2) sym_corr(d, i1, t, NULL, &zr, &zi);
             cs[k][t].r = zr; cs[k][t].i = zi;
         }
     }
     // Sync quality: how many of the 16 Costas symbols are the strongest tone (WSJT-X: >= 8).
-    int nsync = 0;
+    int nsync = 0, available = 0;
     for (int m = 0; m < 4; ++m)
         for (int s = 0; s < 4; ++s) {
             int k = kSyncAt[m] + s, best = 0;
+            const int middle = ibest + k * NSS + NSS / 2;
+            if (d->nfft != NFFT1 && (middle < 0 || middle >= valid_samples)) continue;
+            ++available;
             float pb = -1;
             for (int t = 0; t < 4; ++t) {
                 float p = cs[k][t].r * cs[k][t].r + cs[k][t].i * cs[k][t].i;
@@ -263,7 +314,7 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
             }
             if (best == kCostas4[m][s]) nsync++;
         }
-    if (nsync < 8) return 0;
+    if (available < 12 || 2 * nsync < available) return 0;
 
     // 3. Soft bits for all 103 symbols (206 bits), from 1, 2 and 4 symbols at a time, as
     //    get_ft4_bitmetrics; the data bits are then taken out between the Costas arrays.
@@ -273,7 +324,6 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
     for (int seq = 0; seq < 3; ++seq) {
         int nsym = seq == 0 ? 1 : seq == 1 ? 2 : 4;
         int nt = 1 << (2 * nsym);
-        int ibmax = 2 * nsym - 1;
         for (int ks = 0; ks + nsym <= NN; ks += nsym) {
             for (int i = 0; i < nt; ++i) {
                 double r = 0, im = 0;
@@ -283,17 +333,7 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
                 }
                 s2[i] = (float)sqrt(r * r + im * im);
             }
-            int ipt = 2 * ks;
-            for (int ib = 0; ib <= ibmax; ++ib) {
-                if (ipt + ib >= 2 * NN) continue;
-                int bit = ibmax - ib;
-                float m1 = -1e30f, m0 = -1e30f;
-                for (int i = 0; i < nt; ++i) {
-                    if ((i >> bit) & 1) { if (s2[i] > m1) m1 = s2[i]; }
-                    else if (s2[i] > m0) m0 = s2[i];
-                }
-                bm[seq][ipt + ib] = m1 - m0;
-            }
+            qs_bit_metrics(s2, 2 * nsym, bm[seq] + 2 * ks);
         }
     }
     // The last symbols don't fill a group of 2 or 4: single-symbol (and 2-symbol) values there.
@@ -316,6 +356,11 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
     return 1;
 }
 
+double qs_ft4demod_frequency(const qs_ft4demod_t* d)
+{
+    return d->f1;
+}
+
 int qs_ft4demod_try(qs_ft4demod_t* d, int iters, const uint8_t* ap_bits, const uint8_t* ap_mask,
                     ftx_message_t* msg, int* hard_errors, double* f_out, double* t_out)
 {
@@ -325,6 +370,16 @@ int qs_ft4demod_try(qs_ft4demod_t* d, int iters, const uint8_t* ap_bits, const u
             if (t_out) *t_out = d->t1;
             return 1;
         }
+    }
+    return 0;
+}
+
+int qs_ft4demod_retry(const qs_ft4demod_t* d, int iters, ftx_message_t* msg)
+{
+    float llr[FTX_LDPC_N];
+    for (int metric = 0; metric <= 2; metric += 2) {
+        for (int i = 0; i < FTX_LDPC_N; ++i) llr[i] = 2.0f * d->bmet[metric][i];
+        if (try_ldpc(llr, iters, NULL, NULL, msg, NULL)) return 1;
     }
     return 0;
 }
@@ -355,6 +410,64 @@ int qs_ft4demod_try_osd(qs_ft4demod_t* d, int order2, const uint8_t* ap_bits, co
         if (hard_errors) *hard_errors = herr;
         if (dmin) *dmin = dm;
         return 1;
+    }
+    return 0;
+}
+
+int qs_ft4demod_recover(const qs_ft4demod_t* d, ftx_message_t* msg)
+{
+    for (int j = 0; j < 3; ++j)
+        if (qs_osd_recover(d->bmet[j], 1, msg)) return 1;
+    return 0;
+}
+
+// For a fixed carrier phase the most likely tone in each neighboring symbol
+// can be chosen independently. Maximize over a small uniform phase grid to
+// approximate the coherent window without enumerating the tone sequences.
+int qs_ft4demod_try_coherent(const qs_ft4demod_t* d, int iters, int osd, ftx_message_t* msg)
+{
+    enum { PHASES = 16 };
+    float proj[PHASES][NN][4], peak[PHASES][NN + 1];
+    int known[NN];
+    for (int k = 0; k < NN; ++k) known[k] = -1;
+    for (int m = 0; m < 4; ++m)
+        for (int j = 0; j < 4; ++j)
+            known[kSyncAt[m] + j] = kGray4[kCostas4[m][j]];
+
+    for (int q = 0; q < PHASES; ++q) {
+        const kiss_fft_cpx u = d->tone[1][q * NSS / PHASES];
+        peak[q][0] = 0;
+        for (int k = 0; k < NN; ++k) {
+            float* v = proj[q][k];
+            for (int t = 0; t < 4; ++t) {
+                const kiss_fft_cpx z = d->symbols[k][kGray4[t]];
+                v[t] = z.r * u.r + z.i * u.i;
+            }
+            const float p = known[k] >= 0 ? v[known[k]]
+                : fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
+            peak[q][k + 1] = peak[q][k] + p;
+        }
+    }
+
+    for (int radius = 3; radius <= 4; ++radius) {
+        float llr[FTX_LDPC_N];
+        for (int k = 0; k < FTX_LDPC_N / 2; ++k) {
+            const int sym = 4 + k + 4 * (k / 29);
+            const int a = sym - radius;
+            const int b = sym + radius + 1;
+            float scores[4] = { 0 };
+            for (int q = 0; q < PHASES; ++q) {
+                const float* v = proj[q][sym];
+                const float other = peak[q][b] - peak[q][a] - (peak[q][sym + 1] - peak[q][sym]);
+                for (int t = 0; t < 4; ++t)
+                    scores[t] = fmaxf(scores[t], other + v[t]);
+            }
+            qs_bit_metrics(scores, 2, llr + 2 * k);
+        }
+        normalize(llr, FTX_LDPC_N);
+        for (int k = 0; k < FTX_LDPC_N; ++k) llr[k] *= 3.5f;
+        if (try_ldpc(llr, iters, NULL, NULL, msg, NULL)) return 1;
+        if (osd && qs_osd_recover(llr, 1, msg)) return 2;
     }
     return 0;
 }

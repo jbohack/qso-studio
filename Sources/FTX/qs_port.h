@@ -114,55 +114,55 @@ static inline void qs_parallel_apply(size_t n, void* ctx, qs_apply_fn work)
 {
     dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ctx, work);
 }
-#else
-typedef struct { void* ctx; qs_apply_fn work; size_t i; } qs_apply_job_t;
-#if defined(_WIN32)
-static inline DWORD WINAPI qs_apply_thread(LPVOID p)
+#elif defined(_WIN32)
+typedef struct { void* ctx; qs_apply_fn work; volatile LONG next; } qs_pool_job_t;
+static inline void CALLBACK qs_pool_worker(PTP_CALLBACK_INSTANCE instance, void* p, PTP_WORK item)
 {
-    qs_apply_job_t* j = (qs_apply_job_t*)p;
-    j->work(j->ctx, j->i);
-    return 0;
+    (void)instance; (void)item;
+    qs_pool_job_t* job = (qs_pool_job_t*)p;
+    job->work(job->ctx, (size_t)InterlockedIncrement(&job->next));
+}
+static inline void qs_parallel_apply(size_t n, void* ctx, qs_apply_fn work)
+{
+    // Reuse Windows pool threads across the multiple passes of each slot.
+    // A worker index owns its demodulator scratch until all callbacks finish.
+    qs_pool_job_t job = { ctx, work, 0 };
+    PTP_WORK item = n > 1 ? CreateThreadpoolWork(qs_pool_worker, &job, NULL) : NULL;
+    if (!item) {
+        for (size_t i = 0; i < n; ++i) work(ctx, i);
+        return;
+    }
+    for (size_t i = 1; i < n; ++i) SubmitThreadpoolWork(item);
+    work(ctx, 0);
+    WaitForThreadpoolWorkCallbacks(item, FALSE);
+    CloseThreadpoolWork(item);
 }
 #else
+typedef struct { void* ctx; qs_apply_fn work; size_t i; } qs_apply_job_t;
 static inline void* qs_apply_thread(void* p)
 {
     qs_apply_job_t* j = (qs_apply_job_t*)p;
     j->work(j->ctx, j->i);
     return NULL;
 }
-#endif
 enum { QS_MAX_APPLY = 64 };
 static inline void qs_parallel_apply(size_t n, void* ctx, qs_apply_fn work)
 {
     // Index 0 runs on the calling thread; a thread that can't be started runs its index here too.
     qs_apply_job_t jobs[QS_MAX_APPLY];
-#if defined(_WIN32)
-    HANDLE th[QS_MAX_APPLY];
-#else
     pthread_t th[QS_MAX_APPLY];
-#endif
     int started[QS_MAX_APPLY];
     size_t nt = n < QS_MAX_APPLY ? n : QS_MAX_APPLY;
     for (size_t i = 1; i < nt; ++i) {
         jobs[i].ctx = ctx; jobs[i].work = work; jobs[i].i = i;
-#if defined(_WIN32)
-        th[i] = CreateThread(NULL, 0, qs_apply_thread, &jobs[i], 0, NULL);
-        started[i] = th[i] != NULL;
-#else
         started[i] = pthread_create(&th[i], NULL, qs_apply_thread, &jobs[i]) == 0;
-#endif
         if (!started[i]) work(ctx, i);
     }
     if (n > 0) work(ctx, 0);
     for (size_t i = nt; i < n; ++i) work(ctx, i);
     for (size_t i = 1; i < nt; ++i) {
         if (!started[i]) continue;
-#if defined(_WIN32)
-        WaitForSingleObject(th[i], INFINITE);
-        CloseHandle(th[i]);
-#else
         pthread_join(th[i], NULL);
-#endif
     }
 }
 #endif
