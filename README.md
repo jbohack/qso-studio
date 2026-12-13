@@ -1048,7 +1048,9 @@ cargo test --locked --release -p qso-ftx --test wspr_tests benchmark_native_rece
   ```
 
   Use `--depth 2` for Normal and `--reuse` to analyze an existing `--raw` file
-  again. The raw replay and the optional `--details` file name stations, so
+  again. Include all reference files in the original run so the replay has
+  a probe for each message you want to analyze.
+  The raw replay and the optional `--details` file name stations, so
   keep them private. The printed summary contains only counts.
 - **Synthetic stress** runs 24 seeded periods per mode at depth 2 by default.
   Set `QSO_STUDIO_REPLAY_DEPTH` to select depth, `QSO_STUDIO_STRESS_PASSES` to

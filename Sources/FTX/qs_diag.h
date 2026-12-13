@@ -94,11 +94,12 @@ typedef struct qs_prober qs_prober_t;
 /// FT8 or FT4 probes on 12000 Hz audio.
 qs_prober_t* qs_prober_new(int protocol);
 void qs_prober_free(qs_prober_t* p);
-/// Takes one slot of audio for the probes that follow.
+/// Takes one slot of audio. An empty load clears the previous slot.
 void qs_prober_load(qs_prober_t* p, const float* samples, int n);
 /// Searches the full start range and freq_hz ± radius_hz for `text`, then runs the
 /// Deep unassisted decode attempts from that alignment. With `soft` (may be NULL), also
-/// measures the soft bits there against the message's codeword. Returns `out->encoded`.
+/// measures the soft bits there against the message's codeword. Returns 0 without
+/// a loaded slot, otherwise `out->encoded`. Use a finite search range within 0..6000 Hz.
 int qs_probe(qs_prober_t* p, const char* text, float freq_hz, float radius_hz, qs_probe_t* out,
              qs_softbits_t* soft);
 

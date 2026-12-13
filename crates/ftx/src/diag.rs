@@ -192,8 +192,12 @@ impl Prober {
         unsafe { ffi::qs_prober_load(self.ptr, samples.as_ptr(), n) }
     }
 
-    /// Searches every start and `freq` ± `radius` Hz for `text`. None if it can't be encoded.
+    /// Searches every start and `freq` ± `radius` Hz for `text`. Returns None without
+    /// a nonempty slot, for a range outside 0..=6000 Hz or for unencodable text.
     pub fn probe(&mut self, text: &str, freq: f32, radius: f32) -> Option<Probe> {
+        if !(radius >= 0.0 && freq - radius >= 0.0 && freq + radius <= 6000.0) {
+            return None;
+        }
         let text = CString::new(text).ok()?;
         let mut out = ffi::qs_probe_t::default();
         let mut soft = ffi::qs_softbits_t::default();
@@ -252,6 +256,22 @@ mod tests {
             *sample += (gain * f64::from(v)) as f32;
         }
         samples
+    }
+
+    #[test]
+    fn empty_load_invalidates_the_previous_slot() {
+        for mode in [FtxMode::Ft8, FtxMode::Ft4] {
+            let mut prober = Prober::new(mode).unwrap();
+            let text = "CQ KD0TST DM79";
+            assert!(prober.probe(text, 1000.0, 0.0).is_none());
+            prober.load(&slot(mode, text, 1000.0, -12.0));
+            assert!(prober.probe(text, f32::NAN, 0.0).is_none());
+            assert!(prober.probe(text, 1000.0, f32::INFINITY).is_none());
+            assert!(prober.probe(text, 1000.0, -1.0).is_none());
+            assert!(prober.probe(text, 1000.0, 0.0).unwrap().same);
+            prober.load(&[]);
+            assert!(prober.probe(text, 1000.0, 0.0).is_none());
+        }
     }
 
     #[test]

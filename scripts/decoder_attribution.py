@@ -45,6 +45,9 @@ STAGE_SYNC, STAGE_DECODE, STAGE_DECODED = 1, 2, 3
 # (seconds) and frequency (Hz). qs_ft8demod_prepare: ±60 ms then ±20 ms, ±2.5 Hz.
 # qs_ft4demod_prepare: -0.25 to +0.15 s, ±6 Hz.
 CAPTURE = {"FT8": (-0.08, 0.08, 2.75), "FT4": (-0.25, 0.15, 6.0)}
+# qs_track.c searches 28 samples either side at 32 samples per FT4 symbol.
+FT4_SYNC_PASS = 3
+FT4_SYNC_CAPTURE = (-0.042, 0.042, 9 / (32 * 0.048))
 # Near-duplicate candidates: within this of a decoded candidate in the same pass.
 DUPLICATE = {"FT8": (0.16, 6.25), "FT4": (0.096, 20.8)}
 CATEGORIES = ("unencodable", "decoded off frequency", "not confirmed in audio", "rejected by checks",
@@ -199,18 +202,22 @@ def oracle(probe):
     return "syncs only" if probe.sync_ok else "fails"
 
 
+def in_capture_range(mode, candidate, probe):
+    early, late, df = FT4_SYNC_CAPTURE if candidate.kind == FT4_SYNC_PASS else CAPTURE[mode]
+    return (abs(candidate.freq - probe.freq) <= df
+            and candidate.start + early <= probe.start <= candidate.start + late)
+
+
 def classify(mode, target, replay, min_contrast):
     """(category, oracle, detail) for one missed reference row."""
-    probe = replay.probes.get((target.hz, target.message))
-    if not probe or not probe.encoded:
+    probe = replay.probes[(target.hz, target.message)]
+    if not probe.encoded:
         return "unencodable", "n/a", {}
     if any(dc.same_message(row.message, target.message) for row, _ in replay.native):
         return "decoded off frequency", oracle(probe), {}
     if probe.data_contrast < min_contrast:
         return "not confirmed in audio", oracle(probe), {}
-    early, late, df = CAPTURE[mode]
-    window = [c for c in replay.candidates
-              if abs(c.freq - probe.freq) <= df and early <= probe.start - c.start <= late]
+    window = [c for c in replay.candidates if in_capture_range(mode, c, probe)]
     detail = {"candidates": len(window),
               "gated": any(c.gated for c in window if c.stage >= STAGE_DECODE),
               "best_rank": min((c.rank for c in window), default=None)}
@@ -324,6 +331,8 @@ def candidate_summary(mode, slots):
 def attribute(mode, slots, label, ref_text, tags, min_contrast, details):
     tolerance = dc.TIMING[mode][2]
     names = [n for n in tsv_names(ref_text) if n in slots]
+    if not names:
+        raise ValueError(f"{label} has no recordings in common with this replay")
     refs = dc.read_tsv(ref_text, names)
     totals, categories, by_tag = Counter(), Counter(), Counter()
     oracles = Counter()
@@ -342,9 +351,12 @@ def attribute(mode, slots, label, ref_text, tags, min_contrast, details):
             tag = (slot_tags[index] or "none") if slot_tags else None
             totals[("eligible", band)] += 1
             probe = replay.probes.get((row.hz, row.message))
+            if probe is None:
+                raise ValueError(f"{label} missing probe for {name} row {index + 1}. "
+                                 "Rerun without --reuse with all reference files.")
             if k in hits:
                 totals[("hit", band)] += 1
-                if probe and probe.encoded:
+                if probe.encoded:
                     contrast["hit"].append(probe.data_contrast)
                     soft = replay.soft.get((row.hz, row.message))
                     if soft and probe.level and probe.same:
@@ -357,7 +369,7 @@ def attribute(mode, slots, label, ref_text, tags, min_contrast, details):
             oracles[(category, verdict)] += 1
             if detail.get("gated"):
                 gated[category] += 1
-            if probe and probe.encoded:
+            if probe.encoded:
                 contrast["miss"].append(probe.data_contrast)
                 soft = replay.soft.get((row.hz, row.message))
                 if soft and verdict == "syncs only" and category != "not confirmed in audio":
@@ -368,7 +380,7 @@ def attribute(mode, slots, label, ref_text, tags, min_contrast, details):
                 details.append([label, name, row.hz, row.snr, tag or "", category, verdict,
                                 detail.get("candidates", ""), detail.get("best_rank", ""),
                                 int(bool(detail.get("gated"))),
-                                f"{probe.data_contrast:.2f}" if probe and probe.encoded else "",
+                                f"{probe.data_contrast:.2f}" if probe.encoded else "",
                                 row.message])
     bands = ("weak", "other")
     result = {
@@ -389,10 +401,12 @@ def attribute(mode, slots, label, ref_text, tags, min_contrast, details):
 
 
 def print_summary(mode, info, candidates, results):
+    share = candidates["first_pass_near_a_decode_share"]
+    near = "n/a" if share is None else f"{share:.1%}"
     print(f"\n{mode} Native depth {info['depth']}, {candidates['slots']} recordings")
     print(f"  candidates per slot {candidates['candidates_per_slot']}, first pass "
           f"{candidates['first_pass_per_slot']}; first-pass candidates near a decoded signal "
-          f"{candidates['first_pass_near_a_decode_share']:.1%}, repeat decodes {candidates['first_pass_repeat_decodes']}")
+          f"{near}, repeat decodes {candidates['first_pass_repeat_decodes']}")
     for label, r in results.items():
         eligible = sum(r["eligible"].values())
         hits = sum(r["hits"].values())

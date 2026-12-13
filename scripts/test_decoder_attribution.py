@@ -1,8 +1,12 @@
 """Deterministic miss-attribution fixtures, independent of recordings and decoders."""
 
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 
-from decoder_attribution import attribute, classify, jtdx_annotations, parse_raw, soft_summary
+from decoder_attribution import (
+    attribute, candidate_summary, classify, jtdx_annotations, parse_raw, print_summary, soft_summary,
+)
 
 CQ, REPORT = "CQ KD0TST DM79", "KD0TST K1ABC -15"
 
@@ -26,6 +30,27 @@ def probe(hz, text, contrast=6.0, level=0, same=0, encoded=1):
 
 
 class AttributionTests(unittest.TestCase):
+    def test_ft4_sync_retry_has_a_narrower_time_search(self):
+        retry = (2, 3, *candidate(1000, 0.72, 2)[2:])
+        _, slots = parse_raw(raw([candidate(1000, 0.72, 1), retry], [probe(1000, CQ)]))
+        refs = f"T\t260101_000000\t0\t1\nR\t260101_000000\t1000\t-21\t{CQ}\n"
+        result = attribute("FT4", slots, "ref", refs, {}, 2.0, None)
+        self.assertEqual(result["misses"]["sync check failed"]["weak"], 1)
+
+    def test_no_candidates_still_prints_the_miss_summary(self):
+        info, slots = parse_raw(raw([], [probe(1000, CQ)]))
+        refs = f"T\t260101_000000\t0\t1\nR\t260101_000000\t1000\t-21\t{CQ}\n"
+        result = attribute("FT8", slots, "ref", refs, {}, 2.0, None)
+        with redirect_stdout(StringIO()) as output:
+            print_summary("FT8", info, candidate_summary("FT8", slots), {"ref": result})
+        self.assertIn("no candidate", output.getvalue())
+
+    def test_missing_probe_is_not_an_unencodable_message(self):
+        _, slots = parse_raw(raw([], [probe(1000, CQ)]))
+        refs = f"T\t260101_000000\t0\t1\nR\t260101_000000\t1500\t-21\t{REPORT}\n"
+        with self.assertRaisesRegex(ValueError, "missing probe"):
+            attribute("FT8", slots, "ref", refs, {}, 2.0, None)
+
     def classify_one(self, candidates, probes, native=(), target_hz=1000, text=CQ):
         _, slots = parse_raw(raw(candidates, probes, native))
         target = type("Row", (), {"hz": target_hz, "snr": -21, "message": text})

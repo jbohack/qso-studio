@@ -1026,8 +1026,10 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
         double freq = fc, start = tc - QS_DT_BIAS * 0.3;
         int length;
         const kiss_fft_cpx* band = qs_ft4demod_track(dm, &freq, &length);
-        r->stage = QS_STAGE_DECODE;
-        if (qs_ft4_sync_decode(band, length, &freq, &start, &r->msg)) {
+        int synced;
+        int got = qs_ft4_sync_decode(band, length, &freq, &start, &r->msg, &synced);
+        r->stage = synced ? QS_STAGE_DECODE : QS_STAGE_SYNC;
+        if (got) {
             if (valid_standard_message(&r->msg)) {
                 r->freq = freq;
                 r->demod_start = start;
@@ -1220,6 +1222,7 @@ static void trace_pass(const qs_decoder_t* d, const monitor_t* mon, const ftx_ca
         t->score = c->score;
         t->freq_hz = (mon->min_bin + c->freq_offset + (float)c->freq_sub / mon->wf.freq_osr) / mon->symbol_period;
         t->start_s = (float)(ft4 ? start : start - QS_DT_BIAS);
+        if (kind == QS_PASS_SYNC) t->start_s = (float)(start - QS_DT_BIAS * 0.3);
         t->stage = r->stage;
         t->method = r->method;
         t->gated = r->gated;

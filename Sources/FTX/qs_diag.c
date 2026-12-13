@@ -25,6 +25,7 @@ static const double STEP_HZ = 0.5;
 
 struct qs_prober {
     int ft4;
+    int loaded;
     void* demod;
 };
 
@@ -52,7 +53,9 @@ void qs_prober_free(qs_prober_t* p)
 
 void qs_prober_load(qs_prober_t* p, const float* samples, int n)
 {
-    if (!p || !samples || n <= 0) return;
+    if (!p) return;
+    p->loaded = samples && n > 0;
+    if (!p->loaded) return;
     if (p->ft4) qs_ft4demod_load(p->demod, samples, n);
     else qs_ft8demod_load(p->demod, samples, n);
 }
@@ -271,7 +274,7 @@ int qs_probe(qs_prober_t* p, const char* text, float freq_hz, float radius_hz, q
     if (soft) memset(soft, 0, sizeof *soft);
     if (!out) return 0;
     memset(out, 0, sizeof *out);
-    if (!p || !text) return 0;
+    if (!p || !p->loaded || !text) return 0;
     ftx_message_t ref;
     ftx_message_init(&ref);
     // No hash table: probing must not add calls to the shared cache.
