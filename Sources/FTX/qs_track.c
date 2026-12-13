@@ -101,7 +101,7 @@ static int align_track(const z_t* samples, int n, int ft4, const uint8_t* pilot,
         }
     }
     // Reject a broad noise peak before computing the data spectra.
-    return best * ((2 * radius + 1) * (2 * OFFSETS + 1)) > 2.55f * mean;
+    return best * ((2 * radius + 1) * (2 * OFFSETS + 1)) > (ft4 ? 2.55f : 2.25f) * mean;
 }
 
 static void spectra(const z_t* samples, int n, int ft4, int start, int shift, z_t cs[FT4_NN][8])
@@ -215,8 +215,24 @@ int qs_ft4_sync_decode(const z_t* samples, int n, double* freq, double* start, f
     return 0;
 }
 
+// For a directed exchange, try the shared high bits of standard FT8
+// reports and acknowledgements (32401..32499). Leave the reply flag,
+// low seven bits, CRC and parity entirely to the current signal.
+static int try_report(float* llr, uint8_t* mask, ftx_message_t* msg)
+{
+    for (int i = 59; i < 67; ++i) {
+        mask[i] = 1;
+        llr[i] = (32401 >> (73 - i)) & 1 ? 25.0f : -25.0f;
+    }
+    int ok = qs_osd_track(llr, mask, 0, msg);
+    for (int i = 59; i < 67; ++i) mask[i] = 0;
+    if (!ok) return 0;
+    int field = ((msg->payload[7] & 31) << 10) | (msg->payload[8] << 2) | (msg->payload[9] >> 6);
+    return field >= 32401 && field <= 32499;
+}
+
 int qs_track_decode(const z_t* samples, int n, int ft4, const uint8_t* bits,
-                    int tx_only, double* freq, double* start, ftx_message_t* msg)
+                    qs_track_hint_t hint, double* freq, double* start, ftx_message_t* msg)
 {
     qs_once(&once, init_tables);
     double baud = 1.0 / (ft4 ? FT4_SYMBOL_PERIOD : FT8_SYMBOL_PERIOD);
@@ -225,33 +241,48 @@ int qs_track_decode(const z_t* samples, int n, int ft4, const uint8_t* bits,
     for (int i = 0; i < 58; ++i) if (bits[i]) prefix[i / 8] |= 0x80 >> (i % 8);
     if (ft4) ft4_encode(prefix, pilot); else ft8_encode(prefix, pilot);
     // Use only whole symbols contained within the assumed calls.
+    int tx_only = hint == QS_TRACK_TX;
     int lo = tx_only ? (ft4 ? 15 : 10) : 0;
     if (!align_track(samples, n, ft4, pilot, lo, &at, &shift)) return 0;
-    z_t cs[FT4_NN][8];
-    spectra(samples, n, ft4, at, shift, cs);
-    float head = evidence(cs, ft4, pilot, lo, ft4 ? 29 : 19);
-    if (head < 3.3f) return 0;
     uint8_t mask[77];
     for (int i = 0; i < 77; ++i) mask[i] = (i >= (tx_only ? 29 : 0) && i < 58) || i >= 74;
-    const int radii[3] = { 3, 0, ft4 ? 4 : 6 };
-    for (int pass = 0; pass < 3; ++pass) {
-        float llr[FTX_LDPC_N];
-        metrics(cs, ft4, pilot, lo, radii[pass], llr);
-        for (int i = 0; i < 77; ++i) if (mask[i]) {
-            int x = ft4 ? (kFT4_XOR_sequence[i / 8] >> (7 - i % 8)) & 1 : 0;
-            llr[i] = (bits[i] ^ x) ? 25.0f : -25.0f;
-        }
-        if (!qs_osd_track(llr, mask, ft4, msg)) continue;
 
-        // Require coherent energy outside the known fields. For FT8,
-        // also skip the one symbol that straddles the 58-bit boundary.
-        uint8_t tones[FT4_NN];
-        if (ft4) ft4_encode(msg->payload, tones); else ft8_encode(msg->payload, tones);
-        float tail = evidence(cs, ft4, tones, ft4 ? 29 : 20, ft4 ? 87 : 58);
-        if (tail < 3.5f || head + tail < 9.0f) continue;
-        *freq += shift * baud / 32;
-        *start = at / (baud * SPS);
-        return 1;
+    // On FT8 a one-bin frequency error can spoil coherence across a
+    // window. Only try adjacent bins after a credible central peak.
+    const int offsets[] = { 0, 1, -1 };
+    const int radii[] = { 3, 0, ft4 ? 4 : 6, 1, 5 };
+    for (int bin = 0; bin < (ft4 ? 1 : 3); ++bin) {
+        int tuned = shift + offsets[bin];
+        z_t cs[FT4_NN][8];
+        spectra(samples, n, ft4, at, tuned, cs);
+        float head = evidence(cs, ft4, pilot, lo, ft4 ? 29 : 19);
+        if (head < (ft4 || bin ? 3.3f : 2.85f)) {
+            if (!bin) return 0;
+            continue;
+        }
+        int passes = ft4 ? 3 : (bin ? 2 : 5);
+        for (int pass = 0; pass < passes; ++pass) {
+            float llr[FTX_LDPC_N];
+            metrics(cs, ft4, pilot, lo, radii[pass], llr);
+            for (int i = 0; i < 77; ++i) if (mask[i]) {
+                int x = ft4 ? (kFT4_XOR_sequence[i / 8] >> (7 - i % 8)) & 1 : 0;
+                llr[i] = (bits[i] ^ x) ? 25.0f : -25.0f;
+            }
+            // Skip the assumed prefix, including the symbol straddling
+            // its final bit. Check data energy separately from the calls.
+            int first_free = ft4 ? 29 : 20;
+            if (!qs_osd_track(llr, mask, ft4, msg)) {
+                if (ft4 || hint != QS_TRACK_PAIR || !try_report(llr, mask, msg)) continue;
+                first_free = 23;
+            }
+            uint8_t tones[FT4_NN];
+            if (ft4) ft4_encode(msg->payload, tones); else ft8_encode(msg->payload, tones);
+            float tail = evidence(cs, ft4, tones, first_free, ft4 ? FT4_ND : FT8_ND);
+            if (tail < 3.5f || head + tail < 9.0f) continue;
+            *freq += tuned * baud / 32;
+            *start = at / (baud * SPS);
+            return 1;
+        }
     }
     return 0;
 }

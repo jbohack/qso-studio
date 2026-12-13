@@ -11,9 +11,11 @@
 const kiss_fft_cpx* qs_ft4demod_track(qs_ft4demod_t* d, double* f0, int* n);
 const kiss_fft_cpx* qs_ft8demod_track(qs_ft8demod_t* d, double* f0, int* n);
 
+typedef enum { QS_TRACK_PAIR, QS_TRACK_TX, QS_TRACK_CQ } qs_track_hint_t;
+
 // On success, update the tone-zero frequency (Hz) and start (seconds).
 int qs_ft4_sync_decode(const kiss_fft_cpx* samples, int n, double* freq, double* start, ftx_message_t* msg);
 int qs_track_decode(const kiss_fft_cpx* samples, int n, int ft4, const uint8_t* bits,
-                    int tx_only, double* freq, double* start, ftx_message_t* msg);
+                    qs_track_hint_t hint, double* freq, double* start, ftx_message_t* msg);
 
 #endif

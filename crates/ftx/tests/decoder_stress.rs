@@ -248,6 +248,36 @@ fn deep_ft8_covers_the_highest_base_frequencies() {
 }
 
 #[test]
+fn deep_recovers_weak_uncued_ft8_with_data_in_both_halves() {
+    let mode = FtxMode::Ft8;
+    let offset = 6339;
+    let signal = Signal {
+        message: "CQ K1ABC FN42",
+        snr: -23,
+        hz: 1605.14,
+        dt: offset as f64 / SAMPLE_RATE - FtxMode::TX_START,
+        fade_phase: None,
+        drift: 0.0,
+    };
+    let complete = synthesize(mode, &[signal], &mut Rng(29_229));
+    let noise = synthesize(mode, &[], &mut Rng(29_229));
+    let mut sync_only = noise.clone();
+    for block in 0..3 {
+        let start = offset + block * 36 * 1920;
+        let range = start..start + 7 * 1920;
+        sync_only[range.clone()].copy_from_slice(&complete[range]);
+    }
+
+    let rows = FtxDecoder::new(mode).decode(&complete, 3);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].text, signal.message);
+    assert_eq!(rows[0].ap, 0);
+    assert!(rows[0].freq.abs_diff(signal.hz.round() as i32) <= 5);
+    assert!(FtxDecoder::new(mode).decode(&noise, 3).is_empty());
+    assert!(FtxDecoder::new(mode).decode(&sync_only, 3).is_empty());
+}
+
+#[test]
 fn ft8_history_requires_fresh_audio() {
     let mode = FtxMode::Ft8;
     let mut decoder = FtxDecoder::new(mode);
@@ -293,6 +323,41 @@ fn ft8_history_requires_fresh_audio() {
         } else {
             assert!(rows.is_empty(), "{rows:?}");
         }
+    }
+}
+
+#[test]
+fn ft8_history_recovers_a_new_report_and_a_return_to_cq() {
+    let mode = FtxMode::Ft8;
+    let previous = Signal {
+        message: "K1ABC KD0TST -12",
+        snr: -8,
+        hz: 1537.2,
+        dt: 0.04,
+        fade_phase: None,
+        drift: 0.0,
+    };
+    let earlier = synthesize(mode, &[previous], &mut Rng(100));
+    let intervening = synthesize(mode, &[], &mut Rng(101));
+    for (message, snr, seed) in [
+        ("CQ KD0TST DM79", -24, 200),
+        ("K1ABC KD0TST R-08", -25, 228),
+    ] {
+        let current = Signal {
+            message,
+            snr,
+            ..previous
+        };
+        let samples = synthesize(mode, &[current], &mut Rng(seed));
+        let mut decoder = FtxDecoder::supplemental(mode);
+        assert_eq!(decoder.decode(&earlier, 1)[0].text, previous.message);
+        assert!(decoder.decode(&intervening, 1).is_empty());
+        let rows = decoder.decode(&samples, 3);
+        assert_eq!(rows.len(), 1, "{message} {rows:?}");
+        assert_eq!(rows[0].text, message);
+        assert_eq!(rows[0].ap, Raw::NATIVE_HISTORY);
+        decoder.clear_history();
+        assert!(decoder.decode(&samples, 3).is_empty());
     }
 }
 

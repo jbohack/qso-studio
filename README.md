@@ -729,14 +729,18 @@ search at Normal to leave time for a reply.
   second fit to the original audio. In busy periods it can rescan the remaining
   audio up to twice, with at most 120 candidates per scan. Additional phase
   windows require corroboration in two sync blocks and both halves of the data.
-  Recent transmitter calls, frequencies and
-  timings guide up to 32 unaided searches over the next four periods.
+  It can also estimate the carrier phase between consecutive sync blocks.
+  For strong, unassisted FT8 signals, a shorter subtraction window follows
+  changes in amplitude more closely. Recent transmitter calls, frequencies
+  and timings guide up to 32 unaided searches over the next four periods.
 
   Deep FT8 and FT4 also look for weak stations after subtracting stronger
   signals. They check up to 48 recently heard transmitters from the same
   even or odd period sequence, going back at most 16 periods. Callsigns help
-  locate the signal. The decoder reads the current report or grid from the
-  audio and checks the CRC and the strength of the remaining data tones.
+  locate the signal. FT8 can also try a return to CQ or the common format
+  of reports and acknowledgements. The decoder reads the current report or
+  grid from the audio and checks the CRC and the strength of the remaining
+  data tones. It never copies a previous report or grid.
   These history-assisted results are **read-only**, even when ready before
   the reply deadline. They never seed another search. Gaps, retuning and
   contact changes clear the live track history. The separate callsign cache

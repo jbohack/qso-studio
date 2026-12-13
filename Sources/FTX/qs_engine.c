@@ -1205,6 +1205,8 @@ static int guided_decode(qs_decoder_t* d, const float* samples, int n, const qs_
     qs_once(&g_osd_once, osd_settings);
     if (osd_order2 < 0) return found;
     const int ft4 = d->protocol == QS_FT4;
+    uint8_t cq[77], mask[77];
+    int have_cq = !ft4 && ap_template("CQ K1ABC FN42", 29, cq, mask);
     int tries = 0;
     for (unsigned age = 2; age <= GUIDED_AGE; age += 2) {
         for (int k = 0; k < HISTORY_SIZE; ++k) {
@@ -1225,10 +1227,20 @@ static int guided_decode(qs_decoder_t* d, const float* samples, int n, const qs_
             const kiss_fft_cpx* band = ft4 ? qs_ft4demod_track(d->demod, &tuned, &length)
                                            : qs_ft8demod_track(d->demod, &tuned, &length);
             // A station may still be on frequency after changing contacts.
-            for (int tx_only = 0; tx_only <= 1; ++tx_only) {
+            // Also try a return to CQ after a directed exchange. Only the
+            // transmitter and type come from history, never the old grid.
+            int was_cq = have_cq && !memcmp(p->bits, cq, 29);
+            qs_track_hint_t hints[] = { was_cq ? QS_TRACK_CQ : QS_TRACK_PAIR, QS_TRACK_TX, QS_TRACK_CQ };
+            int attempts = have_cq && !was_cq ? 3 : 2;
+            for (int attempt = 0; attempt < attempts; ++attempt) {
+                const uint8_t* bits = p->bits;
+                if (attempt == 2) {
+                    memcpy(cq + 29, p->bits + 29, 77 - 29);
+                    bits = cq;
+                }
                 double freq = tuned, start = p->start;
                 ftx_message_t msg;
-                if (!qs_track_decode(band, length, ft4, p->bits, tx_only, &freq, &start, &msg)) continue;
+                if (!qs_track_decode(band, length, ft4, bits, hints[attempt], &freq, &start, &msg)) continue;
                 char text[FTX_MAX_MESSAGE_LENGTH + 8], call[sizeof p->call];
                 ftx_message_offsets_t offsets;
                 if (ftx_message_decode(&msg, &lookup_only, text, &offsets) != FTX_MESSAGE_RC_OK
@@ -1439,13 +1451,19 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
                 const cand_res_t* sig = &res[batch.index[k]];
                 // A flat reference would remove unrelated energy along a drifting track.
                 if (sig->drift_midpoint) continue;
-                if (retry && pass == 0 && ntracks < MAX_OVERLAP_TRACKS && !sig->ap && !sig->osd
-                    && sig->output && sig->output->snr >= -12)
+                bool strong_ft8 = retry && !sig->ap && !sig->osd
+                    && sig->output && sig->output->snr >= -12;
+                if (strong_ft8 && pass == 0 && ntracks < MAX_OVERLAP_TRACKS)
                     tracks[ntracks++] = *sig;
                 // FT2 has half the samples per symbol. Average over two symbols
                 // for weaker tracks so the fit follows less of a neighbor's
                 // energy. Strong tracks can follow amplitude changes faster.
                 int window = ft4 ? 700 : 2000;
+                // Track the complex amplitude of strong, unassisted FT8 decodes
+                // with a shorter window. Use the longer window for weaker tracks
+                // where a neighbor can dominate the amplitude estimate.
+                if (strong_ft8)
+                    window = 3 * nsym / 4;
                 if (d->protocol == QS_FT2)
                     window = sig->output && sig->output->snr >= 2 ? 350 : 2 * nsym;
                 subtract(work, n, sig->start, sig->freq, sig->tones, ntones, nsym, window, sample_rate, d->steps, scratch, false);
