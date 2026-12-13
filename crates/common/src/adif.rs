@@ -17,6 +17,27 @@ pub fn record(fields: &[(&str, String)]) -> String {
     parts.join(" ") + " <eor>\n"
 }
 
+/// How many bytes a field's declared length covers at `start`. The spec counts bytes, but some
+/// programs count characters, which desyncs the reader on text like "São Paulo". Prefer the
+/// byte count when a field ends cleanly there (at whitespace, '<' or the end); otherwise try
+/// the character count; otherwise keep the byte count.
+fn field_len(b: &[u8], start: usize, declared: usize) -> usize {
+    let clean = |end: usize| end <= b.len() && b.get(end).is_none_or(|&c| c.is_ascii_whitespace() || c == b'<');
+    if start.checked_add(declared).is_some_and(clean) {
+        return declared;
+    }
+    let mut chars = 0;
+    for (k, &c) in b[start.min(b.len())..].iter().enumerate() {
+        if c & 0xC0 != 0x80 {
+            if chars == declared {
+                return if clean(start + k) { k } else { declared };
+            }
+            chars += 1;
+        }
+    }
+    if chars == declared { b.len().saturating_sub(start) } else { declared }
+}
+
 /// Appends one record (creating the file with a header if needed).
 pub fn append(fields: &[(&str, String)], path: &Path) -> bool {
     let go = || -> std::io::Result<()> {
@@ -100,6 +121,7 @@ pub fn parse_bounded(b: &[u8], strict: bool) -> (Vec<HashMap<String, String>>, b
         let len = length.and_then(|p| std::str::from_utf8(p).ok()).and_then(|s| s.trim().parse::<usize>().ok());
         i = close + 1;
         if let Some(len) = len {
+            let len = field_len(b, i, len);
             let Some(value) = b[i..].get(..len) else {
                 // Keep complete records before a truncated field.
                 return (out, false);
@@ -192,6 +214,7 @@ pub fn strict_report(
             return Err("Invalid ADIF field.");
         }
         let len = length.parse::<usize>().map_err(|_| "Invalid ADIF field length.")?;
+        let len = field_len(bytes, pos, len);
         if len > 65_536 || len > bytes.len() - pos {
             return Err("ADIF field is too large or incomplete.");
         }
@@ -259,6 +282,30 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["comment"], comment);
         assert_eq!(records[0]["call"], "K1ABC");
+    }
+
+    #[test]
+    fn character_counted_lengths_are_tolerated() {
+        // "São Paulo" is 9 characters, 10 bytes; some programs write 9.
+        let log = "<comment:9>São Paulo <call:5>K1ABC <eor>\n<comment:9>São Paulo<call:5>W2XYZ<eor>";
+        let records = parse(log.as_bytes());
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["comment"], "São Paulo");
+        assert_eq!(records[0]["call"], "K1ABC");
+        assert_eq!(records[1]["comment"], "São Paulo");
+        assert_eq!(records[1]["call"], "W2XYZ");
+        let strict = "h <programid:4>Test <eoh>\n<comment:9>São Paulo <call:5>K1ABC <eor>\n";
+        let mut seen = Vec::new();
+        strict_report(strict.as_bytes(), 10, |_, r| seen.push(r)).unwrap();
+        assert_eq!(seen[0]["comment"], "São Paulo");
+        // The spec's byte count still works, including a value that ends in a multi-byte character.
+        let exact = record(&[("comment", "São Paulo".into()), ("call", "K1ABC".into())]);
+        assert_eq!(parse_strict(exact.as_bytes())[0]["comment"], "São Paulo");
+        let tail = record(&[("name", "José".into()), ("call", "K1ABC".into())]);
+        assert_eq!(parse_strict(tail.as_bytes())[0]["name"], "José");
+        // Character count at the very end of the data.
+        let tail = parse("<call:5>K1ABC<comment:3>São<eor>".as_bytes());
+        assert_eq!(tail[0]["comment"], "São");
     }
 
     #[test]

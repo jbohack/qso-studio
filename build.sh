@@ -63,15 +63,28 @@ if [[ -n "${BEFORE_RESTART:-}" ]]; then
 fi
 # The installed app, or one run from this folder's build (target/release/qso-studio).
 running() { pgrep -xq "$EXE" || pgrep -fq 'target/release/qso-studio'; }
-# Operating, transmitting, tuning or in a QSO: not a moment to restart it.
+# The port the running app listens on: its own --port, else QSOSTUDIO_WEB_PORT, else 8075.
+app_port() {
+    local p
+    p=$(ps -axo args= | grep -E "(/$EXE|target/release/qso-studio)( |\$)" | grep -v grep \
+        | sed -nE 's/.*--port[ =]([0-9]+).*/\1/p' | head -1) || true
+    echo "${p:-${QSOSTUDIO_WEB_PORT:-8075}}"
+}
+# Operating, transmitting, tuning or in a QSO: not a moment to restart it. If it's running but
+# won't answer (or answers nonsense), assume it is busy: a restart mid-QSO is the worse mistake.
 busy() {
-    curl -s --max-time 3 http://127.0.0.1:8075/api/state 2>/dev/null | /usr/bin/python3 -c '
+    local state
+    state=$(curl -sf --max-time 3 "http://127.0.0.1:$(app_port)/api/state" 2>/dev/null) || return 0
+    printf '%s' "$state" | /usr/bin/python3 -c '
 import json, sys
-s = json.load(sys.stdin)
-sys.exit(0 if s.get("running") or s.get("transmitting") or s.get("tuning") or s.get("qsoCall") else 1)' 2>/dev/null
+try:
+    s = json.load(sys.stdin)
+    sys.exit(0 if s.get("running") or s.get("transmitting") or s.get("tuning") or s.get("qsoCall") else 1)
+except Exception:
+    sys.exit(0)' 2>/dev/null
 }
 if [[ -z "${FORCE_INSTALL:-}" ]] && running && busy; then
-    echo "QSO Studio is operating: installing as soon as you press Stop…"
+    echo "QSO Studio is operating (or not answering): installing as soon as you press Stop… (FORCE_INSTALL=1 skips this)"
     while running && busy; do sleep 5; done
 fi
 WAS_RUNNING=$(running && echo 1 || echo 0)

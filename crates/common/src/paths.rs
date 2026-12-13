@@ -20,21 +20,29 @@ pub fn simulate() -> bool {
 
 /// QSO Studio's own data folder (log, settings, caches). Overridable with QSO_STUDIO_DATA.
 pub fn data_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("QSO_STUDIO_DATA") {
-        return PathBuf::from(p);
-    }
-    let live = if cfg!(target_os = "linux") {
-        dirs::data_dir().unwrap_or_else(|| home().join(".local/share")).join("qso-studio")
-    } else {
-        // macOS: ~/Library/Application Support; Windows: %APPDATA% (roaming).
-        dirs::data_dir().unwrap_or_else(home).join("QSO Studio")
+    let live = || {
+        if cfg!(target_os = "linux") {
+            dirs::data_dir().unwrap_or_else(|| home().join(".local/share")).join("qso-studio")
+        } else {
+            // macOS: ~/Library/Application Support; Windows: %APPDATA% (roaming).
+            dirs::data_dir().unwrap_or_else(home).join("QSO Studio")
+        }
     };
-    if simulate() { live.join("simulation") } else { live }
+    resolve_data_dir(std::env::var_os("QSO_STUDIO_DATA"), simulate(), live)
+}
+
+/// An empty override is ignored; a dry run never writes straight into the folder it was pointed at.
+fn resolve_data_dir(over: Option<std::ffi::OsString>, simulate: bool, live: impl FnOnce() -> PathBuf) -> PathBuf {
+    let base = match over.filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => live(),
+    };
+    if simulate { base.join("simulation") } else { base }
 }
 
 /// Files that can be thrown away (downloaded lists, the jt9 scratch folder).
 pub fn cache_dir() -> PathBuf {
-    if simulate() || std::env::var_os("QSO_STUDIO_DATA").is_some() {
+    if simulate() || std::env::var_os("QSO_STUDIO_DATA").is_some_and(|p| !p.is_empty()) {
         return data_dir().join("cache");
     }
     let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
@@ -104,4 +112,20 @@ pub fn jt9_candidates() -> Vec<PathBuf> {
         v.push(PathBuf::from("/opt/wsjtx/bin/jt9"));
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_override_and_simulation() {
+        let live = || PathBuf::from("/live");
+        assert_eq!(resolve_data_dir(None, false, live), PathBuf::from("/live"));
+        assert_eq!(resolve_data_dir(None, true, live), PathBuf::from("/live/simulation"));
+        assert_eq!(resolve_data_dir(Some("/over".into()), false, live), PathBuf::from("/over"));
+        // A dry run with an override must not write into the override itself.
+        assert_eq!(resolve_data_dir(Some("/over".into()), true, live), PathBuf::from("/over/simulation"));
+        assert_eq!(resolve_data_dir(Some("".into()), false, live), PathBuf::from("/live"));
+    }
 }

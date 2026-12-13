@@ -6,7 +6,7 @@
 use crate::util::{http_get, HttpError};
 use qso_common::{paths, Coord, Locator, Maidenhead};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -38,6 +38,10 @@ struct State {
     queue: Vec<String>,
     points: Vec<(String, Coord)>,
     collected: Vec<Sample>,
+    /// A point of the grid in progress was refused: its answer is incomplete.
+    failed: bool,
+    /// Grids refused this run: not cached, but not asked again on every redraw.
+    refused: HashSet<String>,
 }
 
 /// The state, province or region a grid square is in (a US state, a Canadian province, a German
@@ -81,6 +85,8 @@ impl RegionLookup {
                 queue: Vec::new(),
                 points: Vec::new(),
                 collected: Vec::new(),
+                failed: false,
+                refused: HashSet::new(),
             }),
             wake: Condvar::new(),
             geocoder,
@@ -111,7 +117,9 @@ impl RegionLookup {
         }
         let mut st = self.state.lock().unwrap();
         let Some(samples) = st.cache.get(&g) else {
-            self.request(&mut st, g, urgent);
+            if !st.refused.contains(&g) {
+                self.request(&mut st, g, urgent);
+            }
             return None;
         };
         let key = format!("{g}|{country}");
@@ -182,6 +190,7 @@ impl RegionLookup {
                     let g = st.queue.remove(0);
                     let Some(c) = Maidenhead::coordinate(&g) else { continue };
                     st.collected.clear();
+                    st.failed = false;
                     // The center, and for a 4-character grid (2° × 1°) the centers of its four quarters.
                     st.points.push((g.clone(), c));
                     if g.chars().count() == 4 {
@@ -209,14 +218,22 @@ impl RegionLookup {
                 if !st.points.is_empty() {
                     st.points.remove(0);
                 }
-                if let Ok(Some(s)) = result {
-                    st.collected.push(s); // nothing (open sea, say) is just no sample
+                match result {
+                    Ok(Some(s)) => st.collected.push(s),
+                    Ok(None) => {} // nothing (open sea, say) is just no sample
+                    Err(_) => st.failed = true,
                 }
                 if st.points.is_empty() {
                     let samples = std::mem::take(&mut st.collected);
-                    st.cache.insert(grid, samples);
-                    st.answers.clear();
-                    Some(st.cache.clone())
+                    // A refused point must not become a permanent "nothing there".
+                    if std::mem::take(&mut st.failed) {
+                        st.refused.insert(grid);
+                        None
+                    } else {
+                        st.cache.insert(grid, samples);
+                        st.answers.clear();
+                        Some(st.cache.clone())
+                    }
                 } else {
                     None
                 }
@@ -279,21 +296,31 @@ pub fn parse_nominatim(body: &[u8]) -> Option<Sample> {
 /// cty.dat's country names against the geocoder's ("Fed. Rep. of Germany" and "Germany",
 /// "European Russia" and "Russia"; England, Scotland… are in the "United Kingdom").
 fn same_country(geo: &str, cty: &str) -> bool {
-    let a = geo.to_lowercase();
-    let b = cty.to_lowercase();
+    let a = geo.trim().to_lowercase();
+    let b = cty.trim().to_lowercase();
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    if a == b || a.contains(&b) || b.contains(&a) {
+    // Whole names only: "Niger" is not "Nigeria", nor "Samoa" "American Samoa".
+    let bare = |n: &str| {
+        ["fed. rep. of ", "european ", "asiatic "].iter().find_map(|p| n.strip_prefix(p)).unwrap_or(n).to_string()
+    };
+    if bare(&a) == bare(&b) {
         return true;
     }
-    if a == "united kingdom" {
-        return ["england", "scotland", "wales", "northern ireland"].contains(&b.as_str());
-    }
-    if a == "russia" {
-        return b.ends_with("russia");
-    }
-    false
+    const ALIASES: [(&str, &str); 10] = [
+        ("united kingdom", "england"),
+        ("united kingdom", "scotland"),
+        ("united kingdom", "wales"),
+        ("united kingdom", "northern ireland"),
+        ("south korea", "republic of korea"),
+        ("north korea", "dpr of korea"),
+        ("democratic republic of the congo", "dem. rep. of the congo"),
+        ("congo", "republic of the congo"),
+        ("south sudan", "republic of south sudan"),
+        ("czechia", "czech republic"),
+    ];
+    ALIASES.contains(&(a.as_str(), b.as_str()))
 }
 
 /// The geocoder may give US states and Canadian provinces as abbreviations ("MD", "ON").
@@ -374,11 +401,53 @@ mod tests {
         assert!(same_country("Russia", "European Russia"));
         assert!(same_country("United Kingdom", "Scotland"));
         assert!(!same_country("Canada", "United States"));
+        assert!(!same_country("Niger", "Nigeria"));
+        assert!(!same_country("Guinea", "Papua New Guinea"));
+        assert!(!same_country("Sudan", "Republic of South Sudan"));
+        assert!(!same_country("Dominica", "Dominican Republic"));
+        assert!(!same_country("Samoa", "American Samoa"));
+        assert!(same_country("South Korea", "Republic of Korea"));
         assert_eq!(full_name("MD", "United States"), "Maryland");
         assert_eq!(full_name("ON", "Canada"), "Ontario");
         assert_eq!(full_name("Bavaria", "Germany"), "Bavaria");
         let s = parse_nominatim(br#"{"place_id":1,"address":{"state":"Maryland","ISO3166-2-lvl4":"US-MD","country":"United States","country_code":"us"}}"#);
         assert_eq!(s, Some(Sample { country: "United States".into(), area: "Maryland".into() }));
         assert_eq!(parse_nominatim(br#"{"error":"Unable to geocode"}"#), None);
+    }
+
+    fn wait_idle(r: &RegionLookup, spins: usize) {
+        for _ in 0..spins {
+            std::thread::sleep(Duration::from_millis(10));
+            if r.state.lock().unwrap().points.is_empty() && r.pending() == 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn refused_points_are_not_cached_as_empty() {
+        let dir = temp("refused");
+        let r = Arc::new(RegionLookup::with_timing(&dir, Arc::new(|_, _| Err(GeocodeError::Other)), Duration::from_millis(1), Duration::from_millis(1)));
+        assert_eq!(r.region("FN20", "United States", false), None);
+        wait_idle(&r, 100);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(r.state.lock().unwrap().cache.is_empty());
+        assert!(!dir.join("regions.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_sea_is_cached_as_empty() {
+        let dir = temp("sea");
+        let r = Arc::new(RegionLookup::with_timing(&dir, Arc::new(|_, _| Ok(None)), Duration::from_millis(1), Duration::from_millis(1)));
+        assert_eq!(r.region("FN20", "United States", false), None);
+        for _ in 0..200 {
+            if r.version() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(r.state.lock().unwrap().cache.get("FN20"), Some(&Vec::new()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

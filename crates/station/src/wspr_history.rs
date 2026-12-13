@@ -286,6 +286,17 @@ impl Store {
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name();
+            // Staging files (`<hour>.<pid>.<seq>.tmp`) a crash left behind. An hour old is
+            // long past any write still in flight.
+            if name.to_str().is_some_and(|s| s.ends_with(".tmp") && s.split('.').next().is_some_and(|h| h.parse::<i64>().is_ok())) {
+                let stale = entry.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()).is_some_and(|t| {
+                    std::time::SystemTime::now().duration_since(t).is_ok_and(|age| age > Duration::from_secs(3600))
+                });
+                if stale {
+                    let _ = fs::remove_file(entry.path());
+                }
+                continue;
+            }
             let Some(start) = name
                 .to_str()
                 .and_then(|s| s.strip_suffix(".json"))
@@ -529,6 +540,26 @@ mod tests {
         assert_eq!(history.snapshot()["error"], false);
         assert!(history.version() > 0);
         assert_eq!(fs::read_dir(dir.0.join(FOLDER)).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn retire_removes_only_stale_staging_files() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.0).unwrap();
+        let now = qso_common::now() as i64;
+        let old = store.dir.join("1750000000.123.4.tmp");
+        let fresh = store.dir.join("1750000000.123.5.tmp");
+        let other = store.dir.join("notes.tmp");
+        for p in [&old, &fresh, &other] {
+            fs::write(p, b"x").unwrap();
+        }
+        let hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        fs::File::options().write(true).open(&old).unwrap().set_modified(hours_ago).unwrap();
+        fs::File::options().write(true).open(&other).unwrap().set_modified(hours_ago).unwrap();
+        store.retire(now).unwrap();
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        assert!(other.exists());
     }
 
     #[test]
