@@ -6,6 +6,7 @@ pub mod fast;
 mod ffi;
 pub mod ftx;
 pub mod jt9;
+mod jtdx;
 pub mod sfrx;
 pub mod superfox;
 pub mod wspr;
@@ -18,4 +19,5 @@ pub use engine::{
 pub use fast::{Ft2Decoder, Ft2Encoder};
 pub use ftx::{Decode, FtxDecoder, FtxEncoder, Raw};
 pub use jt9::{JT9Context, JT9Decoder};
+pub use jtdx::JtdxDecoder;
 pub use qso_common::FtxMode;

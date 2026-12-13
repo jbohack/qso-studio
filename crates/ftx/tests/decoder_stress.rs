@@ -172,6 +172,43 @@ fn overlapping_ft8_tracks_do_not_invent_a_third_transmitter() {
 }
 
 #[test]
+fn deep_ft8_recovers_a_faint_signal_in_a_shared_band() {
+    // The weak packet overlaps half the stronger packet's occupied band.
+    let mode = FtxMode::Ft8;
+    let sent = [
+        Signal {
+            message: "CQ KD0TST DM79",
+            snr: -22,
+            hz: 1292.374,
+            dt: -0.005,
+            fade_phase: None,
+            drift: 0.0,
+        },
+        Signal {
+            message: "CQ K1ABC FN42",
+            snr: -14,
+            hz: 1314.25,
+            dt: 0.124,
+            fade_phase: None,
+            drift: 0.0,
+        },
+    ];
+    let samples = synthesize(mode, &sent, &mut Rng(13));
+    let rows = FtxDecoder::new(mode).decode(&samples, 3);
+    assert_eq!(rows.len(), sent.len(), "{rows:?}");
+    for signal in sent {
+        assert!(
+            rows.iter().any(|r| {
+                r.ap == 0
+                    && r.text == signal.message
+                    && (f64::from(r.freq) - signal.hz).abs() <= 5.0
+            }),
+            "{rows:?}"
+        );
+    }
+}
+
+#[test]
 fn deep_ft4_refines_frequency_between_coarse_bins() {
     let mode = FtxMode::Ft4;
     // The coarse 1/8-tone search can only report 1500 or 1503 Hz here.
@@ -256,6 +293,70 @@ fn ft8_history_requires_fresh_audio() {
         } else {
             assert!(rows.is_empty(), "{rows:?}");
         }
+    }
+}
+
+#[test]
+fn deep_history_reads_a_new_report_under_an_overlapping_station() {
+    for (mode, snr, spacing) in [(FtxMode::Ft8, -23, 24.0), (FtxMode::Ft4, -18, 39.0)] {
+        let previous = Signal {
+            message: "K1ABC KD0TST -12",
+            snr: -8,
+            hz: 1537.2,
+            dt: 0.04,
+            fade_phase: None,
+            drift: 0.0,
+        };
+        let weak = Signal {
+            message: "K1ABC KD0TST R-08",
+            snr,
+            ..previous
+        };
+        let neighbor = Signal {
+            message: "CQ K1ABC FN42",
+            hz: weak.hz + spacing,
+            dt: 0.16,
+            snr: -9,
+            ..previous
+        };
+        let earlier = synthesize(mode, &[previous], &mut Rng(100));
+        let intervening = synthesize(mode, &[], &mut Rng(101));
+        let current = synthesize(mode, &[weak, neighbor], &mut Rng(102));
+        let mut decoder = FtxDecoder::supplemental(mode);
+        let seed_history = |decoder: &mut FtxDecoder| {
+            decoder.clear_history();
+            assert_eq!(decoder.decode(&earlier, 1)[0].text, previous.message);
+            assert!(decoder.decode(&intervening, 1).is_empty());
+        };
+        seed_history(&mut decoder);
+        let rows = decoder.decode(&current, 3);
+        assert_eq!(rows.len(), 2, "{mode} {rows:?}");
+        assert!(rows.iter().any(|r| r.text == neighbor.message && r.ap == 0));
+        assert!(
+            rows.iter().any(|r| {
+                r.text == weak.message && r.ap == Raw::NATIVE_HISTORY && r.freq.abs_diff(1537) <= 3
+            }),
+            "{mode} {rows:?}"
+        );
+
+        seed_history(&mut decoder);
+        decoder.clear_history();
+        let reset = decoder.decode(&current, 3);
+        assert_eq!(reset.len(), 1, "{mode} {reset:?}");
+        assert_eq!(reset[0].text, neighbor.message);
+
+        // Supply all the known call symbols but none of the new report,
+        // CRC or parity. The previous message must not be replayed.
+        seed_history(&mut decoder);
+        let mut truncated = earlier;
+        let end = match mode {
+            FtxMode::Ft8 => 26 * 1920,
+            FtxMode::Ft4 => 34 * 576,
+            FtxMode::Ft2 => unreachable!(),
+        };
+        let start = ((FtxMode::TX_START + previous.dt) * SAMPLE_RATE).round() as usize;
+        truncated[start + end..].copy_from_slice(&intervening[start + end..]);
+        assert!(decoder.decode(&truncated, 3).is_empty());
     }
 }
 

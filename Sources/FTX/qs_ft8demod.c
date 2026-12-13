@@ -21,6 +21,7 @@
 #include "qs_osd.h"
 #include "qs_metrics.h"
 #include "qs_ft8demod.h"
+#include "qs_track.h"
 
 enum { NFFT1 = 192000, NFFT2 = 3200, NSPS2 = 32, NN = 79 };
 enum { DRIFT_CENTER_STEPS = 12, DRIFT_SHIFT_STEPS = 12, TWEAK_ZERO = DRIFT_CENTER_STEPS + DRIFT_SHIFT_STEPS };
@@ -136,6 +137,14 @@ static void downsample(qs_ft8demod_t* d, double f0)
     kiss_fft(d->inv, d->c1, d->cd);
     const float fac = 1.0f / sqrtf((float)NFFT1 * NFFT2);
     for (int i = 0; i < NFFT2; ++i) { d->cd[i].r *= fac; d->cd[i].i *= fac; }
+}
+
+const kiss_fft_cpx* qs_ft8demod_track(qs_ft8demod_t* d, double* f0, int* n)
+{
+    downsample(d, *f0);
+    *f0 = round(*f0 * NFFT1 / 12000.0) * 12000.0 / NFFT1;
+    *n = NFFT2;
+    return d->cd;
 }
 
 /// Costas correlation power for one seven-symbol block.
@@ -370,38 +379,55 @@ static int try_refined(qs_ft8demod_t* d, int aligned, int iters, ftx_message_t* 
     return 0;
 }
 
-// FT8 tones finish an integer number of cycles per symbol. Once the
-// carrier is aligned, neighboring symbols share a slowly varying phase.
-// For each trial phase, maximize the projection over all eight tones at
-// each neighbor (a known Costas tone at the edges). Then maximize over
-// phase separately for each possible tone of the center symbol. This
-// approximates a coherent sequence search without enumerating all possible symbol sequences.
-static int try_window(const qs_ft8demod_t* d, int start, int iters, int radius, ftx_message_t* msg)
-{
-    enum { PHASES = 16 };
-    kiss_fft_cpx cs[NN][8];
+enum { WINDOW_PHASES = 16 };
+typedef struct {
+    float projection[WINDOW_PHASES][NN][8];
+    float peak[WINDOW_PHASES][NN];
     int strongest[NN];
-    int hits = 0;
+    int sync_blocks;
+} window_t;
+
+// Reuse the symbol spectra and phase projections across all window lengths.
+static int prepare_window(const qs_ft8demod_t* d, int start, window_t* window)
+{
+    kiss_fft_cpx cs[NN][8];
+    int hits[3] = { 0 };
     for (int i = 0; i < NN; ++i) {
         int t = symbol_spectrum(d, d->c1, start + i * NSPS2, cs[i]);
-        strongest[i] = t;
-        if (i % 36 < 7 && t == kCostas[i % 36]) ++hits;
+        window->strongest[i] = (cs[i][t].r || cs[i][t].i) ? t : -1;
+        if (i % 36 < 7 && t == kCostas[i % 36]) ++hits[i / 36];
     }
-    if (hits < 5) return 0;
+    if (hits[0] + hits[1] + hits[2] < 5) return 0;
+    window->sync_blocks = (hits[0] >= 3) + (hits[1] >= 3) + (hits[2] >= 3);
+    for (int p = 0; p < WINDOW_PHASES; ++p) {
+        float c = (float)cos(2 * M_PI * p / WINDOW_PHASES);
+        float s = (float)sin(2 * M_PI * p / WINDOW_PHASES);
+        for (int i = 0; i < NN; ++i) {
+            float peak = -1e30f;
+            for (int j = 0; j < 8; ++j) {
+                float projection = cs[i][j].r * c + cs[i][j].i * s;
+                window->projection[p][i][j] = projection;
+                if (projection > peak) peak = projection;
+            }
+            window->peak[p][i] = i % 36 < 7 ? window->projection[p][i][kCostas[i % 36]] : peak;
+        }
+    }
+    return 1;
+}
+
+// With the carrier aligned, adjacent FT8 symbols share a slowly varying phase.
+// At each trial phase, combine the strongest neighboring tones with each
+// possible center tone. This approximates a coherent sequence search without
+// enumerating every sequence in the window.
+static int try_window(const window_t* window, int iters, int radius, int confirm_data, int both_halves,
+                      ftx_message_t* msg)
+{
     float best[58][8];
     for (int k = 0; k < 58; ++k)
         for (int j = 0; j < 8; ++j) best[k][j] = -1e30f;
-    for (int p = 0; p < PHASES; ++p) {
-        float c = (float)cos(2 * M_PI * p / PHASES), s = (float)sin(2 * M_PI * p / PHASES);
-        float proj[NN][8], peak[NN];
-        for (int i = 0; i < NN; ++i) {
-            peak[i] = -1e30f;
-            for (int j = 0; j < 8; ++j) {
-                proj[i][j] = cs[i][j].r * c + cs[i][j].i * s;
-                if (proj[i][j] > peak[i]) peak[i] = proj[i][j];
-            }
-            if (i % 36 < 7) peak[i] = proj[i][kCostas[i % 36]];
-        }
+    for (int p = 0; p < WINDOW_PHASES; ++p) {
+        const float (*proj)[8] = window->projection[p];
+        const float* peak = window->peak[p];
         for (int k = 0; k < 58; ++k) {
             int i = k + (k < 29 ? 7 : 14);
             float neighbors = 0;
@@ -420,20 +446,18 @@ static int try_window(const qs_ft8demod_t* d, int start, int iters, int radius, 
     normalize(llr, FTX_LDPC_N);
     for (int i = 0; i < FTX_LDPC_N; ++i) llr[i] *= 2.83f;
     if (!try_ldpc(llr, iters, NULL, NULL, llr, msg, NULL) && !qs_osd_recover(llr, 0, msg)) return 0;
-    if (radius > 3) {
-        // Overlapping long windows can reinforce a noise peak across many
-        // adjacent bits. Check the re-encoded data against the original
-        // single-symbol peaks, excluding the 21 known sync symbols. Require
-        // at least a third of the 58 data tones (chance agreement is 1/8).
+    if (confirm_data) {
+        // The window creates correlated metrics. Confirm a recovery against
+        // the original per-symbol peaks, excluding the known sync symbols.
+        // At least a third of the data tones must agree (chance is one eighth).
         uint8_t tones[NN];
         ft8_encode(msg->payload, tones);
-        int matches = 0;
-        for (int i = 0; i < NN; ++i) {
-            if (i % 36 < 7 || strongest[i] != tones[i]) continue;
-            kiss_fft_cpx z = cs[i][tones[i]];
-            if (z.r != 0 || z.i != 0) ++matches;
-        }
-        if (matches * 3 < 58) return 0;
+        int matches[2] = { 0 };
+        for (int i = 0; i < NN; ++i)
+            if (i % 36 >= 7 && window->strongest[i] == tones[i]) ++matches[i / 36];
+        if ((matches[0] + matches[1]) * 3 < 58) return 0;
+        // A strong fragment must not stand in for an absent data block.
+        if (both_halves && (matches[0] * 4 < 29 || matches[1] * 4 < 29)) return 0;
     }
     return 1;
 }
@@ -492,12 +516,19 @@ int qs_ft8demod_try_coherent(qs_ft8demod_t* d, int iters, int recover, ftx_messa
             if (try_ldpc(metrics[j], iters, NULL, NULL, metrics[0], msg, NULL)) return 1;
     }
     if (!recover) return 0;
-    if (try_window(d, aligned, iters, 3, msg)) return 2;
+    window_t window;
+    int have_window = prepare_window(d, aligned, &window);
+    if (have_window && try_window(&window, iters, 3, 0, 0, msg)) return 2;
     if (synced)
         for (int j = 0; j < 4; ++j)
             if (qs_osd_recover(metrics[j], 0, msg)) return 2;
-    // A longer window can help when the carrier remains coherent.
-    if (try_window(d, aligned, iters, 6, msg)) return 2;
+    // Interference and fading can change how many nearby symbols still
+    // contribute useful phase information. Keep the original attempts first.
+    if (have_window && try_window(&window, iters, 6, 1, 0, msg)) return 2;
+    // The additional windows require evidence in at least two Costas blocks
+    // and the correlation expected when a quarter of sync power is coherent.
+    if (have_window && window.sync_blocks >= 2 && best >= 2.5f * power
+        && (try_window(&window, iters, 2, 1, 1, msg) || try_window(&window, iters, 4, 1, 1, msg))) return 2;
     return 0;
 }
 

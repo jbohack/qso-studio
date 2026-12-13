@@ -17,6 +17,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <string.h>
 
 static int ldpc_check(uint8_t codeword[]);
 static float fast_tanh(float x);
@@ -154,12 +155,14 @@ void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok)
 
 // Blend early belief propagation estimates to rank the information bits for
 // OSD. Later iterations can be dominated by a small trapping set.
-void bp_decode_soft(const float codeword[], int max_iters, uint8_t plain[], int* ok, float* reliability)
+static void bp_decode_impl(const float codeword[], int max_iters, uint8_t plain[], int* ok, float* reliability,
+                           bp_soft_prefix_t* prefixes, int count)
 {
     float check_to_bit[FTX_LDPC_N * 3] = { 0 };
 
     int min_errors = FTX_LDPC_M;
     int last_errors = FTX_LDPC_M, stalled = 0;
+    int saved = 0;
 
     for (int iter = 0; iter < max_iters; ++iter)
     {
@@ -208,6 +211,10 @@ void bp_decode_soft(const float codeword[], int max_iters, uint8_t plain[], int*
             }
         }
 
+        if (saved < count && prefixes[saved].rounds == iter + 1) {
+            memcpy(prefixes[saved].reliability, reliability, sizeof(prefixes[saved].reliability));
+            prefixes[saved++].errors = min_errors;
+        }
         // No next hard decision will consume the last round's messages.
         if (iter + 1 == max_iters) break;
 
@@ -273,7 +280,26 @@ void bp_decode_soft(const float codeword[], int max_iters, uint8_t plain[], int*
         }
     }
 
+    // On convergence or a stall, all later prefixes would stop here too.
+    while (saved < count) {
+        memcpy(prefixes[saved].reliability, reliability, sizeof(prefixes[saved].reliability));
+        prefixes[saved++].errors = min_errors;
+    }
     *ok = min_errors;
+}
+
+void bp_decode_soft(const float codeword[], int max_iters, uint8_t plain[], int* ok, float* reliability)
+{
+    bp_decode_impl(codeword, max_iters, plain, ok, reliability, NULL, 0);
+}
+
+void bp_decode_soft_prefixes(const float codeword[], bp_soft_prefix_t* prefixes, int count)
+{
+    if (count <= 0) return;
+    uint8_t plain[FTX_LDPC_N];
+    float reliability[FTX_LDPC_N] = { 0 };
+    int errors;
+    bp_decode_impl(codeword, prefixes[count - 1].rounds, plain, &errors, reliability, prefixes, count);
 }
 
 // Ideas for approximating tanh/atanh:

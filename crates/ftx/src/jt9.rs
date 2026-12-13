@@ -69,9 +69,22 @@ impl JT9Decoder {
     /// None when jt9 isn't available.
     pub fn new() -> Option<JT9Decoder> {
         let exe = Self::executable()?;
-        // A folder per process (jt9 writes its files there), so two copies never share one;
-        // those of processes that are gone are removed.
-        let root = paths::cache_dir().join("jt9");
+        let dir = Self::work_dir("jt9");
+        // Check support on the decode worker before the first live slot.
+        let multithread_ft8 = std::env::var("QSO_STUDIO_JT9_MT").as_deref() == Ok("1")
+            && run_decoder(Command::new(exe).arg("--help"), &dir, 1.0)
+                .is_some_and(|help| supports_multithread_ft8(&help));
+        Some(JT9Decoder {
+            dir,
+            multithread_ft8,
+            busy: Mutex::new(()),
+        })
+    }
+
+    // A separate scratch directory for each program and process. A late
+    // external decode must never overwrite the next backend's input.
+    pub(crate) fn work_dir(program: &str) -> PathBuf {
+        let root = paths::cache_dir().join(program);
         let me = std::process::id();
         if let Ok(rd) = fs::read_dir(&root) {
             for e in rd.flatten() {
@@ -85,15 +98,7 @@ impl JT9Decoder {
         }
         let dir = root.join(me.to_string());
         let _ = fs::create_dir_all(&dir);
-        // Check support on the decode worker before the first live slot.
-        let multithread_ft8 = std::env::var("QSO_STUDIO_JT9_MT").as_deref() == Ok("1")
-            && run_decoder(Command::new(exe).arg("--help"), &dir, 1.0)
-                .is_some_and(|help| supports_multithread_ft8(&help));
-        Some(JT9Decoder {
-            dir,
-            multithread_ft8,
-            busy: Mutex::new(()),
-        })
+        dir
     }
 
     /// The work folder (one per process).

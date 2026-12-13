@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include <ft8/constants.h>
 #include <ft8/crc.h>
 #include "qs_osd.h"
@@ -25,11 +26,24 @@ static inline void xorr(row_t* a, const row_t* b) { for (int k = 0; k < W; ++k) 
 static row_t g_gen[K];
 static qs_once_t g_once = QS_ONCE_INIT;
 
+static uint16_t crc_syndrome(uint8_t packed[FTX_LDPC_K_BYTES])
+{
+    const uint16_t received = ftx_extract_crc(packed);
+    packed[9] &= 0xF8;
+    packed[10] = 0;
+    return received ^ ftx_compute_crc(packed, 96 - 14);
+}
+
 static void init_gen(void)
 {
     memset(g_gen, 0, sizeof g_gen);
     for (int j = 0; j < K; ++j) {
         setb(&g_gen[j], j);
+        // The high 18 bits of the last word are spare. Store the 14-bit
+        // syndrome so each Gaussian-elimination XOR also updates the CRC.
+        uint8_t packed[FTX_LDPC_K_BYTES] = { 0 };
+        packed[j / 8] = (uint8_t)(0x80u >> (j % 8));
+        g_gen[j].w[W - 1] = (uint64_t)crc_syndrome(packed) << (N % 64);
         for (int i = 0; i < FTX_LDPC_M; ++i)
             if (kFTX_LDPC_generator[i][j / 8] & (0x80u >> (j % 8))) setb(&g_gen[j], K + i);
     }
@@ -50,15 +64,76 @@ static int crc_ok(const uint8_t* cw)
     int nz = 0;
     for (int i = 0; i < K; ++i) if (cw[i]) { a91[i / 8] |= (uint8_t)(0x80u >> (i % 8)); nz = 1; }
     if (!nz) return 0;
-    uint16_t rx = ftx_extract_crc(a91);
-    a91[9] &= 0xF8;
-    a91[10] = 0;
-    return rx == ftx_compute_crc(a91, 96 - 14);
+    return crc_syndrome(a91) == 0;
+}
+
+static inline unsigned row_syndrome(const row_t* row)
+{
+    return (unsigned)(row->w[W - 1] >> (N % 64));
+}
+
+static int any_trial_has_crc(unsigned base, const row_t rows[K], const int* flip, int nflip, int n2)
+{
+    if (!base) return 1;
+    for (int j = 0; j < nflip; ++j)
+        if (row_syndrome(&rows[flip[j]]) == base) return 1;
+    if (n2 < 2) return 0;
+
+    uint64_t seen[(1 << FT8_CRC_WIDTH) / 64] = { 0 };
+    for (int j = 0; j < n2; ++j) {
+        const unsigned first = row_syndrome(&rows[flip[j]]);
+        const unsigned needed = base ^ first;
+        if ((seen[needed / 64] >> (needed % 64)) & 1u) return 1;
+        // The matching row must be distinct and among the pair search positions.
+        seen[first / 64] |= (uint64_t)1 << (first % 64);
+    }
+    return 0;
+}
+
+// Sum changed bits in reliability order. A tie always keeps the earlier trial.
+static inline float distance(const row_t* a, const row_t* b, const float* wt, float best)
+{
+    float d = 0;
+    for (int k = 0; k < W && d < best; ++k) {
+        uint64_t x = a->w[k] ^ b->w[k];
+        while (x) { int bit = qs_ctz64(x); d += wt[k * 64 + bit]; x &= x - 1; }
+    }
+    return d;
+}
+
+// Deep can test thousands of pairs against the same weights. Cache each
+// byte's parity cost, ignoring the information bits in the first partial
+// byte. A pair's only other costs are its two flipped information bits.
+enum { FIRST_BYTE = K / 8, PARITY_BYTES = (N + 7) / 8 - FIRST_BYTE };
+typedef float costs_t[PARITY_BYTES][256];
+
+static void parity_costs(costs_t costs, const float* wt)
+{
+    for (int i = 0; i < PARITY_BYTES; ++i) {
+        costs[i][0] = 0;
+        for (int b = 0; b < 8; ++b) {
+            int k = 8 * (FIRST_BYTE + i) + b;
+            float w = k >= K && k < N ? wt[k] : 0;
+            for (int j = 0; j < (1 << b); ++j)
+                costs[i][j + (1 << b)] = costs[i][j] + w;
+        }
+    }
+}
+
+static inline float parity_distance(const row_t* a, const row_t* b, const costs_t costs)
+{
+    float d = 0;
+    for (int i = 0; i < PARITY_BYTES; ++i) {
+        int k = FIRST_BYTE + i;
+        uint64_t bits = a->w[k / 8] ^ b->w[k / 8];
+        d += costs[i][(bits >> (8 * (k % 8))) & 255];
+    }
+    return d;
 }
 
 int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_out, int* hard_errors, float* dmin_out)
 {
-    static QS_TLS row_t g[K];                              // permuted, then reduced
+    static QS_TLS row_t g[K];
     static QS_TLS rel_t rel[N];
     static QS_TLS int perm[N];                             // permuted position -> original bit
     static QS_TLS float wt[N];                             // reliability, permuted
@@ -68,28 +143,54 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
     qsort(rel, N, sizeof rel[0], by_rel);
     for (int k = 0; k < N; ++k) perm[k] = rel[k].i;
 
-    // Columns in reliability order.
-    for (int j = 0; j < K; ++j) {
-        memset(&g[j], 0, sizeof g[j]);
-        for (int k = 0; k < N; ++k) if (getb(&g_gen[j], perm[k])) setb(&g[j], k);
-    }
-    // Gaussian elimination: identity on the first K (most reliable, independent) columns.
+    // Reduce in place in the original bit order. Swapping the column indices
+    // has the same effect as swapping those bits in every row.
+    memcpy(g, g_gen, sizeof g);
     for (int c = 0; c < K; ++c) {
         int piv = -1;
         for (int col = c; col < N && piv < 0; ++col) {
-            for (int r = c; r < K; ++r) if (getb(&g[r], col)) { piv = r; break; }
+            for (int r = c; r < K; ++r) if (getb(&g[r], perm[col])) { piv = r; break; }
             if (piv >= 0 && col != c) {
                 // Bring that column to position c (the next most reliable independent one).
-                for (int r = 0; r < K; ++r) {
-                    int a = getb(&g[r], c), b = getb(&g[r], col);
-                    if (a != b) { g[r].w[c >> 6] ^= (uint64_t)1 << (c & 63); g[r].w[col >> 6] ^= (uint64_t)1 << (col & 63); }
-                }
                 int t = perm[c]; perm[c] = perm[col]; perm[col] = t;
             }
         }
         if (piv < 0) return 0;
         if (piv != c) { row_t t = g[c]; g[c] = g[piv]; g[piv] = t; }
-        for (int r = 0; r < K; ++r) if (r != c && getb(&g[r], c)) xorr(&g[r], &g[c]);
+        // The pivot bit varies by row. Apply an all-zero or all-one mask
+        // to avoid a hard-to-predict branch in the elimination loop.
+        const row_t basis = g[c];
+        const int word = perm[c] / 64, bit = perm[c] % 64;
+        for (int r = 0; r < K; ++r) {
+            const uint64_t mask = 0 - ((g[r].w[word] >> bit) & 1u);
+            for (int k = 0; k < W; ++k) g[r].w[k] ^= basis.w[k] & mask;
+        }
+        g[c] = basis;
+    }
+    // Flippable information positions: not AP-forced bits.
+    int flip[K], nflip = 0;
+    for (int j = K - 1; j >= 0; --j) {                       // least reliable first
+        int orig = perm[j];
+        if (ap_mask && orig < 77 && ap_mask[orig]) continue;
+        flip[nflip++] = j;
+    }
+    int n2 = order2 < nflip ? order2 : nflip;
+
+    unsigned base_syndrome = 0;
+    for (int j = 0; j < K; ++j)
+        if (llr[perm[j]] > 0) base_syndrome ^= row_syndrome(&g[j]);
+    // If no trial can have a valid CRC, the closest one cannot pass.
+    // Otherwise score every trial as before, then check only the winner.
+    if (!any_trial_has_crc(base_syndrome, g, flip, nflip, n2)) return 0;
+
+    // The K independent columns are now the identity. Only the remaining
+    // parity columns need to be gathered into reliability order for scoring.
+    for (int j = 0; j < K; ++j) {
+        row_t row = { 0 };
+        setb(&row, j);
+        for (int k = K; k < N; ++k)
+            row.w[k >> 6] |= (uint64_t)getb(&g[j], perm[k]) << (k & 63);
+        g[j] = row;
     }
     row_t hard;
     memset(&hard, 0, sizeof hard);
@@ -100,38 +201,34 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
     memset(&c0, 0, sizeof c0);
     for (int j = 0; j < K; ++j) if (getb(&hard, j)) xorr(&c0, &g[j]);
 
-    // Flippable information positions: not AP-forced bits.
-    int flip[K], nflip = 0;
-    for (int j = K - 1; j >= 0; --j) {                       // least reliable first
-        int orig = perm[j];
-        if (ap_mask && orig < 77 && ap_mask[orig]) continue;
-        flip[nflip++] = j;
-    }
-    int n2 = order2 < nflip ? order2 : nflip;
-
-    float best = 1e30f;
-    row_t bestc;
-    int found = 0;
-    // Test patterns: none, each single flip, and pairs among the n2 least reliable.
-    int total = 1 + nflip + n2 * (n2 - 1) / 2;
-    for (int t = 0; t < total; ++t) {
+    row_t bestc = c0;
+    float best = distance(&c0, &hard, wt, FLT_MAX);
+    for (int a = 0; a < nflip; ++a) {
         row_t c = c0;
-        if (t >= 1 && t <= nflip) xorr(&c, &g[flip[t - 1]]);
-        else if (t > nflip) {
-            int p = t - 1 - nflip, a = 0;
-            while (p >= n2 - 1 - a) { p -= n2 - 1 - a; ++a; }
-            xorr(&c, &g[flip[a]]); xorr(&c, &g[flip[a + 1 + p]]);
-        }
-        // Weighted distance to what was received.
-        float d = 0;
-        for (int k = 0; k < W && d < best; ++k) {
-            uint64_t x = c.w[k] ^ hard.w[k];
-            while (x) { int b = qs_ctz64(x); d += wt[k * 64 + b]; x &= x - 1; }
-        }
-        if (d >= best) continue;
-        best = d; bestc = c; found = 1;
+        xorr(&c, &g[flip[a]]);
+        float d = distance(&c, &hard, wt, best);
+        if (d < best) { best = d; bestc = c; }
     }
-    if (!found) return 0;
+    // Reuse the first flip across its entire row of the triangular search.
+    static QS_TLS costs_t costs;
+    if (n2 >= 32) parity_costs(costs, wt);
+    for (int a = 0; a + 1 < n2; ++a) {
+        row_t first = c0;
+        xorr(&first, &g[flip[a]]);
+        for (int b = a + 1; b < n2; ++b) {
+            row_t c = first;
+            xorr(&c, &g[flip[b]]);
+            if (n2 >= 32) {
+                float estimate = wt[flip[a]] + wt[flip[b]] + parity_distance(&c, &hard, costs);
+                // Regrouping nonnegative terms can round differently. Allow
+                // N rounding errors for each sum and rescore every close
+                // contender in the original order, including possible ties.
+                if (estimate > best * (1 + 2 * N * FLT_EPSILON) + N * FLT_MIN) continue;
+            }
+            float d = distance(&c, &hard, wt, best);
+            if (d < best) { best = d; bestc = c; }
+        }
+    }
     int e = 0;
     for (int k = 0; k < N; ++k) {
         int b = getb(&bestc, k);
@@ -146,17 +243,49 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
     return 1;
 }
 
-static int recover(const float* llr, int ft4, int rounds, ftx_message_t* msg)
+static int unpack(const uint8_t* cw, int ft4, ftx_message_t* msg)
 {
-    // The first few rounds expose weak bits that agree with their parity
-    // checks. Summing avoids relying on one noisy iteration or a late stall.
-    float soft[N] = { 0 };
+    uint8_t packed[FTX_LDPC_K_BYTES] = { 0 };
+    for (int i = 0; i < K; ++i) if (cw[i]) packed[i / 8] |= (uint8_t)(0x80u >> (i % 8));
+    msg->hash = ftx_extract_crc(packed);
+    packed[9] &= 0xf8;
+    for (int i = 0; i < FTX_PAYLOAD_LENGTH_BYTES; ++i)
+        msg->payload[i] = ft4 ? packed[i] ^ kFT4_XOR_sequence[i] : packed[i];
+    return 1;
+}
+
+// Masked calls occupy the most reliable positions. Never flip one or
+// accept a change to a forced bit. Both rankings use the original metric
+// for the final distance test, excluding the assumed positions.
+int qs_osd_track(const float* llr, const uint8_t* mask, int ft4, ftx_message_t* msg)
+{
     uint8_t cw[N];
-    int errors;
-    bp_decode_soft(llr, rounds, cw, &errors, soft);
+    if (!qs_osd174(llr, mask, 40, cw, NULL, NULL)) {
+        int errors;
+        float soft[N] = { 0 };
+        bp_decode_soft(llr, 5, cw, &errors, soft);
+        for (int i = 0; i < 77; ++i) if (mask[i]) soft[i] = 100.0f * llr[i];
+        if (!qs_osd174(soft, mask, 40, cw, NULL, NULL)) return 0;
+    }
+    int hard = 0;
+    float distance = 0;
+    for (int i = 0; i < N; ++i) {
+        if ((llr[i] > 0) == (cw[i] != 0)) continue;
+        if (i < 77 && mask[i]) return 0;
+        ++hard;
+        distance += fabsf(llr[i]);
+    }
+    if (hard > 36 || hard + distance > 68) return 0;
+    return unpack(cw, ft4, msg);
+}
+
+static int recover(const float* llr, int ft4, const bp_soft_prefix_t* prefix, ftx_message_t* msg)
+{
+    uint8_t cw[N];
     // Bound the search at 76 choose 2 pairs and skip poorly converging
     // candidates. No assumed message or callsign bits enter the search.
-    if (!errors || errors > 36 || !qs_osd174(soft, NULL, 76, cw, NULL, NULL)) return 0;
+    if (!prefix->errors || prefix->errors > 36
+        || !qs_osd174(prefix->reliability, NULL, 76, cw, NULL, NULL)) return 0;
 
     // The decoder's own confidence cannot stand in for evidence in the
     // original signal. Apply the distance gate to the unmodified metrics.
@@ -169,18 +298,16 @@ static int recover(const float* llr, int ft4, int rounds, ftx_message_t* msg)
         }
     }
     if (hard > 30 || hard + distance > 52) return 0;
-    uint8_t packed[FTX_LDPC_K_BYTES] = { 0 };
-    for (int i = 0; i < K; ++i) if (cw[i]) packed[i / 8] |= (uint8_t)(0x80u >> (i % 8));
-    msg->hash = ftx_extract_crc(packed);
-    packed[9] &= 0xf8;
-    for (int i = 0; i < FTX_PAYLOAD_LENGTH_BYTES; ++i)
-        msg->payload[i] = ft4 ? packed[i] ^ kFT4_XOR_sequence[i] : packed[i];
-    return 1;
+    return unpack(cw, ft4, msg);
 }
 
 int qs_osd_recover(const float* llr, int ft4, ftx_message_t* msg)
 {
     // Start with the most productive estimate. The shorter and longer
     // prefixes give different rankings for fades and interfering tones.
-    return recover(llr, ft4, 5, msg) || recover(llr, ft4, 2, msg) || recover(llr, ft4, 10, msg);
+    bp_soft_prefix_t prefixes[3] = { { .rounds = 2 }, { .rounds = 5 }, { .rounds = 10 } };
+    bp_decode_soft_prefixes(llr, prefixes, 3);
+    return recover(llr, ft4, &prefixes[1], msg)
+        || recover(llr, ft4, &prefixes[0], msg)
+        || recover(llr, ft4, &prefixes[2], msg);
 }

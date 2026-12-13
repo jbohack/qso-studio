@@ -7,6 +7,11 @@ use qso_ftx::Raw;
 // only after posting the final batch, so a late batch can never overtake it.
 pub(super) type External = Receiver<Option<Vec<Raw>>>;
 
+pub(super) enum Program {
+    Wsjtx(Arc<Jt9Decoder>),
+    Jtdx(Arc<qso_ftx::JtdxDecoder>),
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Source {
     Native,
@@ -16,27 +21,47 @@ pub(super) enum Source {
 impl Source {
     pub(super) fn displayable(self, row: &Raw) -> bool {
         // WSJT-X Decoder Notes, table 1: a1 assumes only the CQ prefix.
-        // Native AP numbering differs. Never accept a contact-specific hint.
-        row.ap == 0 || (matches!(self, Self::Jt9) && row.ap == 1 && row.text.starts_with("CQ "))
+        // Native history uses no operator or current-contact hints.
+        row.ap == 0
+            || match self {
+                Self::Native => row.ap == Raw::NATIVE_HISTORY,
+                Self::Jt9 => row.ap == 1 && row.text.starts_with("CQ "),
+            }
     }
 }
 
+// Split before merging with jt9, whose AP codes have different meanings.
+pub(super) fn take_history(native: &mut Vec<Raw>) -> Vec<Raw> {
+    native
+        .extract_if(.., |row| row.ap == Raw::NATIVE_HISTORY)
+        .collect()
+}
+
 pub(super) fn start_external(
-    decoder: &Arc<Jt9Decoder>,
+    decoder: Program,
     jobs: &Sender<Job>,
     job: &DecodeJob,
 ) -> Option<External> {
-    let decoder = Arc::clone(decoder);
     let jobs = jobs.clone();
     let samples = job.samples.clone();
     let ctx = job.ctx.clone();
     let (stamp, depth, deep) = (job.stamp, job.depth, job.deep);
     let (tx, rx) = mpsc::sync_channel(0);
     std::thread::Builder::new()
-        .name("jt9-decode".into())
+        .name("external-decode".into())
         .spawn(move || {
-            let rows =
-                decoder.try_decode_station(&samples, stamp.period.receiver.mode, depth, &ctx, deep);
+            let mode = stamp.period.receiver.mode;
+            let rows = match decoder {
+                Program::Wsjtx(ws) => ws.try_decode_station(&samples, mode, depth, &ctx, deep),
+                Program::Jtdx(jtdx) => {
+                    let timeout = if deep {
+                        mode.period() - 1.0
+                    } else {
+                        Jt9Decoder::period_timeout(mode)
+                    };
+                    jtdx.try_decode(&samples, mode, depth, timeout)
+                }
+            };
             if let Err(mpsc::SendError(Some(rows))) = tx.send(rows) {
                 if deep {
                     post_late(&jobs, stamp, Source::Jt9, rows);
@@ -45,6 +70,34 @@ pub(super) fn start_external(
         })
         .ok()?;
     Some(rx)
+}
+
+/// Explicit external selections deliver a single source. Reserve part of the
+/// existing wait for a Normal fallback only when the process is slow. A valid
+/// empty slot is a success. Keep the receiver alive until the final job is posted.
+pub(super) fn standalone(
+    reply: Option<&External>,
+    mode: FtxMode,
+    start: Instant,
+    fallback: impl FnOnce() -> Vec<Raw>,
+) -> (Vec<Raw>, bool) {
+    let Some(rx) = reply else {
+        return (fallback(), false);
+    };
+    let budget = Duration::from_secs_f64(Jt9Decoder::period_timeout(mode));
+    let reserve = Duration::from_millis(if mode == FtxMode::Ft8 { 300 } else { 200 });
+    if let Some(left) = budget.saturating_sub(reserve).checked_sub(start.elapsed()) {
+        match rx.recv_timeout(left) {
+            Ok(Some(rows)) => return (rows, true),
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return (fallback(), false),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    let native = fallback();
+    match external_ready(rx, mode, start.elapsed()) {
+        Some(rows) => (rows, true),
+        None => (native, false),
+    }
 }
 
 pub(super) fn external_ready(
@@ -73,10 +126,23 @@ pub(super) struct Request {
     dx_call: String,
     dx_freq: Option<i32>,
     reply: SyncSender<Vec<Raw>>,
+    passes: Option<SyncSender<(Instant, Vec<Raw>)>>,
 }
 
-pub(super) fn start(worker: &SyncSender<Request>, job: &DecodeJob) -> Option<Receiver<Vec<Raw>>> {
+pub(super) struct Pending {
+    result: Receiver<Vec<Raw>>,
+    passes: Option<Receiver<(Instant, Vec<Raw>)>>,
+}
+
+pub(super) fn start(
+    worker: &SyncSender<Request>,
+    job: &DecodeJob,
+    native_wait: bool,
+) -> Option<Pending> {
     let (reply, result) = mpsc::sync_channel(0);
+    // At most four ordinary passes, two rescans and two overlap retries. A full channel
+    // never stalls the worker or affects the complete result.
+    let (passes, received) = native_wait.then(|| mpsc::sync_channel(8)).unzip();
     worker
         .try_send(Request {
             stamp: job.stamp,
@@ -85,9 +151,13 @@ pub(super) fn start(worker: &SyncSender<Request>, job: &DecodeJob) -> Option<Rec
             dx_call: job.dx.clone(),
             dx_freq: job.dx_freq,
             reply,
+            passes,
         })
         .ok()?;
-    Some(result)
+    Some(Pending {
+        result,
+        passes: received,
+    })
 }
 
 fn consecutive(last: DecodeStamp, next: DecodeStamp) -> bool {
@@ -117,7 +187,10 @@ pub(super) fn spawn(jobs: Sender<Job>) -> SyncSender<Request> {
                 }
                 last = Some(stamp);
                 decoder.set_ap(&request.my_call, &request.dx_call, request.dx_freq);
-                let rows = decoder.decode(&request.samples, 3);
+                let rows = match &request.passes {
+                    Some(passes) => decoder.decode_deep(&request.samples, passes),
+                    None => decoder.decode(&request.samples, 3),
+                };
                 if let Err(mpsc::SendError(rows)) = request.reply.send(rows) {
                     post_late(&jobs, stamp, Source::Native, rows);
                 }
@@ -127,23 +200,67 @@ pub(super) fn spawn(jobs: Sender<Job>) -> SyncSender<Request> {
     tx
 }
 
-pub(super) fn ready(
-    pending: &Receiver<Vec<Raw>>,
-    mode: FtxMode,
-    wait: bool,
-    elapsed: Duration,
-) -> Option<Vec<Raw>> {
+pub(super) fn ready(pending: &Pending, mode: FtxMode, started: Instant) -> Option<Vec<Raw>> {
     // Never extend the external decoder deadline or undo a live depth backoff.
-    if !wait {
-        return pending.try_recv().ok();
-    }
+    let Some(passes) = &pending.passes else {
+        return pending.result.try_recv().ok();
+    };
     let budget = Duration::from_millis(if mode == FtxMode::Ft8 { 550 } else { 350 });
-    pending.recv_timeout(budget.saturating_sub(elapsed)).ok()
+    let cutoff = started + budget;
+    if let Some(left) = cutoff.checked_duration_since(Instant::now()) {
+        if let Ok(all) = pending.result.recv_timeout(left) {
+            return Some(all);
+        }
+    }
+    // Only finished, unaided rows can join a partial batch. Keep the final
+    // rendezvous until the foreground posts the batch. The late delivery
+    // path filters duplicates against those rows and checks receiver identity.
+    let rows: Vec<_> = passes
+        .try_iter()
+        .take_while(|(at, _)| *at <= cutoff)
+        .flat_map(|(_, rows)| rows)
+        .filter(|r| r.ap == 0)
+        .collect();
+    (!rows.is_empty()).then_some(rows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_accepts_empty_results_and_never_merges_fallback() {
+        let mode = FtxMode::Ft8;
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Some(vec![])).unwrap();
+        let now = Instant::now();
+        assert_eq!(
+            standalone(Some(&rx), mode, now, || panic!("unnecessary fallback")),
+            (vec![], true)
+        );
+        let fallback = || {
+            vec![Raw {
+                text: "CQ KD0TST DM79".into(),
+                freq: 1200,
+                dt: 0.0,
+                snr: -15,
+                ap: 0,
+            }]
+        };
+        tx.send(None).unwrap();
+        assert_eq!(
+            standalone(Some(&rx), mode, now, fallback),
+            (fallback(), false)
+        );
+        assert_eq!(standalone(None, mode, now, fallback), (fallback(), false));
+        tx.send(Some(vec![])).unwrap();
+        let expired = now - Duration::from_secs(2);
+        assert_eq!(
+            standalone(Some(&rx), mode, expired, fallback),
+            (fallback(), false)
+        );
+        assert_eq!(rx.try_recv(), Ok(Some(vec![])));
+    }
 
     #[test]
     fn external_deadline_separates_final_and_late_replies() {
@@ -198,27 +315,31 @@ mod tests {
             dx: String::new(),
             dx_freq: None,
             ctx: Jt9Context::default(),
-            use_jt9: false,
+            decoder: DecoderChoice::Native,
             sfrx_generation: None,
         };
         let (jobs, _posted) = mpsc::channel();
         let worker = spawn(jobs);
         let end = Instant::now() + Duration::from_secs(5);
         let pending = loop {
-            if let Some(pending) = start(&worker, &job) {
+            if let Some(pending) = start(&worker, &job, true) {
                 break pending;
             }
             assert!(Instant::now() < end, "worker did not start");
             std::thread::sleep(Duration::from_millis(5));
         };
         // A rendezvous reply keeps the worker busy until we consume it.
-        assert!(start(&worker, &job).is_none());
+        assert!(start(&worker, &job, true).is_none());
         let rows = pending
+            .result
             .recv_timeout(end.saturating_duration_since(Instant::now()))
             .unwrap();
         assert!(rows
             .iter()
             .any(|row| row.text == message && row.freq.abs_diff(3070) <= 3));
+        let first = pending.passes.unwrap().try_recv().unwrap().1;
+        assert!(first.iter().all(|row| rows.contains(row)));
+        assert!(first.iter().any(|row| row.text == message));
     }
 
     #[test]
@@ -255,9 +376,54 @@ mod tests {
         assert!(!consecutive(stamp, next));
 
         let (tx, rx) = mpsc::sync_channel(0);
-        assert!(ready(&rx, FtxMode::Ft8, false, Duration::ZERO).is_none());
-        assert!(ready(&rx, FtxMode::Ft4, true, Duration::from_secs(1)).is_none());
-        drop(rx);
+        let mut pending = Pending {
+            result: rx,
+            passes: None,
+        };
+        assert!(ready(&pending, FtxMode::Ft8, Instant::now()).is_none());
+        pending.passes = Some(mpsc::sync_channel(1).1);
+        assert!(ready(
+            &pending,
+            FtxMode::Ft4,
+            Instant::now() - Duration::from_secs(1)
+        )
+        .is_none());
+        drop(pending);
         assert!(tx.send(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn partial_deep_uses_only_unaided_passes_completed_by_the_original_deadline() {
+        for (mode, ms) in [(FtxMode::Ft8, 550), (FtxMode::Ft4, 350)] {
+            let start = Instant::now() - Duration::from_secs(1);
+            let cutoff = start + Duration::from_millis(ms);
+            let (done, result) = mpsc::sync_channel(0);
+            let (tx, passes) = mpsc::sync_channel(6);
+            let pending = Pending {
+                result,
+                passes: Some(passes),
+            };
+            let row = |freq, ap| Raw {
+                freq,
+                ap,
+                snr: -16,
+                dt: 0.1,
+                text: "CQ KD0TST DM79".into(),
+            };
+            tx.send((
+                start,
+                vec![row(1100, 0), row(1300, 1), row(1200, Raw::NATIVE_HISTORY)],
+            ))
+            .unwrap();
+            tx.send((cutoff, vec![row(1400, 0), row(1500, 2)])).unwrap();
+            tx.send((cutoff + Duration::from_millis(1), vec![row(1600, 0)]))
+                .unwrap();
+            assert_eq!(
+                ready(&pending, mode, start),
+                Some(vec![row(1100, 0), row(1400, 0)])
+            );
+            drop(pending);
+            assert!(done.send(Vec::new()).is_err());
+        }
     }
 }

@@ -10,7 +10,7 @@ use crate::files::{self, simulate};
 use crate::local_log::{LocalLog, Update as LogUpdate};
 use crate::log_views;
 use crate::receive::{Period, Receiver as ReceiveIdentity, Reception};
-use crate::settings::{Origin, Settings, OPERATING_KEYS};
+use crate::settings::{DecoderChoice, Origin, Settings, OPERATING_KEYS};
 use crate::timer::{self, WorkItem};
 use crate::{fmt, sound, superhound};
 use qso_audio::{ExactPlayback, RxAudio, RxState, TxAudio};
@@ -304,7 +304,7 @@ struct DecodeJob {
     dx: String,
     dx_freq: Option<i32>,
     ctx: Jt9Context,
-    use_jt9: bool,
+    decoder: DecoderChoice,
     sfrx_generation: Option<u64>,
 }
 
@@ -379,7 +379,7 @@ pub struct Inner {
     pub phase: String,
     pub running: bool,
     pub decoder_in_use: String,
-    use_jt9: bool,
+    pub(crate) native_only: bool,
     pub transmitting: bool,
     pub tx_text: String,
     pub tuning: bool,
@@ -510,8 +510,7 @@ impl Inner {
             phase: "Stopped".into(),
             running: false,
             decoder_in_use: String::new(),
-            // WSJT-X's jt9 decodes when it's available (QSOSTUDIO_OWN_DECODER=1: our own only).
-            use_jt9: std::env::var_os("QSOSTUDIO_OWN_DECODER").is_none(),
+            native_only: std::env::var_os("QSOSTUDIO_OWN_DECODER").is_some(),
             transmitting: false,
             tx_text: String::new(),
             tuning: false,
@@ -1665,6 +1664,23 @@ impl Inner {
         self.reception.invalidate();
     }
 
+    pub(crate) fn decoder_choice(&self, mode: FtxMode) -> DecoderChoice {
+        if self.native_only || mode == FtxMode::Ft2 {
+            DecoderChoice::Native
+        } else {
+            self.s.decoder_choice
+        }
+    }
+
+    pub(crate) fn set_decoder_choice(&mut self, choice: DecoderChoice) {
+        if self.s.decoder_choice != choice {
+            self.s.decoder_choice = choice;
+            self.decoder_in_use.clear();
+            self.last_decode_ms = 0;
+            self.invalidate_receive();
+        }
+    }
+
     pub(crate) fn receive_identity(&self) -> ReceiveIdentity {
         ReceiveIdentity {
             mode: self.mode(),
@@ -1787,7 +1803,7 @@ impl Inner {
             dx: target.as_ref().map(|t| t.call.clone()).unwrap_or_default(),
             dx_freq: target.as_ref().map(|t| t.freq),
             ctx,
-            use_jt9: self.use_jt9,
+            decoder: self.decoder_choice(m),
             sfrx_generation: self.sfrx.as_ref().filter(|_| self.superfox_permitted(period)).map(|rx| rx.generation),
         };
         if self.decode_tx.try_send(job).is_err() {
@@ -1887,7 +1903,9 @@ impl Inner {
         self.last_decode_ms = ms;
         let name = match by {
             "jt9" => "WSJT-X (jt9)",
-            "own-late" => "QSO Studio (jt9 failed or ran late)",
+            "jtdx" => "JTDX CE",
+            "auto" => "WSJT-X + Native",
+            "own-late" => "Native (external decoder unavailable or late)",
             _ => "QSO Studio",
         };
         if name != self.decoder_in_use {
@@ -2855,6 +2873,7 @@ impl Inner {
             return;
         }
         self.s.mode = m.name().into();
+        self.decoder_in_use.clear();
         self.invalidate_receive();
         self.goals.reset_preference();
         self.save("mode");
@@ -4135,52 +4154,81 @@ fn grid4(g: &str) -> String {
     g.chars().take(4).collect::<String>().to_uppercase()
 }
 
-/// Decodes each period: WSJT-X's jt9 (if installed) and QSO Studio's own decoder side by side on
-/// the same audio, our own naming hashed calls jt9 shows as <...> and standing in if jt9 fails or
-/// runs late.
+/// Auto preserves the existing parallel pass. Explicit external choices only
+/// run a native fallback on failure or when the reply deadline approaches.
 fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
     std::thread::Builder::new()
         .name("decode".into())
         .spawn(move || {
             let mut decoders: HashMap<FtxMode, FtxDecoder> = HashMap::new();
-            let jt9 = Jt9Decoder::new().map(Arc::new);
+            let jt9 = std::sync::OnceLock::new();
+            let jtdx = std::sync::OnceLock::new();
             let deep_worker = deep::spawn(jobs.clone());
             for job in rx {
                 let stamp = job.stamp;
                 let t0 = Instant::now();
                 let period = stamp.period;
                 let m = period.receiver.mode;
-                let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
-                dec.set_ap(&job.me, &job.dx, job.dx_freq);
-
-                let external = jt9.as_ref().filter(|_| job.use_jt9 && m != FtxMode::Ft2);
-                let reply = external.and_then(|j| deep::start_external(j, &jobs, &job));
-                let initial_depth = if external.is_some() { job.depth.min(2) } else if job.deep { 2 } else { job.depth };
-                let mut raw = dec.decode(&job.samples, initial_depth);
-                if (external.is_some() || job.deep) && !raw.is_empty()
-                    && period.scout.is_none() && period.excluded.is_none()
-                {
-                    let early = stamp.to_decodes(&raw);
-                    let _ = jobs.send(Box::new(move |me| me.preview_decodes(stamp, early, qso_common::now())));
-                }
-                let pending = if job.deep { deep::start(&deep_worker, &job) } else { None };
-                let by = if let Some(rows) = reply.as_ref().and_then(|rx| deep::external_ready(rx, m, t0.elapsed())) {
-                    raw = Jt9Decoder::merge(&rows, &raw);
-                    "jt9"
-                } else if external.is_some() {
-                    "own-late"
-                } else {
-                    "own"
+                let program = match job.decoder {
+                    DecoderChoice::Native => None,
+                    DecoderChoice::Auto | DecoderChoice::Wsjtx => jt9.get_or_init(|| Jt9Decoder::new().map(Arc::new))
+                        .clone().map(deep::Program::Wsjtx),
+                    DecoderChoice::Jtdx => jtdx.get_or_init(|| qso_ftx::JtdxDecoder::new().map(Arc::new))
+                        .clone().map(deep::Program::Jtdx),
                 };
-                if let Some(extra) = pending.as_ref().and_then(|rx| {
-                    deep::ready(rx, m, external.is_none() && job.depth >= 3, t0.elapsed())
-                }) {
-                    raw = Jt9Decoder::merge(&raw, &extra);
-                }
+                let external = program.is_some();
+                let reply = program.and_then(|p| deep::start_external(p, &jobs, &job));
+                let explicit = matches!(job.decoder, DecoderChoice::Wsjtx | DecoderChoice::Jtdx);
+                let mut native = |depth| {
+                    let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
+                    dec.set_ap(&job.me, &job.dx, job.dx_freq);
+                    dec.decode(&job.samples, depth)
+                };
+                let mut history = Vec::new();
+                let mut pending = None;
+                let (raw, by) = if explicit && external {
+                    let (rows, success) = deep::standalone(reply.as_ref(), m, t0, || native(job.depth.min(2)));
+                    let name = if !success { "own-late" } else if job.decoder == DecoderChoice::Jtdx { "jtdx" } else { "jt9" };
+                    (rows, name)
+                } else {
+                    let initial_depth = if external { job.depth.min(2) } else if job.deep { 2 } else { job.depth };
+                    let mut raw = native(initial_depth);
+                    // A direct Deep request (e.g. a scout capture) may include history.
+                    // Never include those rows in previews, sequencing or reporting.
+                    history = deep::take_history(&mut raw);
+                    if (external || job.deep) && !raw.is_empty()
+                        && period.scout.is_none() && period.excluded.is_none()
+                    {
+                        let early = stamp.to_decodes(&raw);
+                        let _ = jobs.send(Box::new(move |me| me.preview_decodes(stamp, early, qso_common::now())));
+                    }
+                    if job.deep {
+                        pending = deep::start(&deep_worker, &job, !external && job.depth >= 3);
+                    }
+                    let by = if let Some(rows) = reply.as_ref().and_then(|rx| deep::external_ready(rx, m, t0.elapsed())) {
+                        raw = Jt9Decoder::merge(&rows, &raw);
+                        "auto"
+                    } else if external || explicit {
+                        "own-late"
+                    } else {
+                        "own"
+                    };
+                    if let Some(mut extra) = pending.as_ref().and_then(|rx| deep::ready(rx, m, t0)) {
+                        history.extend(deep::take_history(&mut extra));
+                        raw = Jt9Decoder::merge(&raw, &extra);
+                    }
+                    (raw, by)
+                };
                 let ms = t0.elapsed().as_millis() as i64;
                 let decodes = stamp.to_decodes(&raw);
                 let audio = job.sfrx_generation.map(|generation| (generation, job.samples));
-                let _ = jobs.send(Box::new(move |me: &mut Inner| me.decoded(stamp, decodes, ms, by, qso_common::now(), audio)));
+                let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                    let now = qso_common::now();
+                    me.decoded(stamp, decodes, ms, by, now, audio);
+                    if !history.is_empty() {
+                        me.late_decodes(stamp, deep::Source::Native, history, now);
+                    }
+                }));
                 drop(pending);
                 drop(reply);
             }
@@ -4217,6 +4265,37 @@ mod tests {
             return false;
         }
         true
+    }
+
+    #[test]
+    fn decoder_selection_is_local_and_invalidates_pending_audio() {
+        if !in_simulated_child("core::tests::decoder_selection_is_local_and_invalidates_pending_audio") {
+            return;
+        }
+        let (jobs, _posted) = mpsc::channel();
+        let (tx, _decode) = mpsc::sync_channel(1);
+        let (settings, origin) = Settings::load();
+        let mut station = Inner::new(settings, origin, jobs, tx);
+        station.native_only = false;
+        let stamp = station.decode_stamp(5, FtxMode::Ft8);
+        assert!(!station.web_perform("set", Some("decoderChoice=unknown")).ok);
+        assert_eq!(station.s.decoder_choice, DecoderChoice::Auto);
+        for (key, choice) in [
+            ("jtdx", DecoderChoice::Jtdx), ("wsjtx", DecoderChoice::Wsjtx),
+            ("native", DecoderChoice::Native), ("auto", DecoderChoice::Auto),
+        ] {
+            let kv = format!("decoderChoice={key}");
+            assert!(station.web_perform("set", Some(&kv)).ok);
+            assert_eq!(station.decoder_choice(FtxMode::Ft8), choice);
+            assert_eq!(station.decoder_choice(FtxMode::Ft4), choice);
+            assert_eq!(station.decoder_choice(FtxMode::Ft2), DecoderChoice::Native);
+        }
+        assert!(!station.reception.pending(&stamp.period, station.receive_identity()));
+        station.native_only = true;
+        assert_eq!(station.decoder_choice(FtxMode::Ft8), DecoderChoice::Native);
+        station.running = true;
+        assert!(!station.web_perform("set", Some("decoderChoice=jtdx")).ok);
+        assert_eq!(station.s.decoder_choice, DecoderChoice::Auto);
     }
 
     #[test]
@@ -5337,6 +5416,19 @@ mod tests {
         let preview = me.preview_rows(now);
         assert_eq!(preview.len(), 3);
         assert_eq!(preview[0].message, "CQ TEST KD0TST DM79");
+        // A history match returned before the deadline must still take
+        // exactly the same read-only path as a late match.
+        let guided = row("K1ABC KD0TST R-08", 1460, qso_ftx::Raw::NATIVE_HISTORY);
+        let mut batch = vec![extra.clone(), guided.clone()];
+        let display = deep::take_history(&mut batch);
+        assert_eq!(batch, vec![extra.clone()]);
+        assert_eq!(display, vec![guided.clone()]);
+        me.late_decodes(stamp, deep::Source::Jt9, display.clone(), now);
+        assert_eq!(me.preview_rows(now).len(), 3);
+        me.late_decodes(stamp, deep::Source::Native, display, now);
+        let preview = me.preview_rows(now);
+        assert_eq!(preview.len(), 4);
+        assert!(preview.iter().any(|row| row.message == guided.text));
         assert!(preview.iter().all(|row| row.decode.is_none()));
         assert!(me.preview_is_late());
         assert!(!me.grid_cache.contains_key("KD0TST"));

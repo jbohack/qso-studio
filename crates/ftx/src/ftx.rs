@@ -3,8 +3,10 @@
 
 use std::ffi::{CStr, CString};
 use std::hash::{Hash, Hasher};
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::time::Instant;
 
 use qso_common::{Bands, Calls, FtxMode};
 
@@ -97,6 +99,42 @@ pub struct Raw {
     pub ap: i32,
 }
 
+impl Raw {
+    /// Native Deep result guided by a recent transmitter. Never sequence it.
+    /// External decoders use their own AP numbering.
+    pub const NATIVE_HISTORY: i32 = ffi::QS_AP_HISTORY;
+}
+
+type PassSender = SyncSender<(Instant, Vec<Raw>)>;
+
+fn raw_rows(rows: &[ffi::qs_decode_t], frequency_scale: f32) -> Vec<Raw> {
+    rows.iter()
+        .map(|r| Raw {
+            text: trim_ws(&text_of(&r.text)).to_string(),
+            freq: (r.freq_hz * frequency_scale).round() as i32,
+            dt: r.dt as f64,
+            snr: r.snr,
+            ap: r.ap,
+        })
+        .collect()
+}
+
+unsafe extern "C" fn report_pass(
+    context: *mut c_void,
+    rows: *const ffi::qs_decode_t,
+    count: c_int,
+) {
+    // SAFETY: decode_native lends its sender to this synchronous callback.
+    // The C decoder has joined all measurement workers and passes a nonempty
+    // slice of the output array. Copy it before C resumes the search.
+    let sender = unsafe { &*context.cast::<PassSender>() };
+    let batch = raw_rows(
+        unsafe { std::slice::from_raw_parts(rows, count as usize) },
+        1.0,
+    );
+    let _ = sender.try_send((Instant::now(), batch));
+}
+
 /// Trims whitespace at both ends: spaces and tabs (not line breaks).
 pub(crate) fn trim_ws(s: &str) -> &str {
     s.trim_matches(|c: char| {
@@ -170,7 +208,7 @@ impl FtxDecoder {
         decoder
     }
 
-    /// Clears FT8 signal tracks after skipped periods or a change of receive source.
+    /// Clears FT8/FT4 signal tracks after skipped periods or a change of receive source.
     pub fn clear_history(&mut self) {
         if let Decoder::Native(d) = &mut self.decoder {
             // SAFETY: valid decoder reached through an exclusive reference.
@@ -179,10 +217,20 @@ impl FtxDecoder {
     }
 
     /// 12000 Hz audio from the start of the period. Depth 1–3.
+    /// Rows marked [Raw::NATIVE_HISTORY] are for display only.
     pub fn decode(&mut self, samples: &[f32], depth: i32) -> Vec<Raw> {
         match &mut self.decoder {
             Decoder::Native(d) => d.decode_with_frequency_scale(samples, depth, 1.0),
             Decoder::Ft2(d) => d.decode(samples, depth),
+        }
+    }
+
+    /// Run Deep and offer completed FT8/FT4 passes without blocking the
+    /// decoder. The return value includes all rows, even if the channel filled.
+    pub fn decode_deep(&mut self, samples: &[f32], passes: &PassSender) -> Vec<Raw> {
+        match &mut self.decoder {
+            Decoder::Native(d) => d.decode_native(samples, 3, 1.0, Some(passes)),
+            Decoder::Ft2(d) => d.decode(samples, 3),
         }
     }
 }
@@ -224,29 +272,45 @@ impl NativeDecoder {
         depth: i32,
         frequency_scale: f32,
     ) -> Vec<Raw> {
+        self.decode_native(samples, depth, frequency_scale, None)
+    }
+
+    fn decode_native(
+        &mut self,
+        samples: &[f32],
+        depth: i32,
+        frequency_scale: f32,
+        passes: Option<&PassSender>,
+    ) -> Vec<Raw> {
         let mut out = vec![ffi::qs_decode_t::default(); 200];
         let n = samples.len().min(i32::MAX as usize) as i32;
         // SAFETY: valid decoder; `samples` has `n` floats and `out` has room for `out.len()`.
+        // The sender outlives every synchronous callback and is only read via context.
         let k = unsafe {
-            ffi::qs_decode(
-                self.ptr,
-                samples.as_ptr(),
-                n,
-                depth,
-                out.as_mut_ptr(),
-                out.len() as i32,
-            )
+            let capacity = out.len() as i32;
+            if let Some(sender) = passes {
+                ffi::qs_decode_with_progress(
+                    self.ptr,
+                    samples.as_ptr(),
+                    n,
+                    depth,
+                    out.as_mut_ptr(),
+                    capacity,
+                    report_pass,
+                    std::ptr::from_ref(sender).cast_mut().cast(),
+                )
+            } else {
+                ffi::qs_decode(
+                    self.ptr,
+                    samples.as_ptr(),
+                    n,
+                    depth,
+                    out.as_mut_ptr(),
+                    capacity,
+                )
+            }
         };
-        out.iter()
-            .take(k.max(0) as usize)
-            .map(|r| Raw {
-                text: trim_ws(&text_of(&r.text)).to_string(),
-                freq: (r.freq_hz * frequency_scale).round() as i32,
-                dt: r.dt as f64,
-                snr: r.snr,
-                ap: r.ap,
-            })
-            .collect()
+        raw_rows(&out[..k.max(0) as usize], frequency_scale)
     }
 }
 
