@@ -5,6 +5,7 @@
 mod recordings;
 use recordings::{fixtures, load_wav};
 
+use qso_ftx::diag::Prober;
 use qso_ftx::{FtxDecoder, FtxEncoder, FtxMode, JT9Decoder, Raw};
 
 /// A message without its hashed calls: how they show depends on the calls heard before (the
@@ -15,50 +16,12 @@ fn key(text: &str) -> Vec<&str> {
         .collect()
 }
 
-// The reference list is incomplete. Check extra messages at the reported time
-// and frequency on the original audio, before any signal subtraction.
-fn supported_by_audio(samples: &[f32], row: &Raw) -> bool {
-    let Some((tones, _)) = FtxEncoder::tones(&row.text, FtxMode::Ft8) else {
-        return false;
-    };
-    const SYMBOL: usize = 1920;
-    let start = ((row.dt + 0.5) * 12_000.0).round() as isize;
-    let mut expected = [0.0; 2];
-    let mut other = [0.0; 2];
-    let mut used = [0; 2];
-    for (i, &tone) in tones.iter().enumerate() {
-        let offset = start + (i * SYMBOL) as isize;
-        if offset < 0 || offset as usize + SYMBOL > samples.len() {
-            continue;
-        }
-        let block = &samples[offset as usize..][..SYMBOL];
-        let group = usize::from(i % 36 >= 7); // separate sync and data symbols
-        used[group] += 1;
-        for bin in 0..8 {
-            // Goertzel power at each of the eight possible FT8 tones.
-            let hz = f64::from(row.freq) + 6.25 * f64::from(bin);
-            let coeff = 2.0 * (std::f64::consts::TAU * hz / 12_000.0).cos();
-            let (mut a, mut b) = (0.0, 0.0);
-            for &sample in block {
-                (a, b) = (f64::from(sample) + coeff * a - b, a);
-            }
-            let power = a * a + b * b - coeff * a * b;
-            if bin == tone {
-                expected[group] += power;
-            } else {
-                other[group] += power;
-            }
-        }
-    }
-    // Require twice the mean power of the other seven tones in both groups.
-    used[0] >= 16 && used[1] >= 44 && (0..2).all(|i| expected[i] > 2.0 * other[i] / 7.0)
-}
-
 #[test]
 fn decodes_recordings_like_wsjtx() {
     let fx = fixtures();
     assert_eq!(fx.len(), 9);
     let mut dec = FtxDecoder::new(FtxMode::Ft8);
+    let mut prober = Prober::new(FtxMode::Ft8).expect("prober");
     let (mut total, mut found, mut extra, mut unsupported) = (0, 0, 0, 0);
     for (wav, refs) in &fx {
         let samples = load_wav(wav);
@@ -103,19 +66,23 @@ fn decodes_recordings_like_wsjtx() {
                 assert_eq!(g.ap, 0);
             }
         }
-        // Keep the allowance for unexplained extras. Exempt only messages
-        // backed by the original tones and repeated by a fresh Deep search.
-        let mut deep = None;
+        // WSJT-X's list is incomplete. Exempt an extra message only when its
+        // whole codeword, sync and data tones, stands out in the original audio.
+        prober.load(&samples);
         for g in got
             .iter()
             .filter(|g| !refs.iter().any(|r| key(&r.text) == key(&g.text)))
         {
-            let rows = deep.get_or_insert_with(|| FtxDecoder::new(FtxMode::Ft8).decode(&samples, 3));
-            let repeated = rows
-                .iter()
-                .any(|r| r.ap == 0 && r.text == g.text && r.freq.abs_diff(g.freq) <= 5);
-            if !repeated || !supported_by_audio(&samples, g) {
+            let supported = prober
+                .probe(&g.text, g.freq as f32, 5.0)
+                .is_some_and(|p| p.sync_contrast >= 2.0 && p.data_contrast >= 2.0);
+            if !supported {
                 unsupported += 1;
+                eprintln!(
+                    "{}: unconfirmed at {} Hz",
+                    wav.file_name().unwrap().to_string_lossy(),
+                    g.freq
+                );
             }
             extra += 1;
         }
@@ -125,7 +92,24 @@ fn decodes_recordings_like_wsjtx() {
     }
     eprintln!("found {found} of WSJT-X's {total} distinct decodes, {extra} more, {unsupported} unconfirmed");
     assert!(found * 100 >= total * 95, "found {found} of {total}");
-    assert!(unsupported <= 5, "{unsupported} of {extra} extras unconfirmed");
+    assert!(unsupported <= 2, "{unsupported} of {extra} extras lack audio support");
+}
+
+#[test]
+fn normal_ft8_limits_rescans_to_busy_periods() {
+    let fx = fixtures();
+    let mode = FtxMode::Ft8;
+    let cutoff = (mode.decode_at() * 12_000.0) as usize;
+    for (index, busy) in [(0, false), (5, true)] {
+        let samples = load_wav(&fx[index].0);
+        let (rows, trace) = FtxDecoder::new(mode).decode_traced(&samples[..cutoff], 2);
+        assert!(rows.iter().all(|r| r.ap == 0));
+        // Normal runs two passes, plus one rescan of a busy period's residual.
+        assert!(trace.iter().all(|c| c.pass <= 2 && c.kind == 0));
+        let rescan = trace.iter().filter(|c| c.pass == 2).count();
+        assert_eq!(rescan > 0, busy, "fixture {index}");
+        assert!(rescan <= 120, "fixture {index}: {rescan} rescan candidates");
+    }
 }
 
 #[test]
