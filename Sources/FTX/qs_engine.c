@@ -350,38 +350,26 @@ void qs_decoder_free(qs_decoder_t* d)
 
 // MARK: - SNR and DT (WSJT-X conventions)
 //
-// Signal: the power in each symbol's own tone, from a symbol-long DFT at the exact tone frequency
-// (time and frequency refined around the candidate). Noise: WSJT-X's baseline, a 5th-degree
-// polynomial through the lowest 10% of the slot's average spectrum in each tenth of 200-3000 Hz.
-// SNR is referred to 2500 Hz.
-
+// Estimate noise once on the original slot. Subsequent passes can measure a
+// signal on the residual without treating the removed tracks as quieter noise.
 typedef struct { double coef[6]; double i0, span, df; int ok; } qs_base_t;
+typedef struct { qs_base_t legacy, ft8; } qs_noise_t;
 
 static int cmp_float(const void* a, const void* b) { float x = *(const float*)a, y = *(const float*)b; return x < y ? -1 : x > y; }
 
-static void rect_baseline(const float* x, int n, int nsym, int sample_rate, float fa, float fb, qs_base_t* b)
+// Fit the lower envelope in dB across ten frequency segments. The FT8
+// report uses a quartic. Retain the original quintic for cancellation,
+// FT4 and FT2, whose thresholds were tuned with that estimate.
+static void fit_baseline(double* spec, int nb, double df, int fa, int fb, int terms, qs_base_t* b)
 {
-    memset(b, 0, sizeof(*b));
-    int nb = nsym / 2 + 1;
-    double* spec = calloc(nb, sizeof(double));
-    kiss_fftr_cfg cfg = kiss_fftr_alloc(nsym, 0, NULL, NULL);
-    kiss_fft_cpx* out = malloc(sizeof(kiss_fft_cpx) * nb);
-    float* in = malloc(sizeof(float) * nsym);
     float* tmp = malloc(sizeof(float) * nb);
     double* xs = malloc(sizeof(double) * nb);
     double* ys = malloc(sizeof(double) * nb);
-    if (!spec || !cfg || !out || !in || !tmp || !xs || !ys) goto done;
-    int frames = 0;
-    for (int pos = 0; pos + nsym <= n; pos += nsym, ++frames) {
-        memcpy(in, x + pos, sizeof(float) * nsym);
-        kiss_fftr(cfg, in, out);
-        for (int k = 0; k < nb; ++k) spec[k] += (double)out[k].r * out[k].r + (double)out[k].i * out[k].i;
-    }
-    if (frames == 0) goto done;
-    b->df = (double)sample_rate / nsym;
+    if (!tmp || !xs || !ys) goto done;
+    b->df = df;
     int ia = (int)(fa / b->df), ib = (int)(fb / b->df);
     if (ib > nb - 1) ib = nb - 1;
-    for (int k = ia; k <= ib; ++k) spec[k] = 10 * log10(spec[k] / frames + 1e-30);
+    for (int k = ia; k <= ib; ++k) spec[k] = 10 * log10(spec[k] + 1e-30);
     int len = (ib - ia + 1) / 10, m = 0;
     if (len < 4) goto done;
     b->i0 = (ia + ib) / 2.0;
@@ -394,33 +382,117 @@ static void rect_baseline(const float* x, int n, int nsym, int sample_rate, floa
         for (int i = ja; i < ja + len; ++i)
             if (spec[i] <= base) { xs[m] = (i - b->i0) / b->span; ys[m] = spec[i]; m++; }
     }
-    enum { T = 6 };
-    double A[T][T + 1];
+    enum { MAX_TERMS = 6 };
+    double A[MAX_TERMS][MAX_TERMS + 1];
     memset(A, 0, sizeof(A));
     for (int k = 0; k < m; ++k) {
-        double pw[T]; pw[0] = 1;
-        for (int j = 1; j < T; ++j) pw[j] = pw[j - 1] * xs[k];
-        for (int r = 0; r < T; ++r) { for (int c = 0; c < T; ++c) A[r][c] += pw[r] * pw[c]; A[r][T] += pw[r] * ys[k]; }
-    }
-    for (int col = 0; col < T; ++col) {
-        int piv = col;
-        for (int r = col + 1; r < T; ++r) if (fabs(A[r][col]) > fabs(A[piv][col])) piv = r;
-        for (int c = 0; c <= T; ++c) { double t = A[col][c]; A[col][c] = A[piv][c]; A[piv][c] = t; }
-        if (fabs(A[col][col]) < 1e-12) goto done;
-        for (int r = 0; r < T; ++r) if (r != col) {
-            double f = A[r][col] / A[col][col];
-            for (int c = col; c <= T; ++c) A[r][c] -= f * A[col][c];
+        double pw[MAX_TERMS]; pw[0] = 1;
+        for (int j = 1; j < terms; ++j) pw[j] = pw[j - 1] * xs[k];
+        for (int r = 0; r < terms; ++r) {
+            for (int c = 0; c < terms; ++c) A[r][c] += pw[r] * pw[c];
+            A[r][terms] += pw[r] * ys[k];
         }
     }
-    for (int j = 0; j < T; ++j) b->coef[j] = A[j][T] / A[j][j];
+    for (int col = 0; col < terms; ++col) {
+        int piv = col;
+        for (int r = col + 1; r < terms; ++r) if (fabs(A[r][col]) > fabs(A[piv][col])) piv = r;
+        for (int c = 0; c <= terms; ++c) { double t = A[col][c]; A[col][c] = A[piv][c]; A[piv][c] = t; }
+        if (fabs(A[col][col]) < 1e-12) goto done;
+        for (int r = 0; r < terms; ++r) if (r != col) {
+            double f = A[r][col] / A[col][col];
+            for (int c = col; c <= terms; ++c) A[r][c] -= f * A[col][c];
+        }
+    }
+    for (int j = 0; j < terms; ++j) b->coef[j] = A[j][terms] / A[j][j];
     b->ok = 1;
 done:
-    free(spec); free(out); free(in); free(tmp); free(xs); free(ys);
+    free(tmp); free(xs); free(ys);
+}
+
+static void rect_baseline(const float* x, int n, int nsym, int sample_rate, qs_base_t* b)
+{
+    int nb = nsym / 2 + 1;
+    double* spec = calloc(nb, sizeof(double));
+    kiss_fftr_cfg cfg = kiss_fftr_alloc(nsym, 0, NULL, NULL);
+    kiss_fft_cpx* out = malloc(sizeof(kiss_fft_cpx) * nb);
+    float* in = malloc(sizeof(float) * nsym);
+    if (!spec || !cfg || !out || !in) goto done;
+    int frames = 0;
+    for (int pos = 0; pos + nsym <= n; pos += nsym, ++frames) {
+        memcpy(in, x + pos, sizeof(float) * nsym);
+        kiss_fftr(cfg, in, out);
+        for (int k = 0; k < nb; ++k) spec[k] += (double)out[k].r * out[k].r + (double)out[k].i * out[k].i;
+    }
+    if (frames > 0) {
+        for (int k = 0; k < nb; ++k) spec[k] /= frames;
+        fit_baseline(spec, nb, (double)sample_rate / nsym, 200, 3000, 6, b);
+    }
+done:
+    free(spec); free(out); free(in);
     if (cfg) kiss_fftr_free(cfg);
+}
+
+static bool ft8_stopband(const double* spec, int edge, int direction)
+{
+    enum { BINS = 96 };  // 300 Hz at 3.125 Hz per bin
+    float outer[BINS], inner[BINS];
+    for (int i = 0; i < BINS; ++i) {
+        outer[i] = (float)spec[edge + direction * i];
+        inner[i] = (float)spec[edge + direction * (i + BINS)];
+    }
+    qsort(outer, BINS, sizeof(float), cmp_float);
+    qsort(inner, BINS, sizeof(float), cmp_float);
+    return outer[BINS / 10] * 16 < inner[BINS / 10];
+}
+
+// Use the monitor's 3840-point FFT scratch before the search workers start.
+// A four-term Nuttall window suppresses leakage into the quiet bins. Half-
+// overlapping frames give one 3.125 Hz spectrum per symbol.
+static void ft8_baseline(monitor_t* mon, const float* x, int n, qs_base_t* b)
+{
+    const int size = mon->nfft, hop = mon->block_size, nb = size / 2 + 1;
+    if (n < size || size != 3840) return;
+    double* spec = calloc(nb, sizeof(double));
+    float* window = malloc(sizeof(float) * size);
+    if (!spec || !window) goto done;
+    double energy = 0;
+    for (int i = 0; i < size; ++i) {
+        double t = 2 * M_PI * i / size;
+        window[i] = (float)(0.355768 - 0.487396 * cos(t) + 0.144232 * cos(2 * t) - 0.012604 * cos(3 * t));
+        energy += (double)window[i] * window[i];
+    }
+    int frames = 0;
+    for (int pos = 0; pos + size <= n; pos += hop, ++frames) {
+        for (int i = 0; i < size; ++i) mon->timedata[i] = x[pos + i] * window[i];
+        kiss_fftr(mon->fft_cfg, mon->timedata, mon->freqdata);
+        for (int k = 0; k < nb; ++k) {
+            kiss_fft_cpx v = mon->freqdata[k];
+            spec[k] += (double)v.r * v.r + (double)v.i * v.i;
+        }
+    }
+    // Match the noise power of the rectangular, one-symbol tone DFT.
+    double scale = hop / (frames * energy);
+    for (int k = 0; k < nb; ++k) spec[k] *= scale;
+
+    // A receiver filter skirt can dominate the lowest tenth of an edge
+    // segment and bend the fit even in the middle of the passband. Discard
+    // an edge if its quiet bins are over 12 dB below the next segment.
+    int low = 100, high = 3100;
+    double df = 12000.0 / size;
+    if (ft8_stopband(spec, (int)(low / df), 1)) low += 300;
+    if (ft8_stopband(spec, (int)(high / df), -1)) high -= 300;
+    fit_baseline(spec, nb, df, low, high, 5, b);
+
+    // The lowest tenth of averaged white-noise bins is about 1.75
+    // standard deviations below the mean. Convert that bias to dB.
+    b->coef[0] += 1.75 * (10.0 / log(10.0)) / sqrt((double)frames);
+done:
+    free(spec); free(window);
 }
 
 static double baseline_power(const qs_base_t* b, double f)
 {
+    if (!b->ok) return 0;
     double x = (f / b->df - b->i0) / b->span, y = 0, p = 1;
     if (x < -0.5) x = -0.5;
     if (x > 0.5) x = 0.5;
@@ -474,8 +546,17 @@ static double tone_power(const float* x, int n, int start, double f0, const uint
     return count ? sum / count : 0;
 }
 
-/// SNR (2500 Hz) and DT for a decode. The center is the estimated start in seconds.
-static void measure(int protocol, const float* x, int n, const qs_base_t* base, const ftx_message_t* msg,
+static int rounded_snr(double ratio, double spacing, double offset)
+{
+    if (!(ratio > 0)) return -24;
+    double v = 10.0 * log10(ratio) + 10.0 * log10(spacing / 2500.0) + offset + QS_SNR_OFFSET;
+    if (v < -24) v = -24;
+    if (v > 49) v = 49;
+    return (int)lround(v);
+}
+
+/// Write the reported SNR and DT and return the independent cancellation score.
+static int measure(int protocol, const float* x, int n, const qs_noise_t* base, const ftx_message_t* msg,
                     double center, double f0, int* snr, float* dt, int* startOut, double* freqOut, uint8_t* tones)
 {
     int ft4 = uses_ft4(protocol);
@@ -509,15 +590,20 @@ static void measure(int protocol, const float* x, int n, const qs_base_t* base, 
     *dt = (float)((double)bestStart / sample_rate - 0.5);    // DT 0: the signal starts 0.5 s in (as jt9)
     *startOut = bestStart;
     *freqOut = bestF;
-    double noise = base && base->ok ? baseline_power(base, bestF + spacing * (ft4 ? 1.5 : 3.5)) : 0;
-    if (noise <= 0) { *snr = -24; return; }
-    // Calibrated against WSJT-X 3.x on live 40 m audio (23 decodes, rms 2.1 dB): WSJT-X's own
-    // normalization behaves like half the measured (signal + noise) / noise ratio.
-    double ratio = 0.5 * bestP / noise - 1.0;
-    double v = ratio > 0 ? 10.0 * log10(ratio) + 10.0 * log10(spacing / 2500.0) + 8.2 + QS_SNR_OFFSET : -24;
-    if (v < -24) v = -24;
-    if (v > 49) v = 49;
-    *snr = (int)lround(v);
+    double center_hz = bestF + spacing * (ft4 ? 1.5 : 3.5);
+    double noise = baseline_power(&base->legacy, center_hz);
+    // Preserve the score used to select Deep overlap tracks and subtraction
+    // windows. FT4 and FT2 also still report this value.
+    int legacy = noise > 0 ? rounded_snr(0.5 * bestP / noise - 1.0, spacing, 8.2) : -24;
+    if (ft4) {
+        *snr = legacy;
+    } else {
+        // Each DFT bin contains signal plus one bin of noise. Remove that
+        // noise before referring the remaining power to a 2500 Hz bandwidth.
+        noise = baseline_power(&base->ft8, bestF);
+        *snr = noise > 0 ? rounded_snr(bestP / noise - 1.0, spacing, 0) : -24;
+    }
+    return legacy;
 }
 
 
@@ -734,7 +820,7 @@ typedef struct {
     float osd_dmin;
     double drift_midpoint, demod_start;
     ftx_message_t msg;
-    int start;
+    int start, cancellation_snr;
     double freq;
     uint8_t tones[QS_FT4_TONES];
     qs_decode_t* output;
@@ -1034,7 +1120,7 @@ enum { MAX_CANDIDATES = 700 };
 typedef struct {
     const cand_ctx_t* ctx;
     const float* samples;
-    const qs_base_t* base;
+    const qs_noise_t* base;
     int n, count, nw;
     int index[MAX_CANDIDATES];
 } measure_pass_t;
@@ -1061,8 +1147,8 @@ static void measure_worker(void* p, size_t w)
             // FT4's tone list includes a ramp symbol, so its start bias is smaller.
             t0 -= QS_DT_BIAS * (uses_ft4(protocol) ? 0.3 : 1.0);
         }
-        measure(protocol, pass->samples, pass->n, pass->base, &sig->msg, t0, f0,
-                &r->snr, &r->dt, &sig->start, &sig->freq, sig->tones);
+        sig->cancellation_snr = measure(protocol, pass->samples, pass->n, pass->base, &sig->msg,
+                                        t0, f0, &r->snr, &r->dt, &sig->start, &sig->freq, sig->tones);
         if ((protocol == QS_FT2 || (protocol == QS_FT4 && pass->ctx->depth >= 3)) && pass->ctx->d->steps)
             sig->freq = ft4_refine_frequency(pass->samples, pass->n, sig->start, sig->freq, receive_clock(protocol),
                                             sig->tones, pass->ctx->d->steps);
@@ -1195,7 +1281,7 @@ static int select_aligned_overlaps(const monitor_t* mon, const ftx_candidate_t* 
 // In the first FT8 retry, history only suggests where to listen. Each result still comes from the
 // current audio with an unassisted LDPC/CRC or OSD decode. Checking the full
 // transmitting callsign and physical track further constrains false decodes.
-static int history_decode(qs_decoder_t* d, const float* samples, int n, const qs_base_t* base,
+static int history_decode(qs_decoder_t* d, const float* samples, int n, const qs_noise_t* base,
                           int iters, qs_decode_t* out, int found, int max_out)
 {
     int tries = 0;
@@ -1258,7 +1344,7 @@ static int history_decode(qs_decoder_t* d, const float* samples, int n, const qs
 
 // Only the Deep display can use these AP results. They are never subtracted,
 // put back into history, published as a pass, or added to the callsign cache.
-static int guided_decode(qs_decoder_t* d, const float* samples, int n, const qs_base_t* base,
+static int guided_decode(qs_decoder_t* d, const float* samples, int n, const qs_noise_t* base,
                          qs_decode_t* out, int found, int max_out)
 {
     qs_once(&g_osd_once, osd_settings);
@@ -1358,8 +1444,10 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
     if (!work || !cands || !res) { free(work); free(cands); free(res); return 0; }
     memcpy(work, samples, sizeof(float) * n);
 
-    qs_base_t base;
-    rect_baseline(samples, n, nsym, sample_rate, 200, 3000, &base);
+    qs_noise_t base = { 0 };
+    if (ft4 || (depth >= 3 && d->demod))
+        rect_baseline(samples, n, nsym, sample_rate, &base.legacy);
+    if (d->protocol == QS_FT8) ft8_baseline(mon, samples, n, &base.ft8);
 
     const int use_history = d->protocol != QS_FT2 && d->demod;
     if (use_history) ++d->history_slot;
@@ -1513,12 +1601,12 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
                 // A flat reference would remove unrelated energy along a drifting track.
                 if (sig->drift_midpoint) continue;
                 bool unaided_ft8 = retry && !sig->ap && !sig->osd && sig->output;
-                if (unaided_ft8 && sig->output->snr >= -12 && pass == 0 && ntracks < MAX_OVERLAP_TRACKS)
+                if (unaided_ft8 && sig->cancellation_snr >= -12 && pass == 0 && ntracks < MAX_OVERLAP_TRACKS)
                     tracks[ntracks++] = *sig;
                 int window = ft4 ? 700 : 2000;
                 // Use a short amplitude fit only for the strongest signals.
                 // On weaker tracks it can also remove a nearby station.
-                if (unaided_ft8 && sig->output->snr >= -6)
+                if (unaided_ft8 && sig->cancellation_snr >= -6)
                     window = 3 * nsym / 4;
                 // FT2 has half the samples per symbol. Average over two symbols
                 // for weaker tracks so the fit follows less of a neighbor's energy.

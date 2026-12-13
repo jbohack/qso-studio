@@ -255,8 +255,8 @@ fn round_trip() {
                 g.freq
             );
             assert!(g.dt.abs() <= 0.2, "{mode}: {m} dt {}", g.dt);
-            // On white noise the engine reads a few dB high (its baseline is the quietest bins).
-            assert!((-16..=0).contains(&g.snr), "{mode}: {m} snr {}", g.snr);
+            let expected = if mode == FtxMode::Ft8 { -13..=-11 } else { -16..=0 };
+            assert!(expected.contains(&g.snr), "{mode}: {m} snr {}", g.snr);
         }
     }
 }

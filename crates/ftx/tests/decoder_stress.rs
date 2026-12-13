@@ -153,6 +153,106 @@ fn synthesize(mode: FtxMode, signals: &[Signal], rng: &mut Rng) -> Vec<f32> {
 }
 
 #[test]
+fn ft8_snr_tracks_known_power_in_2500_hz() {
+    let mode = FtxMode::Ft8;
+    let mut decoder = FtxDecoder::new(mode);
+    let mut rng = Rng(421);
+    for (hz, snr) in [
+        (412.0, -5),
+        (869.0, -15),
+        (1284.0, -20),
+        (1702.0, 5),
+        (2119.0, -10),
+        (2652.0, 0),
+    ] {
+        let signal = Signal {
+            message: "CQ KD0TST DM79",
+            snr,
+            hz,
+            dt: 0.0,
+            fade_phase: None,
+            drift: 0.0,
+        };
+        let samples = synthesize(mode, &[signal], &mut rng);
+        let rows = decoder.decode(&samples, 2);
+        let row = rows
+            .iter()
+            .find(|r| r.text == signal.message)
+            .expect("FT8 signal");
+        assert!(
+            (row.snr - snr).abs() <= 1,
+            "{hz} Hz, expected {snr} dB, got {row:?}"
+        );
+    }
+}
+
+fn calibration_signals(frequencies: [f64; 4]) -> Vec<Signal> {
+    MESSAGE_PAIRS
+        .iter()
+        .zip(frequencies)
+        .map(|(&(message, _), hz)| Signal {
+            message,
+            hz,
+            snr: -10,
+            dt: 0.0,
+            fade_phase: None,
+            drift: 0.0,
+        })
+        .collect()
+}
+
+#[test]
+fn ft8_snr_follows_the_local_noise_floor() {
+    let mode = FtxMode::Ft8;
+    let sent = calibration_signals([375.0, 1143.0, 1790.0, 2750.0]);
+    let mut samples = synthesize(mode, &sent, &mut Rng(916));
+    // A first difference attenuates the low end of the band by over 15 dB.
+    // Filtering both signal and noise preserves the SNR local to each track.
+    for i in (1..samples.len()).rev() {
+        samples[i] -= samples[i - 1];
+    }
+    for depth in [1, 2, 3] {
+        let rows = FtxDecoder::new(mode).decode(&samples, depth);
+        for signal in &sent {
+            let row = rows
+                .iter()
+                .find(|r| r.text == signal.message)
+                .expect("FT8 signal");
+            assert!((row.snr - signal.snr).abs() <= 2, "depth {depth}, {row:?}");
+        }
+    }
+}
+
+#[test]
+fn ft8_snr_rejects_receiver_filter_skirts() {
+    let mode = FtxMode::Ft8;
+    let sent = calibration_signals([412.0, 869.0, 1702.0, 2652.0]);
+    let samples = synthesize(mode, &sent, &mut Rng(721));
+    // A windowed sinc bandpass with flat gain at all four signals and
+    // sharp cuts inside the decoder's 100–3100 Hz search range.
+    let taps: Vec<_> = (-120..=120)
+        .map(|i| {
+            let t = TAU * f64::from(i) / SAMPLE_RATE;
+            let sinc = |hz: f64| if i == 0 { hz } else { (hz * t).sin() / t };
+            let window = 0.5 + 0.5 * (TAU * f64::from(i) / 240.0).cos();
+            (2.0 * (sinc(2850.0) - sinc(275.0)) * window / SAMPLE_RATE) as f32
+        })
+        .collect();
+    let filtered: Vec<f32> = samples
+        .windows(taps.len())
+        .map(|v| v.iter().zip(&taps).map(|(a, b)| a * b).sum())
+        .collect();
+    let rows = FtxDecoder::new(mode).decode(&filtered, 2);
+    for signal in &sent {
+        let row = rows
+            .iter()
+            .find(|r| r.text == signal.message)
+            .expect("FT8 signal");
+        assert!((row.snr - signal.snr).abs() <= 2, "{row:?}");
+    }
+}
+
+#[test]
 fn overlapping_ft8_tracks_do_not_invent_a_third_transmitter() {
     // The longer coherent search previously accepted a spurious CRC-valid
     // message far from both signals in this seeded overlap.
