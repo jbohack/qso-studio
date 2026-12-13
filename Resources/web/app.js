@@ -4277,7 +4277,7 @@ async function loadSettings() {
   // Don't wipe what's being typed (Directed CQ): try again once it's done.
   const typing = document.activeElement;
   body.classList.remove("busy");
-  if (typing && body.contains(typing) && typing.tagName === "INPUT" && typing.type === "text") { delete seen.settings; return; }
+  if (typing && body.contains(typing) && typing.tagName === "INPUT" && (typing.type === "text" || typing.type === "date")) { delete seen.settings; return; }
   const can = !S?.scout?.locked && !wsprLocked();
   $("settingsHint").hidden = can;
   setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${wsprLocked() ? "WSPR" : "Band Scout"}.`);
@@ -4465,25 +4465,33 @@ async function loadSettings() {
     ], "Signed and uploaded with ARRL's TQSL, like GridTracker does. If TQSL or the internet isn't available, QSOs wait (even across restarts) and are retried every 5 minutes. TQSL skips anything already uploaded, so nothing is sent twice."),
     !d.local || !d.qrz ? null : (() => {
       const q = d.qrz, busy = q.busy === true;
+      // QRZ doesn't use the radio, so Band Scout and WSPR don't pause it. Re-read the page after
+      // every action: a refused one doesn't bump the settings version.
+      const qrz = (action, value) => act(action, value).finally(() => setTimeout(loadSettings, 150));
+      const imported = () => qrz("qrzImported");
       const count = (n) => n.toLocaleString();
       const plural = (n, one, many) => `${count(n)} ${n === 1 ? one : many}`;
       const pending = (q.newQsos || 0) + (q.newQsls || 0);
       const since = awardTimestamp(q.importedUtc);
       const found = q.newQsos == null ? "Not checked yet" : pending === 0 ? "Nothing new in LoTW"
         : join(q.newQsos ? plural(q.newQsos, "new QSO", "new QSOs") : "", q.newQsls ? plural(q.newQsls, "new confirmation", "new confirmations") : "");
-      const status = busy ? "Checking LoTW…" : join(found, q.lastCheckUtc ? "checked " + awardTimestamp(q.lastCheckUtc) : "");
+      const checked = q.lastCheckUtc && q.lastCheckUtc > q.importedUtc ? "checked " + awardTimestamp(q.lastCheckUtc) : "";
+      const status = busy ? "Checking LoTW…" : join(found, checked);
       return section("QRZ Logbook", [
         row(status, h("div", { class: "btn-row" },
           h("a", { class: "btn small" + (pending > 0 ? " primary" : ""), href: "https://logbook.qrz.com/", target: "_blank", rel: "noopener noreferrer",
-            title: "Open your QRZ logbook, then Settings › LoTW Settings › Import", onclick: () => act("qrzImported") }, "Import on QRZ"),
-          h("button", { class: "btn small", disabled: !can || busy, onclick: () => act("qrzCheck") }, busy ? "Checking…" : "Check LoTW")),
+            title: "Open your QRZ logbook, then Settings › LoTW Settings › Import", onclick: imported, onauxclick: (e) => e.button === 1 && imported() }, "Import on QRZ"),
+          h("button", { class: "btn small", disabled: busy, onclick: () => qrz("qrzCheck") }, busy ? "Checking…" : "Check LoTW")),
           "Since your last QRZ import"),
-        row("Last QRZ import", h("input", { type: "date", value: since.slice(0, 10), max: new Date().toISOString().slice(0, 10),
-          "aria-label": "Last QRZ import (UTC)", disabled: !can || busy, onchange: (e) => e.target.value && act("qrzImportedOn", e.target.value) }),
+        // LoTW opened in 2003. The minimum also keeps a year typed digit by digit (0002, 0020,
+        // 0201) from being sent before it's finished.
+        row("Last QRZ import", h("input", { type: "date", value: since.slice(0, 10), min: "2003-01-01", max: new Date().toISOString().slice(0, 10),
+          "aria-label": "Last QRZ import (UTC)", disabled: busy,
+          onchange: (e) => e.target.value && e.target.validity.valid && qrz("qrzImportedOn", e.target.value) }),
           "Set when you import on QRZ, or pick the day you last did"),
         row("Check LoTW every hour", h("label", { class: "switch" },
           h("input", { type: "checkbox", "aria-label": "Check LoTW every hour", checked: q.automatic === true,
-            disabled: !can || busy, onchange: (e) => act("qrzAuto", e.target.checked ? "1" : "0") }), h("span")),
+            disabled: busy, onchange: (e) => qrz("qrzAuto", e.target.checked ? "1" : "0") }), h("span")),
           "while QSO Studio is open"),
         q.error ? row("Last problem", h("span", { class: "val warn", text: q.error })) : null,
       ], "QRZ's LoTW import is free; other programs can only add QSOs to QRZ with a QRZ subscription. QSO Studio counts the QSOs and confirmations LoTW has received since your last import, using the LoTW login saved under LoTW confirmations. Import on QRZ opens your QRZ logbook (Settings › LoTW Settings › Import there) and starts the count again.");

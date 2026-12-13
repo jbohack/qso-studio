@@ -401,7 +401,12 @@ fn run(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, request: Request, pr
     }
     if let Err(reason) = result {
         // Respect LoTW rate limits and avoid hammering a locked store on every scheduler tick.
-        let retry = Utc::now().timestamp() + if reason == STALE { 60 } else { INTERVAL };
+        let retry = Utc::now().timestamp() + match reason {
+            STALE => 60,
+            // A QRZ check was using LoTW's one download a minute.
+            crate::lotw_download::BUSY | crate::lotw_download::COOLING => 120,
+            _ => INTERVAL,
+        };
         me.awards.sync.failure = Some((scope, reason, retry));
         if applied {
             return Err("Confirmations applied. The saved login or sync preferences could not be updated.");

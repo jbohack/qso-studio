@@ -13,13 +13,17 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const SETTINGS: &str = "qrz-import-v1.json";
-/// Automatic checks: hourly, and 10 minutes after a failure that may clear by itself.
+/// Automatic checks: hourly; 10 minutes after a failure that may clear by itself, and six
+/// hours after one that needs the operator (a rejected login, say), so a wrong password
+/// isn't sent to LoTW every few minutes.
 const INTERVAL: i64 = 3600;
 const RETRY: i64 = 600;
+const GIVE_UP: i64 = 6 * 3600;
 /// LoTW allows one download a minute; a check makes two.
 const WAIT_FOR_LOTW: Duration = Duration::from_secs(6 * 60);
 const BROKEN: &str = "Cannot read qrz-import-v1.json. Restore or delete the file and restart.";
 const SAVE_ERROR: &str = "Could not save QRZ preferences. Check the station folder.";
+const PRIVATE: &str = "LoTW checks are off in privacy mode.";
 const NO_LOTW: &str = "Save your LoTW login under LoTW confirmations (Remember in the system credential manager) first.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,11 +71,24 @@ impl QrzSync {
     pub(crate) fn open(data: &Path) -> Self {
         let path = data.join(SETTINGS);
         let profile = match std::fs::read(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Profile::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(BROKEN),
-            Ok(bytes) => serde_json::from_slice::<Profile>(&bytes).ok().filter(Profile::valid).ok_or(BROKEN),
+            Ok(bytes) => serde_json::from_slice::<Profile>(&bytes).ok().filter(Profile::valid).map(Some).ok_or(BROKEN),
         };
-        QrzSync { path, profile, busy: false, failure: None, retry_at: None }
+        let mut sync = QrzSync { path, profile: Err(BROKEN), busy: false, failure: None, retry_at: None };
+        sync.profile = match profile {
+            Ok(Some(profile)) => Ok(profile),
+            // First run: count from now, and keep that starting point across restarts.
+            Ok(None) => {
+                let profile = Profile::new();
+                if sync.save(profile.clone()).is_err() {
+                    sync.failure = Some(SAVE_ERROR.into());
+                }
+                Ok(profile)
+            }
+            Err(e) => Err(e),
+        };
+        sync
     }
 
     fn save(&mut self, profile: Profile) -> Result<(), &'static str> {
@@ -103,8 +120,12 @@ impl QrzSync {
 }
 
 pub(crate) fn perform(inner: &Arc<Mutex<Inner>>, mut me: MutexGuard<'_, Inner>, action: &str, value: Option<&str>) -> ActionResult {
-    if files::simulate() {
+    let reaches_lotw = action == "qrzCheck" || (action == "qrzAuto" && value == Some("1"));
+    if reaches_lotw && files::simulate() {
         return ActionResult::fail("LoTW checks are disabled in a dry run.");
+    }
+    if reaches_lotw && me.s.privacy_mode {
+        return ActionResult::fail(PRIVATE);
     }
     let Ok(profile) = me.qrz.profile.clone() else { return ActionResult::fail(BROKEN) };
     let result = match action {
@@ -118,10 +139,13 @@ pub(crate) fn perform(inner: &Arc<Mutex<Inner>>, mut me: MutexGuard<'_, Inner>, 
             me.qrz.retry_at = None;
             me.qrz.save(Profile { automatic: on, last_check_utc, ..profile })
         }
-        // Opened QRZ to import: count from now. A check running now can't bring back older counts.
+        // Opened QRZ to import: count from now, so nothing is new yet and the next automatic
+        // check is an hour away. A check running now can't bring back older counts.
         "qrzImported" => {
+            let now = Utc::now().timestamp();
             me.qrz.failure = None;
-            me.qrz.save(Profile { imported_utc: Utc::now().timestamp(), new_qsos: Some(0), new_qsls: Some(0), ..profile })
+            me.qrz.retry_at = None;
+            me.qrz.save(Profile { imported_utc: now, last_check_utc: Some(now), new_qsos: Some(0), new_qsls: Some(0), ..profile })
         }
         // The day of the last import, when it wasn't done from here.
         "qrzImportedOn" => {
@@ -131,6 +155,7 @@ pub(crate) fn perform(inner: &Arc<Mutex<Inner>>, mut me: MutexGuard<'_, Inner>, 
                 return ActionResult::fail("Choose a valid date no later than today (UTC).");
             };
             me.qrz.failure = None;
+            me.qrz.retry_at = None;
             me.qrz.save(Profile { imported_utc: at, new_qsos: None, new_qsls: None, last_check_utc: None, ..profile })
         }
         "qrzCheck" => {
@@ -174,7 +199,8 @@ pub(crate) fn start(station: &Arc<Mutex<Inner>>) {
         if me.shutting_down {
             break;
         }
-        if !me.qrz.busy && !me.s.field_battery_saver && me.qrz.next().is_some_and(|t| t <= Utc::now().timestamp()) {
+        // The awards sync shares LoTW's one download a minute: let it go first.
+        if !me.qrz.busy && !me.awards.busy() && !me.s.field_battery_saver && !me.s.privacy_mode && me.qrz.next().is_some_and(|t| t <= Utc::now().timestamp()) {
             let _ = check(&inner, me);
         }
     });
@@ -203,6 +229,9 @@ fn paced_fetch(inner: &Mutex<Inner>, login: &str, password: &str, call: &str, si
 fn check(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>) -> Result<(), String> {
     if me.shutting_down || me.qrz.busy {
         return Err("Not now.".into());
+    }
+    if me.s.privacy_mode {
+        return Err(PRIVATE.into());
     }
     let profile = me.qrz.profile.clone().map_err(str::to_owned)?;
     let call = me.s.my_call.trim().to_ascii_uppercase();
@@ -243,10 +272,20 @@ fn check(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>) -> Result<(), Stri
             if before == 0 && next.pending() > 0 {
                 me.log(format!("LoTW has {} for QRZ. Import them from Settings › QRZ Logbook.", describe(qsos, qsls)));
             }
-            me.qrz.save(next).map_err(str::to_owned)
+            // Keep the result even if it can't be saved, or the next tick would check again.
+            if let Err(e) = me.qrz.save(next.clone()) {
+                me.qrz.profile = Ok(next);
+                me.qrz.failure = Some(e.into());
+                return Err(e.into());
+            }
+            Ok(())
         }
         Err(reason) => {
-            let wait = if [lotw_download::BUSY, lotw_download::COOLING].contains(&reason) { 120 } else { RETRY };
+            let wait = match reason {
+                lotw_download::BUSY | lotw_download::COOLING => 120,
+                _ if lotw_download::transient(reason) => RETRY,
+                _ => GIVE_UP,
+            };
             me.qrz.failure = Some(reason.to_owned());
             me.qrz.retry_at = Some(Utc::now().timestamp() + wait);
             Err(reason.to_owned())
@@ -283,5 +322,41 @@ mod tests {
         assert!(!bad.valid());
         assert_eq!(Profile { new_qsos: Some(4), new_qsls: Some(2), ..Profile::new() }.pending(), 6);
         assert!(serde_json::from_str::<Profile>(r#"{"automatic":true,"importedUtc":5,"keySaved":true}"#).is_err());
+    }
+
+    #[test]
+    fn first_run_keeps_its_starting_point_and_bad_files_stay_broken() {
+        let dir = std::env::temp_dir().join(format!("qso-qrz-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = QrzSync::open(&dir);
+        let started = first.profile.clone().unwrap().imported_utc;
+        assert!(first.failure.is_none() && dir.join(SETTINGS).exists());
+        assert_eq!(QrzSync::open(&dir).profile.unwrap().imported_utc, started);
+        std::fs::write(dir.join(SETTINGS), b"{").unwrap();
+        assert_eq!(QrzSync::open(&dir).profile, Err(BROKEN));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn automatic_checks_are_hourly_or_sooner_after_a_failure() {
+        let profile = Profile { automatic: true, last_check_utc: Some(1_000), ..Profile::new() };
+        let mut sync = QrzSync { path: PathBuf::new(), profile: Ok(profile.clone()), busy: false, failure: None, retry_at: None };
+        assert_eq!(sync.next(), Some(1_000 + INTERVAL));
+        sync.retry_at = Some(1_200);
+        assert_eq!(sync.next(), Some(1_200));
+        sync.profile = Ok(Profile { last_check_utc: None, ..profile.clone() });
+        sync.retry_at = None;
+        assert_eq!(sync.next(), Some(0));
+        sync.profile = Ok(Profile { automatic: false, ..profile });
+        assert_eq!(sync.next(), None);
+    }
+
+    #[test]
+    fn only_passing_lotw_errors_are_retried_soon() {
+        assert!(lotw_download::transient(lotw_download::COOLING));
+        assert!(lotw_download::transient("Could not connect to LoTW. Check your connection and try again later."));
+        assert!(!lotw_download::transient("LoTW rejected this login. Check your account details."));
+        assert!(!lotw_download::transient("LoTW download exceeds 32 MiB. Choose a more recent starting date."));
+        assert!(!lotw_download::transient(NO_LOTW));
     }
 }
