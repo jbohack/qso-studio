@@ -122,7 +122,9 @@ async function act(action, value = null, confirm = null, report = toast) {
     return false;
   }
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), ["awardDownload", "awardSync", "catalogImport"].includes(action) ? 35000 : 8000);
+  // LoTW downloads may take the server's full 5 minutes (DOWNLOAD_LIMIT), then stage and save.
+  const timer = setTimeout(() => ctl.abort(), ["awardDownload", "awardSync"].includes(action) ? 420000
+    : action === "catalogImport" ? 35000 : 8000);
   try {
     const r = await fetch("/api/action", {
       method: "POST", cache: "no-store", signal: ctl.signal,
