@@ -625,7 +625,7 @@ function renderDash() {
     fill(sub, "wspr" + detail, () => [detail]);
   } else if (!can && !s.swrAlert && !s.notice) {
     const progress = s.scout.legCount > 0 && s.scout.legIndex != null ? `Band ${s.scout.legIndex + 1} of ${s.scout.legCount}` : "";
-    const status = join(s.scout.phase === "checkDial" ? "Check dial" : "Receive only", s.scout.band, progress, scoutPhase(s.scout.phase, s.scout.simulated));
+    const status = join(s.scout.phase === "checkDial" ? "Check dial" : "Receive only", s.scout.band, progress, scoutPhase(s.scout.phase, s.scout.simulated, s.scout.autoDial));
     fill(sub, "scout" + status, () => [status]);
   } else {
     fill(sub, "s" + s.subline, () => [s.subline]);
@@ -3925,12 +3925,12 @@ async function showPathHours(target) {
   }
 }
 
-const scoutPhase = (phase, simulated) => ({
+const scoutPhase = (phase, simulated, auto) => ({
   preflight: "Waiting for radio",
-  moving: simulated ? "Moving simulated radio" : "Set the radio dial",
+  moving: simulated ? "Moving simulated radio" : auto ? "Tuning the radio" : "Set the radio dial",
   settling: "Waiting for a complete receive period",
   listening: "Listening",
-  returning: simulated ? "Returning" : "Return the radio dial",
+  returning: simulated || auto ? "Returning" : "Return the radio dial",
   finished: "Restored",
   stopped: "Stopped",
   checkDial: "Check dial",
@@ -3992,7 +3992,7 @@ async function confirmScout() {
     title: "Start receive-only survey?",
     text: join(mode, `${scoutListenSeconds()} s per band plus retuning and alignment`,
       `Return to ${dialLabel(dialHz)}`,
-      simulated ? "The simulated radio follows the survey automatically." : "Set each frequency on the radio when prompted and return to the original dial at the end."),
+      simulated ? "The simulated radio follows the survey automatically." : "The radio is tuned to each frequency and back to the original dial. If it doesn't follow, set the dial when prompted."),
     msg: plan.join("\n") + "\n\nQSO, Tune and band controls are paused until the survey ends and the return dial is verified.",
     actions: [{ label: "Start receive-only survey", value: "scout", cls: "primary" }],
   });
@@ -4011,7 +4011,7 @@ function scoutSetup(d, locked) {
   };
   return h("article", { class: "card prop-scout-setup" },
     h("h3", { text: "Survey setup" }),
-    propNote(join(d.mode, dialLabel(d.dialHz), d.simulated ? "Simulated radio" : "Operator-guided")),
+    propNote(join(d.mode, dialLabel(d.dialHz), d.simulated ? "Simulated radio" : "Tuned over CAT")),
     !d.simulated ? propNote("Scout checks the dial frequency only. Check your VFO, split, antenna and data mode before operating again.") : null,
     d.readiness ? propNote(d.readiness) : null,
     !d.local ? propNote("Start a survey on the station computer. You can watch and stop it here.") : null,
@@ -4057,17 +4057,19 @@ function renderScout() {
   updateScoutSetup();
   const survey = d.survey;
   fill($("scoutProgress"), JSON.stringify([survey?.phase, survey?.reason, survey?.legIndex, survey?.originalHz, survey?.finalHz,
-    survey?.legs[survey?.legIndex]?.dialHz, survey?.legs.length, d.simulated, d.local, scoutPending, propagationOnline(), scoutError]),
+    survey?.legs[survey?.legIndex]?.dialHz, survey?.legs.length, survey?.autoDial, d.simulated, d.local, scoutPending, propagationOnline(), scoutError]),
   () => {
     if (!survey) return scoutError ? propStatus("Couldn't refresh Band Scout. Retrying…") : [];
     const leg = survey.legs[survey.legIndex], phase = survey.phase;
-    const guidance = phase === "moving" ? (d.simulated ? `Tuning to ${dialLabel(leg?.dialHz)}` : `Set your radio to ${dialLabel(leg?.dialHz)}`)
+    const auto = d.simulated || survey.autoDial;
+    const guidance = phase === "moving" ? (auto ? `Tuning to ${dialLabel(leg?.dialHz)}` : `Set your radio to ${dialLabel(leg?.dialHz)}`)
+      : phase === "returning" && auto ? `Returning to ${dialLabel(survey.originalHz)}`
       : phase === "returning" || phase === "checkDial" ? (survey.originalHz ? `Return to ${dialLabel(survey.originalHz)}` : "Original dial unavailable")
         : phase === "finished" || phase === "stopped" ? join(survey.finalHz ? dialLabel(survey.finalHz) : "", "Operating stopped") : "";
     return [
       scoutError ? propStatus("Couldn't refresh Band Scout. Retrying…") : null,
       h("article", { class: "card prop-overview" },
-        h("div", { class: "prop-state", role: "status", text: scoutPhase(phase, d.simulated) }),
+        h("div", { class: "prop-state", role: "status", text: scoutPhase(phase, d.simulated, survey.autoDial) }),
         h("h3", { text: guidance || (leg && locked ? `${leg.band} · Band ${survey.legIndex + 1} of ${survey.legs.length}` : "Receive-only survey") }),
         locked && survey.originalHz ? propNote(`Return dial ${dialLabel(survey.originalHz)}`) : null,
         survey.reason ? propNote(survey.reason) : null,

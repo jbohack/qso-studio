@@ -95,6 +95,29 @@ fn receive_only_lease_observes_the_dial_without_writing_or_keying() {
 }
 
 #[test]
+fn band_scout_sets_the_dial_only_with_its_receive_only_lease() {
+    let r = ready();
+    wait_for("an idle physical readback", 3.0, || r.radio.receive_reading().is_some());
+    let start = r.radio.receive_reading().unwrap();
+    assert!(!r.radio.scout_set_dial(start.generation, 7_074_000), "not without the lease");
+    assert!(r.radio.begin_receive_only());
+    assert!(!r.radio.scout_set_dial(start.generation + 1, 7_074_000), "not for another connection");
+    assert!(r.radio.scout_set_dial(start.generation, 7_074_000));
+    // Confirmed only by an idle readback taken after the move.
+    wait_for("the new dial read back", 3.0, || {
+        r.radio.receive_reading().is_some_and(|reading| {
+            reading.hz == 7_074_000 && reading.generation == start.generation && reading.at > start.at
+        })
+    });
+    assert_eq!(r.mock.state().dial, 7_074_000);
+    r.mock.state().own_tx = true;
+    wait_for("the radio's own transmission seen", 3.0, || r.radio.transmitting_on_its_own());
+    assert!(!r.radio.scout_set_dial(start.generation, 14_074_000), "not while the radio transmits by itself");
+    r.radio.end_receive_only();
+    assert!(!r.mock.state().cat_tx);
+}
+
+#[test]
 fn beacon_requires_fresh_simplex_readback_and_unkeys_if_the_dial_moves() {
     let r = ready();
     let dial = r.radio.dial_hz();

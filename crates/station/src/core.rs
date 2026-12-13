@@ -1158,7 +1158,7 @@ impl Inner {
         let rig = self.scout_rig();
         let safe = self.scout_issue(self.scout.active()).is_none();
         self.scout.tick(crate::scout::Tick { mono: Instant::now(), utc, read, safe, rig: &rig },
-            |generation, hz| self.radio.scout_simulate_dial(generation, hz));
+            |generation, hz| self.radio.scout_set_dial(generation, hz));
         if !self.scout.locked() {
             self.radio.end_receive_only();
             self.log("Band Scout ended. Operating remains stopped.");

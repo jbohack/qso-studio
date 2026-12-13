@@ -1,5 +1,6 @@
-//! Finite operator-guided receive surveys. Hardware dial changes are made at the receiver.
-//! The simulated dial uses the same fresh-readback and timeout checks.
+//! Finite receive surveys. Scout sets the dial over CAT when the radio takes it, and otherwise
+//! asks the operator to; either way a fresh readback confirms each move, with the same timeouts.
+//! The simulated dial uses the same checks.
 
 use qso_common::{Bands, Calls, CqInfo, FtxMode};
 use qso_ftx::{Decode, QSOEngine};
@@ -17,6 +18,8 @@ const PREFLIGHT: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_secs(1);
 const MANUAL_MOVE: Duration = Duration::from_secs(45);
 const SIM_MOVE: Duration = Duration::from_secs(5);
+/// How long a CAT move may take before the operator is asked to set the dial by hand.
+const AUTO_MOVE: Duration = Duration::from_secs(10);
 const DECODE_GRACE: f64 = 3.0;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -212,7 +215,7 @@ impl Scout {
         let ranking_stale = s.goal != *goal || s.ranking_stale;
         let recommended = (!ranking_stale && s.phase == Phase::Finished).then(|| s.recommended()).flatten();
         json!({
-            "id": s.id, "phase": s.phase, "reason": self.reason(), "originalHz": s.original_hz,
+            "id": s.id, "phase": s.phase, "reason": self.reason(), "originalHz": s.original_hz, "autoDial": s.auto_dial,
             "finalHz": s.final_hz, "legIndex": s.leg_index, "expectedPeriods": s.expected(),
             "preset": s.preset, "rankingStale": ranking_stale, "recommendedBand": recommended, "legs": s.legs.iter().map(|leg| leg.snapshot(s.expected())).collect::<Vec<_>>(),
         })
@@ -220,7 +223,7 @@ impl Scout {
 
     pub(crate) fn summary(&self, simulated: bool) -> Value {
         if let Some(s) = &self.survey {
-            return json!({"phase": s.phase, "locked": self.locked(), "band": s.leg().band, "simulated": simulated, "legIndex": s.leg_index, "legCount": s.legs.len()});
+            return json!({"phase": s.phase, "locked": self.locked(), "band": s.leg().band, "simulated": simulated, "autoDial": s.auto_dial, "legIndex": s.leg_index, "legCount": s.legs.len()});
         }
         if self.locked() {
             return json!({"phase": Phase::CheckDial, "locked": true, "band": "", "simulated": simulated});
@@ -280,14 +283,15 @@ impl Scout {
             leg_index: 0,
             first_slot: 0,
             reason: None,
-            sim_requested: false,
+            move_requested: false,
+            auto_dial: false,
             goal,
             ranking_stale: false,
         });
         Ok(())
     }
 
-    pub(crate) fn tick(&mut self, context: Tick<'_>, simulate_move: impl FnOnce(u64, u64) -> bool) {
+    pub(crate) fn tick(&mut self, context: Tick<'_>, move_dial: impl FnOnce(u64, u64) -> bool) {
         let Tick { mono, utc, read, safe, rig } = context;
         if let Some(job) = &self.cleanup {
             if let Some(result) = file_result(job) {
@@ -386,17 +390,25 @@ impl Scout {
                     let returning = s.phase == Phase::Returning;
                     let target = if returning { s.original_hz } else { s.leg().dial_hz };
                     let budget = if s.simulated { SIM_MOVE } else { MANUAL_MOVE };
+                    if s.auto_dial && !s.simulated && mono.duration_since(s.phase_at) > AUTO_MOVE {
+                        // The radio took the command but hasn't reported the dial: ask the operator.
+                        s.auto_dial = false;
+                        self.version += 1;
+                    }
                     if mono.duration_since(s.phase_at) > budget {
                         s.override_stop(
                             mono,
                             if returning { "Original dial could not be verified." } else { "The requested dial was not confirmed in time." },
                         );
-                    } else if s.simulated && !s.sim_requested {
-                        s.sim_requested = true;
-                        // Dispatch only once. The readback has to arrive on a subsequent tick.
-                        if !simulate_move(s.original_generation, target) {
+                    } else if !s.move_requested {
+                        s.move_requested = true;
+                        // Dispatch only once. The readback has to arrive on a subsequent tick. A real
+                        // radio that won't take it leaves the move to the operator.
+                        s.auto_dial = move_dial(s.original_generation, target);
+                        if s.simulated && !s.auto_dial {
                             s.override_stop(mono, "The simulated move was rejected.");
                         }
+                        self.version += 1;
                     } else if read.is_some_and(|r| r.hz == target && r.at > s.phase_at) {
                         if returning {
                             if self.recovery.is_some() {
@@ -612,7 +624,9 @@ struct Survey {
     original_generation: u64,
     final_hz: Option<u64>,
     simulated: bool,
-    sim_requested: bool,
+    move_requested: bool,
+    /// The radio accepted this phase's dial change.
+    auto_dial: bool,
     goal: Option<(String, u128)>,
     ranking_stale: bool,
 }
@@ -640,7 +654,8 @@ impl Survey {
     fn change(&mut self, phase: Phase, now: Instant) {
         self.phase = phase;
         self.phase_at = now;
-        self.sim_requested = false;
+        self.move_requested = false;
+        self.auto_dial = false;
     }
     fn next_leg(&mut self, now: Instant) {
         self.leg_mut().ended = true;
@@ -727,10 +742,15 @@ mod tests {
         }
 
         fn tick(&mut self, ms: u64, utc: f64, reading: Option<ReceiveReading>, safe: bool) -> Option<(u64, u64)> {
+            self.tick_with(ms, utc, reading, safe, true)
+        }
+
+        /// `accepts`: whether the radio takes the dial change.
+        fn tick_with(&mut self, ms: u64, utc: f64, reading: Option<ReceiveReading>, safe: bool, accepts: bool) -> Option<(u64, u64)> {
             let mut moved = None;
             self.scout.tick(Tick { mono: self.start + Duration::from_millis(ms), utc, read: reading, safe, rig: "test radio" }, |generation, hz| {
                 moved = Some((generation, hz));
-                true
+                accepts
             });
             moved
         }
@@ -835,6 +855,37 @@ mod tests {
         assert_eq!(f.scout.snapshot(&goal)["recommendedBand"], "40m");
         assert_eq!(f.scout.snapshot(&None)["rankingStale"], true);
         assert!(f.scout.snapshot(&None)["recommendedBand"].is_null());
+    }
+
+    #[test]
+    fn a_real_radio_is_tuned_over_cat_or_by_hand_and_confirmed_by_readback() {
+        for accepts in [true, false] {
+            let mut f = Fixture::new();
+            let start = Start { simulated: false, fx4cr: false, now: f.start, goal: None };
+            f.scout.begin(REQUEST, f.mode, f.read(0, START_HZ, 1), start, || true).unwrap();
+            // The recovery record is saved (off this thread) before anything moves.
+            let mut ms = 100;
+            while f.phase() != Phase::Moving {
+                assert!(ms < 3000, "the recovery record was not saved");
+                assert_eq!(f.tick_with(ms, ms as f64 / 1e3, Some(f.read(ms - 50, START_HZ, 1)), true, accepts), None);
+                std::thread::sleep(Duration::from_millis(5));
+                ms += 10;
+            }
+            let moved = f.tick_with(ms, ms as f64 / 1e3, Some(f.read(ms - 5, START_HZ, 1)), true, accepts);
+            assert_eq!(moved, Some((1, TARGET_HZ)), "the move is requested from the radio once");
+            assert_eq!(f.scout.snapshot(&None)["autoDial"], accepts);
+            assert_eq!(f.tick_with(ms + 100, 0.0, Some(f.read(ms + 50, START_HZ, 1)), true, accepts), None, "not twice");
+            if accepts {
+                // The radio took the command but never reported the dial: the operator is asked.
+                f.tick_with(ms + 10_500, 0.0, Some(f.read(ms + 10_400, START_HZ, 1)), true, accepts);
+                assert_eq!(f.phase(), Phase::Moving);
+                assert_eq!(f.scout.snapshot(&None)["autoDial"], false);
+            }
+            // Either way, a reading taken after the move confirms it.
+            f.tick_with(ms + 11_000, 0.0, Some(f.read(ms + 10_900, TARGET_HZ, 1)), true, accepts);
+            assert_eq!(f.phase(), Phase::Settling);
+            let _ = fs::remove_file(&f.scout.path);
+        }
     }
 
     #[test]

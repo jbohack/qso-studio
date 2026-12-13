@@ -875,6 +875,30 @@ impl Radio {
         moved
     }
 
+    /// Band Scout's dial change: only with its current receive-only lease, while nothing is or may
+    /// be transmitting and the dial isn't shifted for split. The simulated radio moves at once; a
+    /// real one is told over CAT and confirmed by the next idle readback (`receive_reading`
+    /// ignores readings from before the move). False: the operator sets the dial by hand.
+    pub fn scout_set_dial(&self, generation: u64, hz: u64) -> bool {
+        if self.simulated() {
+            return self.scout_simulate_dial(generation, hz);
+        }
+        let p = self.inner.published();
+        let mut io = self.inner.io();
+        if p.generation != generation || !p.status.connected || p.status.transmitting || !io.receive_only
+            || io.line_keyed || io.own_tx || io.tuner_since.is_some() || io.split_shift != 0 || io.restore_pending
+            || io.split_failed || io.writer.is_none() || io.proto.is_none()
+        {
+            return false;
+        }
+        io.cat_mutations += 1;
+        if self.inner.cmd.send(Msg::SetDial(hz)).is_err() {
+            io.cat_mutations -= 1;
+            return false;
+        }
+        true
+    }
+
     fn queue_mutation(&self, msg: Msg) {
         let mut io = self.inner.io();
         if !io.receive_only {
