@@ -42,7 +42,7 @@ int qs_ft8demod_try_drift(qs_ft8demod_t* d, int iters, ftx_message_t* msg, doubl
 int qs_ft8demod_try_osd(qs_ft8demod_t* d, int order2, const uint8_t* ap_bits, const uint8_t* ap_mask,
                     ftx_message_t* msg, int* hard_errors, float* dmin);
 
-/// Deep retry with LDPC-assisted ordered statistics. Requires successful preparation.
+/// Retry with LDPC-assisted ordered statistics. Requires successful preparation.
 int qs_ft8demod_recover(const qs_ft8demod_t* d, ftx_message_t* msg);
 
 #endif

@@ -939,10 +939,15 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
         r->ok = ftx_decode_candidate(&mon->wf, c, ctx->ldpc_iterations, &r->msg, &status);
         r->ldpc_errors = status.ldpc_errors;
     }
-    if (r->ok || ctx->depth < 2 || i >= ctx->ap_limit) return;
+    if (r->ok || ctx->depth < 2) return;
+    const int deep = ctx->depth >= 3;
+    if (i >= ctx->ap_limit) {
+        // Normal FT8 can still refine the signal without assuming message bits.
+        if (!deep && !ft4) goto refine;
+        return;
+    }
     // A failed sync check leaves downsampled audio but no soft bits. Only
     // the searches that recompute sync and metrics can use that buffer.
-    const int deep = ctx->depth >= 3;
     if (dm && !prepared) goto refine;
     // Only retry the better synchronized candidates, before assuming any AP bits.
     if (prepared && (ft4 ? qs_ft4demod_retry(dm, ctx->ldpc_iterations, &r->msg)
@@ -985,7 +990,7 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
         return;
     }
 refine:
-    if (!dm || !deep || d->protocol == QS_FT2 || i >= 240) return;
+    if (!dm || (!deep && ft4) || d->protocol == QS_FT2 || i >= 240) return;
     qs_once(&g_osd_once, osd_settings);
     if (prepared && osd_order2 >= 0 && (ft4 ? qs_ft4demod_recover(dm, &r->msg)
                                           : qs_ft8demod_recover(dm, &r->msg))
@@ -1005,7 +1010,7 @@ refine:
     }
     int coherent = qs_ft8demod_try_coherent(dm, ctx->ldpc_iterations, osd_order2 >= 0, &r->msg);
     if (coherent == 2 && !valid_standard_message(&r->msg)) coherent = 0;
-    if (coherent || (i < 64 && qs_ft8demod_try_drift(dm, ctx->ldpc_iterations, &r->msg, &r->drift_midpoint))) {
+    if (coherent || (deep && i < 64 && qs_ft8demod_try_drift(dm, ctx->ldpc_iterations, &r->msg, &r->drift_midpoint))) {
         r->osd = coherent == 2;
         r->ok = 1;
         r->ldpc_errors = 0;
@@ -1341,8 +1346,9 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
     const int max_candidates = depth >= 3 ? MAX_CANDIDATES : (depth == 2 ? 250 : 140);
     const int min_score = depth >= 3 ? 3 : (depth == 2 ? 7 : 10);
     const int ldpc_iterations = depth >= 3 ? 80 : (depth == 2 ? 30 : 20);
-    enum { FT8_PASSES = 4, FT8_RESCAN_PASSES = 2, FT8_RESCAN_CANDIDATES = 120, FT8_CROWDED_SIGNALS = 10 };
-    int passes = depth >= 3 ? (ft4 ? 3 : FT8_PASSES) : (depth == 2 ? 2 : 1);
+    enum { FT8_RESCAN_CANDIDATES = 120, FT8_CROWDED_SIGNALS = 10 };
+    const int initial_passes = depth >= 3 ? (ft4 ? 3 : 4) : (depth == 2 ? 2 : 1);
+    int passes = initial_passes;
     const int ap_limit = depth >= 3 ? 300 : 120;           // candidates (by score) that get AP tries
     const int ap_max_hard_errors = getenv("QS_AP_HERR") ? atoi(getenv("QS_AP_HERR")) : 36;
 
@@ -1364,7 +1370,8 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
 
     cand_res_t tracks[MAX_OVERLAP_TRACKS];
     int ntracks = 0, ncand = 0;
-    const int retry = !ft4 && depth >= 3 && d->demod;
+    const int rescan_ft8 = !ft4 && depth >= 2 && d->demod;
+    const int retry = rescan_ft8 && depth >= 3;
     const int retry_sync = d->protocol == QS_FT4 && depth >= 3 && d->demod;
     int naligned = 0;
     float* residual = NULL;
@@ -1412,7 +1419,7 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
         } else {
             prepare_spectra(d, work, n);
             // Include late FT2 starts with all data bits present at the 3.2 s cutoff.
-            int limit = retry && pass >= FT8_PASSES ? FT8_RESCAN_CANDIDATES : max_candidates;
+            int limit = pass >= initial_passes ? FT8_RESCAN_CANDIDATES : max_candidates;
             ncand = ftx_find_candidates(&mon->wf, limit, cands, min_score,
                                         d->protocol == QS_FT2 ? 4 : 0, depth < 3 ? d->high_guard : 0);
         }
@@ -1494,8 +1501,8 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
                 history_remember(d, &res[batch.index[k]]);
         // If cancellation still exposed decodes on the last pass of a busy
         // FT8 slot, search the new residual with a smaller candidate budget.
-        if (retry && pass == FT8_PASSES - 1 && found >= FT8_CROWDED_SIGNALS)
-            passes += FT8_RESCAN_PASSES;
+        if (rescan_ft8 && pass == initial_passes - 1 && found >= FT8_CROWDED_SIGNALS)
+            passes += depth >= 3 ? 2 : 1;
         if (pass + 1 < passes && found < max_out) {
             if (!d->steps) d->steps = gfsk_steps(ft4, nsym, d->protocol == QS_FT2);
             if (!scratch) scratch = malloc(sizeof(*scratch) * 3 * ntones * nsym);
@@ -1521,7 +1528,7 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
                 ++nsub;
             }
             if (!nsub) {
-                if (!retry || pass < FT8_PASSES - 1) break;
+                if (!retry || pass < initial_passes - 1) break;
                 pass = passes - 1;
             }
         }
