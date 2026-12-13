@@ -58,7 +58,13 @@ pub fn resources_dir() -> std::path::PathBuf {
     let path = dir.join("cty.dat");
     if std::fs::read(&path).map(|b| b != CTY).unwrap_or(true) {
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(&path, CTY);
+        let _ = files::replace_file(&path, CTY);
     }
     dir
 }
+
+/// Tests that start child processes hold this shared; tests that need a lock file or a port to
+/// themselves hold it alone. macOS marks a new socket close-on-exec only after creating it, so a
+/// child started in between keeps a copy and holds the port (or lock) until it exits.
+#[cfg(test)]
+pub(crate) static TEST_CHILDREN: std::sync::RwLock<()> = std::sync::RwLock::new(());

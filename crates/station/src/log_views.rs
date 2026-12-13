@@ -360,6 +360,7 @@ mod tests {
 
     #[test]
     fn hunter_only_and_chaser_only_appends_reach_the_portable_index() {
+        let _alone = crate::TEST_CHILDREN.write().unwrap_or_else(|e| e.into_inner());
         let fixture = Fixture::new("chaser");
         let (writer, rx) = fixture.writer();
         let mut index = fixture.index();

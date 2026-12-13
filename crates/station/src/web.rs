@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -147,6 +147,48 @@ base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 /// Connections open at once; past this new ones are refused, so a device on the network can't
 /// tie the server up with idle connections.
 const MAX_CONNECTIONS: usize = 32;
+/// Kept for this computer (the desktop window's Stop and Halt Tx) however busy the network is.
+const LOOPBACK_RESERVED: usize = 4;
+/// One device on the network can't hold more than this many at once.
+const MAX_PER_PEER: usize = 8;
+/// A request must have arrived within this long of being accepted, however slowly it trickles in.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+
+/// The connections open now, in all and from each address on the network.
+#[derive(Default)]
+struct Slots {
+    open: usize,
+    by_peer: HashMap<IpAddr, usize>,
+}
+
+impl Slots {
+    /// Takes a slot for `peer`, if its share and the total allow.
+    fn take(&mut self, peer: IpAddr) -> bool {
+        if peer.is_loopback() {
+            if self.open >= MAX_CONNECTIONS {
+                return false;
+            }
+        } else {
+            let mine = self.by_peer.get(&peer).copied().unwrap_or(0);
+            if self.open >= MAX_CONNECTIONS - LOOPBACK_RESERVED || mine >= MAX_PER_PEER {
+                return false;
+            }
+            self.by_peer.insert(peer, mine + 1);
+        }
+        self.open += 1;
+        true
+    }
+
+    fn give_back(&mut self, peer: IpAddr) {
+        self.open = self.open.saturating_sub(1);
+        if let Some(n) = self.by_peer.get_mut(&peer) {
+            *n -= 1;
+            if *n == 0 {
+                self.by_peer.remove(&peer);
+            }
+        }
+    }
+}
 
 pub(crate) fn bind(port: u16, local_only: bool) -> std::io::Result<TcpListener> {
     let ip = if local_only { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
@@ -273,7 +315,7 @@ pub struct WebServer {
     handler: Arc<dyn Handler>,
     files: Mutex<(Arc<HashMap<String, File>>, String)>,
     running: AtomicBool,
-    open: AtomicUsize,
+    slots: Mutex<Slots>,
     /// "Web page on the local network" off: listen on localhost only (the desktop window still
     /// needs the server), and refuse anything that isn't from this computer.
     local_only: AtomicBool,
@@ -291,7 +333,7 @@ impl WebServer {
             handler,
             files: Mutex::new((Arc::new(f), v)),
             running: AtomicBool::new(false),
-            open: AtomicUsize::new(0),
+            slots: Mutex::new(Slots::default()),
             local_only: AtomicBool::new(local_only),
             generation: std::sync::atomic::AtomicU64::new(0),
             bound: Mutex::new(None),
@@ -361,28 +403,32 @@ impl WebServer {
                 return;
             }
             let Ok(s) = s else { continue };
-            if self.local_only.load(Ordering::SeqCst) && !s.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
+            let Ok(peer) = s.peer_addr().map(|a| a.ip()) else { continue };
+            if self.local_only.load(Ordering::SeqCst) && !peer.is_loopback() {
                 continue;
             }
-            if self.open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            if !self.slots.lock().unwrap().take(peer) {
                 drop(s);
                 continue;
             }
-            self.open.fetch_add(1, Ordering::SeqCst);
             let me = self.clone();
             let spawned = std::thread::Builder::new().name("web-conn".into()).spawn(move || {
                 me.connection(s);
-                me.open.fetch_sub(1, Ordering::SeqCst);
+                me.slots.lock().unwrap().give_back(peer);
             });
             if spawned.is_err() {
-                self.open.fetch_sub(1, Ordering::SeqCst);
+                self.slots.lock().unwrap().give_back(peer);
             }
         }
     }
 
-    fn connection(&self, mut s: TcpStream) {
-        // Never hold a connection open.
-        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    fn connection(&self, s: TcpStream) {
+        self.connection_by(s, Instant::now() + REQUEST_DEADLINE);
+    }
+
+    fn connection_by(&self, mut s: TcpStream, deadline: Instant) {
+        // Never hold a connection open: each read waits 10 s at most, and the whole request must
+        // be in by the deadline (a byte every few seconds would otherwise keep it forever).
         let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
         let _ = s.set_nodelay(true);
         let mut buf = Vec::with_capacity(4096);
@@ -391,7 +437,8 @@ impl WebServer {
             match parse(&buf) {
                 Some(r) => break r,
                 None => {
-                    if buf.len() > 32_768 {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if buf.len() > 32_768 || left.is_zero() || s.set_read_timeout(Some(left.min(Duration::from_secs(10)))).is_err() {
                         return;
                     }
                     match s.read(&mut chunk) {
@@ -762,6 +809,7 @@ mod tests {
 
     #[test]
     fn reserved_listener_becomes_the_qso_studio_server() {
+        let _alone = crate::TEST_CHILDREN.write().unwrap_or_else(|e| e.into_inner());
         struct NoApi;
 
         impl Handler for NoApi {
@@ -831,6 +879,69 @@ mod tests {
 
         assert!(!is_qso_studio(port));
         foreign.join().unwrap();
+    }
+
+    #[test]
+    fn network_devices_cannot_take_this_computers_connections() {
+        let lan = |n: u8| IpAddr::from([192, 0, 2, n]);
+        let loopback = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let mut slots = Slots::default();
+        for _ in 0..MAX_PER_PEER {
+            assert!(slots.take(lan(1)));
+        }
+        assert!(!slots.take(lan(1)), "one device is capped");
+        let mut n = 2;
+        while slots.take(lan(n)) {
+            n += 1;
+        }
+        assert_eq!(slots.open, MAX_CONNECTIONS - LOOPBACK_RESERVED);
+        for _ in 0..LOOPBACK_RESERVED {
+            assert!(slots.take(loopback));
+        }
+        assert!(!slots.take(loopback));
+        slots.give_back(lan(1));
+        assert!(!slots.take(lan(1)), "a freed slot stays clear of the reserve");
+        slots.give_back(loopback);
+        assert!(slots.take(loopback));
+        for _ in 0..MAX_PER_PEER - 1 {
+            slots.give_back(lan(1));
+        }
+        assert!(!slots.by_peer.contains_key(&lan(1)));
+    }
+
+    #[test]
+    fn a_trickled_request_is_dropped_at_its_deadline() {
+        struct NoApi;
+        impl Handler for NoApi {
+            fn api(&self, _: &str, _: &HashMap<String, String>, _: bool) -> Option<Vec<u8>> {
+                None
+            }
+            fn perform(&self, _: &str, _: Option<&str>, _: bool) -> ActionResult {
+                panic!("an unfinished request must never perform an action")
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = WebServer::new(address.port(), true, Arc::new(NoApi));
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut c = TcpStream::connect(address).unwrap();
+                let _ = c.write_all(b"GET / HTTP/1.1\r\n");
+                // One header line well inside each read timeout, never the end of the request.
+                while !stop.load(Ordering::SeqCst) && c.write_all(b"X-Slow: 1\r\n").is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+        let (s, _) = listener.accept().unwrap();
+        let t0 = Instant::now();
+        server.connection_by(s, Instant::now() + Duration::from_millis(400));
+        let took = t0.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        client.join().unwrap();
+        assert!(took >= Duration::from_millis(350) && took < Duration::from_secs(3), "{took:?}");
     }
 
     #[test]

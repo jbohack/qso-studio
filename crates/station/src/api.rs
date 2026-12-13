@@ -537,11 +537,12 @@ impl Inner {
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
             "beacon": self.beacon_state(),
-            "startWhy": if self.can_start() { "" } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT" } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity" } else if self.wspr_locked() { "Stop WSPR before operating" } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial" }
-                else if !self.radio_connected() { "Connect the radio to transmit" }
-                else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial" }
-                else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2" }
-                else { "Set your callsign and grid in Settings" },
+            "startWhy": if self.can_start() { "".into() } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT".into() } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity".into() } else if self.wspr_locked() { "Stop WSPR before operating".into() } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial".into() }
+                else if !self.radio_connected() { "Connect the radio to transmit".into() }
+                else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial".into() }
+                else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2".into() }
+                else if let Some(why) = self.tx_hold() { why }
+                else { String::from("Set your callsign and grid in Settings") },
             "headline": headline, "subline": sub.join(" · "),
             "txText": self.redact(&self.tx_text), "transmitting": self.transmitting, "tuning": self.tuning, "tuneLeft": tune_left,
             "tuner": {
@@ -635,6 +636,8 @@ impl Inner {
     // MARK: Call Roster
 
     fn web_roster(&self) -> Value {
+        // Distance and heading are measured from home: in privacy mode they'd place us.
+        let private = self.s.privacy_mode;
         json!({
             "minutes": self.s.roster_minutes, "band": self.band(), "mode": self.mode().name(),
             "entries": self.roster.iter().map(|e| {
@@ -644,8 +647,9 @@ impl Inner {
                 "call": e.call, "kind": e.kind.name(), "tag": e.tag().unwrap_or(""), "newCountry": e.new_country,
                 "newCountryBand": e.new_country_band, "newGrid": e.new_grid, "country": e.country, "dx": self.is_dx(&e.call),
                 "region": self.region(&e.call, false).unwrap_or_default(),
-                "grid": e.grid, "dist": e.km.map(fmt::distance).unwrap_or_default(),
-                "heading": e.bearing.map(|b| format!("{}° {}", b.round() as i64, Geo::compass(b))).unwrap_or_default(),
+                "grid": e.grid,
+                "dist": if private { Value::Null } else { e.km.map(fmt::distance).unwrap_or_default().into() },
+                "heading": if private { Value::Null } else { e.bearing.map(|b| format!("{}° {}", b.round() as i64, Geo::compass(b))).unwrap_or_default().into() },
                 "snr": e.snr, "freq": e.freq, "lotw": e.lotw, "message": self.redact(&e.message), "workedBand": e.worked_band,
                 "workedAny": e.worked_any, "heardAt": e.last_heard, "heard": fmt::local(e.last_heard, "%H:%M:%S"),
             })}).collect::<Vec<_>>(),
@@ -663,9 +667,10 @@ impl Inner {
         let mut out = Map::new();
         out.insert("band".into(), band.clone().into());
         out.insert("grids".into(), self.worked_grids(if all_bands { None } else { Some(&band) }).into());
-        if let Some(h) = self.home() {
-            out.insert("home".into(), json!({"call": self.shown_call(), "at": ll(h)}));
-        }
+        // Privacy mode: no home position, and nothing measured from it.
+        let private = self.s.privacy_mode;
+        let home = self.home().filter(|_| !private);
+        out.insert("home".into(), home.map_or(Value::Null, |h| json!({"call": self.shown_call(), "at": ll(h)})));
         if let (Some(t), Some(p)) = (self.engine.target(), self.target_coordinate()) {
             out.insert("target".into(), json!({"call": t.call, "at": ll(p)}));
         }
@@ -676,7 +681,7 @@ impl Inner {
                 let (reason, grid, lists) = self.goal_row(Some(&s.decode), &s.call, &s.country);
                 let is_target = Calls::same(&s.call, &target);
                 let mut info = format!("{}{} · {} dB", s.call, if s.country.is_empty() { String::new() } else { format!(" · {}", s.country) }, s.snr);
-                if let Some(km) = s.km {
+                if let Some(km) = s.km.filter(|_| !private) {
                     info += &format!(" · {}", fmt::distance(km));
                 }
                 if let Some(t) = s.tag() {
@@ -714,7 +719,7 @@ impl Inner {
                 if !p.country.is_empty() {
                     bits.push(p.country.clone());
                 }
-                if let Some(km) = p.km {
+                if let Some(km) = p.km.filter(|_| !private) {
                     bits.push(fmt::distance(km) + &p.bearing.map(|b| format!(" {}", Geo::compass(b))).unwrap_or_default());
                 }
                 bits.push(format!("sent {}, rcvd {}", p.sent, p.rcvd));
@@ -760,12 +765,13 @@ impl Inner {
             .collect();
         let band = self.band();
         let st = qso_data::PskStation { my_call: &self.s.my_call, band: &band, rows: &rows, last_tx_at: self.last_tx_at };
+        let home = self.home().filter(|_| !self.s.privacy_mode);
         if files::simulate() {
-            qso_data::psk_json_from(&self.psk.snapshot(), &st, window, all_bands, self.home(), &self.shown_call(), qso_common::now())
+            qso_data::psk_json_from(&self.psk.snapshot(), &st, window, all_bands, home, &self.shown_call(), qso_common::now())
         } else if self.s.field_battery_saver {
-            qso_data::psk_json_from(&self.psk.snapshot_for(&self.s.my_call), &st, window, all_bands, self.home(), &self.shown_call(), qso_common::now())
+            qso_data::psk_json_from(&self.psk.snapshot_for(&self.s.my_call), &st, window, all_bands, home, &self.shown_call(), qso_common::now())
         } else {
-            qso_data::psk_json(&self.psk, &st, window, all_bands, self.home(), &self.shown_call())
+            qso_data::psk_json(&self.psk, &st, window, all_bands, home, &self.shown_call())
         }
     }
 
@@ -936,20 +942,22 @@ impl Inner {
             }
         }
         let not_connected = "The radio isn't connected";
-        let cant_start = if self.on_wspr_dial() {
-            "Choose a QSO frequency before operating. The radio is on a WSPR dial."
+        let cant_start: String = if self.on_wspr_dial() {
+            "Choose a QSO frequency before operating. The radio is on a WSPR dial.".into()
         } else if !self.radio_connected() {
-            not_connected
+            not_connected.into()
         } else if self.tuning {
-            "Tuning: stop it first"
+            "Tuning: stop it first".into()
         } else if self.tuner_busy() {
-            "The antenna tuner is tuning"
+            "The antenna tuner is tuning".into()
         } else if self.mode() == FtxMode::Ft2 && !self.ft2_tx_dial_ready() {
-            "Select an FT2 preset or set a custom FT2 dial"
+            "Select an FT2 preset or set a custom FT2 dial".into()
         } else if self.mode() == FtxMode::Ft2 && !self.ft2_tx_delay_ready() {
-            "Set Tx delay to 0.4 s or less for FT2"
+            "Set Tx delay to 0.4 s or less for FT2".into()
+        } else if let Some(why) = self.tx_hold() {
+            why
         } else {
-            "Set your call and grid first"
+            "Set your call and grid first".into()
         };
         let following = self.wsjtx_dial_hz > 0 && !self.radio_connected();
         match action {
@@ -1098,9 +1106,10 @@ impl Inner {
                 if self.running || self.tuning || self.radio.transmitting() {
                     return ActionResult::fail("Stop operating first");
                 }
-                if !self.import_wsjtx() {
-                    return ActionResult::fail("Couldn't read WSJT-X's settings");
-                }
+                return match self.import_wsjtx() {
+                    Ok(text) => ActionResult::ok_with(text),
+                    Err(why) => ActionResult::fail(why),
+                };
             }
             "reloadLog" => {
                 self.reload_log();
@@ -1258,10 +1267,9 @@ impl Inner {
                 if self.s.privacy_mode || !v.is_ascii() {
                     return ActionResult::fail("Turn off Privacy mode to change your call");
                 }
-                let c: String = v.trim().to_uppercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '/').collect();
-                if !Calls::is_callsign(&c) {
+                let Some(c) = crate::settings::call_sign(v) else {
                     return ActionResult::fail("That isn't a call sign");
-                }
+                };
                 if busy {
                     return ActionResult::fail("Stop operating first");
                 }
@@ -1272,14 +1280,12 @@ impl Inner {
                 if self.s.privacy_mode || !v.is_ascii() {
                     return ActionResult::fail("Turn off Privacy mode to change your grid");
                 }
-                let g = v.trim();
-                if !qso_common::Locator::is_grid(g) {
+                let Some(g) = crate::settings::grid_square(v) else {
                     return ActionResult::fail("A grid is 4 or 6 characters, like FN42 or FN42ab");
-                }
+                };
                 if busy {
                     return ActionResult::fail("Stop operating first");
                 }
-                let g = if g.len() == 6 { format!("{}{}", g[..4].to_uppercase(), g[4..].to_lowercase()) } else { g.to_uppercase() };
                 self.s.my_grid = g;
                 sync = true;
             }
