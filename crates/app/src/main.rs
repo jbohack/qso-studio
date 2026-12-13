@@ -51,6 +51,23 @@ fn main() {
             }
         }
     }
+    // One station per data folder, whatever port it uses: two would share the log and the radio.
+    // The lock goes when the process does, however it ends.
+    let mut instance = match take_instance_lock() {
+        Ok(lock) => Some(lock),
+        Err(Some(running)) => {
+            let existing = running.filter(|p| qso_station::web::is_qso_studio(*p));
+            match existing {
+                Some(p) => show_existing(ui, &format!("http://127.0.0.1:{p}/")),
+                None => {
+                    startup_error(ui, "QSO Studio is already running with this data folder.");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Err(None) => None, // can't make the lock file: carry on without it
+    };
     let station = match qso_station::Station::launch(port) {
         Ok(station) => station,
         Err(e) => {
@@ -66,6 +83,11 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(lock) = instance.as_mut() {
+        record_port(lock, station.web_port());
+    }
+    // Held for the life of the process (`show` never returns normally).
+    std::mem::forget(instance);
     let url = format!("http://127.0.0.1:{}/", station.web_port());
     {
         let s = station.clone();
@@ -80,6 +102,34 @@ fn main() {
     }
     let s = station.clone();
     show(ui, url, move || s.shutdown());
+}
+
+/// Takes the exclusive lock on `instance.lock` in the data folder. `Err(Some(port))` means another
+/// QSO Studio holds it (`port` is where it says it listens, if it has said); `Err(None)` that
+/// the file couldn't be used at all.
+fn take_instance_lock() -> Result<std::fs::File, Option<Option<u16>>> {
+    use std::fs::{OpenOptions, TryLockError};
+    let dir = qso_common::paths::data_dir();
+    std::fs::create_dir_all(&dir).map_err(|_| None::<Option<u16>>)?;
+    let path = dir.join("instance.lock");
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|_| None::<Option<u16>>)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            let said = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse().ok());
+            Err(Some(said))
+        }
+        Err(TryLockError::Error(_)) => Err(None),
+    }
+}
+
+/// Leaves the port in the lock file for a second launch to find.
+fn record_port(lock: &mut std::fs::File, port: u16) {
+    use std::io::Write;
+    let _ = lock.set_len(0);
+    let _ = std::io::Seek::rewind(lock);
+    let _ = write!(lock, "{port}");
+    let _ = lock.flush();
 }
 
 fn show(ui: Ui, url: String, _on_close: impl FnOnce() + Send + 'static) {

@@ -30,6 +30,7 @@ fn reject_ambiguous_actions_and_stale_revisions() {
 
 #[test]
 fn corrupt_settings_do_not_enable_any_account_or_replace_history() {
+    let _alone = crate::TEST_CHILDREN.write().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("qso-sync-{}-{}", std::process::id(), crate::core::next_id()));
     fs::create_dir(&dir).unwrap();
     let path = dir.join(SETTINGS);

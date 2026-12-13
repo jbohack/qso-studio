@@ -365,7 +365,10 @@ fn run(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, request: Request, pr
                 }
             }
             if let Ok(old) = saved_key() {
-                provider.forget(old)?;
+                // The sync and profile update are done; a leftover old credential is only clutter.
+                if provider.forget(old).is_err() {
+                    eprintln!("awards: could not remove the previous saved LoTW login");
+                }
             }
         } else {
             updated = Some(profiles.update(&path, &scope, Some(next))?);

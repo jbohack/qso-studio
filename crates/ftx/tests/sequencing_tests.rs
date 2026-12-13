@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use qso_common::Calls;
-use qso_ftx::{Decode, EngineContext, Event, FtxMode, OpMode, QSOEngine, QSORecord, TxKind};
+use qso_ftx::{Decode, EngineContext, Event, FtxEncoder, FtxMode, OpMode, QSOEngine, QSORecord, TxKind};
 
 fn d(slot: i64, msg: &str, snr: i32) -> Decode {
     Decode::new(slot, FtxMode::Ft8, snr, 0.1, 1200, msg, 7_074_000)
@@ -403,7 +403,7 @@ fn t9_hound() {
         Some(503),
     );
     assert!(
-        msg(&e) == "KH1/KH7Z KD0TST DM79" || e.plan().map(|p| p.kind) == Some(TxKind::Grid),
+        msg(&e) == "<KH1/KH7Z> KD0TST DM79" || e.plan().map(|p| p.kind) == Some(TxKind::Grid),
         "calls the Fox: {}",
         msg(&e)
     );
@@ -452,7 +452,8 @@ fn t9_busy_fox() {
     let mut calls = 0;
     for s in (602..640).step_by(2) {
         p(&mut e, s, &["A1AA RR73; B2BB <KH1/KH7Z> -05"]);
-        if plan_starts(&e, "KH1/KH7Z KD0TST") {
+        // A nonstandard call is hashed in a call with our grid (type 1), as WSJT-X sends it.
+        if plan_starts(&e, "<KH1/KH7Z> KD0TST") {
             calls += 1;
         }
         p(&mut e, s + 1, &[]);
@@ -526,4 +527,113 @@ fn hunt_goal_does_not_extend_pileup_patience_or_override_cooldown_and_ignore() {
     c.goal_match = Some(Arc::new(|_, call, _| panic!("{call} is in cooldown or ignored")));
     pc(&mut e, 104, &["CQ K1ABC FN42", "CQ W9XYZ EN52"], &c);
     assert!(e.plan().is_none());
+}
+
+// MARK: Nonstandard calls
+
+/// The planned message goes on the air as planned: it encodes, and reads back the same.
+fn sendable(e: &QSOEngine) -> String {
+    let m = msg(e);
+    let (_, norm) = FtxEncoder::tones(&m, FtxMode::Ft8).unwrap_or_else(|| panic!("{m} can't be sent"));
+    assert_eq!(norm, m, "sent as");
+    m
+}
+
+/// Our call nonstandard (KD0TST/4), running: WSJT-X's sequence, the call in full where only a type 4
+/// message can carry it (CQ, RR73), hashed in the reports. Replies to <KD0TST/4> or KD0TST/4 are ours.
+#[test]
+fn nonstandard_own_call_runs_like_wsjtx() {
+    for call in ["K1ABC", "KD0TST/4"] {
+        FtxEncoder::remember(call);
+    }
+    let mut e = engine(OpMode::Run);
+    e.settings.my_call = "KD0TST/4".into();
+    p(&mut e, 99, &[]);
+    assert_eq!(sendable(&e), "CQ KD0TST/4", "type 4 CQ: no grid");
+    e.settings.cq_word = "DX".into();
+    assert_eq!(e.cq_text(), "CQ KD0TST/4", "type 4 has no room for a CQ word");
+    p(&mut e, 100, &[]);
+    p(&mut e, 101, &["<KD0TST/4> K1ABC FN42"]);
+    assert_eq!(sendable(&e), "K1ABC <KD0TST/4> -10", "Tx2");
+    p(&mut e, 102, &[]);
+    let ev = p(&mut e, 103, &["<KD0TST/4> K1ABC R-12"]);
+    assert_eq!(sendable(&e), "<K1ABC> KD0TST/4 RR73", "Tx4");
+    let records = logs(&ev);
+    assert!(
+        records.len() == 1 && records[0].call == "K1ABC" && records[0].rcvd == "-12" && records[0].grid == "FN42",
+        "{records:?}"
+    );
+    p(&mut e, 104, &[]);
+    // Addressed in full (type 4), they repeat their R-report: RR73 again, no second log.
+    let ev = p(&mut e, 105, &["KD0TST/4 <K1ABC> R-12"]);
+    assert_eq!(sendable(&e), "<K1ABC> KD0TST/4 RR73");
+    assert!(logs(&ev).is_empty());
+}
+
+/// Our call nonstandard, hunting: Tx1 is type 4 (our call in full, no grid), the reports type 1.
+#[test]
+fn nonstandard_own_call_hunts_like_wsjtx() {
+    for call in ["K1ABC", "KD0TST/4"] {
+        FtxEncoder::remember(call);
+    }
+    let mut e = engine(OpMode::Hunt);
+    e.settings.my_call = "KD0TST/4".into();
+    p(&mut e, 100, &["CQ K1ABC FN42"]);
+    assert_eq!(sendable(&e), "<K1ABC> KD0TST/4", "Tx1");
+    p(&mut e, 101, &[]);
+    p(&mut e, 102, &["<KD0TST/4> K1ABC -07"]);
+    assert_eq!(sendable(&e), "K1ABC <KD0TST/4> R-10", "Tx3");
+    p(&mut e, 103, &[]);
+    // A type 1 message with the compound part dropped (KD0TST) is ours too.
+    let ev = p(&mut e, 104, &["KD0TST K1ABC RR73"]);
+    assert_eq!(sendable(&e), "<K1ABC> KD0TST/4 73", "Tx5");
+    assert_eq!(logs(&ev).len(), 1);
+}
+
+/// Their call nonstandard (VP2V/WE9G), ours standard: reports type 1 with theirs hashed, the
+/// sign-offs type 4 with theirs in full and ours hashed.
+#[test]
+fn nonstandard_dx_call_is_worked_like_wsjtx() {
+    for call in ["KD0TST", "VP2V/WE9G"] {
+        FtxEncoder::remember(call);
+    }
+    let mut e = engine(OpMode::Hunt);
+    p(&mut e, 100, &["CQ VP2V/WE9G"]);
+    assert_eq!(sendable(&e), "<VP2V/WE9G> KD0TST DM79", "Tx1");
+    p(&mut e, 101, &[]);
+    p(&mut e, 102, &["KD0TST <VP2V/WE9G> -05"]);
+    assert_eq!(sendable(&e), "<VP2V/WE9G> KD0TST R-10", "Tx3");
+    p(&mut e, 103, &[]);
+    let ev = p(&mut e, 104, &["<KD0TST> VP2V/WE9G RR73"]);
+    assert_eq!(sendable(&e), "VP2V/WE9G <KD0TST> 73", "Tx5");
+    assert_eq!(logs(&ev).len(), 1);
+
+    // Running: they answer our CQ with their call in full.
+    let mut e = engine(OpMode::Run);
+    p(&mut e, 99, &[]);
+    p(&mut e, 100, &[]);
+    p(&mut e, 101, &["<KD0TST> VP2V/WE9G"]);
+    assert_eq!(sendable(&e), "<VP2V/WE9G> KD0TST -10", "Tx2");
+    p(&mut e, 102, &[]);
+    p(&mut e, 103, &["KD0TST <VP2V/WE9G> R-08"]);
+    assert_eq!(sendable(&e), "VP2V/WE9G <KD0TST> RR73", "Tx4");
+}
+
+/// An AP CQ ("CQ" assumed by the decoder) is answered only from a call heard without AP lately.
+#[test]
+fn ap_cqs_need_a_call_heard_unaided() {
+    let mut e = engine(OpMode::Hunt);
+    let mut ghost = d(100, "CQ K1ABC FN42", -20);
+    ghost.ap = 1;
+    assert!(qso_ftx::eligible_cq(&ghost, &e.settings, &ctx()).is_none(), "never eligible for the scout");
+    pa(&mut e, 100, &[ghost]);
+    assert_eq!(msg(&e), "-", "never heard unaided: not answered");
+    p(&mut e, 101, &[]);
+    // Heard unaided (working someone else), then its AP CQ is answered.
+    p(&mut e, 102, &["VP2V/WE9G K1ABC -11"]);
+    p(&mut e, 103, &[]);
+    let mut cq = d(104, "CQ K1ABC FN42", -20);
+    cq.ap = 1;
+    pa(&mut e, 104, &[cq]);
+    assert_eq!(msg(&e), "K1ABC KD0TST DM79");
 }

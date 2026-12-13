@@ -19,12 +19,14 @@ fn check_compound_history(jt9: &JT9Decoder) {
     let prior = audio("CQ W1AW/4");
     let ctx = JT9Context { my_call: "W1AW/4".into(), dx_call: "KD0TST".into(), ..Default::default() };
     let replay = |message| jt9.decode_with_history(&audio(message), mode, 3, &ctx, 10.0, Some(&prior)).unwrap();
-    let reply = replay("W1AW/4 KD0TST DM79");
+    // A nonstandard call goes hashed in a standard message (bracketed: unbracketed, it can only
+    // go in full, in a type 4 message).
+    let reply = replay("<W1AW/4> KD0TST DM79");
     assert!(reply.iter().any(|r| r.text == "<W1AW/4> KD0TST DM79"), "{reply:?}");
     assert!(!reply.iter().any(|r| r.text.starts_with("CQ ")), "{reply:?}");
 
     // The same sender and grid with a different hash must never become a reply to us.
-    let other = replay("W1AW/3 KD0TST DM79");
+    let other = replay("<W1AW/3> KD0TST DM79");
     assert!(other.iter().any(|r| r.text.ends_with(" KD0TST DM79")), "{other:?}");
     assert!(other.iter().all(|r| !r.text.contains("W1AW/4")), "{other:?}");
 }

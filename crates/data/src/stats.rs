@@ -6,7 +6,7 @@ use crate::country::{CountryFile, Entity};
 use crate::goal_log::{contact_mode, utc_start, GoalLog};
 use crate::util::{self, distance_text, start_of_utc_day};
 use chrono::{NaiveDate, Timelike};
-use qso_common::{adif, Bands, Maidenhead};
+use qso_common::{adif, Bands, Locator, Maidenhead};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -114,15 +114,26 @@ impl LogEntry {
         })
     }
 
-    fn merge_key(&self) -> String {
-        format!("{}|{}|{}", self.call, self.band, (self.date / 120.0) as i64)
+    /// Same call and band within this many seconds is one QSO logged twice.
+    const DUPLICATE_WINDOW: f64 = 120.0;
+
+    fn merge_key(&self) -> (String, String) {
+        (self.call.clone(), self.band.clone())
     }
 
     /// Combines logs (QSO Studio's own and WSJT-X's), dropping the same QSO logged twice.
     pub fn merge(all: Vec<LogEntry>) -> Vec<LogEntry> {
-        let mut seen = HashSet::new();
+        // Compare real timestamps: fixed buckets split a pair across a boundary.
+        let mut seen: HashMap<(String, String), Vec<f64>> = HashMap::new();
         all.into_iter()
-            .filter(|e| seen.insert(e.merge_key()))
+            .filter(|e| {
+                let dates = seen.entry(e.merge_key()).or_default();
+                if dates.iter().any(|d| (d - e.date).abs() <= Self::DUPLICATE_WINDOW) {
+                    return false;
+                }
+                dates.push(e.date);
+                true
+            })
             .collect()
     }
 }
@@ -195,7 +206,8 @@ pub struct LogStats {
 /// Incremental first-source-wins merge with a stable newest-first order.
 #[derive(Default)]
 pub struct LogStatsIndex {
-    seen: HashMap<String, usize>,
+    /// (date, source) of each kept entry per (call, band).
+    seen: HashMap<(String, String), Vec<(f64, usize)>>,
     ordered: BTreeMap<(Reverse<i64>, usize, usize), Arc<LogEntry>>,
 }
 
@@ -203,11 +215,20 @@ impl LogStatsIndex {
     /// None means a new entry in an earlier file would displace a previously
     /// indexed external entry. Rebuild in source order in that case.
     pub fn append(&mut self, source: usize, entry: Arc<LogEntry>) -> Option<bool> {
-        let key = entry.merge_key();
-        if let Some(previous_source) = self.seen.get(&key) {
-            return (*previous_source <= source).then_some(false);
+        let group = self.seen.entry(entry.merge_key()).or_default();
+        let mut duplicate = false;
+        for &(date, previous_source) in group.iter() {
+            if (date - entry.date).abs() <= LogEntry::DUPLICATE_WINDOW {
+                if previous_source > source {
+                    return None;
+                }
+                duplicate = true;
+            }
         }
-        self.seen.insert(key, source);
+        if duplicate {
+            return Some(false);
+        }
+        group.push((entry.date, source));
         self.ordered.insert((Reverse(entry.date as i64), source, self.ordered.len()), entry);
         Some(true)
     }
@@ -257,10 +278,11 @@ impl LogStats {
         let mut countries = HashMap::new();
         let mut best: Option<&LogEntry> = None;
         for e in &entries {
-            s.today += usize::from(e.date >= today0);
-            s.last7 += usize::from(e.date >= week0);
-            if let Some((end, last)) = e.grid.char_indices().nth(3) {
-                grid_squares.insert(&e.grid[..end + last.len_utf8()]);
+            s.today += usize::from(e.date >= today0 && e.date < today0 + DAY);
+            s.last7 += usize::from(e.date >= week0 && e.date <= now);
+            // Only real locators count, however the log cased them.
+            if let Some(g) = e.grid.get(..4).filter(|_| Locator::is_grid(&e.grid) && Locator::is_grid(&e.grid[..4])) {
+                grid_squares.insert(g.to_ascii_uppercase());
             }
             if e.km.is_some() && best.is_none_or(|previous| e.km >= previous.km) {
                 best = Some(e);
@@ -668,5 +690,51 @@ mod tests {
         let st = LogStats::new(Vec::new(), NOW);
         assert_eq!(st.per_day.len(), 7);
         assert!(st.best.is_none());
+    }
+
+    fn qso(call: &str, time: &str, extra: &str) -> String {
+        format!("<call:{}>{call} <qso_date:8>20240501 <time_on:6>{time} <band:3>20m <mode:3>FT8 {extra}<eor>\n", call.len())
+    }
+
+    #[test]
+    fn duplicates_use_a_sliding_window_not_buckets() {
+        // 120 s apart across a 2-minute boundary: one QSO.
+        let log = qso("K1ABC", "120159", "") + &qso("K1ABC", "120201", "");
+        assert_eq!(LogStats::from_adif(log.as_bytes(), &cty(), NOW).total, 1);
+        // 3 minutes apart: two QSOs.
+        let log = qso("K1ABC", "120000", "") + &qso("K1ABC", "120300", "");
+        assert_eq!(LogStats::from_adif(log.as_bytes(), &cty(), NOW).total, 2);
+        // 121 s apart: two QSOs.
+        let log = qso("K1ABC", "120000", "") + &qso("K1ABC", "120201", "");
+        assert_eq!(LogStats::from_adif(log.as_bytes(), &cty(), NOW).total, 2);
+    }
+
+    #[test]
+    fn index_append_dedupes_across_bucket_edges() {
+        let entry = |t: &str| {
+            let adif = qso("K1ABC", t, "");
+            Arc::new(LogEntry::from_record(&adif::parse(adif.as_bytes())[0], &cty()).unwrap())
+        };
+        let mut index = LogStatsIndex::default();
+        assert_eq!(index.append(1, entry("120159")), Some(true));
+        assert_eq!(index.append(1, entry("120201")), Some(false));
+        assert_eq!(index.append(1, entry("120500")), Some(true));
+        // An earlier source landing on a kept later-source entry needs a rebuild.
+        assert_eq!(index.append(0, entry("120210")), None);
+        assert_eq!(index.snapshot(NOW).total, 2);
+    }
+
+    #[test]
+    fn future_qsos_and_bad_grids_are_not_counted() {
+        let log = qso("K1ABC", "120000", "<gridsquare:4>fn42 ")
+            + &qso("W1AAA", "120100", "<gridsquare:4>FN42 ")
+            + &qso("W2BBB", "120200", "<gridsquare:4>ZZ99 ")
+            + &qso("W3CCC", "120300", "<gridsquare:4>1234 ")
+            + "<call:5>W4DDD <qso_date:8>20240502 <time_on:6>120000 <band:3>20m <mode:3>FT8 <eor>\n";
+        let st = LogStats::from_adif(log.as_bytes(), &cty(), NOW);
+        assert_eq!(st.total, 5);
+        assert_eq!(st.today, 4);
+        assert_eq!(st.last7, 4);
+        assert_eq!(st.grids, 1);
     }
 }

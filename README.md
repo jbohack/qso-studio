@@ -263,13 +263,14 @@ with Privacy mode off and makes no radio or logging changes.
 
 In **Propagation › Band Scout**, select up to six bands in the current mode, review the order
 and choose 30 or 60 seconds per band. Start locally while idle. On a supported direct serial
-connection, move the dial **by hand** when prompted. Scout checks idle receive readback and
-the exact requested frequency, waits for complete periods and ranks samples using goal matches,
-new entities and eligible CQs. Only the simulator changes frequencies automatically. A phone
-can follow and stop a survey. Scout samples never queue a call or start operation.
+connection, Scout sets the dial over CAT, as band changes do. If the radio doesn't take the
+command or doesn't report the new dial within 10 seconds, it asks you to move the dial by hand.
+Either way it checks idle receive readback and the exact requested frequency, waits for complete
+periods and ranks samples using goal matches, new entities and eligible CQs. A phone can follow
+and stop a survey. Scout samples never queue a call or start operation.
 With the FX-4CR profile, Scout offers the same 80 m through 6 m presets as the Dashboard.
 
-Return to the original dial and verify it before resuming. If disrupted, reconnect the same
+At the end Scout returns to the original dial the same way and verifies it before you resume. If disrupted, reconnect the same
 receiver, restore the original frequency and use **Verify return dial**. A pending check in
 `scout-recovery-v1.json` blocks operating across restarts. Frequency readback cannot establish
 VFO, split, mode or antenna configuration. Check those yourself. Select **Start** separately.

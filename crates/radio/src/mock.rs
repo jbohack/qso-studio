@@ -34,6 +34,8 @@ pub struct MockState {
     pub rm6: u32,
     /// Delay before each answer.
     pub answer_delay: Duration,
+    /// Writes of exactly these commands fail (a port that's gone for a moment); nothing is sent.
+    pub fail_writes: Vec<&'static str>,
     pub rts: bool,
     pub dtr: bool,
     /// Every command written, with when.
@@ -60,6 +62,7 @@ impl Default for MockState {
             rm5: 204,
             rm6: 32,
             answer_delay: Duration::ZERO,
+            fail_writes: Vec::new(),
             rts: false,
             dtr: false,
             log: Vec::new(),
@@ -226,6 +229,10 @@ impl MockLink {
 
 impl Link for MockLink {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let text = String::from_utf8_lossy(bytes);
+        if self.radio().state().fail_writes.iter().any(|f| *f == text) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "write failed (mock)"));
+        }
         self.radio().written(bytes);
         Ok(())
     }
@@ -286,14 +293,22 @@ type Answerer = Box<dyn FnMut(&[u8]) -> Vec<u8> + Send>;
 #[derive(Clone)]
 pub struct ByteRadio {
     answer: Arc<Mutex<Answerer>>,
-    rx: Arc<Mutex<VecDeque<u8>>>,
+    /// Answers waiting to be read, with when they become readable.
+    rx: Arc<Mutex<VecDeque<(Instant, u8)>>>,
+    delay: Duration,
     /// Every command written, in order.
     pub log: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl ByteRadio {
     pub fn new(answer: impl FnMut(&[u8]) -> Vec<u8> + Send + 'static) -> ByteRadio {
-        ByteRadio { answer: Arc::new(Mutex::new(Box::new(answer))), rx: Arc::default(), log: Arc::default() }
+        ByteRadio { answer: Arc::new(Mutex::new(Box::new(answer))), rx: Arc::default(), delay: Duration::ZERO, log: Arc::default() }
+    }
+
+    /// Answers `delay` after each command, as a real radio does (a slow one, at a low baud rate).
+    pub fn answering_after(mut self, delay: Duration) -> ByteRadio {
+        self.delay = delay;
+        self
     }
 
     pub fn link(&self) -> Box<dyn Link> {
@@ -313,7 +328,8 @@ impl Link for ByteRadio {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.log.lock().unwrap().push(bytes.to_vec());
         let out = (self.answer.lock().unwrap())(bytes);
-        self.rx.lock().unwrap().extend(out);
+        let at = Instant::now() + self.delay;
+        self.rx.lock().unwrap().extend(out.into_iter().map(|b| (at, b)));
         Ok(())
     }
 
@@ -321,12 +337,20 @@ impl Link for ByteRadio {
         let deadline = Instant::now() + Duration::from_millis(100);
         loop {
             {
+                let now = Instant::now();
                 let mut rx = self.rx.lock().unwrap();
-                if !rx.is_empty() {
-                    let n = rx.len().min(buf.len());
-                    for b in buf.iter_mut().take(n) {
-                        *b = rx.pop_front().unwrap_or(0);
+                let mut n = 0;
+                while n < buf.len() {
+                    match rx.front() {
+                        Some(&(at, b)) if at <= now => {
+                            buf[n] = b;
+                            rx.pop_front();
+                            n += 1;
+                        }
+                        _ => break,
                     }
+                }
+                if n > 0 {
                     return Ok(n);
                 }
             }
@@ -338,7 +362,8 @@ impl Link for ByteRadio {
     }
 
     fn clear_input(&mut self) -> io::Result<()> {
-        self.rx.lock().unwrap().clear();
+        let now = Instant::now();
+        self.rx.lock().unwrap().retain(|&(at, _)| at > now);
         Ok(())
     }
 

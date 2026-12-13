@@ -55,7 +55,9 @@ fn read_report(status: u16, reader: impl Read) -> Result<Report, &'static str> {
     if body.is_empty() {
         return Err("LoTW returned an empty response. Retry or import a saved report.");
     }
-    if body.windows(5).any(|s| s.eq_ignore_ascii_case(b"<html")) {
+    // Only the start, and only without an ADIF header: a QSO field may say "<html".
+    let has_header = body.windows(5).any(|s| s.eq_ignore_ascii_case(b"<eoh>"));
+    if !has_header && body[..body.len().min(1024)].windows(5).any(|s| s.eq_ignore_ascii_case(b"<html")) {
         return Err("LoTW returned no ADIF report. Check your login and try again later.");
     }
     Report::parse(&body, true)
@@ -143,5 +145,17 @@ mod tests {
             let error = read_report(200, bad.as_bytes()).unwrap_err();
             assert!(!error.contains("secret"));
         }
+    }
+
+    #[test]
+    fn html_in_a_qso_field_is_not_a_login_page() {
+        const LOGIN_PAGE: &str = "LoTW returned no ADIF report. Check your login and try again later.";
+        let report = "<PROGRAMID:4>LoTW <APP_LoTW_NUMREC:1>1 <EOH>\n<call:5>K1ABC <comment:6><html> <eor>\n";
+        assert_ne!(read_report(200, report.as_bytes()).err(), Some(LOGIN_PAGE));
+        // Deep in a body without a header it is only a QSO field too.
+        let late = format!("{}<HTML>", " ".repeat(2000));
+        assert_ne!(read_report(200, late.as_bytes()).err(), Some(LOGIN_PAGE));
+        let page = format!("  <!DOCTYPE html><HTML>{}", " ".repeat(2000));
+        assert_eq!(read_report(200, page.as_bytes()).err(), Some(LOGIN_PAGE));
     }
 }

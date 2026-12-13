@@ -698,6 +698,7 @@ mod tests {
 
     #[test]
     fn ledger_detects_competing_writers_and_preserves_damaged_evidence() {
+        let _alone = crate::TEST_CHILDREN.write().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("qso-confirmations-{}-{}", std::process::id(), qso_common::now()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("confirmations-v1.json");

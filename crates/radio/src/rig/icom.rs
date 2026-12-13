@@ -237,6 +237,11 @@ impl Protocol for Icom {
     /// USB with DATA on, filter 1 (the widest): one command (26) on newer radios; mode (06)
     /// then DATA (1A 06) on older ones; plain USB on radios without a data mode.
     fn set_data_mode(&self, p: &mut dyn Port) {
+        // The dial frame sent just before (no answer awaited) is answered OK too. Taken first:
+        // left for 26 to find, an older radio's refusal of 26 would pass for its OK and the
+        // fallback be skipped.
+        let addr = self.addr;
+        p.listen(WAIT, &move |buf: &[u8]| matches!(reply(buf, Some(addr), &[]), Some(Answer::Ack | Answer::Nak)));
         if self.set(p, &[0x26, 0x00, 0x01, 0x01, 0x01]) {
             return;
         }

@@ -18,6 +18,7 @@ use std::sync::{mpsc::Sender, Arc};
 const TARGET_QSOS: usize = 10;
 const PARTNER_WINDOW: f64 = 15.0 * 60.0;
 const MAX_PARKS: usize = 16;
+const EXPIRED: &str = "The activation ended at 00:00 UTC. Confirm your site again to tag contacts";
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -122,6 +123,9 @@ impl Partner {
 #[derive(Clone, Default)]
 pub(crate) struct Pota {
     active: Option<Activation>,
+    /// The activation that ended at 00:00 UTC: it still tags a contact started before then, and
+    /// a contact the day after is flagged rather than silently left untagged.
+    ended: Option<Activation>,
     draft: Option<Draft>,
     draft_pending: bool,
     last_issue: Option<&'static str>,
@@ -180,9 +184,34 @@ impl Pota {
     }
 
     pub(crate) fn expire_site(&mut self) {
-        self.active = None;
+        self.ended = self.active.take();
         self.partner = None;
         self.revision += 1;
+    }
+
+    /// The confirmed site's UTC day has ended (or a newer site replaced one that had).
+    pub(crate) fn day_over(&mut self, now: f64) -> bool {
+        let Some(active) = &self.active else { return false };
+        if files::utc_day(now) != active.site.date {
+            return true;
+        }
+        self.ended = None;
+        false
+    }
+
+    /// The same activation, for a contact that started on its day but is logged after 00:00 UTC.
+    fn ended(&self, s: &Settings, at: f64) -> Option<&Activation> {
+        self.ended
+            .as_ref()
+            .filter(|a| a.site.station.matches(s) && at >= a.started && files::utc_day(at) == a.site.date)
+    }
+
+    /// A contact on the UTC day after an activation's, which it no longer covers.
+    fn expired(&self, s: &Settings, at: f64) -> bool {
+        let day = |t: f64| (t / 86_400.0).floor() as i64;
+        [&self.active, &self.ended].into_iter().flatten().any(|a| {
+            a.site.station.matches(s) && files::utc_day(at) != a.site.date && day(at) == day(a.started) + 1
+        })
     }
 
     pub(crate) fn discard_changed_station(&mut self, s: &Settings) {
@@ -192,6 +221,9 @@ impl Pota {
             self.partner = None;
             self.last_issue = None;
             self.revision += 1;
+        }
+        if self.ended.as_ref().is_some_and(|a| !a.site.station.matches(s)) {
+            self.ended = None;
         }
         if !s.web_enabled {
             if let Some(active) = self.active.as_mut() {
@@ -206,14 +238,15 @@ impl Pota {
     pub(crate) fn attribution(&self, s: &Settings, q: &QSORecord) -> Attribution {
         let mut result = Attribution::default();
         let call = Calls::clean(&q.call);
-        let active = self.active(s, q.start);
+        let active = self.active(s, q.start).or_else(|| self.ended(s, q.start));
         let partner = self
             .partner(s, q.end)
             .filter(|p| p.call == call && p.band == q.band && p.mode == q.mode);
-        result.observed = active.is_some() || partner.is_some();
+        let expired = active.is_none() && self.expired(s, q.start);
+        result.observed = active.is_some() || partner.is_some() || expired;
         // Only explicit operator actions can tag a native portable contact.
         if !q.manual {
-            result.issue = Some("Automatic contact has no park or summit attribution");
+            result.issue = Some(if expired { EXPIRED } else { "Automatic contact has no park or summit attribution" });
             return result;
         }
         if !valid_band(&q.band) || !Calls::is_callsign(&call) || Calls::same(s.my_call.trim(), &call) {
@@ -242,6 +275,9 @@ impl Pota {
         if !result.fields.is_empty() {
             let action = if q.answered_cq { "ANSWER" } else { "MANUAL" };
             result.fields.push(("app_qsostudio_operator_action", action.into()));
+        }
+        if expired {
+            result.issue = Some(EXPIRED);
         }
         result
     }
@@ -673,6 +709,55 @@ mod tests {
         assert!(pota.attribution(&private, &record(start + 30.0)).fields.is_empty());
         pota.discard_changed_station(&private);
         assert!(pota.attribution(&s, &record(start + 30.0)).fields.is_empty());
+    }
+
+    #[test]
+    fn activation_on_the_home_grid_ends_at_midnight_and_says_so() {
+        // A minute before 00:00 UTC, on the home grid (no field grid to expire it).
+        let start = 1_776_038_340.0;
+        let s = station();
+        let mut pota = Pota {
+            active: Some(Activation {
+                site: Draft {
+                    station: Station::read(&s),
+                    date: files::utc_day(start),
+                    parks: vec![Park { park: "US-0123".into(), location: String::new() }],
+                    summit: None,
+                    grid: String::new(),
+                },
+                started: start,
+                share_progress: false,
+            }),
+            ..Pota::default()
+        };
+        assert!(!pota.day_over(start + 30.0));
+        assert!(pota.day_over(start + 90.0));
+        pota.expire_site();
+        assert!(!pota.day_over(start + 90.0));
+        assert_eq!(pota.effective_grid(&s, start + 90.0), "FN42");
+
+        // Started before midnight, logged after: still the activation's.
+        let straddling = pota.attribution(&s, &record(start + 30.0));
+        assert!(straddling.fields.iter().any(|(k, v)| *k == "my_sig_info" && v == "US-0123"));
+        assert_eq!(straddling.issue, None);
+        // The next UTC day: untagged, and flagged.
+        let after = pota.attribution(&s, &record(start + 90.0));
+        assert!(after.fields.is_empty() && after.observed);
+        assert_eq!(after.issue, Some(EXPIRED));
+        let mut automatic = record(start + 120.0);
+        automatic.manual = false;
+        assert_eq!(pota.attribution(&s, &automatic).issue, Some(EXPIRED));
+        pota.queued(after);
+        assert_eq!(pota.last_issue, Some(EXPIRED));
+        // Days later it's an ordinary contact again.
+        assert_eq!(pota.attribution(&s, &record(start + 3.0 * 86_400.0)).issue, None);
+        // A newer activation replaces the ended one.
+        let mut today = pota.ended.clone().unwrap();
+        today.site.date = files::utc_day(start + 90.0);
+        today.started = start + 90.0;
+        pota.active = Some(today);
+        assert!(!pota.day_over(start + 100.0));
+        assert!(pota.ended.is_none());
     }
 
     #[test]

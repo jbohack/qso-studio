@@ -225,13 +225,215 @@ fn audio_buffer_fits_44k1() {
     assert!(FtxEncoder::tones("CQ K1\0ABC", FtxMode::Ft8).is_none());
 }
 
+/// FT4 shapes its whole first and last (ramp) symbol, as WSJT-X's gen_ft4wave; FT8 an eighth of
+/// a symbol. The frame keeps its length.
+#[test]
+fn transmissions_ramp_up_and_down() {
+    let peak = |s: &[f32]| s.iter().fold(0f32, |m, v| m.max(v.abs()));
+    for (mode, nsym, n) in [(FtxMode::Ft4, 576, 105), (FtxMode::Ft8, 1920, 79)] {
+        let (tones, _) = FtxEncoder::tones("CQ KD0TST DM79", mode).unwrap();
+        let a = FtxEncoder::audio(&tones, mode, 1500.0, 12_000.0);
+        assert_eq!(a.len(), n * nsym, "{mode}");
+        assert!(a[0].abs() < 1e-3 && a[a.len() - 1].abs() < 0.01, "{mode}");
+        let (head, tail) = (peak(&a[..nsym / 8]), peak(&a[a.len() - nsym / 8..]));
+        if mode == FtxMode::Ft4 {
+            // An eighth of the way into the cosine ramp over the symbol: under 4%.
+            assert!(head < 0.04 && tail < 0.04, "{mode}: {head} {tail}");
+            assert!(peak(&a[nsym / 2..nsym]) > 0.5 && peak(&a[nsym..2 * nsym]) > 0.99, "{mode}");
+        } else {
+            assert!(head > 0.9 && tail > 0.9, "{mode}: {head} {tail}");
+        }
+    }
+}
+
 #[test]
 fn hashed_calls() {
     FtxEncoder::remember("VP2V/WE9G");
-    // A compound call goes out in full, the other hashed: resolved from the table on the way back.
+    FtxEncoder::remember("KD0TST");
+    // A compound call goes out in full (type 4), the other hashed: resolved from the table on the
+    // way back.
     let (_, norm) =
         FtxEncoder::tones("KD0TST VP2V/WE9G", FtxMode::Ft8).expect("sends a compound call");
-    assert_eq!(norm, "KD0TST <VP2V/WE9G>");
+    assert_eq!(norm, "<KD0TST> VP2V/WE9G");
+    let (_, norm) = FtxEncoder::tones("VP2V/WE9G KD0TST", FtxMode::Ft8).unwrap();
+    assert_eq!(norm, "VP2V/WE9G <KD0TST>");
+    // Bracketed, it's hashed in a standard message, which can carry a report.
+    let (_, norm) = FtxEncoder::tones("KD0TST <VP2V/WE9G> -05", FtxMode::Ft8).unwrap();
+    assert_eq!(norm, "KD0TST <VP2V/WE9G> -05");
+    // 11 characters, the most a call can have: 13 with its brackets.
+    for m in ["CQ KD0TST/ABCD", "KD0TST <KD0TST/ABCD> -05", "<KD0TST/ABCD> KD0TST R-05", "<KD0TST> KD0TST/ABCD RR73"] {
+        let (_, norm) = FtxEncoder::tones(m, FtxMode::Ft8).unwrap_or_else(|| panic!("{m} can't be sent"));
+        assert_eq!(norm, m);
+    }
+}
+
+/// A message no field can carry whole is refused (None), never sent cut short or with a part
+/// silently dropped.
+#[test]
+fn unsendable_messages_are_refused() {
+    for m in [
+        // A nonstandard call in a standard message must be bracketed (WSJT-X: the reports of a
+        // nonstandard-call QSO go with it hashed)...
+        "K1ABC KD0TST/4 -05",
+        // ...and a type 4 message, which carries it in full, has no room for a report or grid.
+        "<K1ABC> KD0TST/4 R-05",
+        "<KD0TST/4> K1ABC/P FN42 X",
+        "CQ KD0TST/4 DM79",
+        "CQ DX KD0TST/4",
+        // 12 characters: more than a call field holds (it used to go out as KD0TST/ABCD).
+        "K1ABC KD0TST/ABCDE",
+        "CQ KD0TST/ABCDE",
+        "K1ABC <KD0TST/ABCDE> -05",
+        // 20 characters after the calls.
+        "K1ABC KD0TST ABCDEFGHIJKLMNOPQRST",
+    ] {
+        assert!(FtxEncoder::tones(m, FtxMode::Ft8).is_none(), "{m} was sent");
+    }
+    // A single word of 12 or 13 characters still goes as free text, and so do words that aren't
+    // calls (they used to go as two hashed "calls", <HELLO> <WORLD>).
+    for m in ["KD0TST/ABCDE", "HELLO WORLD", "TNX 73 GL"] {
+        let (_, norm) = FtxEncoder::tones(m, FtxMode::Ft8).unwrap();
+        assert_eq!(norm, m);
+    }
+    assert!(FtxEncoder::is_standard_call("K1ABC"));
+    assert!(FtxEncoder::is_standard_call("kd0tst/p"));
+    assert!(!FtxEncoder::is_standard_call("KD0TST/4"));
+    assert!(!FtxEncoder::is_standard_call("VP2V/WE9G"));
+    assert!(!FtxEncoder::is_standard_call("<K1ABC>"));
+}
+
+/// White noise at 12 kHz for one period, with each (tones, Hz) at -12 dB (2500 Hz) from 0.5 s.
+fn noisy(mode: FtxMode, sigs: &[(Vec<u8>, f64)]) -> Vec<f32> {
+    let n = (mode.period() * 12_000.0) as usize;
+    let mut seed: u64 = 11;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 2.0)
+    };
+    let sigma = 0.03f64;
+    let mut x: Vec<f32> = (0..n)
+        .map(|_| {
+            let (u1, u2) = (rnd(), rnd());
+            (sigma * (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
+        })
+        .collect();
+    let amp = (2.0 * sigma * sigma * (2500.0 / 6000.0) * 10f64.powf(-12.0 / 10.0)).sqrt() as f32;
+    let off = (FtxMode::TX_START * 12_000.0) as usize;
+    for (tones, hz) in sigs {
+        for (i, s) in FtxEncoder::audio(tones, mode, *hz, 12_000.0).iter().enumerate() {
+            if off + i < n {
+                x[off + i] += amp * s;
+            }
+        }
+    }
+    x
+}
+
+/// WSJT-X's QSO with a nonstandard call (genStdMsgs), from both ends: KD0TST/4 works K1ABC, and
+/// KD0TST works VP2V/WE9G. Each message encodes, reads back as sent, goes on the air and decodes
+/// as sent (the hashed calls resolved from the calls heard).
+#[test]
+fn nonstandard_call_qsos_round_trip() {
+    for call in ["K1ABC", "KD0TST", "KD0TST/4", "VP2V/WE9G"] {
+        FtxEncoder::remember(call);
+    }
+    let msgs = [
+        "CQ KD0TST/4",               // type 4: the full call, no grid
+        "<KD0TST/4> K1ABC FN42",     // K1ABC answers: type 1, KD0TST/4 hashed
+        "<K1ABC> KD0TST/4",          // Tx1 calling K1ABC: type 4
+        "K1ABC <KD0TST/4> -05",      // Tx2: type 1
+        "<KD0TST/4> K1ABC R-07",     // their R-report: type 1
+        "K1ABC <KD0TST/4> R-05",     // Tx3: type 1
+        "<K1ABC> KD0TST/4 RR73",     // Tx4: type 4
+        "<K1ABC> KD0TST/4 73",       // Tx5: type 4
+        "KD0TST/4 <K1ABC> RR73",     // K1ABC's sign-off: type 4, the full call first
+        "CQ VP2V/WE9G",
+        "<VP2V/WE9G> KD0TST DM79",
+        "KD0TST <VP2V/WE9G> -05",
+        "<VP2V/WE9G> KD0TST R-05",
+        "<KD0TST> VP2V/WE9G RR73",
+        "VP2V/WE9G <KD0TST> 73",
+    ];
+    for mode in [FtxMode::Ft8, FtxMode::Ft4] {
+        let mut sent = vec![];
+        for m in msgs {
+            let (tones, norm) = FtxEncoder::tones(m, mode).unwrap_or_else(|| panic!("{mode}: {m} can't be sent"));
+            assert_eq!(norm, m, "{mode}");
+            sent.push((m, tones));
+        }
+        // On the air, a few at a time (well apart in frequency).
+        for group in sent.chunks(5) {
+            let sigs: Vec<(Vec<u8>, f64)> =
+                group.iter().enumerate().map(|(k, (_, t))| (t.clone(), 500.0 + 500.0 * k as f64)).collect();
+            let mut dec = FtxDecoder::new(mode);
+            // As the station does (and another test here may pin it, with a colliding call heard).
+            dec.set_ap("KD0TST", "", None);
+            let got = dec.decode(&noisy(mode, &sigs), 2);
+            for (k, (m, _)) in group.iter().enumerate() {
+                let hz = 500 + 500 * k as i32;
+                assert!(
+                    got.iter().any(|g| g.text == *m && (g.freq - hz).abs() <= 3),
+                    "{mode}: {m} not decoded at {hz} Hz: {got:?}"
+                );
+            }
+        }
+    }
+}
+
+/// WSJT-X's hash of a call (ihashcall), 22 bits.
+fn hash22(call: &str) -> u32 {
+    const C: &[u8] = b" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ/";
+    let mut n: u64 = 0;
+    for i in 0..11 {
+        let c = call.as_bytes().get(i).copied().unwrap_or(b' ');
+        n = 38 * n + C.iter().position(|&x| x == c).unwrap() as u64;
+    }
+    (n.wrapping_mul(47_055_833_459) >> 42) as u32
+}
+
+/// Portable forms of the test call (A/KD0TST..999/KD0TST, KD0TST/A..KD0TST/ZZZZ) whose 12-bit
+/// hash is `target`'s.
+fn collisions(target: &str) -> impl Iterator<Item = String> + '_ {
+    let n12 = hash22(target) >> 10;
+    let word = |alphabet: &'static [u8], len: u32, i: u32| -> String {
+        let n = alphabet.len() as u32;
+        (0..len).rev().map(|k| alphabet[(i / n.pow(k) % n) as usize] as char).collect()
+    };
+    const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let prefixed = (1..=3u32).flat_map(move |len| (0..36u32.pow(len)).map(move |i| format!("{}/KD0TST", word(ALNUM, len, i))));
+    let suffixed = (1..=4u32).flat_map(move |len| (0..26u32.pow(len)).map(move |i| format!("KD0TST/{}", word(ALPHA, len, i))));
+    prefixed.chain(suffixed).filter(move |c| c != target && hash22(c) >> 10 == n12)
+}
+
+/// A 12-bit hash shared by several calls heard reads as the latest of them, and always as our own
+/// call when it's ours (as WSJT-X: an RR73 to us never reads as someone else's).
+#[test]
+fn hash_collisions_prefer_our_call_then_the_latest() {
+    FtxEncoder::remember("VP2V/WE9G");
+    let mode = FtxMode::Ft8;
+    // Two calls that collide, and not with those this binary's other tests hash in 12 bits (or
+    // pin: our KD0TST, their R7IW).
+    let others = ["KD0TST", "R7IW", "K1ABC"].map(|c| hash22(c) >> 10);
+    let a = "KD0TST/A".to_string();
+    assert!(!others.contains(&(hash22(&a) >> 10)));
+    let b = collisions(&a).next().unwrap();
+    let (tones, norm) = FtxEncoder::tones(&format!("<{a}> VP2V/WE9G RR73"), mode).unwrap();
+    assert_eq!(norm, format!("<{a}> VP2V/WE9G RR73"));
+    let x = noisy(mode, &[(tones, 1200.0)]);
+    let mut dec = FtxDecoder::new(mode);
+    FtxEncoder::remember(&b);
+    assert!(dec.decode(&x, 2).iter().any(|g| g.text == format!("<{b}> VP2V/WE9G RR73")), "latest: {b}");
+    FtxEncoder::remember(&a);
+    assert!(dec.decode(&x, 2).iter().any(|g| g.text == format!("<{a}> VP2V/WE9G RR73")), "latest: {a}");
+
+    // A call colliding with ours, heard after our call was sent: the RR73 is still to us.
+    let other = collisions("KD0TST").next().unwrap();
+    let (tones, _) = FtxEncoder::tones("<KD0TST> VP2V/WE9G RR73", mode).unwrap();
+    FtxEncoder::remember(&other);
+    dec.set_ap("KD0TST", "", None);
+    let got = dec.decode(&noisy(mode, &[(tones, 1200.0)]), 2);
+    assert!(got.iter().any(|g| g.text == "<KD0TST> VP2V/WE9G RR73"), "{other}: {got:?}");
 }
 
 #[test]

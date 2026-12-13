@@ -1,5 +1,5 @@
 use qso_common::{Bands, Calls, CqInfo, FtxMode, Report};
-use qso_ftx::{QSORecord, Raw, TxKind, TxPlan};
+use qso_ftx::{FtxEncoder, QSORecord, Raw, TxKind, TxPlan};
 use std::collections::VecDeque;
 
 use crate::receive::{Period, Receiver};
@@ -132,9 +132,16 @@ impl Contact {
         TxPlan {
             slot,
             kind,
-            message: format!("{fox} {} {tail}", self.call_sign),
+            message: format!("{} {} {tail}", self.fox_word(), self.call_sign),
             call: Some(fox.clone()),
         }
+    }
+
+    /// The Fox's call as our messages carry it: a compound or nonstandard call (`KH1/KH7Z`)
+    /// can only be hashed in a message that also carries a report or grid, as WSJT-X sends it.
+    pub(crate) fn fox_word(&self) -> String {
+        let fox = &self.target.call;
+        if FtxEncoder::is_standard_call(fox) { fox.clone() } else { format!("<{fox}>") }
     }
 
     pub(crate) fn completed_tx(&mut self, slot: i64, kind: TxKind) {

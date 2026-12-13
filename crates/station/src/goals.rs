@@ -83,8 +83,18 @@ impl Book {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut ids = BTreeSet::new();
+        // One goal the current cty.dat can't express must not lock the user out of all of them.
+        // Nothing is rewritten here; the next normal save writes the cleaned book.
+        let mut skipped = Vec::new();
         for saved in &mut book.items {
             let g = &mut saved.goal;
+            if g.spec.kind == Kind::NewEntity {
+                let before = g.baseline.len();
+                g.baseline.retain(|e| entities.contains(e));
+                if g.baseline.len() != before {
+                    eprintln!("goals: dropped {} unknown entities from the baseline of {}", before - g.baseline.len(), g.id);
+                }
+            }
             let id = g.id.strip_prefix('g').and_then(|s| s.parse::<u64>().ok());
             if !saved.station.ready()
                 || id.is_none_or(|n| n == 0 || n > book.revision)
@@ -93,11 +103,19 @@ impl Book {
                 || g.created_utc < 0
                 || g.spec.expires_utc.is_some_and(|end| !(1..=253402300799).contains(&end))
                 || (g.spec.kind == Kind::NewGrid && g.baseline.iter().any(|s| s.len() != 4 || !Locator::is_grid(s)))
-                || (g.spec.kind == Kind::NewEntity && !g.baseline.is_subset(entities))
-                || g.spec.normalize(entities).is_err()
                 || (!g.spec.incremental() && !g.baseline.is_empty())
             {
                 return Err(io::ErrorKind::InvalidData.into());
+            }
+            if g.spec.normalize(entities).is_err() {
+                eprintln!("goals: skipped {}, whose spec no longer validates", g.id);
+                skipped.push(g.id.clone());
+            }
+        }
+        if !skipped.is_empty() {
+            book.items.retain(|s| !skipped.contains(&s.goal.id));
+            if book.selected_id.as_ref().is_some_and(|id| skipped.contains(id)) {
+                book.selected_id = None;
             }
         }
         Ok(book)
@@ -848,6 +866,45 @@ mod tests {
         assert!(store.read_only && store.current.active().is_none());
         assert!(first.book.write(&path, &entities).is_err());
         assert_eq!(fs::read(&path).unwrap(), file);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn unknown_entities_and_bad_specs_do_not_block_other_goals() {
+        let directory = std::env::temp_dir().join(format!("qso-goals-skip-{}-{}", std::process::id(), qso_common::now()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("goals-v1.json");
+        let entities: BTreeSet<String> = ["Japan".to_string()].into();
+        let snapshot = Snapshot::build(Arc::new(Book::empty()), station(), None);
+        let second = save().apply(&snapshot, &entities, 10).unwrap();
+        let mut book = Book { items: second.book.items.clone(), ..Book::empty() };
+        book.revision = second.book.revision;
+        let mut entity_goal = book.items[0].clone();
+        entity_goal.goal.spec.kind = Kind::NewEntity;
+        entity_goal.goal.spec.targets.clear();
+        entity_goal.goal.spec.completion = Completion::Worked;
+        entity_goal.goal.baseline = ["Japan".to_string(), "Atlantis".to_string()].into();
+        entity_goal.goal.id = "g1".into();
+        let mut bad = book.items[0].clone();
+        bad.goal.id = "g1".into();
+        bad.goal.spec.label = String::new();
+        book.items = vec![entity_goal, bad];
+        book.revision = 2;
+        book.selected_id = None;
+        fs::write(&path, serde_json::to_vec(&book).unwrap()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let loaded = Book::load(&path, &entities);
+        // Both share an id here, so the duplicate is a hard failure; give the bad one its own.
+        assert!(loaded.is_err());
+        book.items[1].goal.id = "g2".into();
+        fs::write(&path, serde_json::to_vec(&book).unwrap()).unwrap();
+        let before2 = fs::read(&path).unwrap();
+        let loaded = Book::load(&path, &entities).unwrap();
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.items[0].goal.baseline, BTreeSet::from(["Japan".to_string()]));
+        // Loading never rewrites the file.
+        assert_eq!(fs::read(&path).unwrap(), before2);
+        assert_ne!(before, before2);
         fs::remove_dir_all(directory).unwrap();
     }
 

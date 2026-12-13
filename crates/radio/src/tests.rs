@@ -95,6 +95,29 @@ fn receive_only_lease_observes_the_dial_without_writing_or_keying() {
 }
 
 #[test]
+fn band_scout_sets_the_dial_only_with_its_receive_only_lease() {
+    let r = ready();
+    wait_for("an idle physical readback", 3.0, || r.radio.receive_reading().is_some());
+    let start = r.radio.receive_reading().unwrap();
+    assert!(!r.radio.scout_set_dial(start.generation, 7_074_000), "not without the lease");
+    assert!(r.radio.begin_receive_only());
+    assert!(!r.radio.scout_set_dial(start.generation + 1, 7_074_000), "not for another connection");
+    assert!(r.radio.scout_set_dial(start.generation, 7_074_000));
+    // Confirmed only by an idle readback taken after the move.
+    wait_for("the new dial read back", 3.0, || {
+        r.radio.receive_reading().is_some_and(|reading| {
+            reading.hz == 7_074_000 && reading.generation == start.generation && reading.at > start.at
+        })
+    });
+    assert_eq!(r.mock.state().dial, 7_074_000);
+    r.mock.state().own_tx = true;
+    wait_for("the radio's own transmission seen", 3.0, || r.radio.transmitting_on_its_own());
+    assert!(!r.radio.scout_set_dial(start.generation, 14_074_000), "not while the radio transmits by itself");
+    r.radio.end_receive_only();
+    assert!(!r.mock.state().cat_tx);
+}
+
+#[test]
 fn beacon_requires_fresh_simplex_readback_and_unkeys_if_the_dial_moves() {
     let r = ready();
     let dial = r.radio.dial_hz();
@@ -374,6 +397,115 @@ fn watchdog_unkeys() {
     r.radio.key_line(true, 0.3, 0);
     assert!(r.mock.state().cat_tx);
     wait_for("watchdog", 2.5, || !r.mock.state().cat_tx && !r.radio.transmitting());
+}
+
+#[test]
+fn watchdog_unkeys_on_time_even_mid_poll() {
+    let r = ready();
+    // Each answer takes 0.38 s: a keyed poll (FA, AC, three meters) takes about 2 s.
+    r.mock.state().answer_delay = Duration::from_millis(380);
+    r.mock.clear_log();
+    wait_for("a slow poll", 3.0, || r.mock.commands().iter().any(|c| c == "FA;"));
+    let t0 = Instant::now();
+    r.radio.key_line(true, 0.25, 0);
+    wait_for("watchdog", 2.5, || !r.mock.state().cat_tx);
+    let tx0 = r.mock.state().log.iter().find(|(_, c)| c == "TX0;").map(|(t, _)| *t).expect("TX0 sent");
+    // At most one answer's wait late.
+    let late = tx0.duration_since(t0);
+    assert!(late >= Duration::from_millis(250) && late < Duration::from_millis(750), "unkeyed after {late:?}");
+    wait_for("published", 1.0, || !r.radio.transmitting());
+}
+
+#[test]
+fn watchdog_unkeys_between_polls() {
+    let r = ready();
+    let t0 = Instant::now();
+    r.radio.key_line(true, 0.1, 0);
+    wait_for("watchdog", 1.0, || !r.mock.state().cat_tx);
+    assert!(t0.elapsed() < Duration::from_millis(300), "{:?}", t0.elapsed());
+}
+
+#[test]
+fn a_failed_unkey_is_sent_again() {
+    let r = ready();
+    r.radio.key_line(true, 16.0, 0);
+    r.mock.state().fail_writes.push("TX0;");
+    r.radio.key_line(false, 0.0, 0);
+    assert!(r.mock.state().cat_tx, "the unkey didn't go out");
+    assert!(!r.radio.transmitting());
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(r.mock.state().cat_tx);
+    r.mock.state().fail_writes.clear();
+    wait_for("unkey sent again", 2.5, || !r.mock.state().cat_tx);
+    // Once through, not again.
+    r.mock.clear_log();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!r.mock.commands().iter().any(|c| c == "TX0;"), "{:?}", r.mock.commands());
+}
+
+#[test]
+fn a_key_left_by_the_last_link_is_unkeyed_on_connect() {
+    // A lost link (or a killed QSO Studio) left CAT Tx on: "TX;" reads "TX1;".
+    let r = rig_with(|m| m.state().cat_tx = true, PttMethod::Cat);
+    wait_for("connected", 2.0, || r.radio.is_connected());
+    wait_for("unkeyed", 1.0, || !r.mock.state().cat_tx);
+    let cmds = r.mock.commands();
+    assert!(index_of(&cmds, "ID;") < index_of(&cmds, "TX0;"), "{cmds:?}");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!r.radio.transmitting_on_its_own());
+    assert!(!r.radio.busy_on_its_own());
+}
+
+#[test]
+fn reconnecting_unkeys_the_old_link_first() {
+    let r = ready();
+    r.radio.key_line(true, 16.0, 0);
+    assert!(r.mock.state().cat_tx);
+    let replacement = MockRadio::new();
+    r.radio.connect_link("replacement", 38_400, replacement.link());
+    wait_for("old link unkeyed", 2.0, || !r.mock.state().cat_tx);
+    wait_for("replacement", 2.0, || r.radio.is_connected() && r.radio.split_ready());
+    assert!(!r.radio.transmitting());
+}
+
+#[test]
+fn a_line_left_keyed_is_dropped_on_connect() {
+    let r = rig_with(|m| m.state().rts = true, PttMethod::Rts);
+    wait_for("connected", 2.0, || r.radio.is_connected());
+    wait_for("RTS low", 1.0, || !r.mock.state().rts);
+    assert!(!r.mock.commands().iter().any(|c| c.starts_with("TX")), "{:?}", r.mock.commands());
+}
+
+#[test]
+fn exact_frames_key_any_radio_after_a_dial_readback() {
+    for shift in [0, 500] {
+        let r = ready();
+        let dial = r.radio.dial_hz();
+        let ticket = r.radio.plan_exact_key(dial, shift, Duration::from_millis(150));
+        assert!(ticket.is_some());
+        if shift != 0 {
+            wait_for("split readback", 1.0, || r.mock.state().dial == shifted(dial, shift));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let latest = qso_common::now() + 0.2;
+        assert!(r.radio.scheduled_exact_key(1.0, shift, ticket, dial, latest)(), "shift {shift}");
+        assert!(r.mock.state().cat_tx);
+        r.radio.key_line(false, 0.0, 0);
+        wait_for("dial back", 2.0, || r.mock.state().dial == dial);
+
+        // No dial readback: no key.
+        std::thread::sleep(Duration::from_millis(400));
+        r.mock.state().unknown.push("FA");
+        let ticket = r.radio.plan_exact_key(dial, shift, Duration::from_millis(150));
+        assert!(ticket.is_some());
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!r.radio.scheduled_exact_key(1.0, shift, ticket, dial, qso_common::now() + 0.2)());
+        assert!(!r.mock.state().cat_tx);
+    }
+}
+
+fn shifted(hz: u64, shift: i64) -> u64 {
+    (hz as i64 + shift) as u64
 }
 
 #[test]
@@ -713,6 +845,46 @@ mod protocols {
         r.key_line(true, 16.0, 0);
         r.disconnect();
         wait_for("unkeyed by disconnect", 2.0, || !sim.lock().unwrap().tx);
+    }
+
+    /// An IC-7200 at 76: no 26 command, so mode (06) then DATA (1A 06). It answers 20 ms late,
+    /// so the dial frame's OK is still on its way when 26 is asked.
+    #[test]
+    fn older_icom_gets_its_data_mode_after_a_dial_change() {
+        use crate::rig::icom::{bcd_le, freq_bcd};
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let s = sim.clone();
+        let rig = ByteRadio::new(move |cmd| {
+            let mut s = s.lock().unwrap();
+            let reply: Vec<u8> = match &cmd[4..cmd.len() - 1] {
+                [0x03] => [vec![0x03], freq_bcd(s.dial)].concat(),
+                [0x05, f @ ..] => {
+                    s.dial = bcd_le(f);
+                    vec![0xFB]
+                }
+                [0x1C, 0x00, on] => {
+                    s.tx = *on == 1;
+                    vec![0xFB]
+                }
+                [0x06, 0x01, 0x01] => vec![0xFB],
+                [0x1A, 0x06, 0x01, 0x01] => {
+                    s.data = true;
+                    vec![0xFB]
+                }
+                _ => vec![0xFA],
+            };
+            [vec![0xFE, 0xFE, 0xE0, 0x76], reply, vec![0xFD]].concat()
+        })
+        .answering_after(Duration::from_millis(20));
+        let r = radio();
+        r.connect_link_as(RigKind::Icom, "/dev/cu.usbserial-IC", 9_600, rig.link());
+        connected(&r, &sim);
+        assert_eq!(r.rig_id(), "IC-7200");
+        r.set_dial(7_074_000);
+        wait_for("moved", 3.0, || r.dial_hz() == 7_074_000);
+        wait_for("DATA on", 1.0, || sim.lock().unwrap().data);
+        let bodies: Vec<Vec<u8>> = rig.written().iter().map(|c| c[4..c.len() - 1].to_vec()).collect();
+        assert!(bodies.contains(&vec![0x06, 0x01, 0x01]));
     }
 
     /// A TS-590SG (stateful).

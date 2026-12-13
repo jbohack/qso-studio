@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::Instant;
 
-use qso_common::Locator;
+use qso_common::{Calls, Locator};
 use qso_ftx::{
     Decode, EngineContext, Event, FtxDecoder, FtxEncoder, FtxMode, JT9Context, JT9Decoder, OpMode,
     QSOEngine, QSORecord, Step,
@@ -141,11 +141,14 @@ struct Dx {
     done: bool,
     heard_from_me: Vec<String>,
     cq_audio: Option<Vec<f32>>,
+    /// Our last transmission with our call in full: a fresh jt9 resolves our hashed call (in a
+    /// type 4 sign-off to a nonstandard call) only from a recording that carried it.
+    my_call_audio: Option<Vec<f32>>,
 }
 
 impl Dx {
     fn new(call: &'static str, grid: &'static str, freq: i32, dt: f64, snr: f64, parity: i64, caller: bool) -> Dx {
-        let mut d = Dx { call, grid, freq, dt, snr, parity, caller, next: None, logged: false, done: false, heard_from_me: vec![], cq_audio: None };
+        let mut d = Dx { call, grid, freq, dt, snr, parity, caller, next: None, logged: false, done: false, heard_from_me: vec![], cq_audio: None, my_call_audio: None };
         if !caller {
             d.next = Some(d.cq());
         }
@@ -157,7 +160,20 @@ impl Dx {
     fn rpt(v: i32) -> String {
         format!("{:+03}", v.clamp(-30, 20))
     }
-    fn hear(&mut self, jt9: &JT9Decoder, x: &[f32], mode: FtxMode) {
+    /// Its message to us, as WSJT-X's genStdMsgs makes it. A nonstandard call of its own goes in
+    /// full where there's no grid or report (type 4, our call hashed), hashed where there is.
+    fn to_me(&self, payload: &str) -> String {
+        let standard = FtxEncoder::is_standard_call(self.call);
+        let m = if standard {
+            format!("{ME} {} {payload}", self.call)
+        } else if payload.is_empty() || ["RRR", "RR73", "73"].contains(&payload) {
+            format!("<{ME}> {} {payload}", self.call)
+        } else {
+            format!("{ME} <{}> {payload}", self.call)
+        };
+        m.trim_end().to_string()
+    }
+    fn hear(&mut self, jt9: &JT9Decoder, x: &[f32], mode: FtxMode, earlier: Option<&[f32]>) {
         let c = JT9Context {
             my_call: self.call.into(),
             my_grid: self.grid.into(),
@@ -169,7 +185,7 @@ impl Dx {
         // and distinguish a process failure from a genuine missed signal.
         let start = Instant::now();
         let d = jt9
-            .decode_with_history(x, mode, 3, &c, 20.0, self.cq_audio.as_deref())
+            .decode_with_history(x, mode, 3, &c, 20.0, earlier.or(self.cq_audio.as_deref()))
             .expect("simulated peer's jt9 failed or timed out");
         if start.elapsed().as_secs() >= 5 {
             println!("   {mode} offline peer took {:.1} s", start.elapsed().as_secs_f64());
@@ -178,7 +194,9 @@ impl Dx {
             let t: Vec<String> = r.text.split(' ').filter(|s| !s.is_empty()).map(bare).collect();
             self.heard_from_me.push(r.text.clone());
             if t.first().map(String::as_str) == Some("CQ") && t.len() >= 2 && t[1] == ME && self.caller && self.next.is_none() && !self.done {
-                self.next = Some(if self.grid.is_empty() { format!("{ME} {}", self.call) } else { format!("{ME} {} {}", self.call, self.grid) });
+                // WSJT-X's Tx1: a nonstandard call goes without the grid.
+                let grid = if FtxEncoder::is_standard_call(self.call) { self.grid } else { "" };
+                self.next = Some(self.to_me(grid));
             }
             if !(t.len() >= 2 && t[0] == self.call && t[1] == ME) {
                 continue;
@@ -186,16 +204,16 @@ impl Dx {
             let p = t.get(2).cloned().unwrap_or_default();
             if self.caller {
                 if p.starts_with('-') || p.starts_with('+') {
-                    self.next = Some(format!("{ME} {} R{}", self.call, Self::rpt(r.snr)));
+                    self.next = Some(self.to_me(&format!("R{}", Self::rpt(r.snr))));
                 } else if p == "RR73" || p == "RRR" {
-                    self.next = Some(format!("{ME} {} 73", self.call));
+                    self.next = Some(self.to_me("73"));
                     self.logged = true;
                     self.done = true;
                 }
             } else if Locator::is_grid(&p) || t.len() == 2 {
-                self.next = Some(format!("{ME} {} {}", self.call, Self::rpt(r.snr))); // a call: report
+                self.next = Some(self.to_me(&Self::rpt(r.snr))); // a call: report
             } else if p.starts_with("R-") || p.starts_with("R+") {
-                self.next = Some(format!("{ME} {} RR73", self.call));
+                self.next = Some(self.to_me("RR73"));
                 self.logged = true;
             } else if p == "73" {
                 self.done = true;
@@ -286,7 +304,15 @@ fn scenario(rig: &mut Rig, name: &str, mode: FtxMode, op: OpMode, mut dx: Dx, sn
             };
             let x = synth(&[Sig { msg: p.message.clone(), freq: tx_freq, dt: 0.0, snr: snr_at_dx }], mode);
             let before = dx.heard_from_me.len();
-            dx.hear(&rig.jt9, &x, mode);
+            // Our call hashed (a type 4 sign-off to a nonstandard call): the DX's WSJT-X has
+            // heard it in full before; a fresh jt9 hears that again first.
+            let words = Calls::tokens(&normalized);
+            let hashed_me = words.iter().any(|w| *w == format!("<{ME}>"));
+            let earlier = if hashed_me { dx.my_call_audio.clone() } else { None };
+            dx.hear(&rig.jt9, &x, mode, earlier.as_deref());
+            if words.iter().any(|w| w == ME) {
+                dx.my_call_audio = Some(x.clone());
+            }
             let heard = &dx.heard_from_me[before..];
             let ok_air = heard.iter().any(|h| bare(h) == bare(&normalized));
             if !ok_air {

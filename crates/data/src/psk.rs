@@ -314,6 +314,10 @@ fn spot(a: &HashMap<String, String>, home: Option<Coord>, cty: &CountryFile) -> 
         return None;
     }
     let t: f64 = a.get("flowStartSeconds")?.parse().ok()?;
+    // "inf" and "NaN" parse as numbers; a report from the far future is as wrong.
+    if !t.is_finite() || t <= 0.0 || t > qso_common::now() + 3600.0 {
+        return None;
+    }
     let hz: u64 = a.get("frequency").and_then(|f| f.parse().ok()).unwrap_or(0);
     let grid = util::prefix(a.get("receiverLocator").map(String::as_str).unwrap_or(""), 6).to_string();
     let at = if Locator::is_grid(&grid) { Geo::place(&rx, &grid) } else { None };
@@ -695,6 +699,14 @@ mod tests {
         let vk = &s[4];
         assert_eq!((vk.band.as_str(), vk.snr, vk.coordinate, vk.km), ("", Some(3), None, None));
         assert!(parse_reports(b"<receptionReports><receptionReport", None, &cty()).is_err());
+    }
+
+    #[test]
+    fn nonsense_times_are_skipped() {
+        for t in ["inf", "-inf", "NaN", "0", "-5", "1e300", "99999999999"] {
+            let xml = format!(r#"<receptionReports><receptionReport receiverCallsign="DL1ABC" frequency="14075000" flowStartSeconds="{t}" /></receptionReports>"#);
+            assert!(parse_reports(xml.as_bytes(), None, &cty()).unwrap().is_empty(), "{t}");
+        }
     }
 
     #[test]

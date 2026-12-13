@@ -9,7 +9,7 @@
 //!   Elecraft; DIGU ("MD9;") on Flex; plain USB otherwise.
 //! - tuner: "AC" (P1 Rx through the tuner, P2 Tx through it, P3 tuning) on the Kenwoods.
 
-use super::{ascii, number, Port, Protocol, TuneStart, Tuner};
+use super::{ascii, dial, number, Port, Protocol, TuneStart, Tuner};
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_millis(400);
@@ -91,7 +91,8 @@ impl Protocol for Kenwood {
     }
 
     fn read_freq(&self, p: &mut dyn Port) -> Option<u64> {
-        read(p, "FA;", "FA").and_then(|r| number(&r, "FA"))
+        // Eleven digits; a TS-2000 reaches 23 cm.
+        read(p, "FA;", "FA").and_then(|r| dial(&r, "FA", 11, 1_300_000_000))
     }
 
     fn set_data_mode(&self, p: &mut dyn Port) {
@@ -179,6 +180,10 @@ mod tests {
         let (k, name) = identify(&mut p).unwrap();
         assert_eq!(name, "TS-590SG");
         assert_eq!(k.read_freq(&mut p), Some(14_074_000));
+        for short in ["FA0140740;", "FA014074000;", "FA00000000000;"] {
+            let mut p = Scripted::new(move |_| short.as_bytes().to_vec());
+            assert_eq!(k.read_freq(&mut p), None, "{short}");
+        }
         assert_eq!(k.read_power(&mut p), Some(50));
         assert_eq!(k.read_tuner(&mut p), Some(Tuner::On));
         assert_eq!(k.read_own_tx(&mut p), Some(true));

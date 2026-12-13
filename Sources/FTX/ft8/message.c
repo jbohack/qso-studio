@@ -14,6 +14,18 @@
 
 static void add_brackets(char* result, const char* original, int length);
 
+/// Whether the next space-delimited token of `string` fits a `length`-byte buffer (with its NUL).
+static bool token_fits(const char* string, int length);
+
+/// A hashed call reference, "<K1ABC>": brackets around 3 to 11 characters.
+static bool is_bracketed(const char* callsign);
+
+/// A call type 1/2 messages carry in full: a standard base call, optionally with /P or /R.
+static bool is_standard_call(const char* callsign);
+
+/// A standard call, or one WSJT-X's chkcall accepts (a compound call such as PJ4/K1ABC).
+static bool looks_like_call(const char* callsign);
+
 /// Compute hash value for a callsign and save it in a hash table via the provided callsign hash interface.
 /// @param[in] hash_if  Callsign hash interface
 /// @param[in] callsign Callsign (up to 11 characters, trimmed)
@@ -115,10 +127,16 @@ ftx_message_type_t ftx_message_get_type(const ftx_message_t* msg)
 
 ftx_message_rc_t ftx_message_encode(ftx_message_t* msg, ftx_callsign_hash_interface_t* hash_if, const char* message_text)
 {
-    char call_to[12];
-    char call_de[12];
+    // QSO Studio: 13 characters, for an 11-character call in brackets ("<KD0TST/ABCD>"); calls
+    // themselves are checked for 11 at most where they're packed.
+    char call_to[14];
+    char call_de[14];
     char extra[20];
 
+    // QSO Studio: a token too long for its field (a 12-character call) used to be cut short by
+    // copy_token and sent truncated. Only whole tokens are packed as calls now; the text can still
+    // go as free text (13 characters at most).
+    bool fits = true;
     const char* parse_position = message_text;
     const bool is_cq = starts_with(message_text, "CQ ");
     if (is_cq) {
@@ -126,7 +144,7 @@ ftx_message_rc_t ftx_message_encode(ftx_message_t* msg, ftx_callsign_hash_interf
         memset(call_to, 0, sizeof(call_to));
 
         // copy the next token temporarily (for the debug message)
-        copy_token(call_de, 12, parse_position);
+        copy_token(call_de, sizeof(call_de), parse_position);
         LOG(LOG_DEBUG, "next token after CQ: '%s' in '%s'\n", call_de, message_text);
 
         // see if the word after CQ matches the a[bcd] or nnn pattern, and append to call_to
@@ -135,6 +153,7 @@ ftx_message_rc_t ftx_message_encode(ftx_message_t* msg, ftx_callsign_hash_interf
             // treat "CQ nnn" or "CQ a[bcd]" as a single token:
             // copy the CQ and then the next token to call_to
             memcpy(call_to, "CQ \0", 4);
+            fits = fits && token_fits(parse_position, sizeof(call_to) - 3);
             parse_position = copy_token(call_to + 3, sizeof(call_to) - 3, parse_position);
             LOG(LOG_DEBUG, "CQ modifier encoding %d; parse_pos after CQ: %s in %s\n", cq_modifier_v, parse_position, message_text);
         } else {
@@ -143,34 +162,21 @@ ftx_message_rc_t ftx_message_encode(ftx_message_t* msg, ftx_callsign_hash_interf
         }
     } else {
         // else it's not a CQ: expect first token to be the "to" callsign
+        fits = fits && token_fits(parse_position, sizeof(call_to));
         parse_position = copy_token(call_to, sizeof(call_to), parse_position);
     }
     // now we are fairly sure the next word should be the "de" callsign
+    fits = fits && token_fits(parse_position, sizeof(call_de));
     parse_position = copy_token(call_de, sizeof(call_de), parse_position);
     // and the word after that may be a grid or signal report
+    fits = fits && token_fits(parse_position, sizeof(extra));
     parse_position = copy_token(extra, sizeof(extra), parse_position);
 
     LOG(LOG_DEBUG, "ftx_message_encode: parsed '%s' '%s' '%s'; remaining chars '%s'\n", call_to, call_de, extra, parse_position);
 
-    if (call_to[sizeof(call_to) - 1] != '\0')
-    {
-        // token too long
-        return FTX_MESSAGE_RC_ERROR_CALLSIGN1;
-    }
-    if (call_de[sizeof(call_de) - 1] != '\0')
-    {
-        // token too long
-        return FTX_MESSAGE_RC_ERROR_CALLSIGN2;
-    }
-    if (extra[sizeof(extra) - 1] != '\0')
-    {
-        // token too long
-        return FTX_MESSAGE_RC_ERROR_GRID;
-    }
-
     ftx_message_rc_t rc;
-    if (!parse_position[0]) {
-        // up to 3 tokens with no leftovers
+    if (fits && !parse_position[0]) {
+        // up to 3 whole tokens with no leftovers
         rc = ftx_message_encode_std(msg, hash_if, call_to, call_de, extra);
         if (rc == FTX_MESSAGE_RC_OK)
             return rc;
@@ -257,14 +263,11 @@ ftx_message_rc_t ftx_message_encode_nonstd(ftx_message_t* msg, ftx_callsign_hash
 
     LOG(LOG_DEBUG, "ftx_message_encode_nonstd '%s' '%s' '%s'\n", call_to, call_de, extra);
 
-    uint8_t icq = (uint8_t)equals(call_to, "CQ") || starts_with(call_to, "CQ ");
-    int len_call_to = strlen(call_to);
-    int len_call_de = strlen(call_de);
-
-    if ((icq == 0) && ((len_call_to < 3)))
+    // QSO Studio: as WSJT-X's pack77_4. A plain "CQ" only (a directed CQ word can't be carried),
+    // and nothing type 4 can't carry is dropped: no grid, no report.
+    uint8_t icq = (uint8_t)equals(call_to, "CQ");
+    if (!icq && starts_with(call_to, "CQ "))
         return FTX_MESSAGE_RC_ERROR_CALLSIGN1;
-    if ((len_call_de < 3))
-        return FTX_MESSAGE_RC_ERROR_CALLSIGN2;
 
     uint8_t iflip;
     uint16_t n12;
@@ -275,44 +278,53 @@ ftx_message_rc_t ftx_message_encode_nonstd(ftx_message_t* msg, ftx_callsign_hash
 
     if (icq == 0)
     {
-        // choose which of the callsigns to encode as plain-text (58 bits) or hash (12 bits)
-        iflip = 0; // call_de will be sent plain-text
-        if (call_de[0] == '<' && call_de[len_call_to - 1] == '>')
-        {
-            iflip = 1;
-        }
+        // Choose which call goes in full (58 bits) and which hashed (12 bits). A bracketed call
+        // is the hashed one; with neither bracketed, the nonstandard call goes in full.
+        bool to_hashed = is_bracketed(call_to), de_hashed = is_bracketed(call_de);
+        if (to_hashed && de_hashed)
+            return FTX_MESSAGE_RC_ERROR_CALLSIGN2;
+        if (to_hashed)
+            iflip = 0; // call_de in full
+        else if (de_hashed)
+            iflip = 1; // call_to in full
+        else if (looks_like_call(call_to) && looks_like_call(call_de))
+            iflip = (!is_standard_call(call_to) && is_standard_call(call_de)) ? 1 : 0;
+        else
+            return FTX_MESSAGE_RC_ERROR_CALLSIGN1; // words, not calls ("HELLO WORLD"): free text
 
         const char* call12;
         call12 = (iflip == 0) ? call_to : call_de;
         call58 = (iflip == 0) ? call_de : call_to;
-        if (!save_callsign(hash_if, call12, NULL, &n12, NULL))
+        if (equals(call12, "DE") || equals(call12, "QRZ") || !save_callsign(hash_if, call12, NULL, &n12, NULL))
         {
-            return FTX_MESSAGE_RC_ERROR_CALLSIGN1;
+            return iflip ? FTX_MESSAGE_RC_ERROR_CALLSIGN2 : FTX_MESSAGE_RC_ERROR_CALLSIGN1;
         }
+
+        if (extra[0] == '\0')
+            nrpt = 0;
+        else if (equals(extra, "RRR"))
+            nrpt = 1;
+        else if (equals(extra, "RR73"))
+            nrpt = 2;
+        else if (equals(extra, "73"))
+            nrpt = 3;
+        else
+            return FTX_MESSAGE_RC_ERROR_GRID; // a grid or report: type 4 has no room for it
     }
     else
     {
         iflip = 0;
         n12 = 0;
+        nrpt = 0;
         call58 = call_de;
-        LOG(LOG_DEBUG, "CQ: 58-bit '%s'; omitting grid '%s'\n", call58, extra);
+        if (extra[0] != '\0')
+            return FTX_MESSAGE_RC_ERROR_GRID; // "CQ PJ4/K1ABC" carries no grid
     }
 
-    if (!pack58(hash_if, call58, &n58))
+    if (is_bracketed(call58) || !pack58(hash_if, call58, &n58))
     {
-        return FTX_MESSAGE_RC_ERROR_CALLSIGN2;
+        return iflip ? FTX_MESSAGE_RC_ERROR_CALLSIGN1 : FTX_MESSAGE_RC_ERROR_CALLSIGN2;
     }
-
-    if (icq != 0)
-        nrpt = 0;
-    else if (equals(extra, "RRR"))
-        nrpt = 1;
-    else if (equals(extra, "RR73"))
-        nrpt = 2;
-    else if (equals(extra, "73"))
-        nrpt = 3;
-    else
-        nrpt = 0;
 
     // Pack into 12 + 58 + 1 + 2 + 1 + 3 == 77 bits
     // write(c77,1010) n12,n58,iflip,nrpt,icq,i3
@@ -657,8 +669,96 @@ static void add_brackets(char* result, const char* original, int length)
     result[length + 2] = '\0';
 }
 
+static bool token_fits(const char* string, int length)
+{
+    int n = 0;
+    while (string[n] != ' ' && string[n] != '\0')
+        ++n;
+    return n < length;
+}
+
+static bool is_bracketed(const char* callsign)
+{
+    size_t n = strlen(callsign);
+    return n >= 5 && n <= 13 && callsign[0] == '<' && callsign[n - 1] == '>';
+}
+
+static bool is_standard_call(const char* callsign)
+{
+    int length = (int)strlen(callsign);
+    if (ends_with(callsign, "/P") || ends_with(callsign, "/R"))
+        length -= 2;
+    return pack_basecall(callsign, length) >= 0;
+}
+
+static bool looks_like_call(const char* w)
+{
+    if (is_standard_call(w))
+        return true;
+    // As WSJT-X's chkcall: the base call is the longer side of a '/' (at most 6 characters each).
+    int n = (int)strlen(w);
+    if (n < 3 || n > 11)
+        return false;
+    for (int i = 0; i < n; ++i)
+        if (!is_letter(w[i]) && !is_digit(w[i]) && w[i] != '/')
+            return false;
+    const char* slash = strchr(w, '/');
+    const char* bc = w;
+    int nbc = n;
+    if (slash)
+    {
+        int a = (int)(slash - w), b = n - a - 1; // lengths before and after
+        if (a == 0 || b == 0 || a > 6 || b > 6)
+            return false;
+        if (a + 1 <= n / 2)
+        {
+            bc = slash + 1;
+            nbc = b;
+        }
+        else
+            nbc = a;
+    }
+    if (nbc > 6 || nbc < 3)
+        return false;
+    if ((!is_letter(bc[0]) && !is_letter(bc[1])) || bc[0] == 'Q')
+        return false;
+    // A digit 2nd or 3rd (the later one), then 1-3 letters.
+    int i1 = is_digit(bc[2]) ? 2 : (is_digit(bc[1]) ? 1 : -1);
+    if (i1 < 0 || nbc - 1 - i1 < 1 || nbc - 1 - i1 > 3)
+        return false;
+    for (int i = i1 + 1; i < nbc; ++i)
+        if (!is_letter(bc[i]))
+            return false;
+    return true;
+}
+
+bool ftx_callsign_is_standard(const char* callsign)
+{
+    return callsign != NULL && is_standard_call(callsign);
+}
+
+bool ftx_callsign_hash22(const char* callsign, uint32_t* n22)
+{
+    return callsign != NULL && save_callsign(NULL, callsign, n22, NULL, NULL);
+}
+
 static bool save_callsign(const ftx_callsign_hash_interface_t* hash_if, const char* callsign, uint32_t* n22_out, uint16_t* n12_out, uint16_t* n10_out)
 {
+    // QSO Studio: a hashed reference "<K1ABC>" hashes the call inside (as WSJT-X's save_hash_call);
+    // calls of more than 11 characters are refused, not hashed from their first 11.
+    char inner[12];
+    int len = (int)strlen(callsign);
+    if (len >= 2 && callsign[0] == '<' && callsign[len - 1] == '>')
+    {
+        callsign++;
+        len -= 2;
+    }
+    if (len < 3 || len > 11)
+        return false;
+    memcpy(inner, callsign, len);
+    inner[len] = '\0';
+    callsign = inner;
+
     uint64_t n58 = 0;
     int i = 0;
     while (callsign[i] != '\0' && i < 11)
@@ -833,6 +933,15 @@ static int32_t pack28(const char* callsign, const ftx_callsign_hash_interface_t*
         return 3 + v;
     }
 
+    // A hashed call: "<PJ4/K1ABC>" (WSJT-X's pack28 "Check for <...> callsign")
+    if (is_bracketed(callsign))
+    {
+        uint32_t n22;
+        if (!save_callsign(hash_if, callsign, &n22, NULL, NULL))
+            return -1;
+        return NTOKENS + n22; // 22-bit hashed callsign
+    }
+
     // Detect /R and /P suffix for basecall check
     int length_base = length;
     if (ends_with(callsign, "/P") || ends_with(callsign, "/R"))
@@ -851,19 +960,10 @@ static int32_t pack28(const char* callsign, const ftx_callsign_hash_interface_t*
         return NTOKENS + MAX22 + (uint32_t)n28; // Standard callsign
     }
 
-    if ((length >= 3) && (length <= 11))
-    {
-        // Treat this as a nonstandard callsign: compute its 22-bit hash
-        LOG(LOG_DEBUG, "Encoding '%s' as non-standard callsign\n", callsign);
-        uint32_t n22;
-        if (!save_callsign(hash_if, callsign, &n22, NULL, NULL)) {
-            LOG(LOG_DEBUG, "   Failed to save '%s'\n", callsign);
-            return -1; // Error (some problem with callsign contents)
-        }
-        *ip = 0;
-        return NTOKENS + n22; // 22-bit hashed callsign
-    }
-
+    // QSO Studio: a nonstandard call (PJ4/K1ABC, YW18FIFA) is no longer hashed silently: a type 1
+    // message would then never carry it in full. Send it bracketed ("<PJ4/K1ABC>") to hash it, or
+    // in full in a type 4 message.
+    *ip = 0;
     return -1; // Error
 }
 
@@ -994,14 +1094,19 @@ static int unpack28(uint32_t n28, uint8_t ip, uint8_t i3, const ftx_callsign_has
 static bool pack58(const ftx_callsign_hash_interface_t* hash_if, const char* callsign, uint64_t* n58)
 {
     // Decode one of the calls from 58 bit encoded string
+    // QSO Studio: "<call>" is read as the call inside (it used to stop at a '<', never at the '>');
+    // more than 11 characters is an error, not a call cut short.
     const char* src = callsign;
-    if (*src == '<')
+    bool bracketed = (*src == '<');
+    if (bracketed)
         src++;
     int length = 0;
     uint64_t result = 0;
     char c11[12];
-    while (*src != '\0' && *src != '<' && (length < 11))
+    while (*src != '\0' && *src != '>')
     {
+        if (length >= 11)
+            return false;
         c11[length] = *src;
         int j = nchar(*src, FT8_CHAR_TABLE_ALPHANUM_SPACE_SLASH);
         if (j < 0)
@@ -1011,6 +1116,10 @@ static bool pack58(const ftx_callsign_hash_interface_t* hash_if, const char* cal
         length++;
     }
     c11[length] = '\0';
+    if (bracketed ? (src[0] != '>' || src[1] != '\0') : (src[0] != '\0'))
+        return false;
+    if (length < 3)
+        return false;
 
     if (!save_callsign(hash_if, c11, NULL, NULL, NULL))
         return false;

@@ -60,8 +60,19 @@ pub fn encode(call: &str, grid: &str, dbm: i32, hz: f64, sample_rate: f64) -> Op
             }
         }
     }
+    // A raised-cosine ramp of 10 ms at each end: a step there would splatter (key clicks).
+    let ramp = ((RAMP_SECONDS * sample_rate).round() as usize).min(output.len() / 2);
+    let len = output.len();
+    for i in 0..ramp {
+        let gain = (0.5 - 0.5 * (std::f64::consts::PI * (i as f64 + 0.5) / ramp as f64).cos()) as f32;
+        output[i] *= gain;
+        output[len - 1 - i] *= gain;
+    }
     Some(output)
 }
+
+/// The length of the raised-cosine ramp at each end of a transmission.
+const RAMP_SECONDS: f64 = 0.010;
 
 /// Decode an aligned 120-second slot of 12 kHz mono audio in the standard
 /// 200 Hz WSPR sub-band centered at 1,500 Hz. All processing is local.

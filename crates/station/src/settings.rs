@@ -177,6 +177,24 @@ pub enum Origin {
     Unreadable(String),
 }
 
+/// A call sign as typed ("k1abc/p "), or None if it isn't one.
+pub(crate) fn call_sign(v: &str) -> Option<String> {
+    if !v.is_ascii() {
+        return None;
+    }
+    let c: String = v.trim().to_uppercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '/').collect();
+    qso_common::Calls::is_callsign(&c).then_some(c)
+}
+
+/// A grid as typed, written "FN42" or "FN42ab"; None if it isn't one.
+pub(crate) fn grid_square(v: &str) -> Option<String> {
+    let g = v.trim();
+    if !g.is_ascii() || !qso_common::Locator::is_grid(g) {
+        return None;
+    }
+    Some(if g.len() == 6 { format!("{}{}", g[..4].to_uppercase(), g[4..].to_lowercase()) } else { g.to_uppercase() })
+}
+
 /// Keep the entire audio passband clear of band edges.
 pub(crate) fn valid_ft2_dial(hz: u64) -> Option<&'static qso_common::Band> {
     let band = Bands::band(hz)?;
@@ -216,7 +234,7 @@ impl Settings {
         }
         if let Some(w) = WsjtxSettings::load() {
             let mut s = Settings::default();
-            s.apply_wsjtx(&w);
+            let _ = s.apply_wsjtx(&w);
             s.manual_band = Bands::name(w.dial_hz);
             if s.manual_band.is_empty() || Bands::dial(&s.manual_band, qso_common::FtxMode::Ft8).is_none() {
                 s.manual_band = "20m".into();
@@ -227,10 +245,20 @@ impl Settings {
         (Settings::default(), Origin::Defaults)
     }
 
-    /// Station, radio and audio settings from WSJT-X (first run, and Settings' Import).
-    pub fn apply_wsjtx(&mut self, w: &WsjtxSettings) {
-        self.my_call = w.call.clone();
-        self.my_grid = w.grid.clone();
+    /// Station, radio and audio settings from WSJT-X (first run, and Settings' Import). A call or
+    /// grid that isn't one is left as it was; what was left comes back as notes.
+    pub fn apply_wsjtx(&mut self, w: &WsjtxSettings) -> Vec<String> {
+        let mut kept = Vec::new();
+        match call_sign(&w.call) {
+            Some(c) => self.my_call = c,
+            None if w.call.trim().is_empty() => {}
+            None => kept.push(format!("Kept your call: “{}” from WSJT-X isn't a call sign", w.call.trim())),
+        }
+        match grid_square(&w.grid) {
+            Some(g) => self.my_grid = g,
+            None if w.grid.trim().is_empty() => {}
+            None => kept.push(format!("Kept your grid: “{}” from WSJT-X isn't a grid like FN42 or FN42ab", w.grid.trim())),
+        }
         if !w.audio_in.is_empty() {
             self.audio_in = w.audio_in.clone();
         }
@@ -258,6 +286,7 @@ impl Settings {
         self.attenuation = w.out_attenuation;
         self.tx_delay = w.tx_delay;
         self.tx_first = w.tx_first;
+        kept
     }
 
     /// A manually selected radio type may have different connection defaults.
@@ -284,8 +313,12 @@ impl Settings {
         }
     }
 
-    fn clamped(mut self) -> Settings {
+    /// Into the ranges the Settings page allows (a file edited by hand, or WSJT-X's own values).
+    pub(crate) fn clamped(mut self) -> Settings {
         self.tx_max_hz = self.tx_max_hz.clamp(1000, 3000);
+        let within = |v: f64, lo: f64, hi: f64, default: f64| if v.is_finite() { v.clamp(lo, hi) } else { default };
+        self.tx_delay = within(self.tx_delay, 0.0, 0.5, 0.2);
+        self.attenuation = within(self.attenuation, 0.0, 30.0, 0.0);
         self.depth = self.depth.clamp(1, 3);
         self.roster_minutes = self.roster_minutes.clamp(1, 15);
         self.history_retention_days = self.history_retention_days.clamp(1, 90);

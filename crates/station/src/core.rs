@@ -436,6 +436,8 @@ pub struct Inner {
     local_log_warning: Option<String>,
     settings_warning: Option<String>,
     settings_recovery: bool,
+    /// Changed by the sequencer (Tx or Rx frequency), written once nothing is about to key.
+    settings_dirty: bool,
     auto_connect_at: Option<f64>,
 }
 
@@ -560,6 +562,7 @@ impl Inner {
             local_log_warning: None,
             settings_warning: None,
             settings_recovery: matches!(origin, Origin::Unreadable(_)),
+            settings_dirty: false,
             auto_connect_at: None,
             s,
         };
@@ -718,6 +721,7 @@ impl Inner {
         let saved = result.is_none();
         if saved {
             self.settings_recovery = false;
+            self.settings_dirty = false;
         }
         if result != self.settings_warning {
             if let Some(text) = &result {
@@ -753,6 +757,22 @@ impl Inner {
         }
     }
 
+    /// For the Tx and Rx frequency moves the sequencer makes: a save reads, writes and syncs a file
+    /// under the station lock, which must not delay scheduling or keying.
+    fn save_later(&mut self) {
+        self.settings_dirty = true;
+    }
+
+    /// Writes deferred changes once no transmission is about to key (or on the air).
+    fn save_when_idle(&mut self, now: f64) {
+        if !self.settings_dirty || self.pending.iter().any(|p| !p.off.is_cancelled() && p.ptt_at < now + 2.0 && p.off_at > now) {
+            return;
+        }
+        // Once per change: a failure shows its warning, and the next save tries again.
+        self.settings_dirty = false;
+        self.save_station_settings();
+    }
+
     /// Keep the persisted station identity separate from the grid used on air.
     /// The activation writer checks for idle operation again before installing a site.
     pub(crate) fn sync_portable_grid(&mut self) {
@@ -773,7 +793,9 @@ impl Inner {
     }
 
     fn check_field_day(&mut self, now: f64) {
-        if self.s.field_grid.as_ref().is_some_and(|(_, day)| *day != now as i64 / 86_400) {
+        // A site is confirmed for one UTC day, whether or not its grid differs from home.
+        let site_over = self.pota.day_over(now);
+        if site_over || self.s.field_grid.as_ref().is_some_and(|(_, day)| *day != now as i64 / 86_400) {
             self.pota.expire_site();
             self.sync_portable_grid();
             self.notice = Some("Field day ended. Home grid restored. Confirm your site before operating again.".into());
@@ -928,6 +950,12 @@ impl Inner {
             self.halt_tx();
             self.log("FT2 dial changed: stopped. Select a preset or verify the custom dial.");
         }
+        // Off every band, ours must not stay keyed or queued, whatever the band's name did.
+        let dial = self.radio.dial_hz();
+        if (self.running || self.tx_queued() || self.tuning) && self.radio_connected() && dial > 0 && ham_band(dial).is_none() {
+            self.halt_tx();
+            self.log(format!("The radio moved to {:.3} MHz, outside the amateur bands: stopped", dial as f64 / 1e6));
+        }
         let b = self.band();
         if b == self.band_seen {
             return;
@@ -935,7 +963,8 @@ impl Inner {
         let was = std::mem::replace(&mut self.band_seen, b.clone());
         self.invalidate_receive();
         self.goals.reset_preference();
-        if b.is_empty() || was.is_empty() || !(self.running || self.tx_queued()) {
+        // A Tune or the radio's tuner carrier is on the air too, and was matched to the old band.
+        if b.is_empty() || was.is_empty() || !(self.running || self.tx_queued() || self.tuning || self.tuner_busy()) {
             return;
         }
         self.halt_tx();
@@ -1022,6 +1051,9 @@ impl Inner {
         self.log_views = None;
         self.invalidate_receive();
         self.halt_tx();
+        if self.settings_dirty {
+            self.save_station_settings();
+        }
         self.wspr_decoder = None;
         self.scout_stop("Station shut down before the return was verified.", false);
         let closed = self.radio.disconnect_with_completion();
@@ -1142,7 +1174,7 @@ impl Inner {
         let rig = self.scout_rig();
         let safe = self.scout_issue(self.scout.active()).is_none();
         self.scout.tick(crate::scout::Tick { mono: Instant::now(), utc, read, safe, rig: &rig },
-            |generation, hz| self.radio.scout_simulate_dial(generation, hz));
+            |generation, hz| self.radio.scout_set_dial(generation, hz));
         if !self.scout.locked() {
             self.radio.end_receive_only();
             self.log("Band Scout ended. Operating remains stopped.");
@@ -1349,6 +1381,16 @@ impl Inner {
         self.beacon.is_none() && self.super_hound.is_none() && !self.wspr_locked() && !self.on_wspr_dial() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty()
             && self.s.operating_grid().len() >= 4 && !self.tuning
             && (self.mode() != FtxMode::Ft2 || (self.ft2_tx_dial_ready() && self.ft2_tx_delay_ready()))
+            && self.tx_hold().is_none()
+    }
+
+    /// Why nothing may be sent now, beyond the setup checks: an SWR alert not yet looked at, or a
+    /// dial and Tx frequency that would put the signal outside an amateur band.
+    pub(crate) fn tx_hold(&self) -> Option<String> {
+        if self.swr_alert.is_some() {
+            return Some("Dismiss the SWR alert first".into());
+        }
+        band_edge_issue(self.dial_hz(), self.s.tx_freq, self.mode())
     }
 
     pub(crate) fn ft2_tx_delay_ready(&self) -> bool {
@@ -1485,10 +1527,21 @@ impl Inner {
     }
 
     pub fn redact(&self, s: &str) -> String {
-        if !self.s.privacy_mode || self.s.my_call.is_empty() {
+        if !self.s.privacy_mode {
             return s.to_string();
         }
-        s.replace(&self.s.my_call.to_uppercase(), "••••••")
+        let mut out = s.to_string();
+        if !self.s.my_call.is_empty() {
+            out = out.replace(&self.s.my_call.to_uppercase(), "••••••");
+        }
+        // Our CQs and replies carry the grid: the 6-character form first, so no tail is left.
+        let grids = [self.s.operating_grid(), self.s.my_grid.as_str()];
+        for len in [6, 4] {
+            for g in grids.iter().filter_map(|g| g.get(..len)).filter(|g| g.len() == len) {
+                out = replace_ignoring_case(&out, g, if len == 6 { "••••••" } else { "••••" });
+            }
+        }
+        out
     }
 
     pub fn log(&mut self, text: impl Into<String>) {
@@ -1547,12 +1600,13 @@ impl Inner {
                 self.followed_rx = Some(f);
                 if self.s.rx_freq != f {
                     self.s.rx_freq = f;
-                    self.save("rxFreq");
+                    self.save_later();
                 }
             }
         } else {
             self.followed_rx = None;
         }
+        self.save_when_idle(now);
         let t = self.radio.transmitting();
         if self.transmitting != t {
             self.transmitting = t;
@@ -2105,7 +2159,8 @@ impl Inner {
                 .unwrap_or_default()
         };
         let mut bits = Vec::new();
-        if let (Some(home), Some(dx)) = (self.home(), Geo::coordinate(&g)) {
+        // Distance and bearing would place us: not in privacy mode.
+        if let (Some(home), Some(dx), false) = (self.home(), Geo::coordinate(&g), self.s.privacy_mode) {
             bits.push(fmt::distance(Geo::distance_km(home, dx)));
             let b = Geo::bearing(home, dx);
             bits.push(format!("{}° {}", b.round() as i64, Geo::compass(b)));
@@ -2445,13 +2500,13 @@ impl Inner {
             return Err("Check the transmit watchdog duration.");
         }
         // Verify both forms up front. A packing failure must never turn into truncated free text.
-        let probe = format!("{} {} R-10", contact.target.call, contact.call_sign);
+        let probe = format!("{} {} R-10", contact.fox_word(), contact.call_sign);
         for message in [&plan.message, &probe] {
             let Some((_, packed)) = FtxEncoder::tones(message, FtxMode::Ft8) else {
                 return Err("This callsign pair cannot send the required FT8 messages.");
             };
             let tokens = Calls::tokens(&packed);
-            if !tokens.iter().map(|s| Calls::clean(s)).eq(Calls::tokens(message)) {
+            if !tokens.iter().map(|s| Calls::clean(s)).eq(Calls::tokens(message).iter().map(|s| Calls::clean(s))) {
                 return Err("This callsign pair cannot send the required FT8 messages.");
             }
             if tokens.get(1) != Some(&contact.call_sign) || contact.call_sign.contains('/') {
@@ -2739,6 +2794,8 @@ impl Inner {
                 "Select an FT2 preset or set a custom FT2 dial.".into()
             } else if self.mode() == FtxMode::Ft2 && !self.ft2_tx_delay_ready() {
                 "Set Tx delay to 0.4 s or less for FT2.".into()
+            } else if let Some(why) = self.tx_hold() {
+                format!("{why}.")
             } else if self.radio_connected() {
                 "Set your callsign and grid in Settings first.".into()
             } else {
@@ -3040,7 +3097,7 @@ impl Inner {
                     let whom = plan.call.as_ref().map(|c| format!(" to call {c}")).unwrap_or(" for the CQ".into());
                     self.log(format!("Tx frequency {tf} Hz {why}, moved to {f} Hz{whom}"));
                     self.s.tx_freq = f;
-                    self.save("txFreq");
+                    self.save_later();
                 }
             }
         }
@@ -3057,6 +3114,14 @@ impl Inner {
                     t.freq + 300
                 };
             }
+        }
+        // The dial plus the audio is where the signal goes, split or not: never past a band edge.
+        let dial = hound_tx.map_or_else(|| self.dial_hz(), |(_, _, dial)| dial);
+        if let Some(why) = band_edge_issue(dial, freq, m) {
+            self.halt_tx();
+            self.log(format!("Tx stopped at the band edge: {why}"));
+            self.notice = Some(format!("{why}."));
+            return;
         }
         let shift = if self.s.split_fake_it && self.radio.split_ready() { split_shift(freq) } else { 0 };
         let Some((tones, text)) = FtxEncoder::tones(&plan.message, m) else {
@@ -3077,6 +3142,8 @@ impl Inner {
         }
         let sr = self.tx.sample_rate();
         let mut samples = FtxEncoder::audio(&tones, m, (freq - shift) as f64, sr);
+        // Making the waveform takes a moment: time the start from now, not from the decision.
+        let now = qso_common::now();
         // FT2 needs the entire waveform and enough lead for CAT and the audio buffer.
         let (play_at, ptt_at) = if hound_tx.is_some() {
             let play_at = m.start_of_slot(slot) + m.tx_start();
@@ -3101,6 +3168,11 @@ impl Inner {
             if now + lead + 0.05 > play_at {
                 let skip = ((now + lead + 0.05 - play_at) * sr) as usize;
                 samples.drain(..skip.min(samples.len()));
+                if skip > 0 {
+                    // Over 1/8 symbol, as the waveform's own start ramps.
+                    let symbol = if m == FtxMode::Ft4 { 0.048 } else { 0.16 };
+                    fade_in(&mut samples, (symbol / 8.0 * sr) as usize);
+                }
                 play_at = now + lead + 0.05;
                 if plan.kind != TxKind::Cq || skip > 0 {
                     self.log(format!("Transmission started {:.1} s late (the start of the message is cut)", skip as f64 / sr));
@@ -3145,7 +3217,6 @@ impl Inner {
         // display updates come back here.
         let radio = self.radio.clone();
         let tx_generation = radio.tx_generation();
-        let dial = hound_tx.map_or_else(|| self.dial_hz(), |(_, _, dial)| dial);
         let until_key = Duration::from_secs_f64((ptt_at - qso_common::now()).max(0.0));
         let ticket = if exact.is_some() {
             radio.plan_exact_key(dial, shift as i64, until_key)
@@ -3379,6 +3450,12 @@ impl Inner {
         if let Some(top) = self.rx.passband_top_hz(&self.band()) {
             hi = hi.min((top - self.mode().bandwidth()).max(1100));
         }
+        // Near a band's top, a move mustn't take the signal past it (it would stop transmitting).
+        let dial = self.dial_hz();
+        if let Some(b) = Bands::band(dial) {
+            let room = (b.hi * 1e6).round() as i64 - dial as i64 - self.mode().bandwidth() as i64;
+            hi = hi.min(room.clamp(0, i32::MAX as i64) as i32);
+        }
         let lo = if fox || !split { 1000 } else { LOWEST_TX_HZ };
         (lo, hi.max(lo + 100))
     }
@@ -3424,6 +3501,10 @@ impl Inner {
         }
         if self.tuner_busy() {
             self.notice = Some("The radio's antenna tuner is tuning: wait for it to finish.".into());
+            return;
+        }
+        if let Some(why) = band_edge_issue(self.dial_hz(), self.s.tx_freq, self.mode()) {
+            self.notice = Some(format!("{why}."));
             return;
         }
         if let Some(err) = self.open_tx_audio() {
@@ -3526,18 +3607,30 @@ impl Inner {
         v
     }
 
-    /// Copies station, radio and audio settings from WSJT-X again.
-    pub fn import_wsjtx(&mut self) -> bool {
+    /// Copies station, radio and audio settings from WSJT-X again. The message says what was kept.
+    pub fn import_wsjtx(&mut self) -> Result<String, &'static str> {
         if simulate() || self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
-            return false;
+            return Err("Couldn't read WSJT-X's settings");
         }
         let Some(w) = qso_common::WsjtxSettings::load() else {
             self.notice = Some("Couldn't read WSJT-X's settings.".into());
-            return false;
+            return Err("Couldn't read WSJT-X's settings");
         };
+        Ok(self.apply_imported(&w))
+    }
+
+    /// WSJT-X's settings through the same checks and ranges as the Settings page.
+    fn apply_imported(&mut self, w: &qso_common::WsjtxSettings) -> String {
         let before = self.s.rig_config();
+        let station = (self.s.my_call.clone(), self.s.my_grid.clone());
         self.goals.reset_preference();
-        self.s.apply_wsjtx(&w);
+        let mut kept = self.s.apply_wsjtx(w);
+        // As on the Settings page: privacy mode keeps the call and grid as they are.
+        if self.s.privacy_mode && station != (self.s.my_call.clone(), self.s.my_grid.clone()) {
+            (self.s.my_call, self.s.my_grid) = station;
+            kept = vec!["Kept your call and grid: privacy mode is on".into()];
+        }
+        self.s = std::mem::take(&mut self.s).clamped();
         self.save("import");
         self.sync_engine();
         self.restart_audio();
@@ -3552,8 +3645,9 @@ impl Inner {
                 self.connect_radio();
             }
         }
-        self.log("Imported settings from WSJT-X");
-        true
+        let text = std::iter::once("Imported settings from WSJT-X".to_string()).chain(kept).collect::<Vec<_>>().join(". ");
+        self.log(text.clone());
+        text
     }
 
     // MARK: Radio
@@ -4149,6 +4243,57 @@ fn spawn_main_loop(inner: Arc<Mutex<Inner>>, jobs: Receiver<Job>) {
         .expect("station thread");
 }
 
+/// The band `hz` is in: the operating bands (160m to 2m) and ADIF's others (630m, 70cm…), which
+/// a radio can be tuned to by hand. None off every band, where Bands::name gives the frequency.
+fn ham_band(hz: u64) -> Option<String> {
+    Some(Bands::name(hz)).filter(|name| hz > 0 && !name.ends_with(" MHz"))
+}
+
+/// Where a transmission would leave the amateur bands: the dial must be inside one, and the whole
+/// signal (from the Tx audio frequency up through the mode's bandwidth) inside that band too.
+pub(crate) fn band_edge_issue(dial: u64, tx_hz: i32, mode: FtxMode) -> Option<String> {
+    let Some(band) = ham_band(dial) else {
+        return Some(format!("Tune the radio into an amateur band to transmit ({:.3} MHz is outside them)", dial as f64 / 1e6));
+    };
+    let known = Bands::band(dial);
+    let at = |mhz: Option<f64>| mhz.map(|m| format!(" ({m:.3} MHz)")).unwrap_or_default();
+    // Bands are single ranges: with both ends of the signal in the dial's band, all of it is.
+    let bottom = dial.saturating_add_signed(tx_hz as i64);
+    if ham_band(bottom).as_ref() != Some(&band) && bottom < dial {
+        return Some(format!("Raise the Tx frequency or the dial: the signal would be below {band}{}", at(known.map(|b| b.lo))));
+    }
+    if ham_band(bottom).as_ref() != Some(&band) || ham_band(bottom + mode.bandwidth().max(0) as u64).as_ref() != Some(&band) {
+        return Some(format!("Lower the Tx frequency or the dial: the signal would go past the top of {band}{}", at(known.map(|b| b.hi))));
+    }
+    None
+}
+
+/// `s` with every ASCII-case-insensitive `from` replaced (grids are written "FN42ab" or "FN42AB").
+fn replace_ignoring_case(s: &str, from: &str, to: &str) -> String {
+    if from.is_empty() || !from.is_ascii() {
+        return s.to_string();
+    }
+    // ASCII upper-casing keeps every byte where it was, so positions carry over.
+    let (hay, needle) = (s.to_ascii_uppercase(), from.to_ascii_uppercase());
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for (i, _) in hay.match_indices(&needle) {
+        out.push_str(&s[last..i]);
+        out.push_str(to);
+        last = i + needle.len();
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+/// Starts a waveform cut mid-symbol (a late start) with a raised-cosine ramp over `n` samples,
+/// not at full amplitude: a step there is a key click heard far either side of the signal.
+fn fade_in(samples: &mut [f32], n: usize) {
+    for (i, s) in samples.iter_mut().take(n).enumerate() {
+        *s *= (0.5 - 0.5 * (std::f64::consts::PI * i as f64 / n as f64).cos()) as f32;
+    }
+}
+
 /// A grid's first four characters (by character: a log may hold anything in its grid field).
 fn grid4(g: &str) -> String {
     g.chars().take(4).collect::<String>().to_uppercase()
@@ -4246,6 +4391,7 @@ mod tests {
             let name = test.rsplit("::").next().unwrap();
             let dir = std::env::temp_dir().join(format!("qso-{name}-{}", std::process::id()));
             std::fs::create_dir(&dir).unwrap();
+            let children = crate::TEST_CHILDREN.read().unwrap_or_else(|e| e.into_inner());
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", test, "--nocapture", "--include-ignored"])
                 .env(CHILD, "1")
@@ -4255,6 +4401,7 @@ mod tests {
                 .env_remove("QSOSTUDIO_SIM_ALL")
                 .output()
                 .unwrap();
+            drop(children);
             std::fs::remove_dir_all(dir).unwrap();
             assert!(
                 output.status.success(),
@@ -4355,7 +4502,7 @@ mod tests {
         assert!(station.web_perform("disconnect", None).ok);
         assert!(!station.tx_queued());
         assert!(!station.radio.transmitting());
-        assert!(!station.import_wsjtx());
+        assert!(station.import_wsjtx().is_err());
         for action in ["importWSJTX", "lotwRetry", "lotwUploadLog", "refreshPropagation"] {
             let result = station.web_perform(action, None);
             assert!(!result.ok, "{action}");
@@ -5857,5 +6004,271 @@ mod tests {
         assert_eq!(split_shift(600), -1000);
         assert_eq!(clear_spot(&[1500, 1560], 1500, 50, (1000, 2600)).map(|f| f >= 1625 || f <= 1435), Some(true));
         assert_eq!(clear_spot(&[], 1500, 50, (1000, 2600)), Some(1500));
+    }
+
+    #[test]
+    fn band_edges_follow_the_signal_not_just_the_dial() {
+        assert!(band_edge_issue(14_074_000, 1500, FtxMode::Ft8).is_none());
+        assert!(band_edge_issue(13_074_000, 1500, FtxMode::Ft8).unwrap().contains("amateur band"));
+        // 14.348 MHz + 2900 Hz is past 14.350 MHz; 1500 Hz plus 50 Hz of FT8 still fits.
+        assert!(band_edge_issue(14_348_000, 2900, FtxMode::Ft8).unwrap().contains("top of 20m"));
+        assert!(band_edge_issue(14_348_000, 1500, FtxMode::Ft8).is_none());
+        assert!(band_edge_issue(14_348_000, 1960, FtxMode::Ft8).is_some());
+        // FT2's wider signal: a custom dial valid_ft2_dial accepts always passes.
+        for hz in [14_084_000, 14_346_900] {
+            assert!(crate::settings::valid_ft2_dial(hz).is_some());
+            assert!(band_edge_issue(hz, 2900, FtxMode::Ft2).is_none(), "{hz}");
+        }
+        // A band outside the operating list, tuned by hand, keeps working, with its edges.
+        assert!(band_edge_issue(432_174_000, 1500, FtxMode::Ft8).is_none());
+        assert!(band_edge_issue(449_999_000, 1500, FtxMode::Ft8).unwrap().contains("top of 70cm"));
+        assert!(band_edge_issue(0, 1500, FtxMode::Ft8).is_some());
+    }
+
+    #[test]
+    fn late_start_ramps_in_instead_of_clicking() {
+        let mut v = vec![1.0f32; 100];
+        fade_in(&mut v, 40);
+        assert_eq!(v[0], 0.0);
+        assert!(v[..40].windows(2).all(|w| w[0] < w[1]));
+        assert!((v[20] - 0.5).abs() < 1e-6);
+        assert!(v[40..].iter().all(|s| *s == 1.0));
+        let mut short = vec![1.0f32; 3];
+        fade_in(&mut short, 40);
+        assert_eq!(short[0], 0.0);
+    }
+
+    #[test]
+    fn redaction_masks_the_grid_case_insensitively() {
+        assert_eq!(replace_ignoring_case("CQ K1ABC FN42 fn42ab", "fn42", "••••"), "CQ K1ABC •••• ••••ab");
+        assert_eq!(replace_ignoring_case("é FN42", "FN42", "••••"), "é ••••");
+        assert_eq!(replace_ignoring_case("FN42", "", "x"), "FN42");
+    }
+
+    fn simulated_station(configure: impl FnOnce(&mut Settings)) -> (crate::api::Api, Receiver<Job>) {
+        let (jobs, jobs_rx) = mpsc::channel();
+        let (decode_tx, _decode_rx) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        settings.mode = "FT8".into();
+        settings.tx_freq = 1500;
+        settings.auto_clear_freq = false;
+        configure(&mut settings);
+        let station = Inner::new(settings, origin, jobs, decode_tx);
+        assert!(station.radio_connected());
+        let diagnostics = station.diagnostics.clone();
+        (crate::api::Api { inner: Arc::new(Mutex::new(station)), diagnostics }, jobs_rx)
+    }
+
+    fn api_json(api: &crate::api::Api, name: &str) -> serde_json::Value {
+        use crate::web::Handler;
+        serde_json::from_slice(&api.api(name, &HashMap::new(), true).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn nothing_is_sent_outside_a_band_or_over_an_swr_alert() {
+        if !in_simulated_child("core::tests::nothing_is_sent_outside_a_band_or_over_an_swr_alert") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|_| {});
+        let start_why = || api_json(&api, "state")["startWhy"].as_str().unwrap().to_string();
+        let mut me = api.inner.lock().unwrap();
+        me.watch_band();
+        assert!(me.can_start());
+
+        // Off every band, or the signal past the band's top.
+        me.radio.set_dial(13_074_000);
+        assert!(!me.can_start());
+        let result = me.web_perform("start", None);
+        assert!(!result.ok && result.message.contains("amateur band"), "{}", result.message);
+        me.radio.set_dial(14_348_000);
+        me.s.tx_freq = 2900;
+        assert!(!me.can_start());
+        drop(me);
+        assert!(start_why().contains("top of 20m"), "{}", start_why());
+        let mut me = api.inner.lock().unwrap();
+        let slot = me.mode().slot(qso_common::now()) + 2;
+        let d = Decode::new(slot - 2, FtxMode::Ft8, -5, 0.1, 1200, "CQ KD0TST DM79", 14_348_000);
+        me.call(d);
+        assert!(!me.running && me.notice.as_deref().unwrap().contains("top of 20m"));
+
+        // A transmission already decided on is refused at the edge, and the automation stops.
+        let cq = TxPlan { slot, message: "CQ K1ABC FN42".into(), kind: TxKind::Cq, call: None };
+        me.schedule(cq.clone());
+        assert!(me.pending.is_empty() && !me.tx_queued());
+        assert!(me.notice.as_deref().unwrap().contains("top of 20m"));
+        // A clear-spot move stays inside the band, and its save waits until nothing is about to key.
+        me.s.auto_clear_freq = true;
+        me.schedule(cq);
+        assert!(me.tx_queued());
+        assert!(me.s.tx_freq + FtxMode::Ft8.bandwidth() <= 2000, "{}", me.s.tx_freq);
+        assert!(me.settings_dirty);
+        let ptt_at = me.pending[0].ptt_at;
+        me.save_when_idle(ptt_at - 1.0);
+        assert!(me.settings_dirty);
+        me.save_when_idle(qso_common::now());
+        assert!(!me.settings_dirty);
+        assert_eq!(Settings::load().0.tx_freq, me.s.tx_freq);
+        me.halt_tx();
+
+        // Operating, then the dial leaves every band: stopped.
+        me.s.tx_freq = 1500;
+        me.radio.set_dial(14_074_000);
+        me.watch_band();
+        me.start();
+        assert!(me.running);
+        me.radio.set_dial(13_074_000);
+        me.watch_band();
+        assert!(!me.running);
+        assert!(me.events.iter().any(|e| e.text.contains("outside the amateur bands")));
+
+        // A Tune is stopped by a band change too.
+        me.radio.set_dial(14_074_000);
+        me.watch_band();
+        me.start_tune();
+        assert!(me.tuning && me.radio.transmitting());
+        me.radio.set_dial(7_074_000);
+        me.watch_band();
+        assert!(!me.tuning && !me.radio.transmitting());
+        me.radio.set_dial(13_074_000);
+        me.notice = None;
+        me.start_tune();
+        assert!(!me.tuning && me.notice.as_deref().unwrap().contains("amateur band"));
+
+        // An SWR alert holds Start, Call CQ and Call until it is dismissed.
+        me.radio.set_dial(14_074_000);
+        me.watch_band();
+        me.trip_swr(4.0, 3.0);
+        assert!(!me.can_start());
+        assert_eq!(me.web_perform("start", None).message, "Dismiss the SWR alert first");
+        me.s.manual_control = true;
+        assert_eq!(me.web_perform("callCQ", None).message, "Dismiss the SWR alert first");
+        me.call_cq_once();
+        assert!(!me.running);
+        let d = Decode::new(slot - 2, FtxMode::Ft8, -5, 0.1, 1200, "CQ KD0TST DM79", 14_074_000);
+        me.call(d);
+        assert!(!me.running && me.notice.as_deref() == Some("Dismiss the SWR alert first."));
+        drop(me);
+        assert_eq!(start_why(), "Dismiss the SWR alert first");
+        let mut me = api.inner.lock().unwrap();
+        assert!(me.web_perform("dismissSwr", None).ok);
+        assert!(me.can_start());
+        me.call_cq_once();
+        assert!(me.running);
+        me.halt_tx();
+    }
+
+    #[test]
+    fn wsjtx_import_checks_like_the_settings_page() {
+        if !in_simulated_child("core::tests::wsjtx_import_checks_like_the_settings_page") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|_| {});
+        let mut me = api.inner.lock().unwrap();
+        let mut w = qso_common::WsjtxSettings {
+            call: "NOT A CALL".into(), grid: "ZZ99".into(), baud: 38_400,
+            tx_freq: 5000, tx_delay: 3.0, out_attenuation: -4.0, ..Default::default()
+        };
+        let text = me.apply_imported(&w);
+        assert!(text.contains("Kept your call") && text.contains("Kept your grid"), "{text}");
+        assert_eq!((me.s.my_call.as_str(), me.s.my_grid.as_str()), ("K1ABC", "FN42"));
+        assert_eq!((me.s.tx_freq, me.s.tx_delay, me.s.attenuation), (2900, 0.5, 0.0));
+        let saved = Settings::load().0;
+        assert_eq!((saved.my_call.as_str(), saved.tx_freq, saved.tx_delay), ("K1ABC", 2900, 0.5));
+
+        (w.call, w.grid) = (" kd0tst ".into(), "dm79AB".into());
+        assert_eq!(me.apply_imported(&w), "Imported settings from WSJT-X");
+        assert_eq!((me.s.my_call.as_str(), me.s.my_grid.as_str()), ("KD0TST", "DM79ab"));
+        assert_eq!(me.engine.settings.my_call, "KD0TST");
+
+        me.s.privacy_mode = true;
+        (w.call, w.grid) = ("K1ABC".into(), "FN42".into());
+        assert!(me.apply_imported(&w).contains("privacy mode"));
+        assert_eq!((me.s.my_call.as_str(), me.s.my_grid.as_str()), ("KD0TST", "DM79ab"));
+    }
+
+    #[test]
+    fn privacy_mode_hides_the_grid_and_home_position() {
+        if !in_simulated_child("core::tests::privacy_mode_hides_the_grid_and_home_position") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|s| s.my_grid = "FN42ab".into());
+        {
+            let mut me = api.inner.lock().unwrap();
+            let now = qso_common::now();
+            let slot = me.mode().slot(now);
+            let d = Decode::new(slot, FtxMode::Ft8, -5, 0.1, 1200, "CQ KD0TST DM79", me.dial_hz());
+            me.roster.push(RosterEntry {
+                call: "KD0TST".into(), grid: "DM79".into(), snr: -5, freq: 1200, last_heard: now,
+                message: d.message.clone(), kind: Kind::Cq, country: String::new(), continent: String::new(),
+                km: Some(2500.0), bearing: Some(270.0), new_country: false, new_country_band: false,
+                new_grid: false, worked_band: false, worked_any: false, lotw: false, directed: None, decode: d,
+            });
+            me.tx_text = "CQ K1ABC FN42".into();
+            let dial = me.dial_hz();
+            let mut mine = me.classify(&Decode::new(slot, FtxMode::Ft8, 0, 0.0, 1500, "KD0TST K1ABC FN42", dial), false);
+            mine.kind = Kind::Mine;
+            me.rows.push_back(mine);
+            me.log("Home grid FN42ab is K1ABC's");
+        }
+        let open = api_json(&api, "map");
+        assert_eq!(open["home"]["at"].as_array().unwrap().len(), 2);
+        assert!(api_json(&api, "roster")["entries"][0]["dist"].as_str().is_some_and(|d| !d.is_empty()));
+
+        api.inner.lock().unwrap().s.privacy_mode = true;
+        let state = api_json(&api, "state");
+        assert_eq!(state["txText"], "CQ •••••• ••••");
+        assert!(state["events"].as_array().unwrap().iter().any(|e| e["text"] == "Home grid •••••• is ••••••'s"));
+        let decodes = api_json(&api, "decodes").to_string();
+        assert!(decodes.contains("KD0TST •••••• ••••") && !decodes.contains("FN42"), "{decodes}");
+        let map = api_json(&api, "map");
+        assert!(map["home"].is_null());
+        let info = map["heard"][0]["info"].as_str().unwrap();
+        assert!(!info.contains(&fmt::distance(2500.0)), "{info}");
+        let roster = &api_json(&api, "roster")["entries"][0];
+        assert!(roster["dist"].is_null() && roster["heading"].is_null());
+        assert!(api_json(&api, "psk")["home"].is_null());
+        for leak in ["FN42", "K1ABC"] {
+            for name in ["state", "decodes", "roster", "map"] {
+                assert!(!api_json(&api, name).to_string().to_uppercase().contains(leak), "{name}: {leak}");
+            }
+        }
+    }
+
+    #[test]
+    fn portable_site_ends_at_midnight_even_on_the_home_grid() {
+        use serde_json::json;
+        if !in_simulated_child("core::tests::portable_site_ends_at_midnight_even_on_the_home_grid") {
+            return;
+        }
+        let (api, jobs_rx) = simulated_station(|s| s.lotw_upload = false);
+        let mut me = api.inner.lock().unwrap();
+        let now = qso_common::now();
+        let form = json!({
+            "station":{"call":"K1ABC","grid":"FN42"}, "date":files::utc_day(now), "grid":"",
+            "parks":[{"park":"US-0123","location":"US-MA"}],
+        }).to_string();
+        assert!(me.pota_action("potaStart", Some(&form)).ok);
+        let until = Instant::now() + Duration::from_secs(10);
+        while me.pota.state(&me.s, qso_common::now(), true)["activePark"].is_null() {
+            jobs_rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap()(&mut me);
+        }
+        assert!(me.s.field_grid.is_none());
+        me.check_field_day(now);
+        assert!(me.notice.is_none());
+        let tomorrow = now + 86_400.0;
+        me.check_field_day(tomorrow);
+        assert!(me.notice.as_deref().unwrap().starts_with("Field day ended"));
+        assert!(me.pota.state(&me.s, tomorrow, true)["activePark"].is_null());
+        let next = QsoRecord {
+            call: "KD0TST".into(), grid: "DM79".into(), sent: "-09".into(), rcvd: "+02".into(),
+            start: tomorrow, end: tomorrow + 30.0, band: me.band(), mode: me.mode(), dial_hz: me.dial_hz(),
+            tx_freq: 1500, manual: true, answered_cq: true,
+        };
+        let attribution = me.pota.attribution(&me.s, &next);
+        assert_eq!(attribution.log_record("plain", &Vec::new()), "plain");
+        me.pota.queued(attribution);
+        assert!(me.pota.state(&me.s, tomorrow, true)["lastIssue"].as_str().unwrap().contains("00:00 UTC"));
     }
 }
