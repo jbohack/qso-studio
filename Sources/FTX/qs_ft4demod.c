@@ -350,21 +350,41 @@ int qs_ft4demod_prepare(qs_ft4demod_t* d, double f0, double t0)
     // 3. Soft bits for all 103 symbols (206 bits), from 1, 2 and 4 symbols at a time, as
     //    get_ft4_bitmetrics; the data bits are then taken out between the Costas arrays.
     static QS_TLS float bm[3][2 * NN];
-    static QS_TLS float s2[256];
+    double re[256], im[256];
     memset(bm, 0, sizeof bm);
     for (int seq = 0; seq < 3; ++seq) {
-        int nsym = seq == 0 ? 1 : seq == 1 ? 2 : 4;
-        int nt = 1 << (2 * nsym);
+        int nsym = 1 << seq;
         for (int ks = 0; ks + nsym <= NN; ks += nsym) {
-            for (int i = 0; i < nt; ++i) {
-                double r = 0, im = 0;
-                for (int s = 0; s < nsym; ++s) {
-                    int t = kGray4[(i >> (2 * (nsym - 1 - s))) & 3];
-                    r += cs[ks + s][t].r; im += cs[ks + s][t].i;
+            // Build the coherent sums one symbol at a time. Patterns with
+            // the same prefix share its sum. Expand backward in place.
+            re[0] = im[0] = 0;
+            int count = 1;
+            for (int s = 0; s < nsym; ++s) {
+                for (int i = count - 1; i >= 0; --i) {
+                    const double r = re[i], q = im[i];
+                    for (int t = 0; t < 4; ++t) {
+                        const kiss_fft_cpx tone = cs[ks + s][kGray4[t]];
+                        re[4 * i + t] = r + tone.r;
+                        im[4 * i + t] = q + tone.i;
+                    }
                 }
-                s2[i] = (float)sqrt(r * r + im * im);
+                count *= 4;
             }
-            qs_bit_metrics(s2, 2 * nsym, bm[seq] + 2 * ks);
+            // Magnitude is monotone in power, so defer the square roots
+            // until after the maxima. Round each magnitude before subtracting.
+            for (int i = 0; i < count; ++i)
+                re[i] = re[i] * re[i] + im[i] * im[i];
+            for (int bit = 2 * nsym - 1; bit >= 0; --bit) {
+                double zero = 0, one = 0;
+                count /= 2;
+                for (int i = 0; i < count; ++i) {
+                    const double a = re[2 * i], b = re[2 * i + 1];
+                    if (a > zero) zero = a;
+                    if (b > one) one = b;
+                    re[i] = a > b ? a : b;
+                }
+                bm[seq][2 * ks + bit] = (float)sqrt(one) - (float)sqrt(zero);
+            }
         }
     }
     // The last symbols don't fill a group of 2 or 4: single-symbol (and 2-symbol) values there.

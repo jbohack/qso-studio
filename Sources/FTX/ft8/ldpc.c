@@ -20,8 +20,8 @@
 #include <string.h>
 
 static int ldpc_check(uint8_t codeword[]);
-static float fast_tanh(float x);
-static float fast_atanh(float x);
+static inline float fast_tanh(float x);
+static inline float fast_atanh(float x);
 
 // codeword is 174 log-likelihoods.
 // plain is a return value, 174 ints, to be 0 or 1.
@@ -116,15 +116,13 @@ static int ldpc_check(uint8_t codeword[])
 
     for (int m = 0; m < FTX_LDPC_M; ++m)
     {
-        uint8_t x = 0;
-        for (int i = 0; i < kFTX_LDPC_Num_rows[m]; ++i)
-        {
-            x ^= codeword[kFTX_LDPC_Nm[m][i] - 1];
-        }
-        if (x != 0)
-        {
-            ++errors;
-        }
+        const uint8_t* bits = kFTX_LDPC_Nm[m];
+        // Every row has at least six edges. Zero marks a missing seventh.
+        uint8_t x = codeword[bits[0] - 1] ^ codeword[bits[1] - 1]
+                  ^ codeword[bits[2] - 1] ^ codeword[bits[3] - 1]
+                  ^ codeword[bits[4] - 1] ^ codeword[bits[5] - 1];
+        if (bits[6]) x ^= codeword[bits[6] - 1];
+        errors += x != 0;
     }
     return errors;
 }
@@ -243,10 +241,12 @@ static void bp_decode_impl(const float codeword[], int max_iters, uint8_t plain[
                 const float a = incoming[0];
                 const float b = incoming[1];
                 const float c = incoming[2];
-                outgoing[0] = fast_tanh(-(l + b + c) * 0.5f);
-                outgoing[1] = fast_tanh(-(l + a + c) * 0.5f);
-                outgoing[2] = fast_tanh(-(l + a + b) * 0.5f);
+                outgoing[0] = -(l + b + c) * 0.5f;
+                outgoing[1] = -(l + a + c) * 0.5f;
+                outgoing[2] = -(l + a + b) * 0.5f;
             }
+            for (int e = 0; e < 3 * FTX_LDPC_N; ++e)
+                bit_to_check[e] = fast_tanh(bit_to_check[e]);
         }
 
         for (int m = 0; m < FTX_LDPC_M; ++m)
@@ -267,17 +267,20 @@ static void bp_decode_impl(const float codeword[], int max_iters, uint8_t plain[
             const float abc = ab * c;
             const float abcd = abc * d;
             const float abcde = abcd * e;
-            check_to_bit[edges[0]] = -2.0f * fast_atanh(b * c * d * e * f * g);
-            check_to_bit[edges[1]] = -2.0f * fast_atanh(a * c * d * e * f * g);
-            check_to_bit[edges[2]] = -2.0f * fast_atanh(ab * d * e * f * g);
-            check_to_bit[edges[3]] = -2.0f * fast_atanh(abc * e * f * g);
-            check_to_bit[edges[4]] = -2.0f * fast_atanh(abcd * f * g);
-            check_to_bit[edges[5]] = -2.0f * fast_atanh(abcde * g);
+            check_to_bit[edges[0]] = b * c * d * e * f * g;
+            check_to_bit[edges[1]] = a * c * d * e * f * g;
+            check_to_bit[edges[2]] = ab * d * e * f * g;
+            check_to_bit[edges[3]] = abc * e * f * g;
+            check_to_bit[edges[4]] = abcd * f * g;
+            check_to_bit[edges[5]] = abcde * g;
             if (has_seventh_edge)
             {
-                check_to_bit[edges[6]] = -2.0f * fast_atanh(abcde * f);
+                check_to_bit[edges[6]] = abcde * f;
             }
         }
+        // Keep the nonlinear arithmetic contiguous for vectorization.
+        for (int e = 0; e < 3 * FTX_LDPC_N; ++e)
+            check_to_bit[e] = -2.0f * fast_atanh(check_to_bit[e]);
     }
 
     // On convergence or a stall, all later prefixes would stop here too.
@@ -308,16 +311,8 @@ void bp_decode_soft_prefixes(const float codeword[], bp_soft_prefix_t* prefixes,
 // * https://mathr.co.uk/blog/2017-09-06_approximating_hyperbolic_tangent.html
 // * https://math.stackexchange.com/a/446411
 
-static float fast_tanh(float x)
+static inline float fast_tanh(float x)
 {
-    if (x < -4.97f)
-    {
-        return -1.0f;
-    }
-    if (x > 4.97f)
-    {
-        return 1.0f;
-    }
     float x2 = x * x;
     // float a = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
     // float b = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
@@ -325,10 +320,15 @@ static float fast_tanh(float x)
     // float b = 10395.0f + x2 * (4725.0f + x2 * (210.0f + x2));
     float a = x * (945.0f + x2 * (105.0f + x2));
     float b = 945.0f + x2 * (420.0f + x2 * 15.0f);
-    return a / b;
+    // Apply saturation after the polynomial so the compiler can
+    // evaluate a batch of bounded decoder messages in parallel.
+    float result = a / b;
+    if (x < -4.97f) result = -1.0f;
+    if (x > 4.97f) result = 1.0f;
+    return result;
 }
 
-static float fast_atanh(float x)
+static inline float fast_atanh(float x)
 {
     float x2 = x * x;
     // float a = x * (-15015.0f + x2 * (19250.0f + x2 * (-5943.0f + x2 * 256.0f)));
