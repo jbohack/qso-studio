@@ -248,7 +248,7 @@ fn deep_ft8_covers_the_highest_base_frequencies() {
 }
 
 #[test]
-fn deep_recovers_weak_uncued_ft8_with_data_in_both_halves() {
+fn recovers_weak_uncued_ft8_with_data_in_both_halves() {
     let mode = FtxMode::Ft8;
     let offset = 6339;
     let signal = Signal {
@@ -268,13 +268,15 @@ fn deep_recovers_weak_uncued_ft8_with_data_in_both_halves() {
         sync_only[range.clone()].copy_from_slice(&complete[range]);
     }
 
-    let rows = FtxDecoder::new(mode).decode(&complete, 3);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].text, signal.message);
-    assert_eq!(rows[0].ap, 0);
-    assert!(rows[0].freq.abs_diff(signal.hz.round() as i32) <= 5);
-    assert!(FtxDecoder::new(mode).decode(&noise, 3).is_empty());
-    assert!(FtxDecoder::new(mode).decode(&sync_only, 3).is_empty());
+    for depth in [2, 3] {
+        let rows = FtxDecoder::new(mode).decode(&complete, depth);
+        assert_eq!(rows.len(), 1, "depth {depth}: {rows:?}");
+        assert_eq!(rows[0].text, signal.message);
+        assert_eq!(rows[0].ap, 0);
+        assert!(rows[0].freq.abs_diff(signal.hz.round() as i32) <= 5);
+        assert!(FtxDecoder::new(mode).decode(&noise, depth).is_empty());
+        assert!(FtxDecoder::new(mode).decode(&sync_only, depth).is_empty());
+    }
 }
 
 #[test]

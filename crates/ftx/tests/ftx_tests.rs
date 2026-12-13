@@ -15,12 +15,51 @@ fn key(text: &str) -> Vec<&str> {
         .collect()
 }
 
+// The reference list is incomplete. Check extra messages at the reported time
+// and frequency on the original audio, before any signal subtraction.
+fn supported_by_audio(samples: &[f32], row: &Raw) -> bool {
+    let Some((tones, _)) = FtxEncoder::tones(&row.text, FtxMode::Ft8) else {
+        return false;
+    };
+    const SYMBOL: usize = 1920;
+    let start = ((row.dt + 0.5) * 12_000.0).round() as isize;
+    let mut expected = [0.0; 2];
+    let mut other = [0.0; 2];
+    let mut used = [0; 2];
+    for (i, &tone) in tones.iter().enumerate() {
+        let offset = start + (i * SYMBOL) as isize;
+        if offset < 0 || offset as usize + SYMBOL > samples.len() {
+            continue;
+        }
+        let block = &samples[offset as usize..][..SYMBOL];
+        let group = usize::from(i % 36 >= 7); // separate sync and data symbols
+        used[group] += 1;
+        for bin in 0..8 {
+            // Goertzel power at each of the eight possible FT8 tones.
+            let hz = f64::from(row.freq) + 6.25 * f64::from(bin);
+            let coeff = 2.0 * (std::f64::consts::TAU * hz / 12_000.0).cos();
+            let (mut a, mut b) = (0.0, 0.0);
+            for &sample in block {
+                (a, b) = (f64::from(sample) + coeff * a - b, a);
+            }
+            let power = a * a + b * b - coeff * a * b;
+            if bin == tone {
+                expected[group] += power;
+            } else {
+                other[group] += power;
+            }
+        }
+    }
+    // Require twice the mean power of the other seven tones in both groups.
+    used[0] >= 16 && used[1] >= 44 && (0..2).all(|i| expected[i] > 2.0 * other[i] / 7.0)
+}
+
 #[test]
 fn decodes_recordings_like_wsjtx() {
     let fx = fixtures();
     assert_eq!(fx.len(), 9);
     let mut dec = FtxDecoder::new(FtxMode::Ft8);
-    let (mut total, mut found, mut extra) = (0, 0, 0);
+    let (mut total, mut found, mut extra, mut unsupported) = (0, 0, 0, 0);
     for (wav, refs) in &fx {
         let samples = load_wav(wav);
         let got = dec.decode(&samples, 2);
@@ -64,23 +103,29 @@ fn decodes_recordings_like_wsjtx() {
                 assert_eq!(g.ap, 0);
             }
         }
+        // Keep the allowance for unexplained extras. Exempt only messages
+        // backed by the original tones and repeated by a fresh Deep search.
+        let mut deep = None;
         for g in got
             .iter()
             .filter(|g| !refs.iter().any(|r| key(&r.text) == key(&g.text)))
         {
-            eprintln!(
-                "{}: not in WSJT-X's: {g:?}",
-                wav.file_name().unwrap().to_string_lossy()
-            );
+            let rows = deep.get_or_insert_with(|| FtxDecoder::new(FtxMode::Ft8).decode(&samples, 3));
+            let repeated = rows
+                .iter()
+                .any(|r| r.ap == 0 && r.text == g.text && r.freq.abs_diff(g.freq) <= 5);
+            if !repeated || !supported_by_audio(&samples, g) {
+                unsupported += 1;
+            }
             extra += 1;
         }
         for g in &got {
             assert_eq!(g.text, g.text.trim(), "trimmed");
         }
     }
-    eprintln!("found {found} of WSJT-X's {total} distinct decodes, {extra} more");
-    assert!(found * 100 >= total * 85, "found {found} of {total}");
-    assert!(extra <= 5, "{extra} decodes WSJT-X doesn't have");
+    eprintln!("found {found} of WSJT-X's {total} distinct decodes, {extra} more, {unsupported} unconfirmed");
+    assert!(found * 100 >= total * 95, "found {found} of {total}");
+    assert!(unsupported <= 5, "{unsupported} of {extra} extras unconfirmed");
 }
 
 #[test]
@@ -111,6 +156,9 @@ fn recovers_overlap_and_weak_reply_without_repeating_the_strong_station() {
     let x = &samples[..(mode.decode_at() * 12_000.0) as usize];
     for depth in [2, 3] {
         let rows = dec.decode(x, depth);
+        if depth == 2 {
+            assert!(rows.iter().all(|row| row.ap == 0));
+        }
         for freq in [906, 1049, 2727] {
             let text = recordings::reference_at(&fx[5].1, freq);
             let mut hits = rows.iter().filter(|row| row.text == text);

@@ -721,8 +721,8 @@ search at Normal to leave time for a reply.
   of the received bits. FT8 can subtract several copies of one strong transmission
   to uncover a neighbor while displaying that transmission once. Ordered-statistics
   decoding checks only the closest candidate against the CRC and requires a plausible
-  standard message. Deep FT8 and FT4 also use early parity-check estimates to
-  rank unreliable bits, then check the result against the received signal.
+  standard message. FT8 at Normal or Deep and FT4 at Deep use early parity-check
+  estimates to rank unreliable bits, then check the result against the received signal.
 
   Normal and Deep FT4 use the synchronization frequency when a strong neighbor
   pulls the estimate away from the signal. Deep also tries coherent windows
@@ -731,14 +731,18 @@ search at Normal to leave time for a reply.
   Deep uses that phase for one more attempt at reading the data tones.
   It also retries up to 60 remaining FT4 candidates by aligning the four
   sync blocks together while allowing a different phase on each block.
-  Deep FT8 combines neighboring symbols over a range of carrier phases, checks
-  timing and frequency across the sync blocks, and tries correcting linear drift.
-  It retries overlapping candidates with a shorter subtraction window and a
-  second fit to the original audio. In busy periods it can rescan the remaining
-  audio up to twice, with at most 120 candidates per scan. Additional phase
-  windows require corroboration in two sync blocks and both halves of the data.
-  It can also estimate the carrier phase between consecutive sync blocks.
-  For strong, unassisted FT8 signals, a shorter subtraction window follows
+
+  Normal and Deep FT8 combine neighboring symbols over a range of carrier phases
+  and check timing and frequency across the sync blocks. Additional phase windows
+  require corroboration in two sync blocks and both halves of the data. Both
+  depths can estimate the carrier phase between consecutive sync blocks.
+  When subtraction still reveals signals in a period with at least ten decodes,
+  Normal can rescan the remaining audio once and Deep up to twice, with at most
+  120 candidates per scan.
+
+  Deep FT8 also tries correcting linear drift and retries overlapping candidates
+  with a shorter subtraction window and a second fit to the original audio.
+  For strong, unassisted signals, a shorter subtraction window follows
   changes in amplitude more closely. Recent transmitter calls, frequencies
   and timings guide up to 32 unaided searches over the next four periods.
 
