@@ -62,9 +62,19 @@ impl Reception {
         Period { receiver, slot, epoch: self.epoch, scout, excluded }
     }
 
+    /// A display preview must pass the same checks without consuming the slot.
+    pub fn pending(&self, period: &Period, current: Receiver) -> bool {
+        period.epoch == self.epoch && period.receiver == current && self.delivered.is_none_or(|slot| slot < period.slot)
+    }
+
+    /// Additional read-only rows may follow only the most recently accepted slot.
+    pub fn delivered(&self, period: &Period, current: Receiver) -> bool {
+        period.epoch == self.epoch && period.receiver == current && self.delivered == Some(period.slot)
+    }
+
     /// Consume once. Do this even when there are zero decoded messages.
     pub fn accept(&mut self, period: &Period, current: Receiver) -> bool {
-        if period.epoch != self.epoch || period.receiver != current || self.delivered.is_some_and(|slot| slot >= period.slot) {
+        if !self.pending(period, current) {
             return false;
         }
         self.delivered = Some(period.slot);
