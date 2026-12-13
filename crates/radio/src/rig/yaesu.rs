@@ -1,7 +1,7 @@
 //! Yaesu's CAT ("new CAT", ASCII): FT-991/991A, FT-891, FT-710, FTdx10, FTdx101, FT-450, FT-950,
 //! FTdx1200/3000/5000. The commands themselves are in `crate::cat`.
 
-use super::{ascii, Meters, Port, Protocol, TuneStart, Tuner};
+use super::{ascii, dial, Meters, Port, Protocol, TuneStart, Tuner};
 use crate::cat;
 use std::time::Duration;
 
@@ -39,7 +39,8 @@ impl Protocol for Yaesu {
     }
 
     fn read_freq(&self, p: &mut dyn Port) -> Option<u64> {
-        read(p, "FA;", "FA").and_then(|r| cat::number(&r, "FA"))
+        // Nine digits; the FT-991A's top band is 70 cm.
+        read(p, "FA;", "FA").and_then(|r| dial(&r, "FA", 9, 470_000_000))
     }
 
     fn set_data_mode(&self, p: &mut dyn Port) {
@@ -119,6 +120,10 @@ mod tests {
         let (y, name) = identify(&mut p).unwrap();
         assert_eq!(name, "FT-991A");
         assert_eq!(y.read_freq(&mut p), Some(14_074_000));
+        for short in ["FA0140740;", "FA14074000;", "FA000000000;"] {
+            let mut p = Scripted::new(move |_| short.as_bytes().to_vec());
+            assert_eq!(y.read_freq(&mut p), None, "{short}");
+        }
         assert_eq!(y.read_power(&mut p), Some(50));
         let m = y.read_meters(&mut p);
         assert_eq!(m.swr, Some(1.5));

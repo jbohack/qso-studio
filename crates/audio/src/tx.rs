@@ -122,17 +122,35 @@ struct Playing {
 #[derive(Default)]
 pub(crate) struct Player {
     current: Option<Playing>,
+    /// Where finished transmissions go to be freed (None: freed here, in tests).
+    retire: Option<mpsc::SyncSender<Scheduled>>,
 }
 
+/// Finished transmissions waiting to be freed. Each `play` frees them, so one or two at most.
+const RETIRE_SLOTS: usize = 8;
+
 impl Player {
+    pub(crate) fn new(retire: mpsc::SyncSender<Scheduled>) -> Player {
+        Player { current: None, retire: Some(retire) }
+    }
+
+    /// Ends what's playing. Its samples (a whole frame, megabytes) are handed to another thread
+    /// to free: freeing them in the real-time callback can stall it into a dropout.
+    fn finish(&mut self) {
+        let (Some(c), Some(retire)) = (self.current.take(), &self.retire) else { return };
+        // Full (nobody has played for a while): freed here after all, rather than kept.
+        let _ = retire.try_send(c.s);
+    }
+
     /// Takes a newly scheduled transmission (replacing what was playing) and drops anything a
     /// `stop` since its scheduling has cancelled.
     pub(crate) fn update(&mut self, new: Option<Scheduled>, stop_seq: u64) {
         if let Some(s) = new {
+            self.finish();
             self.current = Some(Playing { s, pos: None });
         }
         if self.current.as_ref().is_some_and(|c| c.s.seq < stop_seq) {
-            self.current = None;
+            self.finish();
         }
     }
 
@@ -152,7 +170,7 @@ impl Player {
                 // A WSPR frame must stay on the original UTC clock and behind
                 // live authorization to transmit.
                 if !permit.load(Ordering::Acquire) || (utc0 - (c.s.at + pos as f64 / sr)).abs() > 0.25 {
-                    self.current = None;
+                    self.finish();
                     return None;
                 }
             }
@@ -163,12 +181,12 @@ impl Player {
                 return None; // not yet
             }
             if c.s.permit.as_ref().is_some_and(|permit| offset < 0 || !permit.load(Ordering::Acquire)) {
-                self.current = None;
+                self.finish();
                 return None;
             }
             let (start_frame, skip) = if let Some(exact) = &c.s.exact {
                 if !exact.start((-offset).max(0) as f64 / sr) {
-                    self.current = None;
+                    self.finish();
                     return None;
                 }
                 (offset.max(0) as usize, 0)
@@ -178,7 +196,7 @@ impl Player {
                 (0, usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX))
             };
             if skip >= c.s.samples.len() {
-                self.current = None;
+                self.finish();
                 return None;
             }
             c.pos = Some(skip);
@@ -196,7 +214,7 @@ impl Player {
         out[o..o + k].copy_from_slice(&c.s.samples[pos..pos + k]);
         c.pos = Some(pos + k);
         if pos + k >= c.s.samples.len() {
-            self.current = None;
+            self.finish();
         }
         report
     }
@@ -230,6 +248,9 @@ struct Shared {
     gen: AtomicU64,
     on_change: Mutex<Option<ChangeCallback>>,
     on_log: Mutex<Option<LogCallback>>,
+    /// The callback's finished transmissions, freed off the real-time thread.
+    retire: mpsc::SyncSender<Scheduled>,
+    retired: Mutex<mpsc::Receiver<Scheduled>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -238,6 +259,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A stream that hasn't called back for this long has stopped.
 const DEAD_AFTER: f64 = 1.0;
+
+/// Frames of the callback's mono buffer allocated up front.
+const MONO_FRAMES: usize = 16_384;
 
 impl Shared {
     fn changed(&self) {
@@ -281,6 +305,12 @@ impl Shared {
         }
     }
 
+    /// Frees what the callback has finished playing.
+    fn free_retired(&self) {
+        let retired = lock(&self.retired);
+        while retired.try_recv().is_ok() {}
+    }
+
     fn cancel_playback(&self) {
         let mut pending = lock(&self.pending);
         self.stop_seq.fetch_add(1, Ordering::SeqCst);
@@ -292,6 +322,7 @@ impl Shared {
         &self, gen: u64, previous_seq: u64, samples: Arc<Vec<f32>>, at: f64, exact: Option<Arc<ExactPlayback>>,
         permit: Option<Arc<AtomicBool>>,
     ) -> bool {
+        self.free_retired();
         let d = lock(&self.data);
         if gen != self.gen.load(Ordering::SeqCst) || !self.is_open_locked(&d) {
             return false;
@@ -355,6 +386,7 @@ impl Default for TxAudio {
 
 impl TxAudio {
     pub fn new() -> TxAudio {
+        let (retire, retired) = mpsc::sync_channel(RETIRE_SLOTS);
         TxAudio {
             shared: Arc::new(Shared {
                 data: Mutex::new(TxData {
@@ -379,6 +411,8 @@ impl TxAudio {
                 gen: AtomicU64::new(1),
                 on_change: Mutex::new(None),
                 on_log: Mutex::new(None),
+                retire,
+                retired: Mutex::new(retired),
             }),
             cmds: Mutex::new(None),
         }
@@ -600,6 +634,8 @@ fn owner_loop(shared: Arc<Shared>, cmds: mpsc::Receiver<Cmd>) {
                 }
             }
         }
+        // The last transmission's samples, when nothing new has been played since.
+        shared.free_retired();
     }
     reset(&shared);
     drop(stream);
@@ -686,8 +722,9 @@ where
     let err_shared = shared.clone();
     let chans = cfg.channels.max(1) as usize;
     let sr = cfg.sample_rate as f64;
-    let mut player = Player::default();
-    let mut mono: Vec<f32> = Vec::new();
+    let mut player = Player::new(shared.retire.clone());
+    // Room for any usual buffer, so the callback doesn't allocate (only a larger one grows it).
+    let mut mono: Vec<f32> = Vec::with_capacity(MONO_FRAMES);
     dev.build_output_stream::<T, _, _>(
         cfg,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -989,5 +1026,31 @@ mod tests {
         player.update(None, tx.shared.stop_seq.load(Ordering::SeqCst));
         assert!(!player.is_playing());
         assert_eq!(logs.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn finished_frames_are_freed_off_the_callback() {
+        let (retire, retired) = mpsc::sync_channel(RETIRE_SLOTS);
+        let mut p = Player::new(retire);
+        // Played to the end.
+        let s = sched(1, 100, 100.0);
+        let samples = Arc::downgrade(&s.samples);
+        p.update(Some(s), 1);
+        run(&mut p, 100.0, 12_000.0, 64, 2);
+        assert!(!p.is_playing());
+        assert!(samples.upgrade().is_some(), "not freed by the callback");
+        assert_eq!(retired.try_recv().map(|s| s.seq).ok(), Some(1));
+        assert!(samples.upgrade().is_none());
+        // Replaced, and stopped.
+        p.update(Some(sched(2, 100, 200.0)), 2);
+        p.update(Some(sched(3, 100, 200.0)), 3);
+        p.update(None, 4);
+        let seqs: Vec<u64> = retired.try_iter().map(|s| s.seq).collect();
+        assert_eq!(seqs, [2, 3]);
+        // Nobody freeing them: the callback goes on, freeing them itself.
+        for seq in 0..RETIRE_SLOTS as u64 + 2 {
+            p.update(Some(sched(seq + 5, 10, 300.0)), 0);
+        }
+        assert_eq!(retired.try_iter().count(), RETIRE_SLOTS);
     }
 }

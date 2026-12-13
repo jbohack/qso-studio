@@ -10,21 +10,49 @@
 use super::{Meters, Port, Protocol, TuneStart};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// rigctld answers once the radio has; a slow radio (or Hamlib's retries) can take a while.
 const WAIT: Duration = Duration::from_millis(1500);
 
+/// Hamlib's "not implemented" (-4) and "not available on this radio" (-11).
+const UNSUPPORTED: [i32; 2] = [-4, -11];
+/// Other errors (-6 EIO, -8 EPROTO, -9 ERJCTED…) can pass: given up on only this many in a row.
+const GIVE_UP_AFTER: u32 = 3;
+
+/// A reading the radio may not have: turned off for good once it says so, or fails every time.
+#[derive(Default)]
+struct Probe(AtomicU32);
+
+impl Probe {
+    fn off(&self) -> bool {
+        self.0.load(Ordering::Relaxed) >= GIVE_UP_AFTER
+    }
+
+    fn worked(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    fn failed(&self, code: i32) {
+        if UNSUPPORTED.contains(&code) {
+            self.0.store(GIVE_UP_AFTER, Ordering::Relaxed);
+        } else if code != -5 {
+            // A timeout says nothing about the radio.
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct Hamlib {
     name: String,
     last_hz: AtomicU64,
-    no_swr: AtomicBool,
-    no_alc: AtomicBool,
-    no_po: AtomicBool,
-    no_power: AtomicBool,
-    no_ptt_read: AtomicBool,
+    swr: Probe,
+    alc: Probe,
+    po: Probe,
+    power: Probe,
+    ptt_read: Probe,
 }
 
 impl Hamlib {
@@ -32,11 +60,11 @@ impl Hamlib {
         Hamlib {
             name: name.to_string(),
             last_hz: AtomicU64::new(0),
-            no_swr: AtomicBool::new(false),
-            no_alc: AtomicBool::new(false),
-            no_po: AtomicBool::new(false),
-            no_power: AtomicBool::new(false),
-            no_ptt_read: AtomicBool::new(false),
+            swr: Probe::default(),
+            alc: Probe::default(),
+            po: Probe::default(),
+            power: Probe::default(),
+            ptt_read: Probe::default(),
         }
     }
 
@@ -111,16 +139,17 @@ pub fn identify(p: &mut dyn Port, label: &str) -> Option<(Hamlib, String)> {
 
 impl Hamlib {
     /// A level (0..1, or the SWR), turning itself off for good once the radio says it has none.
-    fn level(&self, p: &mut dyn Port, which: &str, off: &AtomicBool) -> Option<f64> {
-        if off.load(Ordering::Relaxed) {
+    fn level(&self, p: &mut dyn Port, which: &str, probe: &Probe) -> Option<f64> {
+        if probe.off() {
             return None;
         }
         match run(p, "get_level", which)? {
-            r @ Reply::Ok(_) => value(&r, "").and_then(|v| v.parse().ok()),
+            r @ Reply::Ok(_) => {
+                probe.worked();
+                value(&r, "").and_then(|v| v.parse().ok())
+            }
             Reply::Err(code) => {
-                if code != -5 {
-                    off.store(true, Ordering::Relaxed); // not a timeout: this radio hasn't got it
-                }
+                probe.failed(code);
                 None
             }
         }
@@ -152,16 +181,16 @@ impl Protocol for Hamlib {
 
     /// The power setting (0..1) in watts for this band and mode, as the radio's backend knows it.
     fn read_power(&self, p: &mut dyn Port) -> Option<i32> {
-        let level = self.level(p, "RFPOWER", &self.no_power)?;
+        let level = self.level(p, "RFPOWER", &self.power)?;
         let hz = self.last_hz.load(Ordering::Relaxed).max(1);
         let mw = value(&run(p, "power2mW", &format!("{level} {hz} PKTUSB"))?, "Power mW")?;
         Some((mw.parse::<f64>().ok()? / 1000.0).round() as i32)
     }
 
     fn read_meters(&self, p: &mut dyn Port) -> Meters {
-        let swr = self.level(p, "SWR", &self.no_swr).filter(|s| *s >= 1.0);
-        let po = self.level(p, "RFPOWER_METER", &self.no_po).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as i32);
-        let alc = self.level(p, "ALC", &self.no_alc).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as i32);
+        let swr = self.level(p, "SWR", &self.swr).filter(|s| *s >= 1.0);
+        let po = self.level(p, "RFPOWER_METER", &self.po).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as i32);
+        let alc = self.level(p, "ALC", &self.alc).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as i32);
         Meters { po, alc, swr }
     }
 
@@ -174,19 +203,16 @@ impl Protocol for Hamlib {
     }
 
     fn read_own_tx(&self, p: &mut dyn Port) -> Option<bool> {
-        if self.no_ptt_read.load(Ordering::Relaxed) {
+        if self.ptt_read.off() {
             return None;
         }
         match run(p, "get_ptt", "")? {
-            r @ Reply::Ok(_) => match value(&r, "PTT")?.as_str() {
-                "0" => Some(false),
-                "1" | "2" | "3" => Some(true),
-                _ => None,
-            },
+            r @ Reply::Ok(_) => {
+                self.ptt_read.worked();
+                ptt_state(&r)
+            }
             Reply::Err(code) => {
-                if code != -5 {
-                    self.no_ptt_read.store(true, Ordering::Relaxed);
-                }
+                self.ptt_read.failed(code);
                 None
             }
         }
@@ -194,6 +220,26 @@ impl Protocol for Hamlib {
 
     fn reads_own_tx(&self) -> bool {
         true
+    }
+
+    /// rigctld answers each connection's commands in order, so any answer to "get_ptt" comes
+    /// after the "set_ptt 0" already written was carried out; asked again only if still keyed.
+    fn confirm_unkey(&self, p: &mut dyn Port) -> bool {
+        match run(p, "get_ptt", "") {
+            None => false,
+            Some(r) if ptt_state(&r) == Some(false) => true,
+            Some(Reply::Err(-5)) => false, // the radio isn't answering: nor would it to set_ptt
+            Some(_) => matches!(run(p, "set_ptt", "0"), Some(Reply::Ok(_))),
+        }
+    }
+}
+
+/// "PTT: n": 0 receiving; 1, 2 or 3 transmitting (CAT, mic, data).
+fn ptt_state(r: &Reply) -> Option<bool> {
+    match value(r, "PTT")?.as_str() {
+        "0" => Some(false),
+        "1" | "2" | "3" => Some(true),
+        _ => None,
     }
 }
 
@@ -392,6 +438,18 @@ pub struct Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        // Asked to stop first, so it finishes what it was sent and closes the radio's port;
+        // killed if it hasn't within 0.3 s.
+        #[cfg(unix)]
+        if matches!(self.child.try_wait(), Ok(None)) {
+            unsafe {
+                libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let end = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < end && matches!(self.child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         forget_pid();
@@ -563,6 +621,84 @@ mod tests {
         assert_eq!(h.set_freq(7_074_000), b"+\\set_freq 7074000\n");
         assert_eq!(h.ptt(true), b"+\\set_ptt 1\n");
         assert_eq!(h.ptt(false), b"+\\set_ptt 0\n");
+    }
+
+    /// rigctld answering get_level SWR with the error `codes` in turn (0, and after them: 1.5),
+    /// get_ptt with `ptt`.
+    fn flaky(codes: Vec<i32>, ptt: &'static str) -> Scripted {
+        let mut codes = codes.into_iter();
+        Scripted::new(move |cmd| {
+            let c = String::from_utf8_lossy(cmd);
+            match c.trim_end() {
+                "+\\get_level SWR" => match codes.next() {
+                    Some(0) | None => "get_level: SWR\n1.5\nRPRT 0\n".into(),
+                    Some(code) => format!("get_level: SWR\nRPRT {code}\n"),
+                },
+                "+\\get_ptt" => ptt.to_string(),
+                "+\\set_ptt 0" => "set_ptt: 0\nRPRT 0\n".into(),
+                other => format!("{}:\nRPRT -11\n", other.trim_start_matches("+\\").split(' ').next().unwrap_or("")),
+            }
+            .into_bytes()
+        })
+    }
+
+    fn swr_reads(p: &mut Scripted, h: &Hamlib, n: usize) -> Vec<Option<f64>> {
+        (0..n).map(|_| h.read_meters(p).swr).collect()
+    }
+
+    #[test]
+    fn a_passing_error_doesnt_turn_a_meter_off() {
+        let h = Hamlib::new("Icom IC-7300");
+        // EIO, EPROTO, ERJCTED and timeouts pass; a reading in between starts the count again.
+        let mut p = flaky(vec![-6, -8, -5, 0, -9, -6, -5], "");
+        let reads = swr_reads(&mut p, &h, 10);
+        assert_eq!(reads.iter().filter(|r| r.is_some()).count(), 4, "{reads:?}");
+        assert_eq!(reads.last(), Some(&Some(1.5)));
+        // Three in a row: given up.
+        let h = Hamlib::new("Icom IC-7300");
+        let mut p = flaky(vec![-1, -1, -1], "");
+        assert_eq!(swr_reads(&mut p, &h, 5), vec![None; 5]);
+        let asked = p.text().iter().filter(|c| c.as_str() == "+\\get_level SWR\n").count();
+        assert_eq!(asked, 3);
+        // "Not available" or "not implemented": at once.
+        for code in [-11, -4] {
+            let h = Hamlib::new("Icom IC-7300");
+            let mut p = flaky(vec![code], "");
+            assert_eq!(swr_reads(&mut p, &h, 3), vec![None; 3]);
+            assert_eq!(p.text().iter().filter(|c| c.as_str() == "+\\get_level SWR\n").count(), 1);
+        }
+    }
+
+    #[test]
+    fn ptt_reads_survive_a_passing_error() {
+        let h = Hamlib::new("Icom IC-7300");
+        let mut p = flaky(vec![], "get_ptt:\nRPRT -6\n");
+        assert_eq!(h.read_own_tx(&mut p), None);
+        assert_eq!(h.read_own_tx(&mut p), None);
+        let mut p = flaky(vec![], "get_ptt:\nPTT: 0\nRPRT 0\n");
+        assert_eq!(h.read_own_tx(&mut p), Some(false), "still asked after two");
+        let mut p = flaky(vec![], "get_ptt:\nRPRT -11\n");
+        assert_eq!(h.read_own_tx(&mut p), None);
+        let mut p = flaky(vec![], "get_ptt:\nPTT: 1\nRPRT 0\n");
+        assert_eq!(h.read_own_tx(&mut p), None, "not available: not asked again");
+    }
+
+    #[test]
+    fn unkey_confirmed_by_rigctld() {
+        let h = Hamlib::new("Icom IC-7300");
+        let mut p = flaky(vec![], "get_ptt:\nPTT: 0\nRPRT 0\n");
+        assert!(h.confirm_unkey(&mut p));
+        assert_eq!(p.text(), ["+\\get_ptt\n"]);
+        // Still keyed, or no way to ask: unkeyed again and that answer waited for.
+        for ptt in ["get_ptt:\nPTT: 1\nRPRT 0\n", "get_ptt:\nRPRT -11\n"] {
+            let mut p = flaky(vec![], ptt);
+            assert!(h.confirm_unkey(&mut p));
+            assert_eq!(p.text(), ["+\\get_ptt\n", "+\\set_ptt 0\n"]);
+        }
+        let mut p = flaky(vec![], "get_ptt:\nRPRT -5\n");
+        assert!(!h.confirm_unkey(&mut p));
+        let mut p = flaky(vec![], "");
+        assert!(!h.confirm_unkey(&mut p));
     }
 
     #[test]

@@ -6,11 +6,11 @@ pub fn fa_command(hz: u64) -> String {
     format!("FA{hz:09};")
 }
 
-/// The number in an answer such as "FA014074000;" or "RM5128;" after `prefix` (None if the
-/// answer is for another command or isn't a number).
+/// The number in an answer such as "PC100;" or "RM5128;" after `prefix` (None if the answer is
+/// for another command, isn't a number or isn't whole). The dial: `rig::dial`, which also checks
+/// the digit count.
 pub fn number(reply: &str, prefix: &str) -> Option<u64> {
-    let rest = reply.strip_prefix(prefix)?;
-    let digits = rest.strip_suffix(';').unwrap_or(&rest[..rest.len().saturating_sub(1)]);
+    let digits = reply.strip_prefix(prefix)?.strip_suffix(';')?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -112,6 +112,7 @@ mod tests {
         assert_eq!(number("FA;", "FA"), None);
         assert_eq!(number("?;", "FA"), None);
         assert_eq!(number("FA01407x000;", "FA"), None);
+        assert_eq!(number("PC1000", "PC"), None); // not whole
         assert_eq!(number("ID0670;", "ID"), Some(670));
     }
 

@@ -110,6 +110,11 @@ pub trait Port {
     fn ask(&mut self, cmd: &[u8], wait: Duration, done: &dyn Fn(&[u8]) -> bool) -> Option<Vec<u8>>;
     /// Sends without waiting.
     fn send(&mut self, cmd: &[u8]) -> bool;
+    /// Gathers what arrives, without dropping what's unread or sending anything, until `done`
+    /// says it's complete or `wait` passes: the answer to a command sent without waiting.
+    fn listen(&mut self, _wait: Duration, _done: &dyn Fn(&[u8]) -> bool) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// One radio family's commands.
@@ -126,9 +131,15 @@ pub trait Protocol: Send + Sync {
     fn is_fx4cr(&self) -> bool {
         false
     }
-    /// Verify mode, active VFO and dial before authorizing a timed FX-4CR transmission.
+    /// Checks beyond the dial readback (which the caller has already made) before authorizing a
+    /// timed transmission: the FX-4CR's mode and active VFO. Most radios have none.
     fn check_tx(&self, _p: &mut dyn Port, _hz: u64) -> bool {
-        false
+        true
+    }
+    /// Waits until the unkey already written has been carried out (false: not confirmed). Only
+    /// rigctld answers one; elsewhere the write is all there is.
+    fn confirm_unkey(&self, _p: &mut dyn Port) -> bool {
+        true
     }
     /// Its power setting, in watts.
     fn read_power(&self, _p: &mut dyn Port) -> Option<i32> {
@@ -273,6 +284,13 @@ pub fn number(reply: &str, prefix: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// The dial in an ASCII answer, only with exactly `digits` digits and between 100 kHz and `max_hz`:
+/// a short or garbled answer ("FA0140740;") mustn't read as another frequency.
+pub fn dial(reply: &str, prefix: &str, digits: usize, max_hz: u64) -> Option<u64> {
+    let hz = number(reply, prefix)?;
+    (reply.len() == prefix.len() + digits + 1 && (100_000..=max_hz).contains(&hz)).then_some(hz)
+}
+
 #[cfg(test)]
 pub mod testport;
 
@@ -287,6 +305,18 @@ mod tests {
         assert_eq!(ascii(&mut p, b"PC;", "PC", Duration::from_millis(50)).as_deref(), Some("PC100;"));
         let mut p = Scripted::new(|_| b"?;".to_vec());
         assert_eq!(ascii(&mut p, b"PC;", "PC", Duration::from_millis(50)), None);
+    }
+
+    #[test]
+    fn dials_need_every_digit() {
+        assert_eq!(dial("FA014074000;", "FA", 9, 470_000_000), Some(14_074_000));
+        assert_eq!(dial("FA0140740;", "FA", 9, 470_000_000), None);
+        assert_eq!(dial("FA0140740000;", "FA", 9, 470_000_000), None);
+        assert_eq!(dial("FA000000000;", "FA", 9, 470_000_000), None);
+        assert_eq!(dial("FA999999999;", "FA", 9, 470_000_000), None);
+        assert_eq!(dial("FA00014074000;", "FA", 11, 1_300_000_000), Some(14_074_000));
+        assert_eq!(dial("FA01296174000;", "FA", 11, 1_300_000_000), Some(1_296_174_000));
+        assert_eq!(dial("FA014074000;", "FA", 11, 1_300_000_000), None);
     }
 
     #[test]

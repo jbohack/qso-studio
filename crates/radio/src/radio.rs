@@ -265,6 +265,8 @@ struct Io {
     check_id: u64,
     checked: Option<(u64, i64, Instant)>,
     line_keyed: bool,
+    /// An unkey that couldn't be written: tried again on every poll until it is.
+    unkey_owed: bool,
     receive_only: bool,
     tx_generation: u64,
     cat_mutations: usize,
@@ -313,6 +315,8 @@ enum Task {
     CheckTx { id: u64, dial: u64, shift: i64, expires: Instant, exact: bool, beacon: bool },
     RestoreDial(u32),
     VerifyMove(i64, u32),
+    /// Wakes the CAT thread when the PTT watchdog is due.
+    Watchdog,
 }
 
 enum Event {
@@ -411,7 +415,7 @@ impl Io {
     fn unkey_locked(&mut self, immediate: bool) {
         self.check_id += 1;
         self.checked = None;
-        self.ptt_locked(false);
+        self.unkey_owed = !self.ptt_locked(false) && self.writer.is_some();
         if self.split_shift == 0 && !(immediate && self.restore_pending) {
             return;
         }
@@ -430,6 +434,28 @@ impl Io {
         }
         self.restore_pending = true;
         self.schedule(Duration::from_millis(100), Task::RestoreDial(1));
+    }
+
+    /// When the PTT watchdog is next due: the transmission's time limit, or a beacon's next
+    /// confirmation from its station.
+    fn watchdog_due(&self) -> Option<Instant> {
+        let beacon = self.beacon_watch.map(|(_, d)| d);
+        match (self.line_deadline, beacon) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The PTT watchdog: unkeys once it's due. True if it did. The caller holds `io`.
+    fn watchdog_locked(&mut self) -> bool {
+        if self.writer.is_none() || self.watchdog_due().is_none_or(|d| Instant::now() < d) {
+            return false;
+        }
+        self.line_keyed = false;
+        self.line_deadline = None;
+        self.beacon_watch = None;
+        self.unkey_locked(false);
+        true
     }
 }
 
@@ -468,6 +494,20 @@ impl Inner {
 
     fn is_connected(&self) -> bool {
         self.published().status.state.is_connected()
+    }
+
+    /// Runs the PTT watchdog and publishes its unkey. Also run before every CAT command, so a
+    /// slow poll (several commands, each up to 0.4 s, 1.5 s through rigctld) can't hold the
+    /// transmitter past its time.
+    fn watchdog(&self) {
+        let unkeyed = self.io().watchdog_locked();
+        if unkeyed {
+            self.update(|p| {
+                let ch = p.status.transmitting;
+                p.status.transmitting = false;
+                ch
+            });
+        }
     }
 }
 
@@ -517,6 +557,7 @@ impl Radio {
                 check_id: 0,
                 checked: None,
                 line_keyed: false,
+                unkey_owed: false,
                 receive_only: false,
                 tx_generation: 0,
                 cat_mutations: 0,
@@ -1080,6 +1121,8 @@ impl Radio {
             io.line_deadline = on.then(|| Instant::now() + Duration::from_secs_f64(max_seconds.clamp(0.0, 3600.0)));
             if !on {
                 io.unkeyed_at = Some(Instant::now());
+            } else if let Some(due) = io.watchdog_due().filter(|_| !simulated) {
+                io.schedule(due.saturating_duration_since(Instant::now()), Task::Watchdog);
             }
             if !simulated {
                 if on {
@@ -1304,10 +1347,20 @@ struct CatPort<'a> {
 
 impl Port for CatPort<'_> {
     fn ask(&mut self, cmd: &[u8], wait: Duration, done: &dyn Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
+        self.inner.watchdog();
         let _ = self.reader.clear_input();
         if !self.inner.send(cmd) {
             return None;
         }
+        Some(self.listen(wait, done))
+    }
+
+    fn send(&mut self, cmd: &[u8]) -> bool {
+        self.inner.watchdog();
+        self.inner.send(cmd)
+    }
+
+    fn listen(&mut self, wait: Duration, done: &dyn Fn(&[u8]) -> bool) -> Vec<u8> {
         let mut out = Vec::new();
         let mut buf = [0u8; 256];
         let deadline = Instant::now() + wait;
@@ -1324,11 +1377,7 @@ impl Port for CatPort<'_> {
                 Err(_) => break, // port gone (unplugged, rigctld quit): don't spin
             }
         }
-        Some(out)
-    }
-
-    fn send(&mut self, cmd: &[u8]) -> bool {
-        self.inner.send(cmd)
+        out
     }
 }
 
@@ -1408,14 +1457,17 @@ impl Cat {
     fn next_deadline(&self) -> Option<Instant> {
         let task = self.tasks.iter().map(|t| t.0).min();
         let poll = self.polling.then_some(self.next_poll);
-        match (task, poll) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        // A beacon's watchdog moves later with each confirmation: its scheduled task can be early.
+        let watchdog = {
+            let io = self.inner.io();
+            io.writer.as_ref().and(io.watchdog_due())
+        };
+        [task, poll, watchdog].into_iter().flatten().min()
     }
 
     fn run_due(&mut self) {
         loop {
+            self.inner.watchdog();
             let now = Instant::now();
             let due = self
                 .tasks
@@ -1430,6 +1482,7 @@ impl Cat {
                 Task::CheckTx { id, dial, shift, expires, exact, beacon } => self.check_tx(id, dial, shift, expires, exact, beacon),
                 Task::RestoreDial(attempt) => self.restore_dial(attempt),
                 Task::VerifyMove(shift, attempt) => self.verify_move(shift, attempt),
+                Task::Watchdog => self.inner.watchdog(),
             }
         }
         let now = Instant::now();
@@ -1448,7 +1501,7 @@ impl Cat {
             Msg::Connect { gen, spec, silent, open } => self.connect(gen, &spec, silent, open),
             Msg::Disconnect(done) => {
                 self.polling = false;
-                self.unkey_now();
+                self.release();
                 self.close_port();
                 if let Some(done) = done {
                     let _ = done.send(());
@@ -1474,7 +1527,7 @@ impl Cat {
             Msg::Persist(hz) => self.persist(hz),
             Msg::Shutdown => {
                 self.polling = false;
-                self.unkey_now();
+                self.release();
                 // The unkey put a split dial back and queued "nothing to restore": record it
                 // now, or the next connect would move the dial back to a stale frequency.
                 while let Ok(m) = self.rx.try_recv() {
@@ -1489,15 +1542,27 @@ impl Cat {
         true
     }
 
-    fn unkey_now(&mut self) {
-        let mut io = self.inner.io();
-        if io.writer.is_some() {
+    /// Unkeys (and puts a split dial back) before the port closes. A rigctld started for this
+    /// radio is stopped with the port, so its answer is waited for first (1.5 s at most): stopped
+    /// before carrying out the unkey, it would leave a radio keyed by CAT transmitting.
+    fn release(&mut self) {
+        let vox = {
+            let mut io = self.inner.io();
+            if io.writer.is_none() {
+                return;
+            }
             io.unkey_locked(true);
+            io.ptt == PttMethod::Vox
+        };
+        if self.daemon.is_some() && !vox {
+            self.with(|p, port| p.confirm_unkey(port));
         }
     }
 
     fn connect(&mut self, gen: u64, spec: &RigSpec, silent: String, open: Opener) {
         self.polling = false; // never two pollers (and two watchdogs)
+        // Reconnecting: whatever the old port keyed mustn't stay on the air once it's closed.
+        self.release();
         self.close_port();
         let err = match open() {
             Err(e) => Some(e),
@@ -1523,6 +1588,7 @@ impl Cat {
             if gen != p.generation {
                 return; // superseded: its port is closed (or reused) by the next message
             }
+            p.status.transmitting = false; // the old port was unkeyed, the new one is below
             match (err, found) {
                 (Some(e), _) => {
                     close = true;
@@ -1539,6 +1605,10 @@ impl Cat {
                             safety::set_unkey(&proto.ptt(false));
                         }
                         io.proto = Some(proto.clone());
+                        // Nothing of ours is on the air yet: a key left by a lost link or a
+                        // killed QSO Studio would otherwise read as the radio transmitting on its
+                        // own, which is never unkeyed.
+                        io.ptt_locked(false);
                     }
                     self.proto = Some(proto);
                     p.status.power_w = None;
@@ -1597,6 +1667,7 @@ impl Cat {
         io.check_id += 1;
         io.checked = None;
         io.line_keyed = false;
+        io.unkey_owed = false; // the next connect unkeys
         io.line_deadline = None;
         io.beacon_watch = None;
         // learnt again on the next connect
@@ -1855,29 +1926,17 @@ impl Cat {
         }
         self.n += 1;
         let n = self.n;
-        // PTT watchdog.
-        let (expired, gen0, keyed, settled) = {
+        self.inner.watchdog();
+        let (gen0, keyed, settled) = {
             let mut io = self.inner.io();
-            let now = Instant::now();
-            let expired = io.line_deadline.is_some_and(|d| now >= d)
-                || io.beacon_watch.is_some_and(|(_, deadline)| now >= deadline);
-            if expired {
-                io.line_keyed = false;
-                io.line_deadline = None;
-                io.beacon_watch = None;
-                io.unkey_locked(false);
+            // Only an unkey of ours that failed is sent again: never one over the mic's PTT.
+            if io.unkey_owed && !io.line_keyed && io.ptt_locked(false) {
+                io.unkey_owed = false;
             }
             // our own Tx has fully ended
             let settled = elapsed(io.unkeyed_at) > Duration::from_millis(1500);
-            (expired, io.shift_gen, io.line_keyed, settled)
+            (io.shift_gen, io.line_keyed, settled)
         };
-        if expired {
-            self.inner.update(|p| {
-                let ch = p.status.transmitting;
-                p.status.transmitting = false;
-                ch
-            });
-        }
         let fa = self.read_freq();
         let read_at = Instant::now();
         let beacon_dial_lost = {
@@ -2046,9 +2105,9 @@ impl Cat {
             let mut io = self.inner.io();
             io.own_tx = false;
             io.tuner_since = None;
-            // Unkey first, in case it can still hear us (a CAT hiccup mid-transmission).
-            io.unkey_locked(true);
         }
+        // Unkey first, in case it can still hear us (a CAT hiccup mid-transmission).
+        self.release();
         self.close_port();
     }
 }
