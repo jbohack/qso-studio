@@ -76,7 +76,7 @@ device uses QSO Studio's synthesized chimes.
 | **Dashboard** | Follow the current contact, map, waterfall, spectrum and ranked CQs in one window. |
 | **Live map** | See who's calling you, today's contacts and lines between stations working each other. Toggle the lines with **QSOs**. |
 | **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. |
-| **Decoding** | Select Native, WSJT-X, JTDX CE or Auto for FT8 and FT4. FT2 uses Native. |
+| **Decoding** | Select Native, WSJT-X, JTDX CE or Hybrid for FT8 and FT4. FT2 uses Native. |
 | **Experimental modes** | [FT2](#ft2-operating), [Super Hound](#super-hound) and [WSPR monitoring and beacon](#wspr) use native codecs. |
 | **Radio control** | Use native CAT drivers or Hamlib, with transmit watchdogs and high-SWR protection on radios that report SWR. |
 | **Logging** | Save contacts in ADIF, play an optional sound when logged and queue LoTW uploads while offline. |
@@ -680,10 +680,10 @@ selection. **Decoder in use** shows the last source or a fallback.
 
 | Selection | Behavior |
 |---|---|
-| **Native** | Uses the built-in decoder alone. No extra software is required. |
+| **Native** | The default when no decoder is saved. Uses the built-in decoder alone. No extra software is required. |
 | **WSJT-X** | Runs the selected depth of WSJT-X's `jt9` with contact context. |
 | **JTDX CE** | Runs JTDX Contest Edition's `jtdxjt9` at the selected depth with eight workers and no contact hints. Set `QSO_STUDIO_JTDX` to the absolute path of the executable before launch. |
-| **Auto** | The default, including older settings files. Combines Native with WSJT-X when available. Otherwise uses Native. |
+| **Hybrid** | Combines Native with WSJT-X when available. Otherwise uses Native. Version 0.2.0 and earlier always decoded this way, so choose Hybrid after upgrading to keep it. A saved Auto selection appears as Hybrid. |
 
 With either explicit external choice, a timely result is used alone, even
 when it contains no messages. Missing software falls back to Native. If a
@@ -768,7 +768,7 @@ search at Normal to leave time for a reply.
   contact changes clear the live track history. The separate callsign cache
   still resolves hashes that `jt9` shows as `<...>`.
 
-**Preview and Deep results.** With Auto and `jt9` available, or in Native Deep, Band Activity
+**Preview and Deep results.** With Hybrid and `jt9` available, or in Native Deep, Band Activity
 can show the initial built-in results as a read-only **Preview**. Deep starts a
 second native search after the Normal pass. Results ready when `jt9` returns
 or times out join the final batch. In native-only Deep, the foreground waits

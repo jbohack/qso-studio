@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DecoderChoice {
-    Native,
     Wsjtx,
     Jtdx,
-    /// Preserve the existing WSJT-X plus native behavior on upgrade.
+    /// Keep the original key for saved settings and web clients.
+    #[serde(rename = "auto")]
+    Hybrid,
     #[default]
     #[serde(other)]
-    Auto,
+    Native,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -133,7 +134,7 @@ impl Default for Settings {
             dx_only: false,
             watchdog_minutes: 20,
             depth: 3,
-            decoder_choice: DecoderChoice::Auto,
+            decoder_choice: DecoderChoice::default(),
             write_wsjtx_log: true,
             auto_clear_freq: true,
             split_fake_it: true,
@@ -363,10 +364,11 @@ pub const OPERATING_KEYS: [&str; 9] = ["txFreq", "rxFreq", "mode", "opMode", "ma
 mod tests {
     use super::*;
     #[test]
-    fn decoder_choice_preserves_old_settings_and_round_trips() {
+    fn decoder_choice_defaults_to_native_and_preserves_saved_choices() {
+        assert_eq!(Settings::default().decoder_choice, DecoderChoice::Native);
         for old in [r#"{"depth":2}"#, r#"{"depth":2,"decoderChoice":"future"}"#] {
             let s: Settings = serde_json::from_str(old).unwrap();
-            assert_eq!((s.depth, s.decoder_choice), (2, DecoderChoice::Auto));
+            assert_eq!((s.depth, s.decoder_choice), (2, DecoderChoice::Native));
         }
         for key in ["auto", "native", "wsjtx", "jtdx"] {
             let value = serde_json::json!({"decoderChoice": key});

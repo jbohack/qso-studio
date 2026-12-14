@@ -888,8 +888,8 @@ impl Inner {
                 DecoderChoice::Jtdx => "Native (JTDX CE unavailable)",
                 DecoderChoice::Wsjtx if qso_ftx::JT9Decoder::executable().is_some() => "WSJT-X (jt9)",
                 DecoderChoice::Wsjtx => "Native (WSJT-X unavailable)",
-                DecoderChoice::Auto if qso_ftx::JT9Decoder::executable().is_some() => "WSJT-X + Native",
-                DecoderChoice::Auto => "Native",
+                DecoderChoice::Hybrid if qso_ftx::JT9Decoder::executable().is_some() => "WSJT-X + Native",
+                DecoderChoice::Hybrid => "Native",
             }
         } else {
             &self.decoder_in_use
@@ -1229,7 +1229,7 @@ impl Inner {
                     "native" => DecoderChoice::Native,
                     "wsjtx" => DecoderChoice::Wsjtx,
                     "jtdx" => DecoderChoice::Jtdx,
-                    "auto" => DecoderChoice::Auto,
+                    "auto" => DecoderChoice::Hybrid,
                     _ => return bad(),
                 });
             }

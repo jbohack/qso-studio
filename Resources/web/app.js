@@ -4421,11 +4421,12 @@ async function loadSettings() {
       step("Keep stations in the roster", "rosterMinutes", o.rosterMinutes, 1, 15, 1, (v) => `${v} min`),
       seg("Decoding", "depth", o.depth, [[1, "Fast"], [2, "Normal"], [3, "Deep"]]),
       d.local ? row("FT8 / FT4 decoder", pick("decoderChoice", o.decoderChoice, [
-        { id: "auto", label: "Auto" }, { id: "native", label: "Native" },
+        { id: "native", label: "Native" },
         { id: "wsjtx", label: "WSJT-X" }, { id: "jtdx", label: "JTDX CE" },
+        { id: "auto", label: "Hybrid" },
       ])) : null,
       ro("Decoder in use", o.decoder),
-      h("div", { class: "set-note", text: "Auto runs Native alongside WSJT-X when available. Choose Native to use only the built-in decoder. WSJT-X and JTDX CE fall back to Native if unavailable or late. FT2 always uses Native." }),
+      h("div", { class: "set-note", text: "Native is the default and uses only the built-in decoder. Hybrid runs Native alongside WSJT-X when available. WSJT-X and JTDX CE fall back to Native if unavailable or late. FT2 always uses Native." }),
       o.decoderChoice === "jtdx" && d.local ? h("div", { class: "set-note", text: "Set QSO_STUDIO_JTDX to the full path of jtdxjt9 and restart QSO Studio." }) : null,
     ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
     section("Power", [
