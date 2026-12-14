@@ -474,7 +474,7 @@ Supervise the whole session. It will not resume after a restart.
 | **Log** | Your log |
 | **Statistics** | Contact counts and other figures |
 | **Activity** | What the app did, and why |
-| **Settings** | Station, radio, audio, operating, LoTW, web page |
+| **Settings** | Station, radio, audio, operating, LoTW, QRZ Logbook, web page |
 
 In **Settings**, use **Jump to section** to reach any section available on your
 device. **Back to top** returns to Station. Support is below LoTW confirmations.
@@ -820,6 +820,24 @@ cannot be saved, new uploads may be only in memory. Keep the app open, back up a
 `lotw_queue.json` or restore write access, then select **Settings › LoTW › Retry now**.
 With automatic uploads enabled, storage is also retried every five minutes. After an
 interrupted queue update, TQSL may see a previously uploaded contact again.
+
+## QRZ Logbook
+
+QRZ can import QSOs and confirmations from LoTW for free. Other programs can only add
+QSOs to a QRZ logbook through QRZ's Logbook API, and that needs a QRZ subscription. So
+**Settings › QRZ Logbook** tells you when there's something to import, using the LoTW login
+saved under [LoTW confirmations](#confirmations-and-awards).
+
+- **Check LoTW** counts the QSOs LoTW received and the confirmations it made for your
+  call sign, in any mode, since your last QRZ import. A new QSO that LoTW has already
+  confirmed counts once, as a confirmation. With **Check LoTW every hour** on,
+  this repeats hourly while QSO Studio is open, except in privacy mode or with field
+  battery saver on. When the count goes from zero to something, the event log says so.
+  If LoTW refuses the login, automatic checks wait six hours before trying again.
+- **Import on QRZ** opens your QRZ logbook in the browser. There, choose
+  Settings › LoTW Settings › Import. The count starts again from that moment.
+- **Last QRZ import** sets the starting day yourself if you imported somewhere else. Until
+  you do, the count starts from the first time this version of QSO Studio ran.
 
 ## State and region names
 

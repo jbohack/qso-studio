@@ -260,6 +260,11 @@ impl Awards {
         }
     }
 
+    /// A LoTW download or import is running.
+    pub(crate) fn busy(&self) -> bool {
+        self.busy
+    }
+
     pub fn revision(&self) -> String {
         self.revision.to_string()
     }

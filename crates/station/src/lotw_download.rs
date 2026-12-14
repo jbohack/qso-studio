@@ -36,31 +36,86 @@ fn validate(login: &str, password: &str, since: &str, today: NaiveDate) -> Resul
     Ok(())
 }
 
-fn read_report(status: u16, reader: impl Read) -> Result<Report, &'static str> {
+fn read_body(status: u16, reader: impl Read) -> Result<Vec<u8>, &'static str> {
     match status {
         200 => {}
         401 | 403 => return Err("LoTW rejected this login. Check your account details."),
         300..=399 => return Err("LoTW redirected the request. Sign in on the LoTW website and try again later."),
-        429 => return Err("LoTW requested a pause. Try again later."),
-        500..=599 => return Err("The LoTW service is unavailable. Try again later or import a saved report."),
-        _ => return Err("LoTW did not supply a report. Try again later."),
+        429 => return Err(PAUSED),
+        500..=599 => return Err(UNAVAILABLE),
+        _ => return Err(NO_REPORT),
     }
     let mut body = Vec::new();
     reader.take(MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut body)
-        .map_err(|error| if timed_out(&error) { TIMED_OUT } else { "LoTW download interrupted. Prior evidence was kept." })?;
+        .map_err(|error| if timed_out(&error) { TIMED_OUT } else { INTERRUPTED })?;
     if body.len() > MAX_IMPORT_BYTES {
         return Err("LoTW download exceeds 32 MiB. Choose a more recent starting date.");
     }
     // HTML login errors sometimes arrive with a 200 status.
     if body.is_empty() {
-        return Err("LoTW returned an empty response. Retry or import a saved report.");
+        return Err(EMPTY);
     }
     // Only the start, and only without an ADIF header: a QSO field may say "<html".
     let has_header = body.windows(5).any(|s| s.eq_ignore_ascii_case(b"<eoh>"));
     if !has_header && body[..body.len().min(1024)].windows(5).any(|s| s.eq_ignore_ascii_case(b"<html")) {
         return Err("LoTW returned no ADIF report. Check your login and try again later.");
     }
-    Report::parse(&body, true)
+    Ok(body)
+}
+
+fn read_report(status: u16, reader: impl Read) -> Result<Report, &'static str> {
+    Report::parse(&read_body(status, reader)?, true)
+}
+
+/// How many records a LoTW report holds, for one call sign and any mode.
+pub(crate) struct QsoReport {
+    pub count: usize,
+}
+
+/// With `unconfirmed`, only QSOs LoTW hasn't confirmed. Received since a time and confirmed
+/// means confirmed since then too, so that count has it already.
+fn read_qsos(status: u16, reader: impl Read, unconfirmed: bool) -> Result<QsoReport, &'static str> {
+    let body = read_body(status, reader)?;
+    let mut count = 0;
+    let header = qso_common::adif::strict_report(&body, qso_data::confirmations::MAX_REPORT_RECORDS, |_, record| {
+        if !(unconfirmed && record.get("qsl_rcvd").is_some_and(|v| v.trim().eq_ignore_ascii_case("Y"))) {
+            count += 1;
+        }
+    })?;
+    if !header.get("programid").is_some_and(|p| p.trim().eq_ignore_ascii_case("LoTW")) {
+        return Err("The response is missing the LoTW report identity.");
+    }
+    Ok(QsoReport { count })
+}
+
+/// All windows and the scheduler share one cooldown. Never retry within a request.
+fn paced<T>(run: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
+    let mut next = NEXT.try_lock().map_err(|_| BUSY)?;
+    if next.is_some_and(|at| at > Instant::now()) {
+        return Err(COOLING);
+    }
+    *next = Some(Instant::now() + COOLDOWN);
+    let result = run();
+    // Downloads can last minutes: keep the cooldown between the end of one and the start of the next.
+    *next = Some(Instant::now() + COOLDOWN);
+    result
+}
+
+pub(crate) const BUSY: &str = "A LoTW download is already in progress.";
+pub(crate) const COOLING: &str = "Wait a minute between LoTW downloads.";
+const PAUSED: &str = "LoTW requested a pause. Try again later.";
+const UNAVAILABLE: &str = "The LoTW service is unavailable. Try again later or import a saved report.";
+const NO_REPORT: &str = "LoTW did not supply a report. Try again later.";
+const INTERRUPTED: &str = "LoTW download interrupted. Prior evidence was kept.";
+const EMPTY: &str = "LoTW returned an empty response. Retry or import a saved report.";
+const NO_DNS: &str = "Cannot find the LoTW server. Check your Internet connection or DNS settings.";
+const NO_CONNECTION: &str = "Could not connect to LoTW. Check your connection and try again later.";
+const NO_TLS: &str = "Could not complete the secure LoTW connection. Retry or import a local report.";
+
+/// An error that may clear by itself within minutes: LoTW or the network, not the login,
+/// the call sign or the size of the report.
+pub(crate) fn transient(error: &str) -> bool {
+    [BUSY, COOLING, PAUSED, UNAVAILABLE, NO_REPORT, INTERRUPTED, EMPTY, NO_DNS, NO_CONNECTION, NO_TLS].contains(&error)
 }
 
 pub(crate) fn fetch(login: &str, password: &str, since: &str) -> Result<Report, &'static str> {
@@ -68,19 +123,49 @@ pub(crate) fn fetch(login: &str, password: &str, since: &str) -> Result<Report, 
         return Err("LoTW download is disabled in a dry run.");
     }
     validate(login, password, since, Utc::now().date_naive())?;
-    // All windows and the scheduler share one cooldown. Never retry within a request.
-    let mut next = NEXT.try_lock().map_err(|_| "A LoTW download is already in progress.")?;
-    if next.is_some_and(|at| at > Instant::now()) {
-        return Err("Wait a minute between LoTW downloads.");
-    }
-    *next = Some(Instant::now() + COOLDOWN);
-    let result = request(login, password, since);
-    // Downloads can last minutes: keep the cooldown between the end of one and the start of the next.
-    *next = Some(Instant::now() + COOLDOWN);
-    result
+    paced(|| {
+        let query = [("qso_qsl", "yes"), ("qso_withown", "yes"), ("qso_qsldetail", "yes"), ("qso_mydetail", "yes"), ("qso_qslsince", since)];
+        request(login, password, &query, read_report)
+    })
 }
 
-fn request(login: &str, password: &str, since: &str) -> Result<Report, &'static str> {
+/// Which LoTW records to count: QSOs LoTW received, or confirmations it made, since a time.
+#[derive(Clone, Copy)]
+pub(crate) enum Since<'a> {
+    Received(&'a str),
+    Confirmed(&'a str),
+}
+
+/// How many records LoTW has for `own_call`, all modes. A time is "YYYY-MM-DD" or
+/// "YYYY-MM-DD HH:MM:SS" (UTC).
+pub(crate) fn fetch_qsos(login: &str, password: &str, own_call: &str, since: Since) -> Result<QsoReport, &'static str> {
+    if crate::files::simulate() {
+        return Err("LoTW download is disabled in a dry run.");
+    }
+    let (qsl, field, at, unconfirmed) = match since {
+        Since::Received(at) => ("no", "qso_qsorxsince", at, true),
+        Since::Confirmed(at) => ("yes", "qso_qslsince", at, false),
+    };
+    validate(login, password, at.get(..10).unwrap_or(""), Utc::now().date_naive())?;
+    validate_count(at, own_call)?;
+    paced(|| {
+        let query = [("qso_qsl", qsl), ("qso_owncall", own_call), (field, at)];
+        request(login, password, &query, |status, reader| read_qsos(status, reader, unconfirmed))
+    })
+}
+
+/// The time format and call sign of a count query; `validate` checks the date and login.
+fn validate_count(at: &str, own_call: &str) -> Result<(), &'static str> {
+    if at.len() != 10 && chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S").is_err() {
+        return Err("Choose a valid starting date no later than today (UTC).");
+    }
+    if !qso_common::Calls::is_callsign(own_call) || own_call.split('/').any(str::is_empty) {
+        return Err("Set the station call sign first.");
+    }
+    Ok(())
+}
+
+fn request<T>(login: &str, password: &str, query: &[(&str, &str)], read: impl FnOnce(u16, Box<dyn Read + Send + Sync>) -> Result<T, &'static str>) -> Result<T, &'static str> {
     let agent = ureq::AgentBuilder::new()
         .https_only(true)
         .redirects(0)
@@ -88,35 +173,32 @@ fn request(login: &str, password: &str, since: &str) -> Result<Report, &'static 
         .timeout(DOWNLOAD_LIMIT)
         .user_agent(qso_data::util::USER_AGENT)
         .build();
-    let result = agent
+    let mut call = agent
         .get(ENDPOINT)
         .set("Cache-Control", "no-store")
         .query("login", login.trim())
         .query("password", password)
-        .query("qso_query", "1")
-        .query("qso_qsl", "yes")
-        .query("qso_withown", "yes")
-        .query("qso_qsldetail", "yes")
-        .query("qso_mydetail", "yes")
-        .query("qso_qslsince", since)
-        .call();
-    let response = match result {
+        .query("qso_query", "1");
+    for (name, value) in query {
+        call = call.query(name, value);
+    }
+    let response = match call.call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
         Err(ureq::Error::Transport(error)) => {
             // Never format the transport error. It may include the credential-bearing URL.
             use ureq::ErrorKind;
             return Err(match error.kind() {
-                ErrorKind::Dns => "Cannot find the LoTW server. Check your Internet connection or DNS settings.",
+                ErrorKind::Dns => NO_DNS,
                 ErrorKind::ProxyConnect | ErrorKind::InvalidProxyUrl | ErrorKind::ProxyUnauthorized =>
                     "The network proxy could not connect to LoTW. Check your proxy settings.",
-                ErrorKind::ConnectionFailed => "Could not connect to LoTW. Check your connection and try again later.",
+                ErrorKind::ConnectionFailed => NO_CONNECTION,
                 ErrorKind::Io if std::error::Error::source(&error)
                     .and_then(|e| e.downcast_ref::<std::io::Error>()).is_some_and(timed_out) => TIMED_OUT,
-                _ => "Could not complete the secure LoTW connection. Retry or import a local report.",
+                _ => NO_TLS,
             });
         }
     };
-    read_report(response.status(), response.into_reader())
+    read(response.status(), response.into_reader())
 }
 
 #[cfg(test)]
@@ -132,6 +214,31 @@ mod tests {
         }
         assert!(validate(" ", "example", "2026-10-10", today).is_err());
         assert!(validate("K1ABC", "bad\n", "2026-10-10", today).is_err());
+    }
+
+    #[test]
+    fn qso_count_queries_and_reports() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
+        for at in ["2026-10-10", "2026-10-10 23:59:59"] {
+            assert!(validate_count(at, "K1ABC").is_ok() && validate_count(at, "K1ABC/P").is_ok());
+        }
+        for (at, call) in [("2026-10-10 25:00:00", "K1ABC"), ("2026-10-10T00:00:00", "K1ABC"), ("2026-10-10", ""),
+            ("2026-10-10", "K1ABC/"), ("2026-10-10", "not a call")] {
+            assert!(validate_count(at, call).is_err(), "{at} {call}");
+        }
+        // A date cut inside a multibyte character is no date.
+        assert!(validate("K1ABC", "example", "2026-10-1é".get(..10).unwrap_or(""), today).is_err());
+        let empty = b"<PROGRAMID:4>LoTW <APP_LoTW_NUMREC:1>0 <EOH>";
+        assert_eq!(read_qsos(200, &empty[..], true).unwrap().count, 0);
+        let two = "<PROGRAMID:4>LoTW <APP_LoTW_NUMREC:1>2 <EOH>\n<call:5>K1ABC <eor>\n<call:5>N0CAL <eor>\n";
+        assert_eq!(read_qsos(200, two.as_bytes(), false).unwrap().count, 2);
+        assert!(read_qsos(200, two.replace("NUMREC:1>2", "NUMREC:1>3").as_bytes(), false).is_err());
+        assert!(read_qsos(200, two.replace("<PROGRAMID:4>LoTW ", "").as_bytes(), false).is_err());
+        // New QSOs leave out the ones LoTW already confirmed: the confirmation count has them.
+        let received = "<PROGRAMID:4>LoTW <APP_LoTW_NUMREC:1>3 <EOH>\n<call:5>K1ABC <qsl_rcvd:1>N <eor>\n\
+            <call:5>N0CAL <QSL_RCVD:1>y <eor>\n<call:6>KD0TST <eor>\n";
+        assert_eq!(read_qsos(200, received.as_bytes(), true).unwrap().count, 2);
+        assert_eq!(read_qsos(200, received.as_bytes(), false).unwrap().count, 3);
     }
 
     #[test]

@@ -338,6 +338,7 @@ pub struct Inner {
     pub cty: Arc<CountryFile>,
     pub(crate) goals: crate::goals::Goals,
     pub(crate) awards: crate::awards::Awards,
+    pub(crate) qrz: crate::qrz::QrzSync,
     pub(crate) history: crate::history::History,
     pub(crate) scout: crate::scout::Scout,
     pub(crate) pota: crate::pota::Pota,
@@ -479,6 +480,7 @@ impl Inner {
             psk: Arc::new(PskReporter::new(cty.clone())),
             goals: crate::goals::Goals::open(&data, &s, &cty),
             awards: crate::awards::Awards::open(&data),
+            qrz: crate::qrz::QrzSync::open(&data),
             history: crate::history::History::start(data.clone(), &s, cty.clone()),
             scout: crate::scout::Scout::new(data.join("scout-recovery-v1.json")),
             pota: crate::pota::Pota::recover_draft(),
@@ -4139,6 +4141,7 @@ impl Station {
         crate::platform::latency_critical();
         spawn_main_loop(inner.clone(), jobs_rx);
         crate::awards::sync::start(&inner);
+        crate::qrz::start(&inner);
         spawn_decoder(jobs_tx, dec_rx);
         let st = Arc::new(Station { inner, _awake: awake, port, shutdown_lock: Mutex::new(()) });
         web.start(listener);
