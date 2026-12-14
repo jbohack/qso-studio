@@ -372,6 +372,27 @@ fn normal_ft4_resolves_coupled_time_and_frequency_offsets() {
 }
 
 #[test]
+fn normal_ft4_recovers_weak_uncued_signals() {
+    // These clean signals fail ordinary LDPC at Normal. Ranking unreliable
+    // bits and the coherent windows recover them without assumed message bits.
+    let mode = FtxMode::Ft4;
+    for (seed, snr) in [(2, -18), (3, -18), (3, -19), (12, -19)] {
+        let mut rng = Rng(seed);
+        let sent = signals(mode, Scenario::Clean, snr, 0, &mut rng);
+        let samples = synthesize(mode, &sent, &mut rng);
+        for depth in [2, 3] {
+            let rows = FtxDecoder::new(mode).decode(&samples, depth);
+            assert_eq!(rows.len(), 1, "seed {seed}, depth {depth}: {rows:?}");
+            assert_eq!(rows[0].text, sent[0].message);
+            assert_eq!(rows[0].ap, 0);
+            assert!((f64::from(rows[0].freq) - sent[0].hz).abs() <= 5.0);
+        }
+        let noise = synthesize(mode, &[], &mut Rng(seed));
+        assert!(FtxDecoder::new(mode).decode(&noise, 2).is_empty(), "seed {seed}");
+    }
+}
+
+#[test]
 fn deep_ft4_refines_frequency_between_coarse_bins() {
     let mode = FtxMode::Ft4;
     // The coarse 1/8-tone search can only report 1500 or 1503 Hz here.
