@@ -4319,7 +4319,7 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
                 let m = period.receiver.mode;
                 let program = match job.decoder {
                     DecoderChoice::Native => None,
-                    DecoderChoice::Auto | DecoderChoice::Wsjtx => jt9.get_or_init(|| Jt9Decoder::new().map(Arc::new))
+                    DecoderChoice::Hybrid | DecoderChoice::Wsjtx => jt9.get_or_init(|| Jt9Decoder::new().map(Arc::new))
                         .clone().map(deep::Program::Wsjtx),
                     DecoderChoice::Jtdx => jtdx.get_or_init(|| qso_ftx::JtdxDecoder::new().map(Arc::new))
                         .clone().map(deep::Program::Jtdx),
@@ -4429,10 +4429,10 @@ mod tests {
         station.native_only = false;
         let stamp = station.decode_stamp(5, FtxMode::Ft8);
         assert!(!station.web_perform("set", Some("decoderChoice=unknown")).ok);
-        assert_eq!(station.s.decoder_choice, DecoderChoice::Auto);
+        assert_eq!(station.s.decoder_choice, DecoderChoice::Native);
         for (key, choice) in [
             ("jtdx", DecoderChoice::Jtdx), ("wsjtx", DecoderChoice::Wsjtx),
-            ("native", DecoderChoice::Native), ("auto", DecoderChoice::Auto),
+            ("native", DecoderChoice::Native), ("auto", DecoderChoice::Hybrid),
         ] {
             let kv = format!("decoderChoice={key}");
             assert!(station.web_perform("set", Some(&kv)).ok);
@@ -4445,7 +4445,7 @@ mod tests {
         assert_eq!(station.decoder_choice(FtxMode::Ft8), DecoderChoice::Native);
         station.running = true;
         assert!(!station.web_perform("set", Some("decoderChoice=jtdx")).ok);
-        assert_eq!(station.s.decoder_choice, DecoderChoice::Auto);
+        assert_eq!(station.s.decoder_choice, DecoderChoice::Hybrid);
     }
 
     #[test]
