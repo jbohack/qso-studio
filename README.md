@@ -825,7 +825,8 @@ QSOs to a QRZ logbook through QRZ's Logbook API, and that needs a QRZ subscripti
 saved under [LoTW confirmations](#confirmations-and-awards).
 
 - **Check LoTW** counts the QSOs LoTW received and the confirmations it made for your
-  call sign, in any mode, since your last QRZ import. With **Check LoTW every hour** on,
+  call sign, in any mode, since your last QRZ import. A new QSO that LoTW has already
+  confirmed counts once, as a confirmation. With **Check LoTW every hour** on,
   this repeats hourly while QSO Studio is open, except in privacy mode or with field
   battery saver on. When the count goes from zero to something, the event log says so.
   If LoTW refuses the login, automatic checks wait six hours before trying again.

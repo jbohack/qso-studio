@@ -4274,10 +4274,12 @@ async function loadSettings() {
   if (seq !== settingsSeq || historyPending || S?.privacy !== privacy) return;
   settingsAt = Date.now();
   const body = $("setBody");
-  // Don't wipe what's being typed (Directed CQ): try again once it's done.
+  // Don't wipe what's being typed (Directed CQ): try again once it's done. A date keeps focus
+  // after it's picked, so only an unsent date edit holds the page.
   const typing = document.activeElement;
   body.classList.remove("busy");
-  if (typing && body.contains(typing) && typing.tagName === "INPUT" && (typing.type === "text" || typing.type === "date")) { delete seen.settings; return; }
+  if (typing && body.contains(typing) && typing.tagName === "INPUT"
+    && (typing.type === "text" || (typing.type === "date" && typing.value !== typing.defaultValue))) { delete seen.settings; return; }
   const can = !S?.scout?.locked && !wsprLocked();
   $("settingsHint").hidden = can;
   setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${wsprLocked() ? "WSPR" : "Band Scout"}.`);
@@ -4487,7 +4489,12 @@ async function loadSettings() {
         // 0201) from being sent before it's finished.
         row("Last QRZ import", h("input", { type: "date", value: since.slice(0, 10), min: "2003-01-01", max: new Date().toISOString().slice(0, 10),
           "aria-label": "Last QRZ import (UTC)", disabled: busy,
-          onchange: (e) => e.target.value && e.target.validity.valid && qrz("qrzImportedOn", e.target.value) }),
+          onchange: (e) => {
+            if (!e.target.value || !e.target.validity.valid) return;
+            // Sent: the page may refresh while the field still has focus.
+            e.target.defaultValue = e.target.value;
+            qrz("qrzImportedOn", e.target.value);
+          } }),
           "Set when you import on QRZ, or pick the day you last did"),
         row("Check LoTW every hour", h("label", { class: "switch" },
           h("input", { type: "checkbox", "aria-label": "Check LoTW every hour", checked: q.automatic === true,

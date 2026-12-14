@@ -72,10 +72,16 @@ pub(crate) struct QsoReport {
     pub count: usize,
 }
 
-fn read_qsos(status: u16, reader: impl Read) -> Result<QsoReport, &'static str> {
+/// With `unconfirmed`, only QSOs LoTW hasn't confirmed. Received since a time and confirmed
+/// means confirmed since then too, so that count has it already.
+fn read_qsos(status: u16, reader: impl Read, unconfirmed: bool) -> Result<QsoReport, &'static str> {
     let body = read_body(status, reader)?;
     let mut count = 0;
-    let header = qso_common::adif::strict_report(&body, qso_data::confirmations::MAX_REPORT_RECORDS, |_, _| count += 1)?;
+    let header = qso_common::adif::strict_report(&body, qso_data::confirmations::MAX_REPORT_RECORDS, |_, record| {
+        if !(unconfirmed && record.get("qsl_rcvd").is_some_and(|v| v.trim().eq_ignore_ascii_case("Y"))) {
+            count += 1;
+        }
+    })?;
     if !header.get("programid").is_some_and(|p| p.trim().eq_ignore_ascii_case("LoTW")) {
         return Err("The response is missing the LoTW report identity.");
     }
@@ -136,15 +142,15 @@ pub(crate) fn fetch_qsos(login: &str, password: &str, own_call: &str, since: Sin
     if crate::files::simulate() {
         return Err("LoTW download is disabled in a dry run.");
     }
-    let (qsl, field, at) = match since {
-        Since::Received(at) => ("no", "qso_qsorxsince", at),
-        Since::Confirmed(at) => ("yes", "qso_qslsince", at),
+    let (qsl, field, at, unconfirmed) = match since {
+        Since::Received(at) => ("no", "qso_qsorxsince", at, true),
+        Since::Confirmed(at) => ("yes", "qso_qslsince", at, false),
     };
     validate(login, password, at.get(..10).unwrap_or(""), Utc::now().date_naive())?;
     validate_count(at, own_call)?;
     paced(|| {
         let query = [("qso_qsl", qsl), ("qso_owncall", own_call), (field, at)];
-        request(login, password, &query, read_qsos)
+        request(login, password, &query, |status, reader| read_qsos(status, reader, unconfirmed))
     })
 }
 
@@ -223,11 +229,16 @@ mod tests {
         // A date cut inside a multibyte character is no date.
         assert!(validate("K1ABC", "example", "2026-10-1é".get(..10).unwrap_or(""), today).is_err());
         let empty = b"<PROGRAMID:4>LoTW <APP_LoTW_NUMREC:1>0 <EOH>";
-        assert_eq!(read_qsos(200, &empty[..]).unwrap().count, 0);
+        assert_eq!(read_qsos(200, &empty[..], true).unwrap().count, 0);
         let two = "<PROGRAMID:4>LoTW <APP_LoTW_NUMREC:1>2 <EOH>\n<call:5>K1ABC <eor>\n<call:5>N0CAL <eor>\n";
-        assert_eq!(read_qsos(200, two.as_bytes()).unwrap().count, 2);
-        assert!(read_qsos(200, two.replace("NUMREC:1>2", "NUMREC:1>3").as_bytes()).is_err());
-        assert!(read_qsos(200, two.replace("<PROGRAMID:4>LoTW ", "").as_bytes()).is_err());
+        assert_eq!(read_qsos(200, two.as_bytes(), false).unwrap().count, 2);
+        assert!(read_qsos(200, two.replace("NUMREC:1>2", "NUMREC:1>3").as_bytes(), false).is_err());
+        assert!(read_qsos(200, two.replace("<PROGRAMID:4>LoTW ", "").as_bytes(), false).is_err());
+        // New QSOs leave out the ones LoTW already confirmed: the confirmation count has them.
+        let received = "<PROGRAMID:4>LoTW <APP_LoTW_NUMREC:1>3 <EOH>\n<call:5>K1ABC <qsl_rcvd:1>N <eor>\n\
+            <call:5>N0CAL <QSL_RCVD:1>y <eor>\n<call:6>KD0TST <eor>\n";
+        assert_eq!(read_qsos(200, received.as_bytes(), true).unwrap().count, 2);
+        assert_eq!(read_qsos(200, received.as_bytes(), false).unwrap().count, 3);
     }
 
     #[test]

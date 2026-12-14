@@ -24,6 +24,7 @@ const WAIT_FOR_LOTW: Duration = Duration::from_secs(6 * 60);
 const BROKEN: &str = "Cannot read qrz-import-v1.json. Restore or delete the file and restart.";
 const SAVE_ERROR: &str = "Could not save QRZ preferences. Check the station folder.";
 const PRIVATE: &str = "LoTW checks are off in privacy mode.";
+const FAILED: &str = "The LoTW check stopped unexpectedly. Try again later.";
 const NO_LOTW: &str = "Save your LoTW login under LoTW confirmations (Remember in the system credential manager) first.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,7 +263,9 @@ fn check(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, automatic: bool) -
                 && (!automatic || (p.automatic && !me.s.field_battery_saver)))
             && crate::awards::sync::saved_login(me).as_ref() == Some(&lotw_key)
     };
-    let result = (|| -> Result<(u64, u64), &'static str> {
+    // A panic here must not leave the check busy for good: that stops automatic checks and
+    // keeps the Settings buttons disabled until a restart.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(u64, u64), &'static str> {
         let (login, password) = lotw_vault::load(&lotw_key)?;
         let password = Zeroizing::new(password);
         let fetch = |query| paced_fetch(
@@ -273,7 +276,7 @@ fn check(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, automatic: bool) -
         let qsos = fetch(Since::Received(&since))?;
         let qsls = fetch(Since::Confirmed(&since))?;
         Ok((qsos, qsls))
-    })();
+    })).unwrap_or(Err(FAILED));
 
     let mut me = inner.lock().unwrap_or_else(|e| e.into_inner());
     me.qrz.busy = false;
