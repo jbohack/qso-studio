@@ -1,5 +1,5 @@
 //! The nine recorded FT8 periods and corresponding WSJT-X reference decodes.
-use qso_ftx::{JT9Decoder, Raw};
+use qso_ftx::{FtxMode, JT9Decoder, Raw};
 use std::path::{Path, PathBuf};
 
 fn wav_dir() -> PathBuf {
@@ -83,4 +83,21 @@ pub fn reference_at(rows: &[Raw], freq: i32) -> &str {
         .unwrap_or_else(|| panic!("missing reference at {freq} Hz"))
         .text
         .as_str()
+}
+
+// WAV names round FT4's half-second boundaries to whole UTC seconds.
+// Keep the date separate so unrelated days cannot share a signal track.
+#[allow(dead_code)] // Shared by several independent integration test binaries.
+pub fn recording_slot(name: &str, mode: FtxMode) -> Option<(u32, i64)> {
+    let (day, time) = name.split_once('_')?;
+    if day.len() != 6 || time.len() != 6 || !name.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+        return None;
+    }
+    let time: u32 = time.parse().ok()?;
+    let (h, m, s) = (time / 10000, time / 100 % 100, time % 100);
+    if h >= 24 || m >= 60 || s >= 60 {
+        return None;
+    }
+    let seconds = f64::from(3600 * h + 60 * m + s);
+    Some((day.parse().ok()?, mode.slot(seconds + 0.5)))
 }

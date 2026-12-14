@@ -14,6 +14,7 @@
 #include "qs_ft8demod.h"
 #include "qs_ft4demod.h"
 #include "qs_track.h"
+#include "qs_diag.h"
 
 // The WSJT-X-style demodulator for the protocol (FT8 or FT4), behind one interface.
 static int uses_ft4(int protocol) { return protocol == QS_FT4 || protocol == QS_FT2; }
@@ -214,7 +215,16 @@ struct qs_decoder {
     unsigned history_slot;
     signal_track_t history[HISTORY_SIZE];
     signal_track_t guided[HISTORY_SIZE];
+    qs_trace_fn trace;            // offline diagnostics only (qs_diag.h)
+    void* trace_context;
 };
+
+void qs_decoder_set_trace(qs_decoder_t* d, qs_trace_fn trace, void* context)
+{
+    if (!d) return;
+    d->trace = trace;
+    d->trace_context = trace ? context : NULL;
+}
 
 void qs_decoder_set_supplemental(qs_decoder_t* d)
 {
@@ -827,7 +837,23 @@ typedef struct {
     double freq;
     uint8_t tones[QS_FT4_TONES];
     qs_decode_t* output;
+    // Diagnostics (qs_diag.h): how far the candidate got and what the checks rejected.
+    int stage, method, gated, rejected;
+    ftx_message_t rejected_msg;
 } cand_res_t;
+
+static void decoded(cand_res_t* r, int method)
+{
+    r->ok = 1;
+    r->stage = QS_STAGE_DECODED;
+    r->method = method;
+}
+
+static void reject(cand_res_t* r)
+{
+    r->rejected++;
+    r->rejected_msg = r->msg;
+}
 
 /// A callsign as the ITU allocates them: a prefix (letter-letter, letter-digit, digit-letter, or
 /// one letter), a digit, 1-4 letters; optionally /P, /R, /QRP-style suffixes or a prefix/.
@@ -1000,37 +1026,53 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
         double freq = fc, start = tc - QS_DT_BIAS * 0.3;
         int length;
         const kiss_fft_cpx* band = qs_ft4demod_track(dm, &freq, &length);
-        if (qs_ft4_sync_decode(band, length, &freq, &start, &r->msg) && valid_standard_message(&r->msg)) {
-            r->freq = freq;
-            r->demod_start = start;
-            r->ok = r->osd = 1;
+        int synced;
+        int got = qs_ft4_sync_decode(band, length, &freq, &start, &r->msg, &synced);
+        r->stage = synced ? QS_STAGE_DECODE : QS_STAGE_SYNC;
+        if (got) {
+            if (valid_standard_message(&r->msg)) {
+                r->freq = freq;
+                r->demod_start = start;
+                decoded(r, QS_METHOD_SYNC);
+                r->osd = 1;
+            } else reject(r);
         }
         return;
     }
     if (ctx->overlap_retry) {
         int hard_errors = 0;
-        r->ok = dm && dm_prepare(ft4, dm, fc, tc)
-            && dm_try(ft4, dm, ctx->ldpc_iterations, NULL, NULL, &r->msg, &hard_errors)
-            && hard_errors <= 30 && valid_standard_message(&r->msg);
+        if (!dm) return;
+        if (!dm_prepare(ft4, dm, fc, tc)) {
+            r->stage = QS_STAGE_SYNC;
+            return;
+        }
+        r->stage = QS_STAGE_DECODE;
+        if (!dm_try(ft4, dm, ctx->ldpc_iterations, NULL, NULL, &r->msg, &hard_errors)) return;
+        if (hard_errors <= 30 && valid_standard_message(&r->msg)) decoded(r, QS_METHOD_LDPC);
+        else reject(r);
         return;
     }
     int prepared = 0;
     if (dm) {
         prepared = fixed_start ? qs_ft4demod_prepare_fixed(dm, fc, tc) : dm_prepare(ft4, dm, fc, tc);
+        r->stage = prepared ? QS_STAGE_DECODE : QS_STAGE_SYNC;
         if (prepared && d->protocol == QS_FT4 && ctx->depth >= 2)
             r->freq = qs_ft4demod_frequency(dm);
         if (prepared && d->protocol == QS_FT2)
             r->ok = qs_ft4demod_try(dm, ctx->ldpc_iterations, NULL, NULL, &r->msg, NULL, &r->freq, &r->demod_start);
         else if (prepared)
             r->ok = dm_try(ft4, dm, ctx->ldpc_iterations, NULL, NULL, &r->msg, NULL);
+        if (r->ok) decoded(r, QS_METHOD_LDPC);
     }
     if (!r->ok && !fixed_start) {
         r->ok = ftx_decode_candidate(&mon->wf, c, ctx->ldpc_iterations, &r->msg, &status);
         r->ldpc_errors = status.ldpc_errors;
+        if (r->ok) decoded(r, QS_METHOD_WATERFALL);
     }
     if (r->ok || ctx->depth < 2) return;
     const int deep = ctx->depth >= 3;
     if (i >= ctx->ap_limit) {
+        r->gated |= QS_GATE_RANK;
         // Normal FT8 can still refine the signal without assuming message bits.
         if (!deep && !ft4) goto refine;
         return;
@@ -1041,7 +1083,7 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
     // Only retry the better synchronized candidates, before assuming any AP bits.
     if (prepared && (ft4 ? qs_ft4demod_retry(dm, ctx->ldpc_iterations, &r->msg)
                          : qs_ft8demod_retry(dm, ctx->ldpc_iterations, &r->msg))) {
-        r->ok = 1;
+        decoded(r, QS_METHOD_RETRY);
         r->ldpc_errors = 0;
         return;
     }
@@ -1051,12 +1093,16 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
     if (dm && osd_order2 >= 0 && (deep ? c->score >= 8 : !ft4 && c->score >= 10)) {
         int herr = 0;
         float dmin = 0;
-        if (dm_try_osd(ft4, dm, deep ? osd_order2 : 0, NULL, NULL, &r->msg, &herr, &dmin)
-            && herr <= osd_herr && herr + dmin < osd_thr && valid_standard_message(&r->msg)) {
-            r->ok = 1;
-            r->osd = 1; r->osd_herr = herr; r->osd_dmin = dmin;
-            return;
+        if (dm_try_osd(ft4, dm, deep ? osd_order2 : 0, NULL, NULL, &r->msg, &herr, &dmin)) {
+            if (herr <= osd_herr && herr + dmin < osd_thr && valid_standard_message(&r->msg)) {
+                decoded(r, QS_METHOD_OSD);
+                r->osd = 1; r->osd_herr = herr; r->osd_dmin = dmin;
+                return;
+            }
+            reject(r);
         }
+    } else if (dm && osd_order2 >= 0) {
+        r->gated |= QS_GATE_OSD_SCORE;
     }
     for (int type = 3; type >= 1; --type) {
         if (!d->ap_ok[type - 1]) continue;
@@ -1066,42 +1112,61 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
             ? dm_try(ft4, dm, ctx->ldpc_iterations, d->ap_bits[type - 1], d->ap_mask[type - 1], &r->msg, &herr)
             : ftx_decode_candidate_ap(&mon->wf, c, ctx->ldpc_iterations, d->ap_bits[type - 1], d->ap_mask[type - 1],
                                       &r->msg, &status, &herr);
-        if (!got || herr > ctx->ap_max_hard_errors) continue;
+        if (!got) continue;
+        if (herr > ctx->ap_max_hard_errors) { reject(r); continue; }
         char chk[FTX_MAX_MESSAGE_LENGTH + 8];
         ftx_message_offsets_t o;
-        if (ftx_message_decode(&r->msg, &lookup_only, chk, &o) != FTX_MESSAGE_RC_OK) continue;
-        if (!ap_consistent(type, chk, d->ap_my, d->ap_dx)) continue;
+        if (ftx_message_decode(&r->msg, &lookup_only, chk, &o) != FTX_MESSAGE_RC_OK) { reject(r); continue; }
+        if (!ap_consistent(type, chk, d->ap_my, d->ap_dx)) { reject(r); continue; }
         // "CQ" was assumed, the rest found: noise that passes the CRC reads as an impossible call
         // or exchange (as for OSD).
-        if (type == 1 && !plausible_standard_message(chk)) continue;
-        r->ok = 1;
+        if (type == 1 && !plausible_standard_message(chk)) { reject(r); continue; }
+        decoded(r, QS_METHOD_AP);
         r->ap = type;
         return;
     }
 refine:
-    if (!dm || (!deep && ft4) || d->protocol == QS_FT2 || i >= 240) return;
-    qs_once(&g_osd_once, osd_settings);
-    if (prepared && osd_order2 >= 0 && (ft4 ? qs_ft4demod_recover(dm, &r->msg)
-                                          : qs_ft8demod_recover(dm, &r->msg))
-        && valid_standard_message(&r->msg)) {
-        r->ok = 1;
-        r->osd = 1;
+    if (!dm || (!deep && ft4) || d->protocol == QS_FT2) return;
+    if (i >= 240) {
+        r->gated |= QS_GATE_REFINE;
         return;
     }
+    qs_once(&g_osd_once, osd_settings);
+    if (prepared && osd_order2 >= 0 && (ft4 ? qs_ft4demod_recover(dm, &r->msg)
+                                          : qs_ft8demod_recover(dm, &r->msg))) {
+        if (valid_standard_message(&r->msg)) {
+            decoded(r, QS_METHOD_RECOVER);
+            r->osd = 1;
+            return;
+        }
+        reject(r);
+    }
     if (ft4) {
-        if (!prepared || c->score < 8) return;
+        if (!prepared) return;
+        if (c->score < 8) {
+            r->gated |= QS_GATE_COHERENT;
+            return;
+        }
         int got = qs_ft4demod_try_coherent(dm, ctx->ldpc_iterations, osd_order2 >= 0, &r->msg);
         if (got && valid_standard_message(&r->msg)) {
-            r->ok = 1;
+            decoded(r, QS_METHOD_COHERENT);
             r->osd = got == 2;
+        } else if (got) {
+            reject(r);
         }
         return;
     }
     int coherent = qs_ft8demod_try_coherent(dm, ctx->ldpc_iterations, osd_order2 >= 0, &r->msg);
-    if (coherent == 2 && !valid_standard_message(&r->msg)) coherent = 0;
-    if (coherent || (deep && i < 64 && qs_ft8demod_try_drift(dm, ctx->ldpc_iterations, &r->msg, &r->drift_midpoint))) {
+    if (coherent == 2 && !valid_standard_message(&r->msg)) {
+        reject(r);
+        coherent = 0;
+    }
+    if (coherent) {
+        decoded(r, QS_METHOD_COHERENT);
         r->osd = coherent == 2;
-        r->ok = 1;
+        r->ldpc_errors = 0;
+    } else if (deep && i < 64 && qs_ft8demod_try_drift(dm, ctx->ldpc_iterations, &r->msg, &r->drift_midpoint)) {
+        decoded(r, QS_METHOD_DRIFT);
         r->ldpc_errors = 0;
     }
 }
@@ -1112,9 +1177,19 @@ static void cand_work(const cand_ctx_t* ctx, int i, void* dm)
     // A competing sync peak can pull the joint search off a weak track.
     // Give only the strongest failed FT4 candidates the original alignment
     // as a second chance. The waterfall result is independent of alignment.
+    cand_res_t* r = &ctx->res[i];
     if (ctx->d->protocol == QS_FT4 && dm && ctx->depth >= 2 && !ctx->sync_retry
-        && !ctx->res[i].ok && i < 30 && ctx->cands[i].score >= 8)
+        && !r->ok && i < 30 && ctx->cands[i].score >= 8) {
+        const cand_res_t first = *r;
         cand_attempt(ctx, i, dm, true);
+        // Keep the diagnostics of both attempts when the retry also fails.
+        if (!r->ok) {
+            if (first.stage > r->stage) r->stage = first.stage;
+            r->gated |= first.gated;
+            if (first.rejected && !r->rejected) r->rejected_msg = first.rejected_msg;
+            r->rejected += first.rejected;
+        }
+    }
 }
 
 /// Worker w of a parallel pass: candidates w, w + nw, w + 2 nw...
@@ -1127,6 +1202,42 @@ static void cand_worker(void* p, size_t w)
 }
 
 enum { MAX_CANDIDATES = 700 };
+
+// Report every candidate of a pass with the coordinates cand_work demodulated.
+static void trace_pass(const qs_decoder_t* d, const monitor_t* mon, const ftx_candidate_t* cands,
+                       const cand_res_t* res, const int* output, int ncand, int pass, int kind)
+{
+    if (ncand <= 0) return;
+    qs_trace_t* rows = calloc((size_t)ncand, sizeof *rows);
+    if (!rows) return;
+    const int ft4 = uses_ft4(d->protocol);
+    for (int i = 0; i < ncand; ++i) {
+        const ftx_candidate_t* c = &cands[i];
+        const cand_res_t* r = &res[i];
+        qs_trace_t* t = &rows[i];
+        double start = (c->time_offset + (double)c->time_sub / mon->wf.time_osr) * mon->symbol_period;
+        t->pass = pass;
+        t->kind = kind;
+        t->rank = i;
+        t->score = c->score;
+        t->freq_hz = (mon->min_bin + c->freq_offset + (float)c->freq_sub / mon->wf.freq_osr) / mon->symbol_period;
+        t->start_s = (float)(ft4 ? start : start - QS_DT_BIAS);
+        if (kind == QS_PASS_SYNC) t->start_s = (float)(start - QS_DT_BIAS * 0.3);
+        t->stage = r->stage;
+        t->method = r->method;
+        t->gated = r->gated;
+        t->output = output[i];
+        t->rejected = r->rejected;
+        const ftx_message_t* msg = r->ok ? &r->msg : r->rejected ? &r->rejected_msg : NULL;
+        char text[FTX_MAX_MESSAGE_LENGTH + 8];
+        ftx_message_offsets_t offsets;
+        if (msg && ftx_message_decode(msg, &lookup_only, text, &offsets) == FTX_MESSAGE_RC_OK) {
+            strncpy(t->text, text, QS_MAX_TEXT - 1);
+        }
+    }
+    d->trace(d->trace_context, rows, ncand);
+    free(rows);
+}
 
 // Measure accepted signals against the same read-only pass. Keep callsign
 // resolution, output order and subtraction serial, since each depends on
@@ -1538,6 +1649,7 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
         }
         measure_pass_t batch = { &ctx, work, &base, n, 0, 1, { 0 } };
         int copies = 0;
+        int* traced = d->trace ? calloc((size_t)(ncand > 0 ? ncand : 1), sizeof *traced) : NULL;
         for (int i = 0; i < ncand && found < max_out; ++i) {
             const ftx_candidate_t* c = &cands[i];
             if (!res[i].ok) continue;
@@ -1547,6 +1659,7 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
                 if (seen_hash[k] == msg.hash && memcmp(seen_payload[k], msg.payload, FTX_PAYLOAD_LENGTH_BYTES) == 0) { dup = true; break; }
             }
             if (dup) {
+                if (traced) traced[i] = 2;
                 // A loud transmitter can leave several decodable copies across
                 // the band. Report just one, but remove distant copies too so
                 // they don't mask weaker neighbors on the next pass.
@@ -1583,6 +1696,13 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
             r->ap = res[i].ap;
             res[i].output = r;
             batch.index[batch.count++] = i;
+            if (traced) traced[i] = 1;
+        }
+        if (traced) {
+            int kind = sync_retry ? QS_PASS_SYNC
+                : !overlap_retry ? QS_PASS_ORDINARY : pass == passes ? QS_PASS_OVERLAP : QS_PASS_ALIGNED;
+            trace_pass(d, mon, cands, res, traced, ncand, pass, kind);
+            free(traced);
         }
         if (!batch.count) {
             if (overlap_retry || sync_retry) continue;

@@ -1029,6 +1029,29 @@ cargo test --locked --release -p qso-ftx --test wspr_tests benchmark_native_rece
   search finishes, regardless of the reply deadline. Only the crowded files
   have reference lists. JTDX reports internal receive time. The WSJT-X time
   includes starting its process for each slot.
+- **Miss attribution** explains each reference message the native decoder
+  missed. It replays the recordings with a trace of every search candidate,
+  then checks each reference message against the audio and tries the native
+  demodulator from the best match. Each miss is labeled with the first stage
+  that lost it: no nearby candidate, failed sync, failed decode, or a correct
+  message rejected by the message checks. The label also says whether the
+  message decodes when started from the best match. For misses that
+  synchronize but don't decode, it compares the soft bits with the message's
+  true codeword. It reports wrong-sign bits and the information each bit
+  carries, both at the decoder's scale and at the best scale. It also reports
+  whether LDPC then decodes, side by side with decoded messages. Pass the
+  archived reference TSVs and, for JTDX, its raw output to count its
+  annotations.
+
+  ```sh
+  python scripts/decoder_attribution.py --mode FT8 --wavs /path/to/suites/ft8_onair_1h --wsjtx-tsv wsjtx.tsv --jtdx-tsv jtdx.tsv --jtdx-log jtdx.log --raw target/attrib/ft8-raw.tsv --summary target/attrib/ft8.json
+  ```
+
+  Use `--depth 2` for Normal and `--reuse` to analyze an existing `--raw` file
+  again. Include all reference files in the original run so the replay has
+  a probe for each message you want to analyze.
+  The raw replay and the optional `--details` file name stations, so
+  keep them private. The printed summary contains only counts.
 - **Synthetic stress** runs 24 seeded periods per mode at depth 2 by default.
   Set `QSO_STUDIO_REPLAY_DEPTH` to select depth, `QSO_STUDIO_STRESS_PASSES` to
   increase the number of seeds and `QSO_STUDIO_STRESS_JT9=1` to compare offline

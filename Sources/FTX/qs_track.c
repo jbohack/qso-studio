@@ -187,7 +187,8 @@ static void metrics(const z_t cs[FT4_NN][8], int ft4, const uint8_t* pilot, int 
 
 // FT4 has short sync blocks. Align them jointly on a fine frequency grid
 // and let each block have its own phase. No message bits enter this path.
-int qs_ft4_sync_decode(const z_t* samples, int n, double* freq, double* start, ftx_message_t* msg)
+int qs_ft4_sync_decode(const z_t* samples, int n, double* freq, double* start, ftx_message_t* msg,
+                       int* synced)
 {
     qs_once(&once, init_tables);
     const double baud = 1.0 / FT4_SYMBOL_PERIOD;
@@ -197,7 +198,8 @@ int qs_ft4_sync_decode(const z_t* samples, int n, double* freq, double* start, f
         for (int k = 0; k < FT4_LENGTH_SYNC; ++k)
             pilot[1 + FT4_SYNC_OFFSET * b + k] = kFT4_Costas_pattern[b][k];
     // Starting after all 29 call symbols leaves just the sync blocks.
-    if (!align_track(samples, n, 1, pilot, 29, &at, &shift)) return 0;
+    *synced = align_track(samples, n, 1, pilot, 29, &at, &shift);
+    if (!*synced) return 0;
     z_t cs[FT4_NN][8];
     spectra(samples, n, 1, at, shift, cs);
     const int radii[3] = { 3, 0, 4 };
