@@ -119,7 +119,15 @@ impl QrzSync {
     }
 }
 
+fn valid_action(action: &str, value: Option<&str>) -> bool {
+    matches!((action, value),
+        ("qrzAuto", Some("0" | "1")) | ("qrzImportedOn", Some(_)) | ("qrzImported" | "qrzCheck", None))
+}
+
 pub(crate) fn perform(inner: &Arc<Mutex<Inner>>, mut me: MutexGuard<'_, Inner>, action: &str, value: Option<&str>) -> ActionResult {
+    if !valid_action(action, value) {
+        return ActionResult::fail("Invalid QRZ action or value.");
+    }
     let reaches_lotw = action == "qrzCheck" || (action == "qrzAuto" && value == Some("1"));
     if reaches_lotw && files::simulate() {
         return ActionResult::fail("LoTW checks are disabled in a dry run.");
@@ -170,7 +178,7 @@ pub(crate) fn perform(inner: &Arc<Mutex<Inner>>, mut me: MutexGuard<'_, Inner>, 
             let inner = inner.clone();
             return match std::thread::Builder::new().name("qrz-check-now".into()).spawn(move || {
                 let me = inner.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = check(&inner, me);
+                let _ = check(&inner, me, false);
             }) {
                 Ok(_) => ActionResult::ok_with("Checking LoTW…"),
                 Err(_) => ActionResult::fail("Could not start the LoTW check."),
@@ -201,7 +209,7 @@ pub(crate) fn start(station: &Arc<Mutex<Inner>>) {
         }
         // The awards sync shares LoTW's one download a minute: let it go first.
         if !me.qrz.busy && !me.awards.busy() && !me.s.field_battery_saver && !me.s.privacy_mode && me.qrz.next().is_some_and(|t| t <= Utc::now().timestamp()) {
-            let _ = check(&inner, me);
+            let _ = check(&inner, me, true);
         }
     });
     if worker.is_err() {
@@ -210,23 +218,21 @@ pub(crate) fn start(station: &Arc<Mutex<Inner>>) {
 }
 
 /// A LoTW download, waiting out another one or the minute between them.
-fn paced_fetch(inner: &Mutex<Inner>, login: &str, password: &str, call: &str, since: Since) -> Result<u64, &'static str> {
+fn paced_fetch(current: impl Fn() -> bool, mut fetch: impl FnMut() -> Result<u64, &'static str>, wait: impl Fn()) -> Result<u64, &'static str> {
     let started = Instant::now();
-    loop {
-        match lotw_download::fetch_qsos(login, password, call, since) {
+    while current() {
+        match fetch() {
             Err(e) if [lotw_download::BUSY, lotw_download::COOLING].contains(&e) && started.elapsed() < WAIT_FOR_LOTW => {
-                std::thread::sleep(Duration::from_secs(5));
-                if inner.lock().unwrap_or_else(|e| e.into_inner()).shutting_down {
-                    return Err("QSO Studio is shutting down.");
-                }
+                wait();
             }
-            result => return result.map(|r| r.count as u64),
+            result => return result,
         }
     }
+    Err("LoTW check cancelled.")
 }
 
 /// Counts LoTW's QSOs and confirmations since the last QRZ import.
-fn check(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>) -> Result<(), String> {
+fn check(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, automatic: bool) -> Result<(), String> {
     if me.shutting_down || me.qrz.busy {
         return Err("Not now.".into());
     }
@@ -247,26 +253,39 @@ fn check(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>) -> Result<(), Stri
 
     let started = Utc::now().timestamp();
     let since = lotw_time(profile.imported_utc);
+    // The login, station or permission to query can change while the vault, a
+    // download or the shared cooldown is blocking. Discard stale errors too.
+    let current = |me: &Inner| {
+        !me.shutting_down && !me.s.privacy_mode
+            && me.s.my_call.trim().eq_ignore_ascii_case(&call)
+            && me.qrz.profile.as_ref().is_ok_and(|p| p.imported_utc == profile.imported_utc
+                && (!automatic || (p.automatic && !me.s.field_battery_saver)))
+            && crate::awards::sync::saved_login(me).as_ref() == Some(&lotw_key)
+    };
     let result = (|| -> Result<(u64, u64), &'static str> {
         let (login, password) = lotw_vault::load(&lotw_key)?;
         let password = Zeroizing::new(password);
-        let qsos = paced_fetch(inner, &login, &password, &call, Since::Received(&since))?;
-        let qsls = paced_fetch(inner, &login, &password, &call, Since::Confirmed(&since))?;
+        let fetch = |query| paced_fetch(
+            || current(&inner.lock().unwrap_or_else(|e| e.into_inner())),
+            || lotw_download::fetch_qsos(&login, &password, &call, query).map(|r| r.count as u64),
+            || std::thread::sleep(Duration::from_secs(5)),
+        );
+        let qsos = fetch(Since::Received(&since))?;
+        let qsls = fetch(Since::Confirmed(&since))?;
         Ok((qsos, qsls))
     })();
 
     let mut me = inner.lock().unwrap_or_else(|e| e.into_inner());
     me.qrz.busy = false;
     me.settings_version += 1;
+    if !current(&me) {
+        return Ok(());
+    }
     match result {
         Ok((qsos, qsls)) => {
             me.qrz.failure = None;
             me.qrz.retry_at = None;
-            let current = me.qrz.profile.clone().unwrap_or(profile.clone());
-            // Marked imported while this ran: these counts are from before it.
-            if current.imported_utc != profile.imported_utc {
-                return Ok(());
-            }
+            let current = me.qrz.profile.clone().map_err(str::to_owned)?;
             let before = current.pending();
             let next = Profile { last_check_utc: Some(started), new_qsos: Some(qsos), new_qsls: Some(qsls), ..current };
             if before == 0 && next.pending() > 0 {
@@ -305,6 +324,39 @@ fn describe(qsos: u64, qsls: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_actions_cannot_disable_checks_or_reset_counts() {
+        for value in [None, Some(""), Some("true"), Some("2")] {
+            assert!(!valid_action("qrzAuto", value));
+        }
+        assert!(valid_action("qrzAuto", Some("0")));
+        assert!(valid_action("qrzAuto", Some("1")));
+        assert!(valid_action("qrzImported", None));
+        assert!(!valid_action("qrzImported", Some("0")));
+        assert!(valid_action("qrzCheck", None));
+        assert!(!valid_action("qrzCheck", Some("1")));
+        assert!(valid_action("qrzImportedOn", Some("2026-01-01")));
+        assert!(!valid_action("qrzImportedOn", None));
+    }
+
+    #[test]
+    fn privacy_during_cooldown_stops_the_retry_and_next_download() {
+        let private = std::cell::Cell::new(false);
+        let mut attempts = 0;
+        for _ in 0..2 {
+            let result = paced_fetch(
+                || !private.get(),
+                || {
+                    attempts += 1;
+                    if attempts == 1 { Err(lotw_download::COOLING) } else { Ok(1) }
+                },
+                || private.set(true),
+            );
+            assert!(result.is_err());
+        }
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn lotw_times_and_messages() {
