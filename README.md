@@ -727,7 +727,7 @@ search at Normal to leave time for a reply.
   of the received bits. FT8 can subtract several copies of one strong transmission
   to uncover a neighbor while displaying that transmission once. Ordered-statistics
   decoding checks only the closest candidate against the CRC and requires a plausible
-  standard message. FT8 at Normal or Deep and FT4 at Deep use early parity-check
+  standard message. Both modes at Normal or Deep use early parity-check
   estimates to rank unreliable bits, then check the result against the received signal.
 
   FT4 refines time and frequency together across the four synchronization
@@ -735,11 +735,11 @@ search at Normal to leave time for a reply.
   Normal and Deep also retry up to 30 promising misses per pass with the
   original timing held fixed during the frequency search. They use the
   synchronization frequency when a strong neighbor pulls the estimate away
-  from the signal. Deep also tries coherent windows
-  of seven and nine symbols and refines the frequency against the decoded
-  waveform. If the four FT4 sync blocks agree on a stable carrier phase,
-  Deep uses that phase for one more attempt at reading the data tones.
-  It also retries up to 60 remaining FT4 candidates by aligning the four
+  from the signal. Both depths also try coherent windows of seven and nine
+  symbols. If the four FT4 sync blocks agree on a stable carrier phase, they
+  use that phase for one more attempt at reading the data tones. Deep also
+  refines the frequency against the decoded waveform and retries up to 60
+  remaining FT4 candidates by aligning the four
   sync blocks together while allowing a different phase on each block.
 
   Normal and Deep FT8 combine neighboring symbols over a range of carrier phases

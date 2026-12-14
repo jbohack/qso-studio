@@ -1073,8 +1073,8 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
     const int deep = ctx->depth >= 3;
     if (i >= ctx->ap_limit) {
         r->gated |= QS_GATE_RANK;
-        // Normal FT8 can still refine the signal without assuming message bits.
-        if (!deep && !ft4) goto refine;
+        // Normal can still refine the signal without assuming message bits.
+        if (!deep) goto refine;
         return;
     }
     // A failed sync check leaves downsampled audio but no soft bits. Only
@@ -1126,7 +1126,7 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
         return;
     }
 refine:
-    if (!dm || (!deep && ft4) || d->protocol == QS_FT2) return;
+    if (!dm || d->protocol == QS_FT2) return;
     if (i >= 240) {
         r->gated |= QS_GATE_REFINE;
         return;
