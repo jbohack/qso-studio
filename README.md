@@ -683,7 +683,7 @@ selection. **Decoder in use** shows the last source or a fallback.
 | **Native** | The default when no decoder is saved. Uses the built-in decoder alone. No extra software is required. |
 | **WSJT-X** | Runs the selected depth of WSJT-X's `jt9` with contact context. |
 | **JTDX CE** | Runs JTDX Contest Edition's `jtdxjt9` at the selected depth with eight workers and no contact hints. Set `QSO_STUDIO_JTDX` to the absolute path of the executable before launch. |
-| **Hybrid** | Combines Native with WSJT-X when available. Otherwise uses Native. A saved Auto selection appears as Hybrid after upgrading. |
+| **Hybrid** | Combines Native with WSJT-X when available. Otherwise uses Native. Version 0.2.0 and earlier always decoded this way, so choose Hybrid after upgrading to keep it. A saved Auto selection appears as Hybrid. |
 
 With either explicit external choice, a timely result is used alone, even
 when it contains no messages. Missing software falls back to Native. If a

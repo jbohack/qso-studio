@@ -4302,7 +4302,7 @@ fn grid4(g: &str) -> String {
     g.chars().take(4).collect::<String>().to_uppercase()
 }
 
-/// Auto preserves the existing parallel pass. Explicit external choices only
+/// Hybrid runs the native pass alongside `jt9`. Explicit external choices only
 /// run a native fallback on failure or when the reply deadline approaches.
 fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
     std::thread::Builder::new()
