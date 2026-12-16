@@ -704,10 +704,16 @@ impl Inner {
         if simulate() || self.s.imported_wsjtx_log {
             return;
         }
-        self.s.imported_wsjtx_log = true;
-        self.save_station_settings();
-        if let Some(n) = files::import_wsjtx_log() {
-            self.log(format!("Copied WSJT-X's log ({n} QSOs) into QSO Studio's log"));
+        match files::import_wsjtx_log() {
+            Ok(copied) => {
+                self.s.imported_wsjtx_log = true;
+                self.save_station_settings();
+                if let Some(n) = copied {
+                    self.log(format!("Copied WSJT-X's log ({n} QSOs) into QSO Studio's log"));
+                }
+            }
+            // Nothing was written: the copy is tried again at the next start.
+            Err(e) => self.log(format!("Couldn't copy WSJT-X's log into QSO Studio's log ({e}). QSO Studio tries again at the next start.")),
         }
     }
 

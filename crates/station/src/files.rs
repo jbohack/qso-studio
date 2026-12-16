@@ -294,7 +294,7 @@ pub fn refresh_lotw_users() -> bool {
             .call()
         {
             let mut body = Vec::new();
-            if resp.into_reader().take(64 << 20).read_to_end(&mut body).is_ok() && !body.is_empty() {
+            if resp.into_reader().take(64 << 20).read_to_end(&mut body).is_ok() && lotw_user_list(&body) {
                 let tmp = own.with_extension("csv.tmp");
                 if fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &own).is_ok() {
                     return true;
@@ -303,6 +303,17 @@ pub fn refresh_lotw_users() -> bool {
         }
     }
     false
+}
+
+/// ARRL's list starts "CALL,YYYY-MM-DD,HH:MM:SS". A captive portal or error page also arrives as
+/// a success, and saving it would drop every LoTW marker for a week.
+fn lotw_user_list(body: &[u8]) -> bool {
+    let Some(first) = body.split(|b| *b == b'\n').next() else { return false };
+    let mut fields = first.split(|b| *b == b',');
+    let (Some(call), Some(date)) = (fields.next(), fields.next()) else { return false };
+    let date_ok = date.len() == 10
+        && date.iter().enumerate().all(|(i, b)| if i == 4 || i == 7 { *b == b'-' } else { b.is_ascii_digit() });
+    !call.is_empty() && call.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'/') && date_ok
 }
 
 /// The LoTW users (active in the last year), from the copy here (or WSJT-X's).
@@ -326,31 +337,91 @@ pub fn lotw_users() -> HashSet<String> {
 }
 
 /// The first time: copy WSJT-X's log into QSO Studio's own, so the log, worked-before and LoTW
-/// all work without WSJT-X. Returns the number of QSOs copied.
-pub fn import_wsjtx_log() -> Option<usize> {
+/// all work without WSJT-X. Ok(None) when there's nothing to copy (no WSJT-X log, or a log here
+/// already); otherwise the number of QSOs copied.
+pub fn import_wsjtx_log() -> io::Result<Option<usize>> {
     let own = log_path();
     if !own.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        return None;
+        return Ok(None);
     }
-    let data = fs::read(paths::wsjtx_log()).ok()?;
-    let text = String::from_utf8_lossy(&data);
-    // ASCII-only lowercasing keeps byte offsets the same as in `text`.
-    let lower = text.to_ascii_lowercase();
-    let body = match lower.find("<eoh>") {
-        Some(i) => &text[i + 5..],
-        None => &text[..],
+    let Ok(data) = fs::read(paths::wsjtx_log()) else { return Ok(None) };
+    seed_log(&own, &data)
+}
+
+/// Writes `own` from WSJT-X's log `data`: its records under our header, byte for byte (a lossy
+/// text conversion would change the byte counts of any non-UTF-8 field). The copy appears whole
+/// or not at all, and never replaces a log already there.
+fn seed_log(own: &Path, data: &[u8]) -> io::Result<Option<usize>> {
+    let body = match data.windows(5).position(|w| w.eq_ignore_ascii_case(b"<eoh>")) {
+        Some(i) => &data[i + 5..],
+        None => data,
     };
-    let n = qso_common::adif::parse(body.as_bytes()).len();
-    // Never replace an existing, empty or unreadable station log.
-    let mut out = OpenOptions::new().write(true).create_new(true).open(&own).ok()?;
-    out.write_all(qso_common::adif::HEADER.as_bytes()).ok()?;
-    out.write_all(body.trim_start_matches(['\r', '\n']).as_bytes()).ok()?;
-    Some(n)
+    let start = body.iter().position(|b| !matches!(b, b'\r' | b'\n')).unwrap_or(body.len());
+    let body = &body[start..];
+    let n = qso_common::adif::parse(body).len();
+    let mut contents = qso_common::adif::HEADER.as_bytes().to_vec();
+    contents.extend_from_slice(body);
+
+    let tmp = own.with_extension(format!("{}.seed.tmp", std::process::id()));
+    let written = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&contents).and_then(|()| f.sync_all()));
+    // A hard link publishes the finished copy and, unlike a rename, fails if a log is there.
+    let linked = written.and_then(|()| fs::hard_link(&tmp, own));
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(Some(n)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) if own.symlink_metadata().is_ok() => Err(e),
+        // A folder without hard links: write in place, and remove a copy that didn't finish.
+        Err(_) => {
+            let mut out = OpenOptions::new().write(true).create_new(true).open(own)?;
+            if let Err(e) = out.write_all(&contents).and_then(|()| out.sync_all()) {
+                drop(out);
+                let _ = fs::remove_file(own);
+                return Err(e);
+            }
+            Ok(Some(n))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn seeding_keeps_bytes_and_never_replaces_a_log() {
+        let dir = std::env::temp_dir().join(format!("qso-seed-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let own = dir.join("log.adi");
+        // A Latin-1 comment (not UTF-8): its length counts bytes, which must survive the copy.
+        let mut wsjtx = b"WSJT-X ADIF Export<EOH>\r\n<call:5>K1ABC <comment:4>Jos\xe9 <eor>\n".to_vec();
+        wsjtx.extend_from_slice(b"<call:5>W9XYZ <eor>\n");
+        assert_eq!(seed_log(&own, &wsjtx).unwrap(), Some(2));
+        let copy = fs::read(&own).unwrap();
+        assert!(copy.starts_with(qso_common::adif::HEADER.as_bytes()));
+        assert!(copy.ends_with(b"<call:5>K1ABC <comment:4>Jos\xe9 <eor>\n<call:5>W9XYZ <eor>\n"));
+        let records = qso_common::adif::records(&own);
+        assert_eq!(records.iter().map(|r| r["call"].as_str()).collect::<Vec<_>>(), ["K1ABC", "W9XYZ"]);
+        // A log already there is kept as it is, and no staging file is left behind.
+        assert_eq!(seed_log(&own, b"<call:5>N0CAL <eor>\n").unwrap(), None);
+        assert_eq!(fs::read(&own).unwrap(), copy);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_real_lotw_user_list_is_saved() {
+        assert!(lotw_user_list(b"K1ABC,2026-01-02,03:04:05\nW9XYZ,2025-12-31,23:59:59\n"));
+        assert!(lotw_user_list(b"VP2E/K1ABC,2026-01-02,03:04:05\n"));
+        assert!(!lotw_user_list(b""));
+        assert!(!lotw_user_list(b"<!DOCTYPE html><html>Sign in to this network</html>"));
+        assert!(!lotw_user_list(b"K1ABC,yesterday,03:04:05\n"));
+    }
+
     #[test]
     fn stamps() {
         assert_eq!(all_stamp(1_700_000_000.4), "231114_221320");
