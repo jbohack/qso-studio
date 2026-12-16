@@ -24,6 +24,7 @@ pub enum Seen {
     Changed(String),
 }
 
+#[derive(Clone)]
 pub struct Signed {
     path: PathBuf,
     map: HashMap<String, String>,

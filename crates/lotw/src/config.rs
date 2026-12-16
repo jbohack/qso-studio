@@ -445,10 +445,16 @@ pub fn installed_candidates(tqsl_dir: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// The bundled configuration, parsed once.
+pub fn bundled_shared() -> Arc<Config> {
+    static BUNDLED_CONFIG: OnceLock<Arc<Config>> = OnceLock::new();
+    Arc::clone(BUNDLED_CONFIG.get_or_init(|| Arc::new(Config::bundled())))
+}
+
 /// The configuration in use: the newest of the bundled copy and any installed TQSL's.
 pub fn current() -> Arc<Config> {
     let lock = CURRENT.get_or_init(|| {
-        let mut best = Config::bundled();
+        let mut best = (*bundled_shared()).clone();
         if !qso_common::paths::simulate() {
             for path in installed_candidates(&crate::tqsl_store::default_dir()) {
                 if let Ok(bytes) = std::fs::read(&path) {

@@ -93,6 +93,7 @@ impl std::fmt::Display for Unusable {
     }
 }
 
+#[derive(Clone)]
 pub struct Store {
     path: PathBuf,
     file: File,

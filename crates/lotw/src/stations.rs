@@ -12,6 +12,7 @@ struct File {
     locations: Vec<StationLocation>,
 }
 
+#[derive(Clone)]
 pub struct Stations {
     path: PathBuf,
     file: File,

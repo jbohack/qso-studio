@@ -11,6 +11,7 @@ mod der;
 pub mod gabbi;
 pub mod key;
 pub mod location;
+pub mod native;
 pub mod signed;
 pub mod stations;
 pub mod store;
@@ -65,4 +66,9 @@ pub(crate) fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Res
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// `write_private` for callers outside this crate (certificate backups).
+pub fn write_file_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    write_private(path, data)
 }
