@@ -612,7 +612,10 @@ leaves the power setting alone and omits this imprecise value from the display a
 - QSO Studio attempts to release PTT on Halt Tx, quit, log off, shutdown, sleep (on Linux,
   on wake), a handled crash or a watchdog timeout. Forced termination, power loss and failed
   connections can prevent release. See the [Windows shutdown audit](docs/windows-shutdown-audit.md)
-  for the tested paths and remaining hardware checks.
+  for the tested paths and remaining hardware checks. With direct Icom CI-V CAT PTT,
+  QSO Studio checks that its own transmission ended, retries release up to twice if
+  needed, and reports when it cannot confirm release. After a split transmission,
+  it waits for that confirmation before restoring the receive dial.
 - **Antenna tuner:** when the radio's tuner tunes (started from QSO Studio, from the radio's
   TUNE button, or on its own), the Dashboard and the web page show it, with the SWR as it tunes
   and the result after. The web page also shows live SWR during Tune, for tuning by hand away
