@@ -1704,7 +1704,8 @@ impl QSOEngine {
                 Step::Calling => format!("Calling {} ({})", t.call, n),
                 Step::Report => format!("Sending {} a report ({})", t.call, n),
                 Step::RogerReport => format!("Sending {} R{} ({})", t.call, t.sent, n),
-                Step::Rr73 => format!("Sending {} RR73: logged", t.call),
+                // The contact is logged once this RR73 actually goes out (or their sign-off arrives).
+                Step::Rr73 => format!("Sending {} RR73", t.call),
                 Step::SeventyThree => format!("Sending {} 73: logged", t.call),
             };
         }

@@ -1,14 +1,19 @@
 //! PTT timing: work items run at a UTC time on their own thread, within about a millisecond, so a
 //! busy station (a web request, a decode) can never make PTT late. Items can be cancelled until
-//! they run.
+//! they run. A job that panics is reported and the thread carries on, so the unkey scheduled
+//! after it still runs.
 
+use std::any::Any;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::io::{self, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 type Job = Box<dyn FnOnce() + Send>;
+type PanicReport = Box<dyn Fn(String) + Send + Sync>;
 
 /// A piece of work to run once at a set time, unless cancelled first.
 pub struct WorkItem {
@@ -31,7 +36,7 @@ impl WorkItem {
         if self.is_cancelled() {
             return;
         }
-        let job = self.job.lock().unwrap().take();
+        let job = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(j) = job {
             j();
         }
@@ -83,12 +88,30 @@ fn queue() -> &'static Arc<Queue> {
 /// Runs `item` (unless cancelled by then) at `t` (Unix seconds) on the timing thread.
 pub fn run_at(t: f64, item: Arc<WorkItem>) {
     let q = queue();
-    let mut h = q.heap.lock().unwrap();
+    let mut h = q.heap.lock().unwrap_or_else(|e| e.into_inner());
     h.1 += 1;
     let seq = h.1;
     h.0.push(Entry { at: t, seq, item });
     drop(h);
     q.wake.notify_one();
+}
+
+fn panic_report() -> &'static Mutex<Option<PanicReport>> {
+    static REPORT: OnceLock<Mutex<Option<PanicReport>>> = OnceLock::new();
+    REPORT.get_or_init(|| Mutex::new(None))
+}
+
+/// Who hears of a timing job that panicked (the station, which halts Tx and says why).
+pub fn on_panic(f: impl Fn(String) + Send + Sync + 'static) {
+    *panic_report().lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+}
+
+fn panic_text(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown error".into())
 }
 
 /// Runs `f` on the timing thread as soon as it's free (after anything already due): PTT-off after
@@ -98,7 +121,7 @@ pub fn run_soon(f: impl FnOnce() + Send + 'static) {
 }
 
 fn run(q: &Queue) {
-    let mut h = q.heap.lock().unwrap();
+    let mut h = q.heap.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let now = qso_common::now();
         let next = h.0.peek().map(|e| e.at);
@@ -109,8 +132,18 @@ fn run(q: &Queue) {
             Some(at) if at <= now => {
                 let e = h.0.pop().unwrap();
                 drop(h);
-                e.item.perform();
-                h = q.heap.lock().unwrap();
+                // A panic must not end this thread: every later job (PTT off) runs here.
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| e.item.perform())) {
+                    let text = panic_text(payload.as_ref());
+                    // Error reporting must leave the timing thread running as well.
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let _ = writeln!(io::stderr().lock(), "QSO Studio: PTT timing job failed: {text}");
+                        if let Some(report) = &*panic_report().lock().unwrap_or_else(|e| e.into_inner()) {
+                            report(text);
+                        }
+                    }));
+                }
+                h = q.heap.lock().unwrap_or_else(|e| e.into_inner());
             }
             Some(at) => {
                 let wait = at - now;
@@ -121,7 +154,7 @@ fn run(q: &Queue) {
                 } else {
                     drop(h);
                     std::thread::yield_now();
-                    h = q.heap.lock().unwrap();
+                    h = q.heap.lock().unwrap_or_else(|e| e.into_inner());
                 }
             }
         }
@@ -174,5 +207,23 @@ mod tests {
             assert!(at - want < slack, "late by {:.3} s", at - want);
         }
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn later_jobs_still_run_when_a_job_and_the_panic_reporter_panic() {
+        let (report, reported) = mpsc::channel();
+        let report = Mutex::new(report);
+        on_panic(move |text| {
+            if report.lock().unwrap().send(text).is_ok() {
+                panic!("reporter failed after recording the error");
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        let t0 = qso_common::now();
+        run_at(t0 + 0.02, WorkItem::new(|| panic!("key job failed")));
+        run_at(t0 + 0.05, WorkItem::new(move || tx.send("unkeyed").unwrap()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok("unkeyed"));
+        assert_eq!(reported.recv_timeout(Duration::from_secs(2)).unwrap(), "key job failed");
+        *panic_report().lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

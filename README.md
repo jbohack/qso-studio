@@ -674,9 +674,16 @@ leaves the power setting alone and omits this imprecise value from the display a
   set to OTHERS loses most of its power above about 2 kHz). QSO Studio compares each
   transmission's power meter with the best this session and says in Activity when higher Tx audio
   comes out much weaker. The fix is the radio's DATA filter: WIDTH 3000 Hz, DATA HCUT FREQ OFF.
-- **PTT is timed as in WSJT-X.** The radio is keyed before the signal, which starts 0.5 s into the
-  period. A strict timer thread keeps PTT within about 1 ms, and the display can't delay it (on
-  macOS, App Nap is turned off for QSO Studio; on Windows, the timer resolution is 1 ms).
+- **PTT is timed as in WSJT-X.** The radio is keyed 0.4 s (or the Tx delay, if longer) before the
+  signal. The signal reaches the radio with its first sync symbol 0.5 s into the period, which
+  WSJT-X shows as DT 0.0; FT4's ramp-up symbol starts 48 ms before that. A strict timer thread
+  keeps PTT within about 1 ms, and the display can't delay it (on macOS, App Nap is turned off
+  for QSO Studio; on Windows, the timer resolution is 1 ms). When the Tx delay exceeds FT4's
+  waveform offset, ordinary FT4 transmissions key at the boundary and skip the start of the ramp.
+- **Late starts are cut short, not sent whole.** A transmission that starts late skips the part
+  of the message already due, so it still ends on time. QSO Studio cuts at most 2.5 s of FT8 or
+  1 s of FT4; any later, it waits for the next period of the same parity. WSJT-X starts until
+  three quarters of the period have passed, when too little may be left to decode.
 
 ## Decoding
 

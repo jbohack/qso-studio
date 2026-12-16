@@ -31,6 +31,26 @@ fn check_compound_history(jt9: &JT9Decoder) {
     assert!(other.iter().all(|r| !r.text.contains("W1AW/4")), "{other:?}");
 }
 
+/// The built-in decoder reports the DT jt9 reports for the same signal, FT4 included. jt9
+/// prints one decimal: DT 0.03 shows as 0.0 and 0.08 as 0.1, so a 48 ms FT4 offset shows.
+fn check_dt_agrees(jt9: &JT9Decoder) {
+    for mode in [FtxMode::Ft8, FtxMode::Ft4] {
+        let (tones, _) = FtxEncoder::tones("K1ABC W9XYZ RR73", mode).unwrap();
+        for dt in [-0.2, 0.03, 0.08, 0.3] {
+            // Sent at the mode's own start plus DT.
+            let mut samples = vec![0.0; ((mode.tx_start() + dt) * 12_000.0).round() as usize];
+            samples.extend(FtxEncoder::audio(&tones, mode, 1500.0, 12_000.0).iter().map(|x| 0.1 * x));
+            samples.resize((mode.decode_at() * 12_000.0) as usize, 0.0);
+            let theirs = jt9.decode(&samples, mode, 1, &JT9Context::default(), 30.0).expect("jt9 ran");
+            let ours = FtxDecoder::new(mode).decode(&samples, 1);
+            let find = |rows: &[qso_ftx::Raw]| rows.iter().find(|r| r.text == "K1ABC W9XYZ RR73").map(|r| r.dt);
+            let (theirs, ours) = (find(&theirs).expect("jt9 decode"), find(&ours).expect("native decode"));
+            assert!((theirs - dt).abs() <= 0.05 + 1e-9, "{mode} sent at DT {dt}: jt9 measured {theirs}");
+            assert!((theirs - ours).abs() <= 0.05 + 1e-9, "{mode} sent at DT {dt}: jt9 {theirs}, ours {ours}");
+        }
+    }
+}
+
 /// With WSJT-X's jt9 installed: the recordings decode as WSJT-X decoded them.
 #[test]
 fn jt9_decodes_recordings() {
@@ -75,6 +95,7 @@ fn jt9_decodes_recordings() {
         .decode(&load_wav(&fixtures()[5].0), FtxMode::Ft8, 3, &ctx, 0.0)
         .is_none());
     check_compound_history(&jt9);
+    check_dt_agrees(&jt9);
 
     // Failure to write jt9's input still returns the built-in live decodes.
     std::fs::remove_dir_all(jt9.dir()).unwrap();

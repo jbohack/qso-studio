@@ -13,7 +13,7 @@ pub enum FtxMode {
 
 impl FtxMode {
     pub const ALL: [FtxMode; 3] = [FtxMode::Ft8, FtxMode::Ft4, FtxMode::Ft2];
-    /// Transmissions start this far into the period (DT 0).
+    /// DT 0: the first Costas symbol starts this far into the period, as WSJT-X measures DT.
     pub const TX_START: f64 = 0.5;
 
     pub fn name(self) -> &'static str {
@@ -39,11 +39,16 @@ impl FtxMode {
             FtxMode::Ft2 => 2,
         }
     }
-    /// Time from the slot boundary to the start of the waveform (DT 0).
+    /// Time from the slot boundary to the start of the waveform at DT 0. FT8 shapes the edges
+    /// of its first symbol, so the waveform starts with the first Costas symbol. FT4 and FT2
+    /// send a ramp symbol before it (WSJT-X's gen_ft4wave; its ft4sim puts the ramp one symbol
+    /// before 0.5 s).
     pub const fn tx_start(self) -> f64 {
         match self {
-            FtxMode::Ft8 | FtxMode::Ft4 => Self::TX_START,
-            // In FT2 the ramp starts one symbol before the first Costas symbol at 0.5 s.
+            FtxMode::Ft8 => Self::TX_START,
+            // One 48 ms ramp symbol before the first Costas symbol at 0.5 s.
+            FtxMode::Ft4 => 0.452,
+            // One 24 ms ramp symbol before the first Costas symbol at 0.5 s.
             FtxMode::Ft2 => 0.476,
         }
     }

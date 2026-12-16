@@ -73,26 +73,36 @@ pub(crate) struct Ring {
     /// Padded samples are fine for the decoder but cannot establish listening time.
     /// This is the start of the latest gap-free range, even after a short dropout.
     continuous_from: i64,
+    /// How far the capture clock runs ahead of the sample count, smoothed over chunks, in
+    /// samples. A sound card's clock drifts from UTC (100 ppm is 40 ms in under 7 minutes).
+    drift: f64,
 }
+
+/// Smoothing of the measured clock offset per chunk: timestamps jitter by milliseconds.
+const DRIFT_SMOOTHING: f64 = 1.0 / 32.0;
+/// Offset at which the count is nudged one sample toward the clock (10 ms).
+const DRIFT_SLEW: f64 = 120.0;
 
 impl Ring {
     pub(crate) fn new() -> Ring {
-        Ring { ring: vec![0.0; RING_SIZE], write_pos: -1, valid_from: i64::MAX, continuous_from: i64::MAX }
+        Ring { ring: vec![0.0; RING_SIZE], write_pos: -1, valid_from: i64::MAX, continuous_from: i64::MAX, drift: 0.0 }
     }
 
     pub(crate) fn reset(&mut self) {
         self.write_pos = -1;
         self.continuous_from = i64::MAX;
+        self.drift = 0.0;
     }
 
     /// Writes `out`, whose first sample was measured at absolute index `measured`.
     pub(crate) fn write(&mut self, measured: i64, out: &[f32]) {
         let size = RING_SIZE as i64;
-        // Keep a continuous sample count; re-sync to the clock only if it drifts by 40 ms.
+        // Keep a continuous sample count; re-sync to the clock only if it's 40 ms off.
         if self.write_pos < 0 {
             self.write_pos = measured;
             self.valid_from = measured;
             self.continuous_from = measured;
+            self.drift = 0.0;
         } else if measured - self.write_pos > 480 {
             self.continuous_from = measured;
             // A gap (capture stalled, device restarted, sleep): what's between is silence, not
@@ -105,9 +115,28 @@ impl Ring {
                 }
             }
             self.write_pos = measured;
+            self.drift = 0.0;
         } else if self.write_pos - measured > 480 {
             self.write_pos = measured; // clock stepped back: rewrite from here
             self.continuous_from = measured;
+            self.drift = 0.0;
+        } else {
+            // Follow the sound card's clock drift a sample at a time, so the count stays within
+            // about 10 ms of UTC (DT stays true) and never reaches the 40 ms re-sync, which would
+            // break the listening time. WSJT-X restarts its count every period instead
+            // (Detector.cpp writeData).
+            self.drift += ((measured - self.write_pos) as f64 - self.drift) * DRIFT_SMOOTHING;
+            if self.drift > DRIFT_SLEW {
+                // The clock is ahead: repeat a sample.
+                let last = self.ring[(self.write_pos - 1).rem_euclid(size) as usize];
+                self.ring[self.write_pos.rem_euclid(size) as usize] = last;
+                self.write_pos += 1;
+                self.drift -= 1.0;
+            } else if self.drift < -DRIFT_SLEW {
+                // The clock is behind: the next chunk overwrites the last sample.
+                self.write_pos -= 1;
+                self.drift += 1.0;
+            }
         }
         for (i, v) in out.iter().enumerate() {
             self.ring[(self.write_pos + i as i64).rem_euclid(size) as usize] = *v;
@@ -832,6 +861,34 @@ mod tests {
         assert!(!ring.covers(first + 2000, 1));
         ring.reset();
         assert!(!ring.covers(first + 2700, 1));
+    }
+
+    #[test]
+    fn sound_card_drift_is_followed_without_breaking_continuity() {
+        // Half an hour of 40 ms chunks from a sound card 300 ppm slow or fast, with timestamps
+        // jittering by up to 12 ms: 0.54 s of drift, many times the 40 ms re-sync.
+        for ppm in [300.0, -300.0] {
+            let mut ring = Ring::new();
+            let first: i64 = 1_765_000_000 * 12_000;
+            let chunk = 480;
+            let mut seed = 7u64;
+            let (mut start, mut end) = (None, first);
+            for k in 0..45_000i64 {
+                let clock = first as f64 + (k * chunk) as f64 * (1.0 + ppm * 1e-6);
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let jitter = ((seed >> 33) % 289) as f64 - 144.0;
+                let measured = (clock + jitter).round() as i64;
+                start.get_or_insert(measured);
+                ring.write(measured, &[1.0; 480]);
+                end = (clock + chunk as f64).round() as i64;
+            }
+            // Never re-synced: the last FT8 period is one gap-free capture.
+            assert!(ring.covers(end - 15 * 12_000, 15 * 12_000 - 500), "{ppm} ppm");
+            assert_eq!(Some(ring.continuous_from), start, "{ppm} ppm: re-synced");
+            // And the count still matches the clock within about 10 ms.
+            assert!((ring.write_pos - end).abs() <= 200, "{ppm} ppm: {} samples off", ring.write_pos - end);
+            assert!(ring.samples(end - 12_000, 11_000).iter().all(|x| *x == 1.0));
+        }
     }
 
     #[test]
