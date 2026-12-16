@@ -418,6 +418,9 @@ pub struct Inner {
     tx_slots: HashSet<i64>,
     pending: Vec<PendingTx>,
     sent_in_slot: HashMap<i64, (String, i32)>,
+    /// A contact the engine finished on their roger report, held until our RR73 to them goes out
+    /// (or they sign off), with when it was finished. See `hold_until_sent`.
+    unsent_log: Option<(QsoRecord, f64)>,
     last_follow: f64,
     disconnected_by_hand: bool,
     last_alert: HashMap<String, f64>,
@@ -547,6 +550,7 @@ impl Inner {
             tx_slots: HashSet::new(),
             pending: Vec::new(),
             sent_in_slot: HashMap::new(),
+            unsent_log: None,
             last_follow: 0.0,
             disconnected_by_hand: false,
             last_alert: HashMap::new(),
@@ -2381,6 +2385,7 @@ impl Inner {
         }
         let was_running = self.engine.running();
         let ctx = self.context();
+        self.log_on_signoff(&decodes);
         let events = self.engine.process(slot, &decodes, heard, &ctx, now);
         self.handle(events);
         self.phase = self.engine.phase().to_string();
@@ -2394,7 +2399,68 @@ impl Inner {
         }
     }
 
+    /// As WSJT-X: a contact finished on their roger report is logged when our RR73 goes out. Until
+    /// then they haven't had our roger, and a Halt, Stop or skipped transmission would leave a
+    /// contact in the log that they never completed. One finished on their RR73, RRR or 73 is
+    /// complete for both sides and is logged at once.
+    fn hold_until_sent(&mut self, q: QsoRecord) {
+        let now = qso_common::now();
+        self.expire_unsent_log(now);
+        let ours_to_finish = self.engine.target().is_some_and(|t| t.step == Step::Rr73 && Calls::same(&t.call, &q.call));
+        if !ours_to_finish {
+            self.log_qso(q);
+            return;
+        }
+        if let Some((old, _)) = self.unsent_log.take().filter(|(old, _)| !Calls::same(&old.call, &q.call)) {
+            self.log(format!("{} not logged: our RR73 never went out", old.call));
+        }
+        self.unsent_log = Some((q, now));
+    }
+
+    /// The held contact, once a transmission of our RR73 (or RRR, 73) to them starts on its band
+    /// and mode. A repeat of it finds nothing held, so the contact is logged once.
+    fn log_when_sent(&mut self, text: &str) {
+        let Some((q, _)) = &self.unsent_log else { return };
+        let words = Calls::tokens(text);
+        let to_them = words.first().is_some_and(|to| Calls::same(to, &q.call));
+        let signoff = words.last().is_some_and(|w| ["RR73", "RRR", "73"].contains(&w.as_str()));
+        if to_them && signoff && q.band == self.band() && q.mode == self.mode() {
+            self.log_held(qso_common::now());
+        }
+    }
+
+    /// Their RR73, RRR or 73 completes the held contact whether or not our RR73 went out.
+    fn log_on_signoff(&mut self, decodes: &[Decode]) {
+        let Some((q, _)) = &self.unsent_log else { return };
+        let me = &self.s.my_call;
+        let signed_off = decodes.iter().filter(|d| d.ap == 0 && d.band() == q.band && d.mode == q.mode).any(|d| {
+            QsoEngine::directed(&d.message).iter().any(|m| m.is_signoff() && Calls::same(&m.from, &q.call) && Calls::same(&m.to, me))
+        });
+        if signed_off {
+            self.log_held(qso_common::now());
+        }
+    }
+
+    fn log_held(&mut self, now: f64) {
+        if let Some((mut q, _)) = self.unsent_log.take() {
+            // The contact ends when our final message goes out (or theirs arrives), as WSJT-X logs it.
+            q.end = q.end.max(now);
+            self.log_qso(q);
+        }
+    }
+
+    /// The engine retries RR73 within its three-minute duplicate window. Past it, the contact
+    /// was never completed.
+    fn expire_unsent_log(&mut self, now: f64) {
+        if self.unsent_log.as_ref().is_some_and(|(_, at)| now - at > 180.0) {
+            if let Some((q, _)) = self.unsent_log.take() {
+                self.log(format!("{} not logged: our RR73 never went out", q.call));
+            }
+        }
+    }
+
     fn handle(&mut self, events: Vec<Event>) {
+        self.expire_unsent_log(qso_common::now());
         for e in events {
             match e {
                 Event::Info(s) => self.log(s),
@@ -2411,7 +2477,7 @@ impl Inner {
                     self.log(format!("Tx watchdog: no replies for {m} minutes, stopped"));
                     self.notice = Some(format!("Stopped after {m} minutes with no replies (Tx watchdog). Press Start to go again."));
                 }
-                Event::Logged(q) => self.log_qso(q),
+                Event::Logged(q) => self.hold_until_sent(q),
             }
         }
     }
@@ -3385,6 +3451,7 @@ impl Inner {
                 let _ = jobs.send(Box::new(move |me: &mut Inner| {
                     if me.radio.tx_generation() == tx_generation {
                         me.last_tx_at = Some(qso_common::now());
+                        me.log_when_sent(&text);
                         me.tx_text = text;
                         me.transmitting = true;
                     }
@@ -5980,6 +6047,120 @@ mod tests {
         if let Some(log) = &station.local_log {
             log.flush();
         }
+    }
+
+    /// Their message to us (K1ABC), as decoded in the current period, so a reply goes out next.
+    fn heard(me: &Inner, message: &str) -> Decode {
+        let m = me.mode();
+        Decode::new(m.slot(qso_common::now()), m, -5, 0.1, 1200, message, me.dial_hz())
+    }
+
+    /// Answers `d` as a double-click does, through the station's event handling.
+    fn answer(me: &mut Inner, d: &Decode) {
+        let ctx = me.context();
+        let events = me.engine.call_manually(d, &ctx, qso_common::now(), None);
+        me.handle(events);
+    }
+
+    #[test]
+    fn a_contact_finished_on_their_roger_is_logged_when_our_rr73_goes_out() {
+        if !in_simulated_child("core::tests::a_contact_finished_on_their_roger_is_logged_when_our_rr73_goes_out") {
+            return;
+        }
+        let (api, jobs) = simulated_station(|s| s.mode = "FT4".into());
+        let run_jobs = |until: f64| {
+            while qso_common::now() < until {
+                if let Ok(job) = jobs.recv_timeout(Duration::from_millis(20)) {
+                    job(&mut api.inner.lock().unwrap());
+                }
+            }
+        };
+        // Past PTT-on for the planned period: the transmission has keyed (or been cancelled) by then.
+        let keyed_by = |me: &Inner, slot: i64| me.mode().start_of_slot(slot) + me.mode().tx_start() + 0.5;
+
+        // Their R-report: we have everything, but they don't have our roger until RR73 goes out.
+        let until = {
+            let mut me = api.inner.lock().unwrap();
+            let d = heard(&me, "K1ABC W9XYZ R-05");
+            answer(&mut me, &d);
+            assert!(me.qsos.is_empty(), "logged before our RR73 was sent");
+            assert!(me.unsent_log.is_some());
+            let plan = me.engine.plan().cloned().unwrap();
+            assert!(plan.message.ends_with("RR73"), "{}", plan.message);
+            let slot = plan.slot;
+            me.schedule(plan);
+            // Halted before PTT: the RR73 never goes out, and nothing is logged.
+            me.halt_tx();
+            keyed_by(&me, slot)
+        };
+        run_jobs(until);
+        {
+            let me = api.inner.lock().unwrap();
+            assert!(me.qsos.is_empty(), "a halted RR73 was logged");
+            assert!(me.unsent_log.is_some(), "a retry must still be able to log it");
+        }
+
+        // They send R-report again; this time our RR73 keys and the contact is logged once.
+        let until = {
+            let mut me = api.inner.lock().unwrap();
+            let d = heard(&me, "K1ABC W9XYZ R-05");
+            answer(&mut me, &d);
+            let plan = me.engine.plan().cloned().unwrap();
+            let slot = plan.slot;
+            me.schedule(plan);
+            keyed_by(&me, slot)
+        };
+        run_jobs(until);
+        let mut me = api.inner.lock().unwrap();
+        assert_eq!(me.qsos.len(), 1, "{:?}", me.events.iter().map(|e| &e.text).collect::<Vec<_>>());
+        assert_eq!((me.qsos[0].call.as_str(), me.qsos[0].rcvd.as_str()), ("W9XYZ", "-05"));
+        assert!(me.unsent_log.is_none());
+        // A repeated RR73 (they asked again) logs nothing more.
+        me.log_when_sent("W9XYZ K1ABC RR73");
+        assert_eq!(me.qsos.len(), 1);
+        me.halt_tx();
+    }
+
+    #[test]
+    fn a_held_contact_completes_on_their_signoff_and_expires_unsent() {
+        if !in_simulated_child("core::tests::a_held_contact_completes_on_their_signoff_and_expires_unsent") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|_| {});
+        let mut me = api.inner.lock().unwrap();
+
+        // Held on their R-report; their 73 completes it even though our RR73 never went out.
+        let d = heard(&me, "K1ABC W9XYZ R-05");
+        answer(&mut me, &d);
+        assert!(me.qsos.is_empty());
+        me.log_when_sent("W9XYZ K1ABC R+02");
+        me.log_when_sent("N0CALL K1ABC RR73");
+        assert!(me.qsos.is_empty(), "only our sign-off to them logs it");
+        let signoff = heard(&me, "K1ABC W9XYZ 73");
+        me.log_on_signoff(std::slice::from_ref(&signoff));
+        assert_eq!(me.qsos.len(), 1);
+        assert_eq!(me.qsos[0].call, "W9XYZ");
+        me.halt_tx();
+
+        // Their RR73 after our R-report: complete for both sides, logged at once.
+        let d = heard(&me, "K1ABC N0CALL RR73");
+        answer(&mut me, &d);
+        assert_eq!(me.qsos.len(), 2);
+        assert_eq!(me.qsos[0].call, "N0CALL");
+        assert!(me.unsent_log.is_none());
+        me.halt_tx();
+
+        // Held and never sent: dropped after the engine's three-minute duplicate window.
+        let d = heard(&me, "K1ABC KA1XYZ R-11");
+        answer(&mut me, &d);
+        assert!(me.unsent_log.is_some());
+        me.halt_tx();
+        me.expire_unsent_log(qso_common::now() + 120.0);
+        assert!(me.unsent_log.is_some());
+        me.expire_unsent_log(qso_common::now() + 181.0);
+        assert!(me.unsent_log.is_none());
+        assert_eq!(me.qsos.len(), 2);
+        assert!(me.events.front().is_some_and(|e| e.text == "KA1XYZ not logged: our RR73 never went out"));
     }
 
     #[test]
