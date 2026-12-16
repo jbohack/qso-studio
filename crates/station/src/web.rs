@@ -451,7 +451,8 @@ impl WebServer {
         if req.method.is_empty() {
             self.send(&mut s, "400 Bad Request", "text/plain", b"Bad request\n", false, "no-store", None);
         } else if req.too_large {
-            self.send(&mut s, "413 Content Too Large", "text/plain", b"Too large\n", false, "no-store", None);
+            let (kind, body) = too_large(&req.path);
+            self.send(&mut s, "413 Content Too Large", kind, &body, false, "no-store", None);
         } else {
             self.respond(&mut s, &req);
         }
@@ -561,6 +562,17 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 fn unescape(s: &str) -> String {
     let plus = s.replace('+', " ");
     percent_encoding::percent_decode_str(&plus).decode_utf8_lossy().into_owned()
+}
+
+/// The answer to a body over 16 kB. Actions answer in JSON like every other action reply, so
+/// the page can show the message (a large certificate file, for instance).
+fn too_large(path: &str) -> (&'static str, Vec<u8>) {
+    if path == "/api/action" {
+        let out = serde_json::json!({"ok": false, "message": "That's too large to send (16 KB at most)."});
+        ("application/json", out.to_string().into_bytes())
+    } else {
+        ("text/plain", b"Too large\n".to_vec())
+    }
 }
 
 /// A complete request (head and, per Content-Length, body), or None if more is needed. A
@@ -720,6 +732,20 @@ pub fn addresses() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_actions_get_a_json_answer() {
+        let body = "x".repeat(20_000);
+        let raw = format!("POST /api/action HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let req = parse(raw.as_bytes()).unwrap();
+        assert!(req.too_large);
+        let (kind, out) = too_large(&req.path);
+        assert_eq!(kind, "application/json");
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["message"].as_str().unwrap().contains("too large"));
+        assert_eq!(too_large("/other").0, "text/plain");
+    }
 
     #[test]
     fn parses_requests() {
