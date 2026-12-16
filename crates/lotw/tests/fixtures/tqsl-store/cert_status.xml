@@ -1,0 +1,6 @@
+<CertStatus>
+  <Cert serial="1717">
+    <status>Expired</status>
+    <now>2020-01-01T00:00:00Z</now>
+  </Cert>
+</CertStatus>
