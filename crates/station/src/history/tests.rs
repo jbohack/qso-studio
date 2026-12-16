@@ -404,6 +404,23 @@ fn file_manager_files_leave_history_working() {
 }
 
 #[test]
+fn clearing_keeps_unknown_hidden_files() {
+    let path = dir("hidden-backup");
+    let history = path.join("history-v1");
+    fs::create_dir_all(&history).unwrap();
+    let backup = history.join(".backup");
+    fs::write(&backup, b"backup").unwrap();
+    let mut disk = store::Disk::new(path.clone());
+    assert!(disk.clear().is_err());
+    assert_eq!(fs::read(&backup).unwrap(), b"backup");
+    drop(disk);
+    fs::remove_file(backup).unwrap();
+    fs::remove_dir(history).unwrap();
+    fs::remove_file(path.join("history-v1.lock")).unwrap();
+    fs::remove_dir(path).unwrap();
+}
+
+#[test]
 fn unreadable_shards_are_preserved() {
     let path = dir("unreadable");
     let history = path.join("history-v1");

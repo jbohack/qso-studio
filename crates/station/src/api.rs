@@ -8,6 +8,7 @@ use crate::{files, fmt, sound};
 use qso_audio::{AudioDevices, DeviceInfo, RxState};
 use qso_common::{Bands, Calls, CqInfo, FtxMode, Geo};
 use qso_ftx::OpMode;
+use qso_radio::rig::hamlib::{self, PortType};
 use qso_radio::{PttMethod, RigKind, State as RadioState};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -36,6 +37,9 @@ struct Devices {
     ports: Vec<Value>,
     inputs: Vec<Value>,
     outputs: Vec<DeviceInfo>,
+    hamlib_found: bool,
+    hamlib_models: Vec<Value>,
+    hamlib_port: Option<(u32, PortType)>,
 }
 
 impl Devices {
@@ -47,17 +51,20 @@ impl Devices {
             let me = inner.lock().unwrap_or_else(|e| e.into_inner());
             (me.s.rig_type, me.s.hamlib_model)
         };
-        if kind.is_hamlib() {
-            // Both are kept once read, so Settings finds them waiting under the lock.
-            qso_radio::rig::hamlib::models();
-            if model > 0 {
-                qso_radio::rig::hamlib::port_type(model);
-            }
-        }
+        let hamlib_found = kind.is_hamlib() && hamlib::find_rigctld().is_some();
+        let hamlib_models = if hamlib_found && kind == RigKind::Hamlib {
+            hamlib::models().into_iter().map(|m| json!({"id": m.id.to_string(), "label": m.display()})).collect()
+        } else {
+            Vec::new()
+        };
+        let hamlib_port = (hamlib_found && kind == RigKind::Hamlib && model > 0).then(|| (model, hamlib::port_type(model)));
         Devices {
             ports: qso_radio::ports::port_infos().into_iter().map(|p| json!({"id": p.name, "label": p.label})).collect(),
             inputs: AudioDevices::inputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
             outputs: outputs_for_settings(),
+            hamlib_found,
+            hamlib_models,
+            hamlib_port,
         }
     }
 }
@@ -827,32 +834,25 @@ impl Inner {
     // MARK: Settings
 
     /// Settings' radio section: what's chosen, and what there is to choose from.
-    fn web_radio(&self, text: String, ports: Vec<Value>) -> Value {
-        use qso_radio::rig::hamlib::{self, PortType};
+    fn web_radio(&self, text: String, ports: Vec<Value>, found: &Devices) -> Value {
         let kind = self.s.rig_type;
-        let hamlib_found = !files::simulate() && kind.is_hamlib() && hamlib::find_rigctld().is_some();
+        let port = found.hamlib_port.filter(|(model, _)| *model == self.s.hamlib_model).map_or(PortType::Serial, |(_, port)| port);
         // Only what this type needs is offered: the serial port, rigctld's address, or both.
         let (serial, address) = match kind {
             RigKind::Rigctld => (false, true),
-            RigKind::Hamlib if files::simulate() || self.s.hamlib_model == 0 => (true, false),
-            RigKind::Hamlib => match hamlib::port_type(self.s.hamlib_model) {
+            RigKind::Hamlib => match port {
                 PortType::Serial => (true, false),
                 PortType::Network => (false, true),
                 PortType::Other => (false, false),
             },
             _ => (true, false),
         };
-        let models: Vec<Value> = if !files::simulate() && kind == RigKind::Hamlib {
-            hamlib::models().into_iter().map(|m| json!({"id": m.id.to_string(), "label": m.display()})).collect()
-        } else {
-            Vec::new()
-        };
         json!({
             "connected": self.radio_connected(), "text": text,
             "kind": kind.name(), "fx4cr": self.fx4cr_profile(), "kinds": RIG_TYPES.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(),
             "serial": serial, "port": self.s.serial_port, "baud": self.s.baud, "bauds": BAUDS, "ports": ports, "portHint": port_hint(),
             "civ": self.s.civ_address,
-            "hamlibFound": hamlib_found, "hamlibModel": if self.s.hamlib_model == 0 { String::new() } else { self.s.hamlib_model.to_string() }, "hamlibModels": models,
+            "hamlibFound": kind.is_hamlib() && found.hamlib_found, "hamlibModel": if self.s.hamlib_model == 0 { String::new() } else { self.s.hamlib_model.to_string() }, "hamlibModels": if kind == RigKind::Hamlib { found.hamlib_models.as_slice() } else { &[] },
             "address": address, "rigAddress": self.s.rig_address,
             "addressHint": if kind == RigKind::Rigctld { "127.0.0.1:4532" } else { "127.0.0.1:12345" },
             "ptt": self.s.ptt_method.name(), "pttPort": self.s.ptt_port,
@@ -931,7 +931,7 @@ impl Inner {
             "wsjtxFound": local && !simulated && qso_common::paths::wsjtx_ini().exists(),
             "station": {"call": if self.s.privacy_mode { self.shown_call() } else { self.s.my_call.clone() },
                         "grid": if self.s.privacy_mode { self.shown_grid() } else { self.s.my_grid.clone() }},
-            "radio": if local { self.web_radio(radio_text, ports) } else { json!({"text": radio_text}) },
+            "radio": if local { self.web_radio(radio_text, ports, found) } else { json!({"text": radio_text}) },
             "audio": {"in": local.then_some(&self.s.audio_in), "right": self.s.in_right, "out": local.then_some(&self.s.audio_out), "attenuation": self.s.attenuation,
                       "txDelay": self.s.tx_delay, "inputs": inputs, "outputs": outputs,
                       "sounds": local.then(|| sound_settings(devices, &self.s.sound_output, &self.s.audio_out))},

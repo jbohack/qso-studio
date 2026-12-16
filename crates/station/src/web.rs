@@ -587,7 +587,9 @@ fn write_by(s: &mut TcpStream, mut data: &[u8], deadline: Instant) -> std::io::R
             return Err(Error::new(ErrorKind::TimedOut, "response not taken in time"));
         }
         s.set_write_timeout(Some(left.min(Duration::from_secs(10))))?;
-        match s.write(data) {
+        // Large blocking sends can spend the timeout transferring several buffers before
+        // returning. Recheck the deadline at bounded intervals, even with large log downloads.
+        match s.write(&data[..data.len().min(64 << 10)]) {
             Ok(0) => return Err(Error::from(ErrorKind::WriteZero)),
             Ok(n) => data = &data[n..],
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -1095,12 +1097,30 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut s, _) = listener.accept().unwrap();
-        // Far more than the socket buffers hold, and the client never reads.
+        #[cfg(windows)]
+        {
+            use std::mem::size_of;
+            use std::os::windows::io::AsRawSocket;
+            use std::ptr::from_ref;
+            use windows_sys::Win32::Networking::WinSock as ws;
+
+            // Winsock can queue a large single send on an automatically sized loopback socket.
+            // Set explicit buffer sizes so the test reliably reaches a blocked write.
+            let size: i32 = 4096;
+            for (stream, opt) in [(&s, ws::SO_SNDBUF), (&client, ws::SO_RCVBUF)] {
+                // SAFETY: the stream owns a live socket and size is a correctly sized option value.
+                let status = unsafe {
+                    ws::setsockopt(stream.as_raw_socket() as _, ws::SOL_SOCKET, opt, from_ref(&size).cast(), size_of::<i32>() as i32)
+                };
+                assert_ne!(status, ws::SOCKET_ERROR, "{}", std::io::Error::last_os_error());
+            }
+        }
+        // More than the socket buffers hold, and the client never reads.
         let body = vec![b'x'; 64 << 20];
         let t0 = Instant::now();
         let result = write_by(&mut s, &body, Instant::now() + Duration::from_millis(300));
         let took = t0.elapsed();
-        assert!(result.is_err());
+        assert!(result.is_err(), "write succeeded in {took:?}");
         assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(3), "{took:?}");
         drop(client);
     }

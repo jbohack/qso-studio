@@ -32,6 +32,10 @@ pub fn log_path() -> PathBuf {
 
 /// Replace a station file only after all new contents have been written.
 pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_staged(path, contents, |tmp| fs::rename(tmp, path))
+}
+
+fn write_staged(path: &Path, contents: &[u8], publish: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -41,10 +45,8 @@ pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let written = file.write_all(contents).and_then(|()| file.sync_all());
     drop(file);
-    let result = written.and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
+    let result = written.and_then(|()| publish(&tmp));
+    let _ = fs::remove_file(&tmp);
     result
 }
 
@@ -341,10 +343,16 @@ pub fn lotw_users() -> HashSet<String> {
 /// already); otherwise the number of QSOs copied.
 pub fn import_wsjtx_log() -> io::Result<Option<usize>> {
     let own = log_path();
-    if !own.symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        return Ok(None);
+    match own.symlink_metadata() {
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    let Ok(data) = fs::read(paths::wsjtx_log()) else { return Ok(None) };
+    let data = match fs::read(paths::wsjtx_log()) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     seed_log(&own, &data)
 }
 
@@ -362,31 +370,32 @@ fn seed_log(own: &Path, data: &[u8]) -> io::Result<Option<usize>> {
     let mut contents = qso_common::adif::HEADER.as_bytes().to_vec();
     contents.extend_from_slice(body);
 
-    let tmp = own.with_extension(format!("{}.seed.tmp", std::process::id()));
-    let written = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(&contents).and_then(|()| f.sync_all()));
-    // A hard link publishes the finished copy and, unlike a rename, fails if a log is there.
-    let linked = written.and_then(|()| fs::hard_link(&tmp, own));
-    let _ = fs::remove_file(&tmp);
-    match linked {
+    match write_staged(own, &contents, |tmp| publish_new_log(tmp, own)) {
         Ok(()) => Ok(Some(n)),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-        Err(e) if own.symlink_metadata().is_ok() => Err(e),
-        // A folder without hard links: write in place, and remove a copy that didn't finish.
-        Err(_) => {
-            let mut out = OpenOptions::new().write(true).create_new(true).open(own)?;
-            if let Err(e) = out.write_all(&contents).and_then(|()| out.sync_all()) {
-                drop(out);
-                let _ = fs::remove_file(own);
-                return Err(e);
-            }
-            Ok(Some(n))
-        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && own.symlink_metadata().is_ok() => Ok(None),
+        Err(e) => Err(e),
     }
+}
+
+#[cfg(windows)]
+fn publish_new_log(staged: &Path, own: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    let staged: Vec<u16> = staged.as_os_str().encode_wide().chain(Some(0)).collect();
+    let own: Vec<u16> = own.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: both pointers reference live, NUL-terminated paths. MoveFileW fails if the
+    // destination exists and works on Windows filesystems that do not support hard links.
+    if unsafe { MoveFileW(staged.as_ptr(), own.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new_log(staged: &Path, own: &Path) -> io::Result<()> {
+    // Publish without the replacement behavior of rename.
+    fs::hard_link(staged, own)
 }
 
 #[cfg(test)]
@@ -398,16 +407,15 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let own = dir.join("log.adi");
         // A Latin-1 comment (not UTF-8): its length counts bytes, which must survive the copy.
-        let mut wsjtx = b"WSJT-X ADIF Export<EOH>\r\n<call:5>K1ABC <comment:4>Jos\xe9 <eor>\n".to_vec();
-        wsjtx.extend_from_slice(b"<call:5>W9XYZ <eor>\n");
-        assert_eq!(seed_log(&own, &wsjtx).unwrap(), Some(2));
+        let wsjtx = b"WSJT-X ADIF Export<EOH>\r\n<call:5>K1ABC <comment:4>caf\xe9 <eor>\n<call:6>KD0TST <eor>\n";
+        assert_eq!(seed_log(&own, wsjtx).unwrap(), Some(2));
         let copy = fs::read(&own).unwrap();
         assert!(copy.starts_with(qso_common::adif::HEADER.as_bytes()));
-        assert!(copy.ends_with(b"<call:5>K1ABC <comment:4>Jos\xe9 <eor>\n<call:5>W9XYZ <eor>\n"));
+        assert!(copy.ends_with(b"<call:5>K1ABC <comment:4>caf\xe9 <eor>\n<call:6>KD0TST <eor>\n"));
         let records = qso_common::adif::records(&own);
-        assert_eq!(records.iter().map(|r| r["call"].as_str()).collect::<Vec<_>>(), ["K1ABC", "W9XYZ"]);
+        assert_eq!(records.iter().map(|r| r["call"].as_str()).collect::<Vec<_>>(), ["K1ABC", "KD0TST"]);
         // A log already there is kept as it is, and no staging file is left behind.
-        assert_eq!(seed_log(&own, b"<call:5>N0CAL <eor>\n").unwrap(), None);
+        assert_eq!(seed_log(&own, b"<call:5>K1ABC <eor>\n").unwrap(), None);
         assert_eq!(fs::read(&own).unwrap(), copy);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();

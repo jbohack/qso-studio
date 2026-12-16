@@ -341,7 +341,7 @@ impl Disk {
     /// Files a file manager leaves in any folder it shows (.DS_Store, Thumbs.db). They aren't
     /// history, and refusing them would turn history off the first time someone looks.
     fn is_system_file(name: &str) -> bool {
-        name.starts_with('.') || name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini")
+        name == ".DS_Store" || name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini")
     }
 
     fn shards(dir: &Path) -> io::Result<BTreeMap<i64, u64>> {
@@ -355,11 +355,11 @@ impl Disk {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name();
-            if name.to_str().is_some_and(Self::is_system_file) {
-                continue;
-            }
             if !entry.file_type()?.is_file() {
                 return Err(io::Error::other("Invalid history shard file"));
+            }
+            if name.to_str().is_some_and(Self::is_system_file) {
+                continue;
             }
             // A crash during replacement can leave an uncommitted staging file behind. The
             // authoritative day shard is intact, and that lost update stays a coverage gap.
