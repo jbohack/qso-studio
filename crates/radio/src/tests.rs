@@ -306,6 +306,15 @@ fn split_skipped_without_a_known_dial() {
 }
 
 #[test]
+fn split_dial_write_failure_does_not_key() {
+    let r = ready();
+    r.mock.state().fail_writes.push("FA014075000;");
+    r.radio.key_line(true, 16.0, 1000);
+    assert!(!r.radio.transmitting());
+    assert!(!r.mock.commands().iter().any(|c| c == "TX1;"));
+}
+
+#[test]
 fn split_move_not_followed_stops_the_transmission() {
     let r = ready();
     r.mock.state().ignore_fa = true;
@@ -789,6 +798,7 @@ mod protocols {
     /// A radio's state as the protocol mocks keep it.
     #[derive(Default)]
     struct Sim {
+        missed_ptt_replies: u32,
         dial: u64,
         tx: bool,
         data: bool,
@@ -843,8 +853,7 @@ mod protocols {
         wait_for("dial", 3.0, || r.dial_hz() == sim.lock().unwrap().dial && r.split_ready());
     }
 
-    /// An IC-7300 whose first `lose` "PTT off" frames never reach it (a collision on the bus), and
-    /// which can be keyed by its own mic (`mic`). It reports its transmit state truthfully.
+    /// An IC-7300 that can miss a limited number of PTT-off frames or PTT queries.
     fn lossy_ic7300(sim: Arc<Mutex<Sim>>, lose: Arc<Mutex<u32>>) -> ByteRadio {
         ByteRadio::new(move |cmd| {
             let mut s = sim.lock().unwrap();
@@ -852,6 +861,11 @@ mod protocols {
             let reply: Vec<u8> = match body {
                 [0x19, 0x00] => vec![0x19, 0x00, 0x94],
                 [0x03] => [vec![0x03], crate::rig::icom::freq_bcd(s.dial)].concat(),
+                [0x05, f @ ..] => {
+                    assert!(!s.tx, "split dial changed while still keyed");
+                    s.dial = crate::rig::icom::bcd_le(f);
+                    vec![0xFB]
+                }
                 [0x1C, 0x00, 0] if *lose.lock().unwrap() > 0 => {
                     *lose.lock().unwrap() -= 1;
                     return Vec::new(); // never heard
@@ -859,6 +873,10 @@ mod protocols {
                 [0x1C, 0x00, on] => {
                     s.tx = *on == 1;
                     vec![0xFB]
+                }
+                [0x1C, 0x00] if s.missed_ptt_replies > 0 => {
+                    s.missed_ptt_replies -= 1;
+                    return Vec::new();
                 }
                 [0x1C, 0x00] => vec![0x1C, 0x00, s.tx as u8],
                 [0x26, ..] => vec![0xFB],
@@ -893,6 +911,46 @@ mod protocols {
         assert!(sim.lock().unwrap().tx, "the first off frame was lost");
         wait_for("sent again and confirmed", 2.0, || !sim.lock().unwrap().tx);
         assert_eq!(off_frames(&rig), 3, "one frame, two repeats at most");
+    }
+
+    #[test]
+    fn icom_disconnect_confirms_unkey_before_closing() {
+        for stop_first in [false, true] {
+            let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+            let lose = Arc::new(Mutex::new(0));
+            let rig = lossy_ic7300(sim.clone(), lose.clone());
+            let r = radio();
+            r.connect_link_as(RigKind::Icom, "/dev/cu.usbserial-IC", 19_200, rig.link());
+            connected(&r, &sim);
+            wait_for("settled", 3.0, || off_frames(&rig) >= 1);
+            r.key_line(true, 16.0, 1000);
+            assert!(sim.lock().unwrap().tx);
+            assert_eq!(sim.lock().unwrap().dial, 14_075_000);
+            *lose.lock().unwrap() = if stop_first { 2 } else { 1 };
+            if stop_first {
+                r.key_line(false, 0.0, 0);
+            }
+            r.disconnect_with_completion().recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(sim.lock().unwrap().dial, 14_074_000);
+            assert!(!sim.lock().unwrap().tx, "disconnect left PTT on (stop_first={stop_first})");
+        }
+    }
+
+    #[test]
+    fn icom_missing_ptt_reply_does_not_abandon_unkey() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let lose = Arc::new(Mutex::new(0));
+        let rig = lossy_ic7300(sim.clone(), lose.clone());
+        let r = radio();
+        r.connect_link_as(RigKind::Icom, "/dev/cu.usbserial-IC", 19_200, rig.link());
+        connected(&r, &sim);
+        wait_for("settled", 3.0, || off_frames(&rig) >= 1);
+        r.key_line(true, 16.0, 0);
+        sim.lock().unwrap().missed_ptt_replies = 1;
+        *lose.lock().unwrap() = 1;
+        r.key_line(false, 0.0, 0);
+        assert!(sim.lock().unwrap().tx);
+        wait_for("release after a lost readback", 3.0, || !sim.lock().unwrap().tx);
     }
 
     #[test]
@@ -1132,7 +1190,7 @@ mod protocols {
     fn exact_frame_requires_current_readback_and_rejects_a_late_key() {
         let dial = 14_084_000;
         for (refuse_move, late) in [(true, false), (false, true), (false, false)] {
-            let sim = Arc::new(Mutex::new(Sim { dial, data: true, tx: false }));
+            let sim = Arc::new(Mutex::new(Sim { dial, data: true, tx: false, ..Sim::default() }));
             let rig = fx4cr(sim.clone(), refuse_move);
             let r = radio();
             r.connect_link_as(RigKind::Fx4cr, "COM7", 115_200, rig.link());
@@ -1158,7 +1216,7 @@ mod protocols {
     #[test]
     fn fx4cr_receive_only_cancels_pending_dial_checks() {
         let dial = 14_074_000;
-        let sim = Arc::new(Mutex::new(Sim { dial, data: true, tx: false }));
+        let sim = Arc::new(Mutex::new(Sim { dial, data: true, tx: false, ..Sim::default() }));
         let rig = fx4cr(sim.clone(), false);
         let r = radio();
         r.connect_link_as(RigKind::Fx4cr, "COM7", 115_200, rig.link());
@@ -1180,7 +1238,7 @@ mod protocols {
 
     #[test]
     fn fx4cr_refused_split_and_stale_tickets_cannot_key() {
-        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, data: true, tx: false }));
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, data: true, tx: false, ..Sim::default() }));
         let rig = fx4cr(sim.clone(), true);
         let r = radio();
         r.connect_link("COM7", 115_200, rig.link());
@@ -1197,7 +1255,7 @@ mod protocols {
 
     #[test]
     fn fx4cr_rejects_a_failed_band_change_and_pending_work_on_shutdown() {
-        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, data: true, tx: false }));
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, data: true, tx: false, ..Sim::default() }));
         let rig = fx4cr(sim.clone(), true);
         let r = radio();
         r.connect_link_as(RigKind::Kenwood, "COM7", 115_200, rig.link());

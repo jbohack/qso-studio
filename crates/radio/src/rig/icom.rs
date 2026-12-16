@@ -80,7 +80,7 @@ impl Icom {
         let (addr, want) = (self.addr, body[..strip].to_vec());
         for _ in 0..2 {
             let w = want.clone();
-            let done = move |buf: &[u8]| reply(buf, Some(addr), &w).is_some();
+            let done = move |buf: &[u8]| reply(buf, Some(addr), &w).is_some() || collided(buf);
             let out = p.ask(&self.frame(body), WAIT, &done)?;
             match reply(&out, Some(self.addr), &body[..strip]) {
                 Some(Answer::Data(d)) => return Some(d),
@@ -97,7 +97,7 @@ impl Icom {
     fn set(&self, p: &mut dyn Port, body: &[u8]) -> bool {
         let addr = self.addr;
         for _ in 0..2 {
-            let done = move |buf: &[u8]| matches!(reply(buf, Some(addr), &[]), Some(Answer::Ack | Answer::Nak));
+            let done = move |buf: &[u8]| matches!(reply(buf, Some(addr), &[]), Some(Answer::Ack | Answer::Nak)) || collided(buf);
             let Some(out) = p.ask(&self.frame(body), WAIT, &done) else { return false };
             match reply(&out, Some(self.addr), &[]) {
                 Some(a) => return a == Answer::Ack,
@@ -154,7 +154,11 @@ fn reply_from(buf: &[u8], from: Option<u8>, cmd: &[u8]) -> Option<(Answer, u8)> 
         while s < buf.len() && buf[s] == 0xFE {
             s += 1;
         }
-        let len = buf[s..].iter().position(|&b| b == 0xFD)?;
+        let len = buf[s..].iter().position(|&b| matches!(b, 0xFD | JAM))?;
+        if buf[s + len] == JAM {
+            i = s + len + 1;
+            continue;
+        }
         let f = &buf[s..s + len];
         i = s + len + 1;
         if f.len() < 3 || f[0] != ME || f[1] == ME || from.is_some_and(|a| a != f[1]) {
@@ -426,6 +430,8 @@ pub(crate) mod tests {
         let i = Icom::new(0x94);
         assert_eq!(i.read_freq(&mut p), Some(14_074_000));
         assert_eq!(p.sent.iter().filter(|c| c[4] == 0x03).count(), 2);
+        // Even a frame with the right command and leading data isn't usable if jammed.
+        assert_eq!(reply(&[0xFE, 0xFE, ME, 0x94, 0x1C, 0, 0, JAM, 0xFD], Some(0x94), &[0x1C, 0]), None);
         // Not an endless loop: asked again once, then given up on.
         let mut p = Scripted::new(|_| vec![0xFC, 0xFC]);
         assert_eq!(i.read_freq(&mut p), None);
