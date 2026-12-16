@@ -620,6 +620,8 @@ leaves the power setting alone and omits this imprecise value from the display a
 - **The computer stays awake** while QSO Studio is open (the display can still turn off), and on
   macOS starting QSO Studio wakes it fully. Sleep suspends USB, which stops the radio's audio.
   Closing a laptop's lid still sleeps it (on a Mac, unless it's on power with an external display).
+- **Tx level** (Settings > Audio) adjusts transmit audio. Move left for more attenuation, up to
+  30 dB, or right toward **Full** (0 dB attenuation).
 - **Audio watchdog:** if receive audio stops, QSO Studio tries to reopen it every 10 s and
   reports recovery in Activity. If the transmit output disappears while a transmission is
   queued or active, QSO Studio cancels playback and attempts to release PTT. Check the selected

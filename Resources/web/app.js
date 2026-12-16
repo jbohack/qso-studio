@@ -42,17 +42,18 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const pref = (k, d) => { const v = localStorage.getItem("qs." + k); return v == null ? d : JSON.parse(v); };
 const setPref = (k, v) => localStorage.setItem("qs." + k, JSON.stringify(v));
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-/** Swap a container's children and put the keyboard focus back on the same control (by position),
- *  so a re-render after Space or Enter doesn't drop it to the page. */
-const FOCUSABLE = "button, input, select, textarea, summary, a[href]";
+// Only controls with a stable identity can recover focus after their container is replaced.
 function swap(el, kids) {
   const active = document.activeElement;
-  const at = active && active !== document.body && el.contains(active) ? [...el.querySelectorAll(FOCUSABLE)].indexOf(active) : -1;
+  const key = el.contains(active) ? active.dataset.focusKey : null;
   el.replaceChildren(...kids);
-  if (at < 0) return;
-  // A stepper that just hit its limit is disabled now: move to its other button instead of the page.
-  const now = el.querySelectorAll(FOCUSABLE)[at];
-  const target = now && !now.disabled ? now : [now?.nextElementSibling, now?.previousElementSibling].find((n) => n && n.matches(FOCUSABLE) && !n.disabled);
+  if (key == null) return;
+  const matches = [...el.querySelectorAll("[data-focus-key]")].filter((control) => control.dataset.focusKey === key);
+  if (matches.length !== 1) return;
+  const control = matches[0];
+  // At a stepper limit, move to the other button in the same stepper.
+  const target = !control.matches(":disabled") ? control : control.parentElement.matches(".stepper")
+    ? control.parentElement.querySelector(":scope > button:enabled") : null;
   target?.focus({ preventScroll: true });
 }
 
@@ -60,7 +61,7 @@ function swap(el, kids) {
 function fill(el, sig, build) {
   if (el._sig === sig) return false;
   el._sig = sig;
-  swap(el, [].concat(build()).filter(Boolean));
+  el.replaceChildren(...[].concat(build()).filter(Boolean));
   return true;
 }
 
@@ -615,7 +616,8 @@ function segment(el, items, current, onPick, disabled, label) {
   if (el._sig !== sig) {
     el._sig = sig;
     swap(el, items.map(([v, label, title]) => h("button", {
-      class: v === current ? "on" : "", "aria-pressed": String(v === current), title, disabled, onclick: () => v !== current && onPick(v),
+      class: v === current ? "on" : "", "aria-pressed": String(v === current), "data-focus-key": JSON.stringify(v),
+      title, disabled, onclick: () => v !== current && onPick(v),
     }, label)));
   }
 }
@@ -4308,10 +4310,18 @@ async function loadSettings() {
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
   // The visible label also names the field, so a screen reader announces "Grid, edit text".
   let rowSeq = 0;
-  const row = (label, control, small) => {
+  const row = (label, control, small, focusKey = label) => {
     const id = `setLab${++rowSeq}`;
-    const field = control?.matches?.("input, select, textarea") ? control : control?.querySelector?.("input, select, textarea");
-    if (field && !field.hasAttribute("aria-label") && !field.hasAttribute("aria-labelledby")) field.setAttribute("aria-labelledby", id);
+    const focusable = "button, input, select, textarea, a[href]";
+    const controls = control?.matches?.(focusable) ? [control] : (control?.querySelectorAll?.(focusable) ?? []);
+    for (const item of controls) {
+      const name = item.getAttribute("aria-label") || item.getAttribute("href")
+        || (item.tagName === "BUTTON" ? item.textContent : item.getAttribute("type"));
+      item.dataset.focusKey = JSON.stringify([typeof focusKey === "string" ? focusKey : focusKey?.textContent, item.tagName, name]);
+      if (item.matches("input, select, textarea") && !item.hasAttribute("aria-label") && !item.hasAttribute("aria-labelledby")) {
+        item.setAttribute("aria-labelledby", id);
+      }
+    }
     return h("div", { class: "set-row" }, h("div", { class: "lab", id }, label, small ? h("small", { text: small }) : null), control);
   };
   const ro = (label, value) => row(label, h("span", { class: "val", text: value || "—" }));
@@ -4381,7 +4391,7 @@ async function loadSettings() {
       return section("Radio", [
         row(r.text, r.connected
           ? h("button", { class: "btn small", onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
-          : h("button", { class: "btn small primary", disabled: (!can && S.scout?.phase !== "checkDial") || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
+          : h("button", { class: "btn small primary", disabled: (!can && S.scout?.phase !== "checkDial") || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect"), null, "Radio connection"),
         row("Radio type", pick("rigType", r.kind, r.kinds, "")),
         ...(r.kind === "hamlib" ? [r.hamlibFound
           ? row("Model", pick("hamlibModel", r.hamlibModel, r.hamlibModels, "Choose your radio's model"))
@@ -4516,7 +4526,7 @@ async function loadSettings() {
           h("a", { class: "btn small" + (pending > 0 ? " primary" : ""), href: "https://logbook.qrz.com/", target: "_blank", rel: "noopener noreferrer",
             title: "Open your QRZ logbook, then Settings › LoTW Settings › Import", onclick: imported, onauxclick: (e) => e.button === 1 && imported() }, "Import on QRZ"),
           h("button", { class: "btn small", disabled: busy, onclick: () => qrz("qrzCheck") }, busy ? "Checking…" : "Check LoTW")),
-          "Since your last QRZ import"),
+          "Since your last QRZ import", "QRZ import and check"),
         // LoTW opened in 2003. The minimum also keeps a year typed digit by digit (0002, 0020,
         // 0201) from being sent before it's finished.
         row("Last QRZ import", h("input", { type: "date", value: since.slice(0, 10), min: "2003-01-01", max: new Date().toISOString().slice(0, 10),
