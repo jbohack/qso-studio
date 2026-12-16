@@ -487,6 +487,10 @@ period's median time offset (DT), orange beyond ±0.5 s and red beyond ±1 s.
 median SNR and a map coloured by SNR. **Both ways** compares reports with your own decodes.
 QSO Studio queries [PSK Reporter](https://pskreporter.info) every five minutes while the page
 is open or you've transmitted in the past hour. It sends your call sign. Reports lag 5–10 minutes.
+After a busy or rate-limit response, QSO Studio waits 15 minutes before trying again.
+
+**Space Weather** updates NOAA feeds every 15 minutes and requests HamQSL data at most once
+per hour. Manual refresh follows the same HamQSL limit.
 
 CQs Now, Band Activity and the Call Roster share a call sign filter. Type part of a call
 (`K1ABC`, `VK` or `/P`) to see matches, including stations being called. The filter resets

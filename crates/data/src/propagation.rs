@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // MARK: - Status colours (fixed; always shown with an icon and a word)
 
@@ -145,12 +145,7 @@ const XRAY_URL: &str = "https://services.swpc.noaa.gov/json/goes/primary/xrays-1
 const REFRESH: Duration = Duration::from_secs(15 * 60);
 /// HamQSL's numbers change a few times a day and its operator asks clients not to poll it often:
 /// the NOAA feeds are refreshed every cycle, HamQSL at most this often.
-const HAMQSL_MIN_INTERVAL: f64 = 3600.0;
-
-/// Whether HamQSL may be asked again (`last` is when it last answered).
-fn hamqsl_due(last: Option<f64>, now: f64) -> bool {
-    last.is_none_or(|t| now - t >= HAMQSL_MIN_INTERVAL || now < t)
-}
+const HAMQSL_MIN_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Space weather from two public feeds (no account, nothing about you is sent):
 /// - N0NBH / HamQSL: current indices and band-condition estimates,
@@ -160,8 +155,8 @@ pub struct SpaceWeather {
     version: AtomicU64,
     started: AtomicBool,
     background_paused: AtomicBool,
-    /// When HamQSL last answered with usable data.
-    hamqsl_at: Mutex<Option<f64>>,
+    /// Start time and success of the last HamQSL request.
+    hamqsl_attempt: Mutex<Option<(Instant, bool)>>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -172,7 +167,7 @@ impl Default for SpaceWeather {
             version: AtomicU64::new(0),
             started: AtomicBool::new(false),
             background_paused: AtomicBool::new(false),
-            hamqsl_at: Mutex::new(None),
+            hamqsl_attempt: Mutex::new(None),
             on_change: Mutex::new(None),
         }
     }
@@ -236,7 +231,7 @@ impl SpaceWeather {
             .ok();
     }
 
-    /// Fetches everything again, in the background (unless a fetch is already under way).
+    /// Fetches NOAA and, if due, HamQSL in the background.
     pub fn refresh(self: &Arc<Self>) {
         {
             let mut st = self.state.lock().unwrap();
@@ -253,17 +248,27 @@ impl SpaceWeather {
         }
     }
 
+    // Called only by the active refresh. Keep the previous outcome for intervening NOAA updates.
+    fn refresh_hamqsl(&self, now: Instant, fetch: impl FnOnce() -> Option<Current>) -> bool {
+        let last = *self.hamqsl_attempt.lock().unwrap();
+        if let Some((at, succeeded)) = last {
+            if now.duration_since(at) < HAMQSL_MIN_INTERVAL {
+                return succeeded;
+            }
+        }
+        let current = fetch();
+        let succeeded = current.is_some();
+        *self.hamqsl_attempt.lock().unwrap() = Some((now, succeeded));
+        if let Some(current) = current {
+            self.update(|s| s.current = current);
+        }
+        succeeded
+    }
+
     fn fetch_all(&self) {
         let mut problems: Vec<&str> = Vec::new();
-        let hamqsl_last = *self.hamqsl_at.lock().unwrap();
-        if hamqsl_due(hamqsl_last, qso_common::now()) {
-            match fetch_hamqsl() {
-                Some(c) => {
-                    *self.hamqsl_at.lock().unwrap() = Some(qso_common::now());
-                    self.update(|s| s.current = c);
-                }
-                None => problems.push("hamqsl.com"),
-            }
+        if !self.refresh_hamqsl(Instant::now(), fetch_hamqsl) {
+            problems.push("hamqsl.com");
         }
         match get(KP_URL).and_then(|b| parse_kp(&b)) {
             Some(v) => self.update(|s| s.kp = v),
@@ -582,11 +587,14 @@ mod tests {
 </solar>"#;
 
     #[test]
-    fn hamqsl_is_not_asked_more_than_hourly() {
-        assert!(hamqsl_due(None, 1000.0));
-        assert!(!hamqsl_due(Some(1000.0), 1000.0 + 900.0));
-        assert!(hamqsl_due(Some(1000.0), 1000.0 + 3600.0));
-        assert!(hamqsl_due(Some(5000.0), 1000.0)); // the clock went back
+    fn hamqsl_waits_an_hour_after_success_or_failure() {
+        let weather = SpaceWeather::new();
+        let start = Instant::now();
+        assert!(!weather.refresh_hamqsl(start, || None));
+        assert!(!weather.refresh_hamqsl(start + REFRESH, || panic!("retried after failure")));
+        let next = start + HAMQSL_MIN_INTERVAL;
+        assert!(weather.refresh_hamqsl(next, || parse_hamqsl(HAMQSL.as_bytes())));
+        assert!(weather.refresh_hamqsl(next + REFRESH, || panic!("retried after success")));
     }
 
     #[test]

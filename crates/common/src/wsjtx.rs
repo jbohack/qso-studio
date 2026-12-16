@@ -124,9 +124,7 @@ impl WsjtxSettings {
         Self::parse(&text)
     }
 
-    /// Whether WSJT-X.ini really had a usable value for this field ("baud", "tx_freq", "tx_delay",
-    /// "attenuation", "tx_first", "in_right"). Fields it didn't have keep the operator's own
-    /// settings instead of being overwritten with this struct's defaults.
+    /// Whether WSJT-X.ini supplied a usable value for an imported field with a default.
     pub fn has(&self, field: &str) -> bool {
         self.present.as_ref().is_none_or(|p| p.contains(field))
     }
@@ -135,7 +133,7 @@ impl WsjtxSettings {
         let mut s = WsjtxSettings::default();
         let mut present = std::collections::BTreeSet::new();
         let mut section = "";
-        for line in text.lines() {
+        for line in text.trim_start_matches('\u{feff}').lines() {
             let line = line.trim_end_matches('\r');
             if line.starts_with('[') {
                 section = line;
@@ -167,8 +165,10 @@ impl WsjtxSettings {
                 "SoundInName" => s.audio_in = v.to_string(),
                 "SoundOutName" => s.audio_out = v.to_string(),
                 "AudioInputChannel" => {
-                    s.in_right = v == "Right";
-                    present.insert("in_right");
+                    if matches!(v.trim(), "Mono" | "Left" | "Right" | "Both") {
+                        s.in_right = v.trim() == "Right";
+                        present.insert("in_right");
+                    }
                 }
                 "OutAttenuation" => {
                     if let Some(a) = v.trim().parse::<f64>().ok().filter(|a| a.is_finite()) {
@@ -183,8 +183,10 @@ impl WsjtxSettings {
                     }
                 }
                 "TxFirst" => {
-                    s.tx_first = v == "true";
-                    present.insert("tx_first");
+                    if let Ok(first) = v.trim().parse::<bool>() {
+                        s.tx_first = first;
+                        present.insert("tx_first");
+                    }
                 }
                 "DialFreq" => s.dial_hz = v.parse().unwrap_or(0),
                 "TxFreq" => {
@@ -195,14 +197,16 @@ impl WsjtxSettings {
                 }
                 "Mode" => s.mode = v.to_string(),
                 "PTTMethod" => {
-                    s.ptt_cat = v.contains("PTT_method_CAT");
-                    s.ptt_method = ["CAT", "RTS", "DTR", "VOX"]
-                        .iter()
-                        .find(|m| v.contains(&format!("PTT_method_{m}")))
-                        .map(|m| m.to_ascii_lowercase())
-                        .unwrap_or_else(|| "cat".into());
+                    if let Some(method) = ["CAT", "RTS", "DTR", "VOX"].iter().find(|m| v.contains(&format!("PTT_method_{m}"))) {
+                        s.ptt_cat = *method == "CAT";
+                        s.ptt_method = method.to_ascii_lowercase();
+                        present.insert("ptt_method");
+                    }
                 }
-                "PTTport" => s.ptt_port = if v == "CAT" || v == "None" { String::new() } else { v.to_string() },
+                "PTTport" => {
+                    s.ptt_port = if v == "CAT" || v == "None" { String::new() } else { v.to_string() };
+                    present.insert("ptt_port");
+                }
                 "CATNetworkPort" => s.network_port = v.to_string(),
                 _ => {}
             }
@@ -236,8 +240,8 @@ mod tests {
 
     #[test]
     fn only_keys_that_are_present_and_valid_count() {
-        let s = WsjtxSettings::parse("[Configuration]\nMyCall=K1ABC\nCATSerialRate=0\nTxDelay=abc\nTxFreq=-5\n").unwrap();
-        for f in ["baud", "tx_delay", "tx_freq", "attenuation", "tx_first", "in_right"] {
+        let s = WsjtxSettings::parse("[Configuration]\nMyCall=K1ABC\nCATSerialRate=0\nTxDelay=abc\nTxFreq=-5\nTxFirst=unknown\nAudioInputChannel=unknown\nPTTMethod=unknown\n").unwrap();
+        for f in ["baud", "tx_delay", "tx_freq", "attenuation", "tx_first", "in_right", "ptt_method", "ptt_port"] {
             assert!(!s.has(f), "{f}");
         }
         let s = WsjtxSettings::parse("[Common]\nMyCall=K1ABC\nCATSerialRate=9600\nTxFreq=1200\n").unwrap();
@@ -254,7 +258,7 @@ mod tests {
         assert_eq!(unescape("a\\\\b"), "a\\b");
         assert_eq!(unescape("\\xd83d\\xde00"), "\u{1f600}");
         assert_eq!(unescape("plain"), "plain");
-        let s = WsjtxSettings::parse("[Configuration]\nMyCall=K1ABC\nSoundInName=\"Mikrofon (H\\xf6rer)\"\n").unwrap();
+        let s = WsjtxSettings::parse("\u{feff}[Configuration]\nMyCall=K1ABC\nSoundInName=\"Mikrofon (H\\xf6rer)\"\n").unwrap();
         assert_eq!(s.audio_in, "Mikrofon (H\u{f6}rer)");
     }
 

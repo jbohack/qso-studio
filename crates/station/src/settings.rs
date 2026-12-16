@@ -283,8 +283,12 @@ impl Settings {
                 self.rig_address = w.network_port.clone();
             }
         }
-        if let Some(m) = PttMethod::from_name(&w.ptt_method) {
-            self.ptt_method = m;
+        if w.has("ptt_method") {
+            if let Some(m) = PttMethod::from_name(&w.ptt_method) {
+                self.ptt_method = m;
+            }
+        }
+        if w.has("ptt_port") {
             self.ptt_port = w.ptt_port.clone();
         }
         // Only what WSJT-X.ini really had: a missing key must not reset the operator's own value.
@@ -513,11 +517,18 @@ mod tests {
     fn wsjtx_import_keeps_values_its_ini_lacks() {
         let mut s = Settings::default();
         (s.baud, s.tx_delay, s.tx_freq) = (9_600, 0.35, 1_800);
-        let w = WsjtxSettings::parse("[Configuration]\nMyCall=K1ABC\nCATSerialRate=0\n").unwrap();
+        (s.ptt_method, s.ptt_port) = (PttMethod::Dtr, "COM10".into());
+        (s.in_right, s.tx_first) = (true, true);
+        let w = WsjtxSettings::parse("[Configuration]\nMyCall=K1ABC\nCATSerialRate=0\nTxFirst=unknown\nAudioInputChannel=unknown\n").unwrap();
         s.apply_wsjtx(&w);
         assert_eq!((s.baud, s.tx_delay, s.tx_freq), (9_600, 0.35, 1_800));
-        let w = WsjtxSettings::parse("[Configuration]\nMyCall=K1ABC\nCATSerialRate=4800\nTxFreq=1000\n").unwrap();
+        assert_eq!((s.ptt_method, s.ptt_port.as_str()), (PttMethod::Dtr, "COM10"));
+        assert!(s.in_right && s.tx_first);
+
+        let w = WsjtxSettings::parse("[Configuration]\nMyCall=K1ABC\nCATSerialRate=4800\nTxFreq=1000\nTxFirst=false\nAudioInputChannel=Left\nPTTMethod=PTT_method_CAT\nPTTport=CAT\n").unwrap();
         s.apply_wsjtx(&w);
         assert_eq!((s.baud, s.tx_delay, s.tx_freq), (4_800, 0.35, 1_000));
+        assert_eq!((s.ptt_method, s.ptt_port.as_str()), (PttMethod::Cat, ""));
+        assert!(!s.in_right && !s.tx_first);
     }
 }
