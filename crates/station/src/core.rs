@@ -46,19 +46,22 @@ pub const TUNE_LIMIT: f64 = 120.0;
 pub const PTT_LEAD: f64 = 0.4;
 /// Time to hand a new waveform to the audio output before it plays.
 const HANDOFF: f64 = 0.05;
+/// Time for the FX-4CR dial readback before the radio can key.
+const FX4CR_HANDOFF: f64 = 0.15;
 /// While operating, how long a decode waits for the period's last audio to arrive.
 const OPERATING_AUDIO_WAIT: f64 = 0.1;
 
 /// How much of the start of a message sent in `slot` is cut when it's scheduled at `now`, with
 /// the radio keyed `lead` seconds before the audio (negative: time to spare).
-fn tx_cut(m: FtxMode, slot: i64, now: f64, lead: f64) -> f64 {
-    now + lead + HANDOFF - (m.start_of_slot(slot) + m.tx_start())
+fn tx_cut(m: FtxMode, slot: i64, now: f64, lead: f64, handoff: f64) -> f64 {
+    let start = m.start_of_slot(slot);
+    (now + handoff).max(start) + lead - (start + m.tx_start())
 }
 
 /// `slot`, or when its start would be cut by more than the late limit, the next period of the
 /// same parity that can start on time.
-fn on_time_slot(m: FtxMode, slot: i64, now: f64, lead: f64) -> i64 {
-    let over = tx_cut(m, slot, now, lead) - Inner::late_limit(m);
+fn on_time_slot(m: FtxMode, slot: i64, now: f64, lead: f64, handoff: f64) -> i64 {
+    let over = tx_cut(m, slot, now, lead, handoff) - Inner::late_limit(m);
     if over <= 0.0 {
         return slot;
     }
@@ -2907,11 +2910,15 @@ impl Inner {
         if m == FtxMode::Ft2 {
             return self.earliest_ft2_slot(now);
         }
-        if tx_cut(m, s, now, PTT_LEAD.max(self.s.tx_delay)) > Self::late_limit(m) {
+        if tx_cut(m, s, now, PTT_LEAD.max(self.s.tx_delay), self.tx_handoff()) > Self::late_limit(m) {
             s + 1
         } else {
             s
         }
+    }
+
+    fn tx_handoff(&self) -> f64 {
+        if self.radio.is_fx4cr() { FX4CR_HANDOFF } else { HANDOFF }
     }
 
     fn earliest_ft2_slot(&self, now: f64) -> i64 {
@@ -3159,27 +3166,18 @@ impl Inner {
             self.log(format!("Can't send “{}” (not a valid {} message)", plan.message, m));
             return;
         };
-        let mut slot = plan.slot;
-        let lead = PTT_LEAD.max(self.s.tx_delay);
-        if m != FtxMode::Ft2 {
-            // Too late for that period: the next one of the same parity (computed, not stepped).
-            slot = on_time_slot(m, slot, now, lead);
-            if slot != plan.slot && hound_tx.is_some() {
-                return;
-            }
-            if slot - plan.slot > 4 {
-                self.log("Transmission for an old period dropped");
-                return;
-            }
-        }
         let sr = self.tx.sample_rate();
         let mut samples = FtxEncoder::audio(&tones, m, (freq - shift) as f64, sr);
-        // Making the waveform takes a moment: time the start from now, not from the decision.
+        // Query the radio before reading the clock because the I/O lock can take time.
+        let handoff = if m != FtxMode::Ft2 && hound_tx.is_none() { self.tx_handoff() } else { HANDOFF };
+        // Use the clock after making the waveform for both slot selection and audio trimming.
         let now = qso_common::now();
+        let lead = PTT_LEAD.max(self.s.tx_delay);
+        let mut slot = plan.slot;
         // FT2 needs the entire waveform and enough lead for CAT and the audio buffer.
         let (play_at, ptt_at) = if hound_tx.is_some() {
             let play_at = m.start_of_slot(slot) + m.tx_start();
-            let ptt_at = play_at - PTT_LEAD.max(self.s.tx_delay);
+            let ptt_at = play_at - lead;
             if now > ptt_at - 0.15 || ptt_at < m.start_of_slot(slot) {
                 self.log("Super Hound waiting for another complete receive period.");
                 return;
@@ -3194,24 +3192,26 @@ impl Inner {
             }
             (play_at, ptt_at)
         } else {
-            // Preserve the late-start policy for longer modes.
-            let mut play_at = m.start_of_slot(slot) + m.tx_start();
-            if now + lead + HANDOFF > play_at {
-                let skip = ((now + lead + HANDOFF - play_at) * sr) as usize;
-                samples.drain(..skip.min(samples.len()));
-                if skip > 0 {
-                    // Over 1/8 symbol, as the waveform's own start ramps.
-                    let symbol = if m == FtxMode::Ft4 { 0.048 } else { 0.16 };
-                    fade_in(&mut samples, (symbol / 8.0 * sr) as usize);
-                }
-                play_at = now + lead + HANDOFF;
-                if plan.kind != TxKind::Cq || skip > 0 {
-                    self.log(format!("Transmission started {:.1} s late (the start of the message is cut)", skip as f64 / sr));
-                }
+            // Too late for this period: advance to the next eligible period of the same parity.
+            slot = on_time_slot(m, slot, now, lead, handoff);
+            if slot - plan.slot > 4 {
+                self.log("Transmission for an old period dropped");
+                return;
             }
-            let mut ptt_at = m.start_of_slot(slot).max(play_at - lead);
-            if self.radio.is_fx4cr() {
-                ptt_at = ptt_at.max(qso_common::now() + 0.15);
+            let cut = tx_cut(m, slot, now, lead, handoff).max(0.0);
+            let play_at = m.start_of_slot(slot) + m.tx_start() + cut;
+            let ptt_at = m.start_of_slot(slot).max(play_at - lead);
+            let skip = ((cut * sr) as usize).min(samples.len());
+            if skip == samples.len() {
+                self.log("Transmission skipped because no waveform samples remained");
+                return;
+            }
+            if skip > 0 {
+                samples.drain(..skip);
+                // Over 1/8 symbol, as the waveform's own start ramps.
+                let symbol = if m == FtxMode::Ft4 { 0.048 } else { 0.16 };
+                fade_in(&mut samples, (symbol / 8.0 * sr) as usize);
+                self.log(format!("Transmission started {:.1} s late (the start of the message is cut)", skip as f64 / sr));
             }
             (play_at, ptt_at)
         };
@@ -6088,18 +6088,19 @@ mod tests {
             let slot = 2_000_000;
             let start = m.start_of_slot(slot);
             let wave = start + m.tx_start();
-            for lead in [PTT_LEAD, 0.5] {
-                // In time: the radio keys `lead` before the waveform.
-                assert_eq!(on_time_slot(m, slot, wave - lead - HANDOFF - 0.01, lead), slot);
-                assert!(tx_cut(m, slot, wave - lead - HANDOFF - 0.01, lead) < 0.0);
-                // Late, but within the limit, counting the PTT lead: the same period, cut.
-                let latest = wave + Inner::late_limit(m) - lead - HANDOFF;
-                assert_eq!(on_time_slot(m, slot, latest - 0.001, lead), slot, "{m}");
-                assert!(tx_cut(m, slot, latest - 0.001, lead) <= Inner::late_limit(m));
+            for (lead, handoff) in [(PTT_LEAD, HANDOFF), (0.5, HANDOFF), (0.5, FX4CR_HANDOFF)] {
+                // A 0.5 s lead skips FT4's ramp instead of keying in the previous period.
+                let early = start - handoff - 0.01;
+                assert_eq!(on_time_slot(m, slot, early, lead, handoff), slot);
+                assert!((tx_cut(m, slot, early, lead, handoff) - (lead - m.tx_start())).abs() < 1e-8);
+                // Late, but within the limit, counting both the PTT lead and handoff.
+                let latest = wave + Inner::late_limit(m) - lead - handoff;
+                assert_eq!(on_time_slot(m, slot, latest - 0.001, lead, handoff), slot, "{m}");
+                assert!(tx_cut(m, slot, latest - 0.001, lead, handoff) <= Inner::late_limit(m));
                 // Any later: the next period of the same parity, never the other one.
-                assert_eq!(on_time_slot(m, slot, latest + 0.001, lead), slot + 2, "{m}");
-                assert_eq!(on_time_slot(m, slot, start + m.period() + 0.1, lead), slot + 2);
-                assert_eq!(on_time_slot(m, slot, latest + 2.0 * m.period() + 0.001, lead), slot + 4);
+                assert_eq!(on_time_slot(m, slot, latest + 0.001, lead, handoff), slot + 2, "{m}");
+                assert_eq!(on_time_slot(m, slot, start + m.period() + 0.1, lead, handoff), slot + 2);
+                assert_eq!(on_time_slot(m, slot, latest + 2.0 * m.period() + 0.001, lead, handoff), slot + 4);
             }
         }
     }
@@ -6111,12 +6112,13 @@ mod tests {
             assert!(m.decode_at() >= m.tx_start() + m.tx_duration() + 0.5, "{m}");
             // The external decoder's deadline still keys the radio on time for the next period.
             let decided = m.start_of_slot(0) + m.decode_at() + Jt9Decoder::period_timeout(m);
-            assert!(tx_cut(m, 1, decided, PTT_LEAD) <= 0.0, "{m}: {}", tx_cut(m, 1, decided, PTT_LEAD));
-            // With the longest Tx delay, at most a fraction of the first symbol is cut.
-            assert!(tx_cut(m, 1, decided, 0.5) <= 0.05 + 1e-9, "{m}");
-            // Waiting the longest for the last audio cuts at most a symbol of FT8 and less of FT4.
+            assert!(tx_cut(m, 1, decided, PTT_LEAD, HANDOFF) <= 0.0, "{m}");
+            // With the longest Tx delay, FT4 can cut its ramp.
+            assert!(tx_cut(m, 1, decided, 0.5, HANDOFF) <= 0.05 + 1e-9, "{m}");
+            // The additional wait stays within both modes' late-start limits.
             let late = decided + OPERATING_AUDIO_WAIT;
-            assert!(tx_cut(m, 1, late, 0.5) <= 0.16, "{m}: {}", tx_cut(m, 1, late, 0.5));
+            assert!(tx_cut(m, 1, late, 0.5, HANDOFF) <= 0.16, "{m}");
+            assert!(tx_cut(m, 1, late, 0.5, FX4CR_HANDOFF) <= Inner::late_limit(m), "{m}");
             // A whole FT8 or FT4 frame fits a period with the radio keyed before it.
             assert!(m.tx_start() - PTT_LEAD >= 0.0 && m.tx_start() + m.tx_duration() < m.period());
         }

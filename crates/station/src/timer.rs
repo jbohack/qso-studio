@@ -5,8 +5,9 @@
 
 use std::any::Any;
 use std::cmp::Ordering;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::collections::BinaryHeap;
+use std::io::{self, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -134,10 +135,13 @@ fn run(q: &Queue) {
                 // A panic must not end this thread: every later job (PTT off) runs here.
                 if let Err(payload) = catch_unwind(AssertUnwindSafe(|| e.item.perform())) {
                     let text = panic_text(payload.as_ref());
-                    eprintln!("QSO Studio: PTT timing job failed: {text}");
-                    if let Some(report) = &*panic_report().lock().unwrap_or_else(|e| e.into_inner()) {
-                        report(text);
-                    }
+                    // Error reporting must leave the timing thread running as well.
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let _ = writeln!(io::stderr().lock(), "QSO Studio: PTT timing job failed: {text}");
+                        if let Some(report) = &*panic_report().lock().unwrap_or_else(|e| e.into_inner()) {
+                            report(text);
+                        }
+                    }));
                 }
                 h = q.heap.lock().unwrap_or_else(|e| e.into_inner());
             }
@@ -206,11 +210,13 @@ mod tests {
     }
 
     #[test]
-    fn a_panicking_job_is_reported_and_later_jobs_still_run() {
+    fn later_jobs_still_run_when_a_job_and_the_panic_reporter_panic() {
         let (report, reported) = mpsc::channel();
         let report = Mutex::new(report);
         on_panic(move |text| {
-            let _ = report.lock().unwrap().send(text);
+            if report.lock().unwrap().send(text).is_ok() {
+                panic!("reporter failed after recording the error");
+            }
         });
         let (tx, rx) = mpsc::channel();
         let t0 = qso_common::now();
@@ -218,5 +224,6 @@ mod tests {
         run_at(t0 + 0.05, WorkItem::new(move || tx.send("unkeyed").unwrap()));
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok("unkeyed"));
         assert_eq!(reported.recv_timeout(Duration::from_secs(2)).unwrap(), "key job failed");
+        *panic_report().lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
