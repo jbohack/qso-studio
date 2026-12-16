@@ -154,6 +154,10 @@ const MAX_PER_PEER: usize = 8;
 /// A request must have arrived within this long of being accepted, however slowly it trickles in.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 
+/// A response must be taken within this long, so a device that stops reading (or reads a byte at
+/// a time) can't keep its connection forever. A whole log on slow Wi-Fi takes a few seconds.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(60);
+
 /// The connections open now, in all and from each address on the network.
 #[derive(Default)]
 struct Slots {
@@ -187,6 +191,18 @@ impl Slots {
                 self.by_peer.remove(&peer);
             }
         }
+    }
+}
+
+/// One connection's slot, held for as long as its thread runs.
+struct Slot<'a> {
+    server: &'a WebServer,
+    peer: IpAddr,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.server.slots().give_back(self.peer);
     }
 }
 
@@ -407,19 +423,26 @@ impl WebServer {
             if self.local_only.load(Ordering::SeqCst) && !peer.is_loopback() {
                 continue;
             }
-            if !self.slots.lock().unwrap().take(peer) {
+            if !self.slots().take(peer) {
                 drop(s);
                 continue;
             }
             let me = self.clone();
             let spawned = std::thread::Builder::new().name("web-conn".into()).spawn(move || {
+                // Given back however the connection ends, a panic in a handler included: a leaked
+                // slot would shut a phone out for good after a few failures.
+                let _slot = Slot { server: &me, peer };
                 me.connection(s);
-                me.slots.lock().unwrap().give_back(peer);
             });
             if spawned.is_err() {
-                self.slots.lock().unwrap().give_back(peer);
+                self.slots().give_back(peer);
             }
         }
+    }
+
+    /// The connection count stays usable after a panic elsewhere left its lock poisoned.
+    fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn connection(&self, s: TcpStream) {
@@ -429,23 +452,35 @@ impl WebServer {
     fn connection_by(&self, mut s: TcpStream, deadline: Instant) {
         // Never hold a connection open: each read waits 10 s at most, and the whole request must
         // be in by the deadline (a byte every few seconds would otherwise keep it forever).
-        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
         let _ = s.set_nodelay(true);
         let mut buf = Vec::with_capacity(4096);
         let mut chunk = [0u8; 16_384];
+        // Only new bytes are searched for the end of the head, and the head is read once: a
+        // request trickled in a byte at a time costs no more than one sent whole.
+        let mut scanned: usize = 0;
+        let mut head: Option<(Request, usize, usize)> = None;
         let req = loop {
-            match parse(&buf) {
-                Some(r) => break r,
-                None => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if buf.len() > 32_768 || left.is_zero() || s.set_read_timeout(Some(left.min(Duration::from_secs(10)))).is_err() {
-                        return;
-                    }
-                    match s.read(&mut chunk) {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    }
+            if head.is_none() {
+                let from = scanned.saturating_sub(3);
+                if let Some(end) = find(&buf[from..], b"\r\n\r\n").map(|i| from + i) {
+                    let (r, length) = read_head(&buf[..end]);
+                    head = Some((r, end + 4, length));
                 }
+                scanned = buf.len();
+            }
+            if let Some((mut r, start, length)) = head.take() {
+                if complete(&mut r, length, &buf[start..]) {
+                    break r;
+                }
+                head = Some((r, start, length));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if buf.len() > 32_768 || left.is_zero() || s.set_read_timeout(Some(left.min(Duration::from_secs(10)))).is_err() {
+                return;
+            }
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
             }
         };
         if req.method.is_empty() {
@@ -469,14 +504,14 @@ impl WebServer {
             return;
         }
         if local && r.method == "HEAD" && r.path == instance_path(crate::files::simulate()) {
-            let _ = s.write_all(INSTANCE_RESPONSE);
+            let _ = write_by(s, INSTANCE_RESPONSE, Instant::now() + Duration::from_secs(10));
             return;
         }
         if dev_dir().is_some() {
             let (f, v) = load_files();
-            *self.files.lock().unwrap() = (Arc::new(f), v);
+            *self.files.lock().unwrap_or_else(|e| e.into_inner()) = (Arc::new(f), v);
         }
-        let files = self.files.lock().unwrap().0.clone();
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
         let path = if r.path == "/" { "/index.html" } else { r.path.as_str() };
         let m = r.method.as_str();
         if (m == "GET" || m == "HEAD") && files.contains_key(path) {
@@ -508,12 +543,11 @@ impl WebServer {
             }
             let json: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null);
             let action = json.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            let value = json.get("value").and_then(|v| v.as_str());
-            let res = if (action.starts_with("award") || action.starts_with("qrz") || action.starts_with("wspr") || action.starts_with("beacon") || action.starts_with("superHound") || action == "verifyFox")
-                && json.get("value").is_some_and(|v| !v.is_null() && !v.is_string()) {
-                ActionResult::fail("Send the action value as a string or null.")
-            } else {
-                self.handler.perform(action, value, local)
+            // The page sends every value as a string or null. Anything else is refused rather than
+            // read as no value, which means "off" or "stop" to several controls.
+            let res = match json.get("value").filter(|v| !v.is_null()) {
+                Some(v) if !v.is_string() => ActionResult::fail("Send the action value as a string or null."),
+                v => self.handler.perform(action, v.and_then(|v| v.as_str()), local),
             };
             let out = serde_json::json!({"ok": res.ok, "message": res.message}).to_string();
             self.send(s, if res.ok { "200 OK" } else { "403 Forbidden" }, "application/json", out.as_bytes(), false, "no-store", None);
@@ -526,7 +560,7 @@ impl WebServer {
 
     #[allow(clippy::too_many_arguments)]
     fn send(&self, s: &mut TcpStream, status: &str, kind: &str, body: &[u8], head: bool, cache: &str, csp: Option<&str>) {
-        let version = self.files.lock().unwrap().1.clone();
+        let version = self.files.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
         let mut h = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n", body.len());
         h += &format!("Cache-Control: {cache}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n");
         h += "X-Frame-Options: DENY\r\n";
@@ -538,10 +572,29 @@ impl WebServer {
         if !head {
             out.extend_from_slice(body);
         }
-        let _ = s.write_all(&out);
-        let _ = s.flush();
+        let _ = write_by(s, &out, Instant::now() + RESPONSE_DEADLINE);
         let _ = s.shutdown(std::net::Shutdown::Write);
     }
+}
+
+/// Writes all of `data` by `deadline`. Each write waits 10 s at most, and the whole response must
+/// be taken by the deadline: a reader that never stops taking a little would otherwise hold it.
+fn write_by(s: &mut TcpStream, mut data: &[u8], deadline: Instant) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    while !data.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::new(ErrorKind::TimedOut, "response not taken in time"));
+        }
+        s.set_write_timeout(Some(left.min(Duration::from_secs(10))))?;
+        match s.write(data) {
+            Ok(0) => return Err(Error::from(ErrorKind::WriteZero)),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    s.flush()
 }
 
 #[derive(Default, Debug)]
@@ -567,12 +620,18 @@ fn unescape(s: &str) -> String {
 /// malformed one comes back with no method; one with a body over 16 kB, as `too_large`.
 pub fn parse(buf: &[u8]) -> Option<Request> {
     let end = find(buf, b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&buf[..end]);
+    let (mut r, length) = read_head(&buf[..end]);
+    complete(&mut r, length, &buf[end + 4..]).then_some(r)
+}
+
+/// The request line and headers (without the blank line), and the body length they declare.
+fn read_head(head: &[u8]) -> (Request, usize) {
+    let head = String::from_utf8_lossy(head);
     let mut lines = head.split("\r\n");
     let mut r = Request::default();
     let first: Vec<&str> = lines.next().unwrap_or("").split(' ').filter(|s| !s.is_empty()).collect();
     if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with('/') {
-        return Some(r);
+        return (r, 0);
     }
     let method = first[0].to_string();
     let target = first[1];
@@ -594,23 +653,31 @@ pub fn parse(buf: &[u8]) -> Option<Request> {
     }
     // A negative or unreadable length is malformed.
     let Some(length) = r.headers.get("content-length").map(|s| s.parse::<i64>().ok()).unwrap_or(Some(0)) else {
-        return Some(Request::default());
+        return (Request::default(), 0);
     };
     if length < 0 || r.headers.contains_key("transfer-encoding") {
-        return Some(Request::default());
+        return (Request::default(), 0);
     }
     r.method = method;
     r.path = path;
     if length > 16_384 {
         r.too_large = true;
-        return Some(r);
+        return (r, 0);
     }
-    let body = &buf[end + 4..];
-    if (body.len() as i64) < length {
-        return None;
+    (r, length as usize)
+}
+
+/// Whether the request is all in: a malformed or too large one is, as it is; another once `body`
+/// holds all `length` bytes, which then become its body.
+fn complete(r: &mut Request, length: usize, body: &[u8]) -> bool {
+    if r.method.is_empty() || r.too_large {
+        return true;
     }
-    r.body = body[..length as usize].to_vec();
-    Some(r)
+    if body.len() < length {
+        return false;
+    }
+    r.body = body[..length].to_vec();
+    true
 }
 
 /// An action from this page: JSON (a cross-site page would need CORS for that), and if the
@@ -942,6 +1009,146 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         client.join().unwrap();
         assert!(took >= Duration::from_millis(350) && took < Duration::from_secs(3), "{took:?}");
+    }
+
+    /// Sends `request` to a server on its own listener and returns the response.
+    fn exchange(server: &Arc<WebServer>, listener: &TcpListener, request: &[u8]) -> String {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(request).unwrap();
+        server.connection(listener.accept().unwrap().0);
+        let mut response = String::new();
+        let _ = client.read_to_string(&mut response);
+        response
+    }
+
+    #[test]
+    fn action_values_must_be_strings_or_null() {
+        struct Record(Mutex<Vec<(String, Option<String>)>>);
+        impl Handler for Record {
+            fn api(&self, _: &str, _: &HashMap<String, String>, _: bool) -> Option<Vec<u8>> {
+                None
+            }
+            fn perform(&self, action: &str, value: Option<&str>, _: bool) -> ActionResult {
+                self.0.lock().unwrap().push((action.into(), value.map(str::to_string)));
+                ActionResult::ok()
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let record = Arc::new(Record(Mutex::new(Vec::new())));
+        let server = WebServer::new(address.port(), true, record.clone());
+        let post = |body: &str| {
+            let request = format!(
+                "POST /api/action HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            exchange(&server, &listener, request.as_bytes())
+        };
+        // A number, boolean or object must never reach a control as "no value" (Tune "0", Manual off).
+        for body in [r#"{"action":"tune","value":1}"#, r#"{"action":"manual","value":true}"#, r#"{"action":"set","value":{"k":"v"}}"#] {
+            let response = post(body);
+            assert!(response.starts_with("HTTP/1.1 403 ") && response.contains("string or null"), "{body}: {response}");
+        }
+        assert!(record.0.lock().unwrap().is_empty());
+        assert!(post(r#"{"action":"tune","value":"1"}"#).starts_with("HTTP/1.1 200 "));
+        assert!(post(r#"{"action":"stop","value":null}"#).starts_with("HTTP/1.1 200 "));
+        assert!(post(r#"{"action":"stop"}"#).starts_with("HTTP/1.1 200 "));
+        assert_eq!(
+            *record.0.lock().unwrap(),
+            [("tune".to_string(), Some("1".to_string())), ("stop".into(), None), ("stop".into(), None)]
+        );
+    }
+
+    #[test]
+    fn a_panicking_handler_gives_its_connection_back() {
+        struct Panics;
+        impl Handler for Panics {
+            fn api(&self, _: &str, _: &HashMap<String, String>, _: bool) -> Option<Vec<u8>> {
+                panic!("handler failure (expected by this test)")
+            }
+            fn perform(&self, _: &str, _: Option<&str>, _: bool) -> ActionResult {
+                ActionResult::fail("unused")
+            }
+        }
+        let listener = bind(0, true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = WebServer::new(port, true, Arc::new(Panics));
+        server.start(listener);
+        for _ in 0..MAX_CONNECTIONS + 4 {
+            let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(c, "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").unwrap();
+            let mut reply = Vec::new();
+            let _ = c.read_to_end(&mut reply);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.slots().open > 0 {
+            assert!(Instant::now() < deadline, "{} connection slots leaked", server.slots().open);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.stop();
+    }
+
+    #[test]
+    fn a_reader_that_stops_reading_is_dropped_at_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut s, _) = listener.accept().unwrap();
+        // Far more than the socket buffers hold, and the client never reads.
+        let body = vec![b'x'; 64 << 20];
+        let t0 = Instant::now();
+        let result = write_by(&mut s, &body, Instant::now() + Duration::from_millis(300));
+        let took = t0.elapsed();
+        assert!(result.is_err());
+        assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(3), "{took:?}");
+        drop(client);
+    }
+
+    #[test]
+    fn requests_split_anywhere_parse_the_same() {
+        let body = r#"{"action":"band","value":"20m"}"#;
+        let whole = format!(
+            "POST /api/action?x=1 HTTP/1.1\r\nHost: localhost:8075\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        struct Echo;
+        impl Handler for Echo {
+            fn api(&self, _: &str, _: &HashMap<String, String>, _: bool) -> Option<Vec<u8>> {
+                None
+            }
+            fn perform(&self, action: &str, value: Option<&str>, _: bool) -> ActionResult {
+                ActionResult::ok_with(format!("{action}={}", value.unwrap_or("")))
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = WebServer::new(address.port(), true, Arc::new(Echo));
+        // The end of the head split across reads, and the body sent a byte at a time.
+        for split in [whole.find("\r\n\r\n").unwrap() + 2, whole.len() - body.len() + 3] {
+            let (a, b) = whole.as_bytes().split_at(split);
+            let (a, b) = (a.to_vec(), b.to_vec());
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let writer = {
+                let mut client = client.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    client.write_all(&a).unwrap();
+                    for byte in b {
+                        std::thread::sleep(Duration::from_millis(1));
+                        client.write_all(&[byte]).unwrap();
+                    }
+                })
+            };
+            server.connection(listener.accept().unwrap().0);
+            writer.join().unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 ") && response.contains("band=20m"), "{split}: {response}");
+        }
+        let parsed = parse(whole.as_bytes()).unwrap();
+        assert_eq!((parsed.method.as_str(), parsed.path.as_str(), parsed.body.as_slice()), ("POST", "/api/action", body.as_bytes()));
+        assert!(parse(&whole.as_bytes()[..whole.len() - 1]).is_none());
     }
 
     #[test]
