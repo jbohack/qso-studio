@@ -899,6 +899,7 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `imports/lotw.adi` | Optional LoTW report for local preview and import |
 | `lotw-sync-v1.json` | Per-station sync dates, automatic sync preference and OS credential references. Credentials stay in the system store. |
 | `confirmations-v1.json` | Applied LoTW receipts and per-station update information. Back up before restoring older data. |
+| `qrz-import-v1.json` | Last QRZ import date, hourly check preference and the latest counts |
 | `wspr-history-v1/` | Local WSPR spots by UTC hour, retained up to seven days. Close the app before removing these files. |
 | `history-v1/` | Optional daily listening aggregates. Manage retention and clearing in Settings. |
 | `scout-recovery-v1.json` | Original receiver settings for an interrupted survey. Resolve the recovery prompt before removing this file. |
