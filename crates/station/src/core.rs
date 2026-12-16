@@ -4163,6 +4163,18 @@ impl Station {
             .create()
             .ok();
         crate::platform::latency_critical();
+        {
+            // A failed PTT timing job leaves the transmitter in doubt: unkey and say so.
+            let jobs = jobs_tx.clone();
+            timer::on_panic(move |why| {
+                let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                    me.halt_tx();
+                    let text = format!("Internal error in PTT timing ({why}). Transmitting stopped.");
+                    me.log(text.clone());
+                    me.notice = Some(text);
+                }));
+            });
+        }
         spawn_main_loop(inner.clone(), jobs_rx);
         crate::awards::sync::start(&inner);
         crate::qrz::start(&inner);
