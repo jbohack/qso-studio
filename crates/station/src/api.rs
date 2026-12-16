@@ -113,6 +113,21 @@ impl Handler for Api {
                 Some(body)
             };
         }
+        if matches!(name, "lotwLocationForm" | "lotwEntities") {
+            if !local {
+                return None;
+            }
+            let lotw = me.lotw.clone();
+            drop(me);
+            let value = if name == "lotwEntities" {
+                lotw.entities()
+            } else {
+                // ?location={"name":…,"fields":{"CALL":…,"DXCC":…}}
+                let loc: qso_data::lotw::LotwLocation = q.get("location").and_then(|l| serde_json::from_str(l).ok()).unwrap_or_default();
+                lotw.location_form(&loc)
+            };
+            return serde_json::to_vec(&value).ok();
+        }
         if name == "paths" {
             let stamp = me.path_stamp();
             let request = me.path_request(q);
@@ -238,6 +253,23 @@ impl Handler for Api {
         if action.starts_with("qrz") {
             if !local { return ActionResult::fail("Use the station computer to manage QRZ sync."); }
             return crate::qrz::perform(&self.inner, me, action, value);
+        }
+        if action.starts_with("lotw") && !matches!(action, "lotwRetry" | "lotwUploadLog") {
+            // Certificates, keys and locations: the station computer only, and files are
+            // read and written without the station lock.
+            if !local {
+                return ActionResult::fail("Use QSO Studio on the station computer to manage LoTW certificates.");
+            }
+            let lotw = me.lotw.clone();
+            drop(me);
+            if action == "lotwRefreshTqsl" {
+                lotw.refresh_tqsl();
+                return ActionResult::ok();
+            }
+            return match lotw.perform(action, value) {
+                Ok(message) => ActionResult::ok_with(message),
+                Err(message) => ActionResult::fail(message),
+            };
         }
         if action.starts_with("pota") {
             return me.pota_action(action, value);
@@ -875,7 +907,8 @@ impl Inner {
                 devices.iter().map(|d| json!({"id": d.name, "label": d.name})).collect(),
             )
         };
-        let locations = if simulated || !local { Vec::new() } else { qso_data::LoTW::station_locations() };
+        // Remembered at startup (or on lotwRefreshTqsl): no files are read under the station lock.
+        let locations = if simulated || !local { Vec::new() } else { self.lotw.tqsl_locations() };
         use crate::settings::DecoderChoice;
         let decoder = if self.native_only {
             "Native (environment override)"
@@ -909,12 +942,27 @@ impl Inner {
                           "txMaxHz": self.s.tx_max_hz, "watchdogMinutes": self.s.watchdog_minutes, "rosterMinutes": self.s.roster_minutes,
                           "depth": self.s.depth, "decoder": decoder, "decoderChoice": self.s.decoder_choice},
             "log": {"path": if local { files::log_path().display().to_string() } else { String::new() }, "writeWSJTXLog": self.s.write_wsjtx_log, "soundOnLog": self.s.sound_on_log, "logSound": self.s.log_sound, "sounds": sound::names(&self.s.sound_output)},
-            "lotw": local.then(|| json!({"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
+            "lotw": local.then(|| {
+                let own = self.lotw.native_locations();
+                let route = match self.lotw.route(&self.s.lotw_location) {
+                    Ok(qso_data::lotw::Route::Builtin) => "builtin",
+                    Ok(qso_data::lotw::Route::Tqsl(_)) => "tqsl",
+                    Err(_) => "none",
+                };
+                let mut choices: Vec<Value> = own
+                    .iter()
+                    .map(|l| json!({"id": l.name, "label": format!("{} · {}", l.name, l.call()), "source": "qsoStudio"}))
+                    .collect();
+                choices.extend(locations.into_iter().filter(|l| !own.iter().any(|o| o.name == l.name)).map(|l| {
+                    json!({"id": l.name, "label": if l.call.is_empty() { l.name.clone() } else { format!("{} · {}", l.name, l.call) }, "source": "tqsl"})
+                }));
+                json!({"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
                      "busy": self.lotw.busy(), "storageFailed": self.lotw.storage_failed(),
-                     "tqsl": !simulated && qso_data::LoTW::find_tqsl().is_some(),
-                     "locations": locations.into_iter()
-                        .map(|l| json!({"id": l.name, "label": if l.call.is_empty() { l.name.clone() } else { format!("{} · {}", l.name, l.call) }}))
-                        .collect::<Vec<_>>()})),
+                     "tqsl": !simulated && self.lotw.tqsl_installed(),
+                     "signer": self.lotw.signer(), "route": route,
+                     "native": self.lotw.native_summary(&self.s.my_call, &self.s.lotw_location),
+                     "locations": choices})
+            }),
             "qrz": local.then(|| self.qrz.snapshot()),
             "alerts": {"alertNewCountry": self.s.alert_new_country, "privacyMode": self.s.privacy_mode},
             "web": {"urls": self.web_urls, "enabled": self.s.web_enabled},
@@ -1151,14 +1199,19 @@ impl Inner {
                 self.lotw.pump(&self.s.lotw_location, true);
             }
             "lotwUploadLog" => {
-                if qso_data::LoTW::find_tqsl().is_none() {
-                    return ActionResult::fail("TQSL isn't installed. Get it from arrl.org/tqsl.");
-                }
+                let through = match self.lotw.route(&self.s.lotw_location) {
+                    Ok(qso_data::lotw::Route::Tqsl(_)) if self.s.lotw_location.is_empty() => {
+                        return ActionResult::fail("Choose your station location in Settings › LoTW.")
+                    }
+                    Ok(qso_data::lotw::Route::Tqsl(_)) => "through TQSL",
+                    Ok(qso_data::lotw::Route::Builtin) => "signed by QSO Studio",
+                    Err(why) => return ActionResult::fail(format!("{why}.")),
+                };
                 if self.lotw.busy() {
                     return ActionResult::fail("LoTW is already uploading");
                 }
                 self.lotw.upload_log(&files::log_path(), &self.s.lotw_location);
-                return ActionResult::ok_with("Uploading the whole log through TQSL");
+                return ActionResult::ok_with(format!("Uploading the whole log {through}"));
             }
             "set" => return self.web_set(value.unwrap_or("")),
             _ => return ActionResult::fail("Unknown action"),
@@ -1389,6 +1442,13 @@ impl Inner {
                 return ActionResult::ok();
             }
             "lotwLocation" => self.s.lotw_location = v.to_string(),
+            "lotwSigner" => {
+                if !matches!(v, "auto" | "builtin" | "tqsl") {
+                    return ActionResult::fail("Choose auto, builtin or tqsl");
+                }
+                self.s.lotw_signer = v.to_string();
+                self.lotw.set_signer(v);
+            }
             _ => return ActionResult::fail("Can't change that here"),
         }
         self.save(k);

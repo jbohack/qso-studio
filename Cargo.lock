@@ -3636,6 +3636,7 @@ dependencies = [
  "qso-common",
  "qso-data",
  "qso-ftx",
+ "qso-lotw",
  "qso-radio",
  "serde",
  "serde_json",

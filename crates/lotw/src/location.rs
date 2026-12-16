@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 /// A named station location. `fields` uses TQSL's names (CALL, DXCC, GRIDSQUARE, ITUZ, CQZ, IOTA,
 /// US_STATE, US_COUNTY, …) and values, exactly as TQSL's station_data keeps them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationLocation {
     pub name: String,
     pub fields: BTreeMap<String, String>,

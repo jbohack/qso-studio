@@ -568,15 +568,26 @@ impl Inner {
             auto_connect_at: None,
             s,
         };
+        me.lotw.set_signer(&me.s.lotw_signer);
+        if !simulate() {
+            // Startup, before the station lock exists: TQSL's files may be read here.
+            me.lotw.refresh_tqsl();
+        }
         if !simulate() && me.s.lotw_location.is_empty() {
-            let locations = LoTW::station_locations();
             let call = me.s.my_call.to_uppercase();
-            me.s.lotw_location = locations
+            let own = me.lotw.native_locations();
+            let tqsl = me.lotw.tqsl_locations();
+            me.s.lotw_location = own
                 .iter()
-                .find(|l| l.call.to_uppercase() == call)
-                .or(locations.first())
+                .find(|l| l.call() == call)
                 .map(|l| l.name.clone())
+                .or_else(|| tqsl.iter().find(|l| l.call.to_uppercase() == call).or(tqsl.first()).map(|l| l.name.clone()))
                 .unwrap_or_default();
+        }
+        if !simulate() && me.s.lotw_upload {
+            for warning in me.lotw.health(&me.s.my_call, &me.s.lotw_location) {
+                me.log(format!("LoTW: {warning}"));
+            }
         }
         if matches!(origin, Origin::Defaults | Origin::Wsjtx) {
             me.save_station_settings();
@@ -3846,9 +3857,12 @@ impl Inner {
         if self.s.lotw_upload && !simulate() {
             if self.s.field_grid.is_none() {
                 self.lotw.add(&q.call, &record);
+            } else if let Some(location) = self.lotw.field_location(&self.s.my_call, self.s.operating_grid()) {
+                // Signed with the station location for the field grid, never the home one.
+                self.lotw.add_at(&q.call, &record, Some(location));
             } else {
                 // A saved TQSL station location can sign a field contact at the wrong QTH.
-                self.log("Field grid in use. Upload this contact with the correct LoTW station location.".to_string());
+                self.log("Field grid in use. Add a LoTW station location for this grid in Settings › LoTW to upload it.".to_string());
             }
         }
         let country = self.cty.entity(&q.call).map(|e| e.name.clone());
@@ -4546,6 +4560,34 @@ mod tests {
         let phone: serde_json::Value = serde_json::from_slice(&api.api("settings", &HashMap::new(), false).unwrap()).unwrap();
         assert_eq!(phone["local"], false);
         assert!(phone["lotw"].is_null());
+        // LoTW certificates and station locations: the station computer only (fictional K1ABC).
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lotw/tests/fixtures");
+        let p12 = qso_lotw::cert::pem_body(&std::fs::read(fixtures.join("modern.p12")).unwrap()).replace('\n', "");
+        let import = serde_json::json!({"data": p12, "password": "test-pass", "keyPassword": ""}).to_string();
+        assert!(api.perform("lotwImportP12", Some(&import), false).message.contains("station computer"));
+        let imported = api.perform("lotwImportP12", Some(&import), true);
+        assert!(imported.ok && imported.message.contains("added K1ABC (4242)"), "{}", imported.message);
+        assert!(api.perform("lotwImportTqsl", None, true).message.contains("dry run") || std::env::var_os("TQSLDIR").is_some());
+        assert!(!api.perform("set", Some("lotwSigner=other"), true).ok);
+        assert!(api.perform("set", Some("lotwSigner=builtin"), true).ok);
+        assert_eq!(Settings::load().0.lotw_signer, "builtin");
+        let home = serde_json::json!({"location": {"name": "Home", "fields": {"CALL": "K1ABC", "DXCC": "291", "GRIDSQUARE": "FN31pr",
+            "CQZ": "5", "ITUZ": "8", "US_STATE": "CT", "US_COUNTY": "Hartford"}}}).to_string();
+        assert!(!api.perform("lotwSaveLocation", Some(&home), false).ok);
+        assert!(api.perform("lotwSaveLocation", Some(&home), true).ok);
+        let lotw = local()["lotw"].clone();
+        assert_eq!(lotw["signer"], "builtin");
+        assert_eq!(lotw["route"], "builtin");
+        assert_eq!(lotw["native"]["certificates"][0]["call"], "K1ABC");
+        assert_eq!(lotw["native"]["certificates"][0]["key"], "ready");
+        assert_eq!(lotw["locations"][0], serde_json::json!({"id": "Home", "label": "Home · K1ABC", "source": "qsoStudio"}));
+        let query = HashMap::from([("location".to_string(), serde_json::json!({"name": "", "fields": {"CALL": "K1ABC", "DXCC": "291", "US_STATE": "CT"}}).to_string())]);
+        assert!(api.api("lotwLocationForm", &query, false).is_none());
+        let form: serde_json::Value = serde_json::from_slice(&api.api("lotwLocationForm", &query, true).unwrap()).unwrap();
+        let county = form["fields"].as_array().unwrap().iter().find(|f| f["id"] == "US_COUNTY").unwrap();
+        assert!(county["options"].as_array().unwrap().iter().any(|o| o["value"] == "Hartford"));
+        assert!(api.perform("lotwRemoveLocation", Some("Home"), true).ok);
+        assert!(api.perform("lotwRemoveCertificate", Some("4242"), true).ok);
         assert!(phone["audio"]["in"].is_null() && phone["audio"]["out"].is_null());
         assert!(phone["audio"]["sounds"].is_null());
         assert_eq!(phone["log"]["path"], "");
