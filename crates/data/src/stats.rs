@@ -407,7 +407,7 @@ pub fn log_entries<'a>(stats: &'a LogStats, scope: LogScope, search: &str, sessi
     all.into_iter()
         .filter(|e| {
             e.call.contains(&q)
-                || e.grid.contains(&q)
+                || e.grid.to_uppercase().contains(&q)
                 || e.entity.as_ref().is_some_and(|x| x.name.to_uppercase().contains(&q))
                 || e.band.to_uppercase() == q
         })
@@ -649,6 +649,11 @@ mod tests {
         assert_eq!(log_entries(&st, LogScope::Session, "", &session, NOW).len(), 1);
         assert_eq!(log_entries(&st, LogScope::All, "japan", &session, NOW).len(), 1);
         assert_eq!(log_entries(&st, LogScope::All, "40M", &session, NOW).len(), 1);
+        // A grid matches in any case, six characters included, whatever case the entry kept.
+        let mut six = LogStats::from_adif(b"<call:5>K1ABC <qso_date:8>20240501 <time_on:4>1345 <band:3>20m <mode:3>FT8 <gridsquare:6>FN31pr <eor>", &cty(), NOW);
+        Arc::make_mut(&mut six.entries[0]).grid = "FN31pr".into();
+        assert_eq!(log_entries(&six, LogScope::All, "fn31PR", &session, NOW).len(), 1);
+        assert_eq!(log_entries(&six, LogScope::All, "FN31PR", &session, NOW).len(), 1);
 
         // Sorted by a column: up the bands, by call, farthest first (no distance last).
         let col = |sort: &str, k: &str| -> Vec<String> {
