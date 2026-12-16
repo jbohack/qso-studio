@@ -16,41 +16,78 @@ mod window;
 
 use std::io::ErrorKind;
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Ui {
     Window,
     Browser,
     Headless,
 }
 
-fn usage() -> ! {
-    println!("QSO Studio {}\n\nUsage: qso-studio [--browser | --headless] [--port N]", env!("CARGO_PKG_VERSION"));
-    std::process::exit(0)
+const USAGE: &str = "Usage: qso-studio [--window | --browser | --headless] [--port N]
+
+  --window     the app in its own window (the default where a window is available)
+  --browser    the app in the default web browser
+  --headless   no window: use it from a browser on this or another computer
+  --port N     listen on port N (default 8075, or QSOSTUDIO_WEB_PORT)
+  --version    print the version and exit";
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq)]
+enum Command {
+    Run { ui: Ui, port: u16 },
+    Help,
+    Version,
 }
 
-fn main() {
+/// Reads the command line (without the program name). `default_port` is where it listens unless
+/// `--port` says otherwise. The error is the message to show before the usage text.
+fn parse_args(args: impl IntoIterator<Item = String>, default_port: u16) -> Result<Command, String> {
     let mut ui = if cfg!(feature = "window") { Ui::Window } else { Ui::Browser };
-    let mut port: u16 = std::env::var("QSOSTUDIO_WEB_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8075);
-    let mut args = std::env::args().skip(1);
+    let mut port = default_port;
+    let mut args = args.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--headless" => ui = Ui::Headless,
             "--browser" => ui = Ui::Browser,
             "--window" => ui = Ui::Window,
-            "--port" => port = args.next().and_then(|p| p.parse().ok()).unwrap_or_else(|| usage()),
-            "-h" | "--help" => usage(),
-            "-V" | "--version" => {
-                println!("QSO Studio {}", env!("CARGO_PKG_VERSION"));
-                return;
+            "--port" => {
+                let value = args.next().ok_or("--port needs a port number")?;
+                port = parse_port(&value)?;
             }
+            // `--port=8080`, which build.sh's own check for a running copy also accepts.
+            a if a.starts_with("--port=") => port = parse_port(&a["--port=".len()..])?,
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
             // macOS adds this when an app is opened from Finder.
             a if a.starts_with("-psn_") => {}
-            other => {
-                eprintln!("Unknown option {other}");
-                usage()
-            }
+            other => return Err(format!("Unknown option {other}")),
         }
     }
+    Ok(Command::Run { ui, port })
+}
+
+fn parse_port(s: &str) -> Result<u16, String> {
+    s.parse().map_err(|_| format!("{s} is not a port number (0 to 65535)"))
+}
+
+fn main() {
+    let default_port = std::env::var("QSOSTUDIO_WEB_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8075);
+    let (ui, port) = match parse_args(std::env::args().skip(1), default_port) {
+        Ok(Command::Run { ui, port }) => (ui, port),
+        Ok(Command::Help) => {
+            println!("QSO Studio {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Ok(Command::Version) => {
+            println!("QSO Studio {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Err(message) => {
+            // A wrong option is a failure for whatever started us (a script, a service unit).
+            eprintln!("{message}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
     // One station per data folder, whatever port it uses: two would share the log and the radio.
     // The lock goes when the process does, however it ends.
     let mut instance = match take_instance_lock() {
@@ -189,6 +226,20 @@ fn park() -> ! {
 
 fn startup_error(_ui: Ui, message: &str) {
     eprintln!("{message}");
+    // Opened from Finder there is no terminal to read it in. The message goes in as an argument,
+    // so nothing in it needs escaping.
+    #[cfg(target_os = "macos")]
+    if _ui != Ui::Headless && !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e", "on run argv",
+                "-e", "display dialog (item 1 of argv) with title \"QSO Studio\" buttons {\"OK\"} default button \"OK\" with icon stop",
+                "-e", "end run",
+                "--",
+            ])
+            .arg(message)
+            .status();
+    }
     #[cfg(all(windows, feature = "window", not(debug_assertions)))]
     if _ui != Ui::Headless {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
@@ -197,5 +248,50 @@ fn startup_error(_ui: Ui, message: &str) {
         let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
         // Both strings are NUL-terminated and live for the entire call.
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Command, String> {
+        parse_args(args.iter().map(|a| a.to_string()), 8075)
+    }
+
+    fn default_ui() -> Ui {
+        if cfg!(feature = "window") { Ui::Window } else { Ui::Browser }
+    }
+
+    #[test]
+    fn no_arguments_run_the_default_ui_on_the_default_port() {
+        assert_eq!(parse(&[]), Ok(Command::Run { ui: default_ui(), port: 8075 }));
+    }
+
+    #[test]
+    fn the_last_ui_flag_wins() {
+        assert_eq!(parse(&["--headless"]), Ok(Command::Run { ui: Ui::Headless, port: 8075 }));
+        assert_eq!(parse(&["--headless", "--browser"]), Ok(Command::Run { ui: Ui::Browser, port: 8075 }));
+        assert_eq!(parse(&["--browser", "--window"]), Ok(Command::Run { ui: Ui::Window, port: 8075 }));
+    }
+
+    #[test]
+    fn port_takes_a_value_in_either_form() {
+        assert_eq!(parse(&["--port", "9000"]), Ok(Command::Run { ui: default_ui(), port: 9000 }));
+        assert_eq!(parse(&["--port=9001", "--headless"]), Ok(Command::Run { ui: Ui::Headless, port: 9001 }));
+        assert!(parse(&["--port"]).is_err());
+        assert!(parse(&["--port", "http"]).is_err());
+        assert!(parse(&["--port=70000"]).is_err());
+        assert!(parse(&["--port="]).is_err());
+    }
+
+    #[test]
+    fn help_version_finder_and_unknown_options() {
+        assert_eq!(parse(&["--help"]), Ok(Command::Help));
+        assert_eq!(parse(&["-h"]), Ok(Command::Help));
+        assert_eq!(parse(&["-V"]), Ok(Command::Version));
+        assert_eq!(parse(&["--version"]), Ok(Command::Version));
+        assert_eq!(parse(&["-psn_0_12345"]), Ok(Command::Run { ui: default_ui(), port: 8075 }));
+        assert_eq!(parse(&["--bogus"]), Err("Unknown option --bogus".into()));
     }
 }
