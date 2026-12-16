@@ -104,12 +104,15 @@ async function getJSON(path, ms = 6000) {
 }
 
 let toastTimer = 0;
-function toast(msg) {
+function toast(msg, ok = true) {
   const t = $("toast");
   delete t.dataset.lotw;
+  // A refusal reads differently from a confirmation: red edge, announced at once.
+  t.classList.toggle("bad", ok === false);
+  t.setAttribute("role", ok === false ? "alert" : "status");
   t.textContent = msg; t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.hidden = true), 3200);
+  toastTimer = setTimeout(() => (t.hidden = true), ok === false ? 5000 : 3200);
 }
 
 /** Runs a control on the Mac. `confirm`: ask first (a sheet). */
@@ -283,6 +286,9 @@ function setPage(id) {
   const inMore = !PAGES.find((p) => p.id === id).tab;
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.p === id || (inMore && b.dataset.p === "more"));
   for (const b of document.querySelectorAll("#sideNav button")) b.classList.toggle("on", b.dataset.p === id);
+  for (const b of document.querySelectorAll("#sideNav button, #tabs button")) {
+    if (b.classList.contains("on") && (b.dataset.p === id)) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  }
   $("topPage").textContent = PAGES.find((p) => p.id === id).title;
   window.scrollTo(0, 0);
   onPageShown();
@@ -4286,7 +4292,14 @@ async function loadSettings() {
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
-  const row = (label, control, small) => h("div", { class: "set-row" }, h("div", { class: "lab" }, label, small ? h("small", { text: small }) : null), control);
+  // The visible label also names the field, so a screen reader announces "Grid, edit text".
+  let rowSeq = 0;
+  const row = (label, control, small) => {
+    const id = `setLab${++rowSeq}`;
+    const field = control?.matches?.("input, select, textarea") ? control : control?.querySelector?.("input, select, textarea");
+    if (field && !field.hasAttribute("aria-label") && !field.hasAttribute("aria-labelledby")) field.setAttribute("aria-labelledby", id);
+    return h("div", { class: "set-row" }, h("div", { class: "lab", id }, label, small ? h("small", { text: small }) : null), control);
+  };
   const ro = (label, value) => row(label, h("span", { class: "val", text: value || "—" }));
   const toggle = (label, k, v, small) => row(label, h("label", { class: "switch" },
     h("input", { type: "checkbox", checked: v, disabled: !can && !(wsprLocked() && k === "privacyMode" && !v),

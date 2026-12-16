@@ -127,8 +127,8 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 .hint, .caption { font-size: 12px; color: var(--muted); }
 .heard { font-size: 12px; color: var(--muted); flex: none; margin-right: 8px; display: flex; flex-direction: column; align-items: flex-end; line-height: 1.25; }
 .heard .hdt { font-size: 10.5px; }
-.heard .hdt.warn, .clockdt.warn { color: #ff9500; font-weight: 600; }
-.clockdt.bad { color: #ff3b30; font-weight: 600; }
+.heard .hdt.warn, .clockdt.warn { color: var(--warn); font-weight: 600; }
+.clockdt.bad { color: var(--danger); font-weight: 600; }
 .caption { margin: 6px 4px 8px; }
 .empty { padding: 22px 16px; text-align: center; color: var(--muted); font-size: 14px; }
 
@@ -548,6 +548,7 @@ h2.prop-heading { margin-bottom: 10px; }
 .alarm .btn { margin-top: 16px; width: 100%; min-height: 44px; font-size: 16px; }
 .toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(86px + var(--sab)); z-index: 950; background: rgba(30, 30, 32, .94);
   color: #fff; padding: 10px 16px; border-radius: 12px; font-size: 14px; max-width: 90vw; text-align: center; }
+.toast.bad { box-shadow: inset 0 0 0 1.5px var(--danger); }
 
 /* ---------- Wide: the Mac's Dashboard layout ---------- */
 
