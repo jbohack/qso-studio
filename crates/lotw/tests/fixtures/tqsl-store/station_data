@@ -1,0 +1,19 @@
+<StationDataFile>
+  <StationData name="Home">
+    <CALL>K1ABC</CALL>
+    <CQZ>5</CQZ>
+    <DXCC>291</DXCC>
+    <GRIDSQUARE>FN31pr</GRIDSQUARE>
+    <ITUZ>8</ITUZ>
+    <US_COUNTY>Hartford</US_COUNTY>
+    <US_STATE>CT</US_STATE>
+  </StationData>
+  <StationData name="Portable">
+    <CALL>K1ABC</CALL>
+    <CQZ>5</CQZ>
+    <DXCC>291</DXCC>
+    <GRIDSQUARE>FN42</GRIDSQUARE>
+    <ITUZ>8</ITUZ>
+    <US_STATE>MA</US_STATE>
+  </StationData>
+</StationDataFile>

@@ -91,6 +91,9 @@ pub struct Settings {
     pub history_retention_days: u16,
     pub lotw_upload: bool,
     pub lotw_location: String,
+    /// Who signs LoTW uploads: "auto" (QSO Studio when a certificate is loaded, else TQSL),
+    /// "builtin" or "tqsl".
+    pub lotw_signer: String,
     pub connect_at_launch: bool,
     pub map_clean: bool,
     #[serde(rename = "mapShowQSOs")]
@@ -152,6 +155,7 @@ impl Default for Settings {
             history_retention_days: 90,
             lotw_upload: true,
             lotw_location: String::new(),
+            lotw_signer: "auto".into(),
             connect_at_launch: true,
             map_clean: true,
             map_show_qsos: true,

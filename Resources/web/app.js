@@ -147,7 +147,7 @@ async function act(action, value = null, confirm = null, report = toast) {
   const ctl = new AbortController();
   // LoTW downloads may take the server's full 5 minutes (DOWNLOAD_LIMIT), then stage and save.
   const timer = setTimeout(() => ctl.abort(), ["awardDownload", "awardSync"].includes(action) ? 420000
-    : action === "catalogImport" ? 35000 : 8000);
+    : action === "catalogImport" ? 35000 : action.startsWith("lotw") ? 30000 : 8000);
   try {
     const r = await fetch("/api/action", {
       method: "POST", cache: "no-store", signal: ctl.signal,
@@ -4245,6 +4245,12 @@ function goToSection(heading) {
   heading.focus({ preventScroll: true });
   heading.scrollIntoView({ block: "start" });
 }
+// Escape closes a LoTW form without saving it.
+$("setBody").addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const form = e.target.closest?.(".lotw-form");
+  if (form) { e.preventDefault(); [...form.querySelectorAll("button[type=button]")].at(-1)?.click(); }
+});
 $("sectionJump").addEventListener("change", (event) => {
   const select = event.target;
   goToSection(sectionHeadings().find((heading) => heading.textContent === select.value));
@@ -4287,6 +4293,367 @@ async function confirmHistoryClear(history) {
     await changeHistory("historyClear", { confirm: true, revision: history.revision });
   } else toast("Listening history settings changed. Review the latest details and try again.");
 }
+// ---- Settings › LoTW: signing, certificates and station locations ----
+// The page rebuilds every few seconds, so what's half typed here lives in lotwUi, not in the DOM.
+
+const LOTW_BODY_LIMIT = 16000;   // the server refuses action bodies over 16 KB
+const LOTW_FILE_LIMIT = 11 * 1024;
+const lotwUi = { panel: null, form: { password: "", keyPassword: "", file: "", data: "", error: "" }, loc: null, note: null, focus: null, last: null };
+const lotwTitle = (s) => String(s || "").toLowerCase().replace(/(^|[\s(/-])([a-z])/g, (m, a, b) => a + b.toUpperCase())
+  .replace(/ (Of|And|The|De|Da|Du|Des)(?= )/g, (m) => m.toLowerCase());
+const lotwDay = (s) => s || "—";
+
+function lotwOpen(panel, focus) {
+  lotwUi.panel = panel;
+  lotwUi.form = { password: "", keyPassword: "", file: "", data: "", error: "" };
+  lotwUi.loc = null; lotwUi.note = null; lotwUi.focus = focus || null;
+  lotwRefresh();
+}
+function lotwClose(back) {
+  lotwUi.panel = null; lotwUi.loc = null;
+  lotwUi.form = { password: "", keyPassword: "", file: "", data: "", error: "" };
+  lotwUi.focus = back || null;
+  lotwRefresh();
+}
+/** Rebuild just the LoTW section (the rest of Settings is left alone) and put focus back. */
+function lotwRefresh() {
+  const last = lotwUi.last, host = $("lotwSection");
+  if (!last || !host || !host.isConnected) return;
+  host.replaceWith(lotwSection(last.d, last.ctx));
+  const key = lotwUi.focus; lotwUi.focus = null;
+  if (key) (document.querySelector(`[data-lotw-focus="${key}"]`) || null)?.focus({ preventScroll: false });
+}
+/** Runs a LoTW control. Failures stay next to the form that caused them. */
+async function lotwDo(action, value, { confirm = null, panelError = false } = {}) {
+  lotwUi.note = null;
+  let message = "", ok = false;
+  const report = (m, good) => { message = m; ok = good !== false; toast(m); };
+  const body = $("setBody");
+  body.classList.add("busy");
+  try { ok = await act(action, value == null ? null : typeof value === "string" ? value : JSON.stringify(value), confirm, report); }
+  finally { setTimeout(loadSettings, 150); }
+  if (!ok && !message) return false;   // cancelled in the confirmation sheet
+  if (ok) { if (message) lotwUi.note = { text: message, ok: true }; }
+  else if (panelError) lotwUi.form.error = message;
+  else lotwUi.note = { text: message, ok: false };
+  if (!ok) lotwRefresh();
+  return ok;
+}
+function lotwReadFile(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(",", 2)[1] || "");
+    r.onerror = () => reject(new Error("Couldn't read that file"));
+    r.readAsDataURL(file);
+  });
+}
+/** A file picker that keeps the file's contents in lotwUi.form (checked for size first). */
+function lotwFilePicker(label, accept, key) {
+  const input = h("input", { type: "file", accept, id: "lotwFile", class: "visually-hidden-file", "aria-describedby": "lotwFileName",
+    onchange: async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const f = lotwUi.form;
+      f.error = "";
+      if (file.size > LOTW_FILE_LIMIT) {
+        f.file = ""; f.data = "";
+        f.error = `${file.name} is ${(file.size / 1024).toFixed(0)} KB. A LoTW certificate file is normally 3–8 KB, and QSO Studio takes at most ${LOTW_FILE_LIMIT / 1024} KB here. Check it's the right file.`;
+      } else {
+        try { f.data = await lotwReadFile(file); f.file = file.name; }
+        catch (err) { f.file = ""; f.data = ""; f.error = err.message; }
+      }
+      lotwUi.focus = key;
+      lotwRefresh();
+    } });
+  const pickBtn = h("button", { type: "button", class: "btn small", "data-lotw-focus": key, onclick: () => input.click() }, lotwUi.form.file ? "Choose another file" : label);
+  return h("div", { class: "lotw-file" }, input, pickBtn,
+    h("span", { id: "lotwFileName", class: "lotw-filename", text: lotwUi.form.file || "No file chosen" }));
+}
+const lotwBodyTooBig = (action, value) => new TextEncoder().encode(JSON.stringify({ action, value: JSON.stringify(value) })).length > LOTW_BODY_LIMIT;
+
+/** A labelled field with its message beside it. */
+function lotwField(id, label, control, error, hint) {
+  const err = error ? h("div", { class: "lotw-err", id: `${id}-err`, role: "alert", text: error }) : null;
+  const help = hint ? h("div", { class: "lotw-hint", id: `${id}-hint`, text: hint }) : null;
+  const ids = [error ? `${id}-err` : "", hint ? `${id}-hint` : ""].filter(Boolean).join(" ");
+  if (ids) control.setAttribute("aria-describedby", ids);
+  if (error) control.setAttribute("aria-invalid", "true");
+  control.id = id;
+  return h("div", { class: "lotw-field" + (error ? " bad" : "") }, h("label", { for: id, text: label }), control, help, err);
+}
+const lotwPassword = (key, value, oninput, auto = "off") => h("input", { type: "password", value, maxlength: 256, autocomplete: auto,
+  "data-lotw-focus": key, oninput: (e) => oninput(e.target.value) });
+
+function lotwCertPanel(c, kind) {
+  const f = lotwUi.form, label = `${c.call} (${c.id})`;
+  const unlock = kind === "unlock";
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!f.password) { f.error = unlock ? "Enter the certificate's password" : "Choose a password for the backup"; lotwRefresh(); return; }
+    const ok = await lotwDo(unlock ? "lotwUnlock" : "lotwExportCertificate", { id: c.id, password: f.password }, { panelError: true });
+    if (ok) { f.password = ""; document.activeElement?.blur(); lotwClose(`cert-${c.id}`); }
+  };
+  return h("form", { class: "lotw-form", onsubmit: submit, "aria-label": unlock ? `Unlock ${label}` : `Back up ${label}` },
+    lotwField(`lotwPw-${c.id}`, unlock ? "Certificate password" : "Password for the backup file",
+      lotwPassword(`pw-${c.id}`, f.password, (v) => { f.password = v; }, unlock ? "current-password" : "new-password"), f.error || "",
+      unlock ? "The password you set in TQSL or when you imported the .p12. It's kept until QSO Studio quits, never saved."
+        : "The backup is a .p12 file TQSL and OpenSSL can read. It's saved in QSO Studio's LoTW folder. Keep it somewhere safe."),
+    h("div", { class: "btn-row" },
+      h("button", { type: "submit", class: "btn small primary" }, unlock ? "Unlock" : "Back up"),
+      h("button", { type: "button", class: "btn small", onclick: () => lotwClose(`cert-${c.id}`) }, "Cancel")));
+}
+
+function lotwCertItem(c, can) {
+  const soon = c.expiresSoon && !c.expired;
+  const pills = [
+    c.key === "ready" ? (c.expired || c.superseded ? null : [c.protected ? "Unlocked" : "Ready to sign", "good"]) : c.key === "locked" ? ["Password needed", "warn"] : ["No key here", "bad"],
+    c.expired ? ["Expired", "bad"] : c.superseded ? ["Replaced by a newer one", "warn"] : soon ? [`Expires in ${c.daysLeft} day${c.daysLeft === 1 ? "" : "s"}`, "warn"] : null,
+  ].filter(Boolean);
+  const panel = lotwUi.panel === `unlock:${c.id}` ? lotwCertPanel(c, "unlock") : lotwUi.panel === `backup:${c.id}` ? lotwCertPanel(c, "backup") : null;
+  return h("div", { class: "lotw-item", role: "group", "aria-label": `Certificate for ${c.call}` },
+    h("div", { class: "lotw-head" },
+      h("div", { class: "lotw-title" }, h("strong", { text: c.call }), h("span", { class: "lotw-entity", text: lotwTitle(c.entity) })),
+      h("div", { class: "lotw-pills" }, pills.map(([t, k]) => h("span", { class: `lotw-pill ${k}`, text: t })))),
+    h("div", { class: "lotw-meta", text: join(`QSOs ${lotwDay(c.qsoFrom)} to ${lotwDay(c.qsoTo)}`, `valid until ${lotwDay(c.validTo)}`, `serial ${c.id}`, ({ tqsl: "from TQSL", p12: "from a .p12 file", tq6: "from a .tq6 file" })[c.source]) }),
+    c.key === "missing" ? h("div", { class: "lotw-meta warn", text: "This certificate has no private key here. Import its .p12 backup to sign with it." }) : null,
+    c.renewable || soon || c.expired ? h("div", { class: "lotw-meta warn", text: "Renew it in TQSL, then bring the new certificate in here." }) : null,
+    h("div", { class: "btn-row" },
+      c.key === "locked" ? h("button", { class: "btn small", "data-lotw-focus": `cert-${c.id}`, disabled: !can, onclick: () => lotwOpen(`unlock:${c.id}`, `pw-${c.id}`) }, "Unlock") : null,
+      c.key === "ready" && c.protected ? h("button", { class: "btn small", disabled: !can, title: "Forget the password until you unlock it again",
+        "aria-label": `Lock the certificate for ${c.call}`, onclick: () => lotwDo("lotwLock", null) }, "Lock") : null,
+      c.key === "locked" ? null : h("button", { class: "btn small", "data-lotw-focus": `cert-${c.id}`, disabled: !can || c.key === "missing",
+        onclick: () => lotwOpen(`backup:${c.id}`, `pw-${c.id}`) }, "Back up"),
+      h("button", { class: "btn small danger-outline", disabled: !can, "aria-label": `Remove the certificate for ${c.call}, serial ${c.id}`,
+        onclick: () => lotwDo("lotwRemoveCertificate", c.id, { confirm: { title: `Remove the ${c.call} certificate?`,
+          text: `Serial ${c.id}. Its key is deleted from QSO Studio. Back it up first unless TQSL or a .p12 file still has it.`, ok: "Remove", cls: "danger" } }) }, "Remove")),
+    panel);
+}
+
+function lotwImportPanel(kind) {
+  const f = lotwUi.form, p12 = kind === "p12";
+  const submit = async (e) => {
+    e.preventDefault();
+    f.error = "";
+    if (!f.data) { f.error = `Choose a ${p12 ? ".p12" : ".tq6"} file first`; lotwRefresh(); return; }
+    const action = p12 ? "lotwImportP12" : "lotwImportTq6";
+    const value = p12 ? { data: f.data, password: f.password, keyPassword: f.keyPassword } : { data: f.data };
+    if (lotwBodyTooBig(action, value)) {
+      f.error = "That file is too big for QSO Studio to take here. A LoTW certificate file is normally 3–8 KB. Check it's the right file."; lotwRefresh(); return;
+    }
+    const ok = await lotwDo(action, value, { panelError: true });
+    if (ok) { f.password = f.keyPassword = f.data = ""; document.activeElement?.blur(); lotwClose(p12 ? "import-p12" : "import-tq6"); }
+  };
+  return h("form", { class: "lotw-form", onsubmit: submit, "aria-label": p12 ? "Import a .p12 certificate backup" : "Load a .tq6 certificate" },
+    h("div", { class: "lotw-hint", text: p12
+      ? "A .p12 file is a backup of your certificate and its key, from TQSL (Save callsign certificate) or an earlier QSO Studio backup."
+      : "A .tq6 file is the certificate ARRL sent you. It needs the request made in TQSL: import from TQSL first so QSO Studio has the key waiting." }),
+    h("div", { class: "lotw-field" }, lotwFilePicker(p12 ? "Choose .p12 file" : "Choose .tq6 file", p12 ? ".p12,.pfx" : ".tq6,.tq5", "pick-file")),
+    p12 ? lotwField("lotwP12pw", "Password of the .p12 file", lotwPassword("p12pw", f.password, (v) => { f.password = v; }, "off"), /password/i.test(f.error) ? f.error : "") : null,
+    p12 ? lotwField("lotwKeyPw", "Password to protect the key here (optional)", lotwPassword("keypw", f.keyPassword, (v) => { f.keyPassword = v; }, "new-password"), "",
+      "Leave it empty to keep the key unprotected, like TQSL does. QSO Studio will then sign without asking.") : null,
+    f.error && !(p12 && /password/i.test(f.error)) ? h("div", { class: "lotw-err", role: "alert", text: f.error }) : null,
+    h("div", { class: "btn-row" },
+      h("button", { type: "submit", class: "btn small primary" }, p12 ? "Import" : "Load certificate"),
+      h("button", { type: "button", class: "btn small", onclick: () => lotwClose(p12 ? "import-p12" : "import-tq6") }, "Cancel")));
+}
+
+// ---- Station location editor ----
+
+function lotwNewLocation(d, existing) {
+  const fields = existing ? { ...existing.fields } : { CALL: d.station?.call || "", GRIDSQUARE: d.station?.grid || "" };
+  return { replacing: existing ? existing.name : "", name: existing ? existing.name : "", fields, spec: [], problem: "", errors: {}, seq: 0, loading: true, failed: "" };
+}
+async function lotwLoadSpec(first) {
+  const L = lotwUi.loc;
+  if (!L) return;
+  const seq = ++L.seq;
+  L.loading = true;
+  try {
+    const q = encodeURIComponent(JSON.stringify({ name: L.name, fields: L.fields }));
+    const r = await getJSON(`/api/lotwLocationForm?location=${q}`);
+    if (lotwUi.loc !== L || seq !== L.seq) return;
+    L.spec = r.fields || [];
+    L.problem = r.problem || "";
+    L.failed = "";
+    // Lists narrow by the other answers; the server clears a choice that no longer fits.
+    for (const fl of L.spec) if (fl.kind === "select") L.fields[fl.id] = fl.value || "";
+  } catch {
+    if (lotwUi.loc !== L || seq !== L.seq) return;
+    L.failed = "Couldn't load the station location fields. Try again.";
+  }
+  L.loading = false;
+  lotwRenderEditor(first ? "loc-name" : null);
+}
+/** Redraw only the editor, keeping focus on the field being used. */
+function lotwRenderEditor(focusKey) {
+  const host = $("lotwEditor");
+  if (!host) return;
+  const key = focusKey || document.activeElement?.getAttribute?.("data-lotw-focus");
+  host.replaceChildren(...lotwEditorBody());
+  if (key) host.querySelector(`[data-lotw-focus="${key}"]`)?.focus({ preventScroll: !focusKey });
+}
+function lotwFieldFor(message, L) {
+  const m = message.toLowerCase();
+  if (/name/.test(m) && /(station location|name the)/.test(m)) return "name";
+  const hit = [...L.spec].sort((a, b) => b.label.length - a.label.length).find((fl) => m.includes(fl.label.toLowerCase()));
+  if (hit) return hit.id;
+  if (/call sign/.test(m)) return "CALL";
+  if (/grid/.test(m)) return "GRIDSQUARE";
+  if (/dxcc|entity/.test(m)) return "DXCC";
+  return "";
+}
+function lotwEditorBody() {
+  const L = lotwUi.loc;
+  if (!L) return [];
+  const er = L.errors;
+  const change = () => { L.errors = {}; lotwLoadSpec(false); };
+  const kids = [lotwField("lotwLocName", "Name", h("input", { type: "text", value: L.name, maxlength: 40, autocomplete: "off", spellcheck: "false",
+    "data-lotw-focus": "loc-name", oninput: (e) => { L.name = e.target.value; delete er.name; } }), er.name, "Shown in the list, for example Home or Portable.")];
+  if (L.loading && !L.spec.length) kids.push(h("div", { class: "empty", role: "status", text: "Loading…" }));
+  if (L.failed) kids.push(h("div", { class: "lotw-err", role: "alert", text: L.failed }));
+  for (const fl of L.spec) {
+    const id = `lotwF-${fl.id}`, key = `loc-${fl.id}`, err = er[fl.id];
+    let control;
+    if (fl.id === "DXCC") {
+      const cur = fl.options.find((o) => o.value === L.fields.DXCC);
+      const list = h("datalist", { id: "lotwDxccList" }, fl.options.map((o) => h("option", { value: lotwTitle(o.label) })));
+      control = h("input", { type: "text", list: "lotwDxccList", value: cur ? lotwTitle(cur.label) : L.dxccText || "", autocomplete: "off", spellcheck: "false",
+        placeholder: "Start typing a country", "data-lotw-focus": key,
+        oninput: (e) => { L.dxccText = e.target.value; },
+        onchange: (e) => {
+          const want = e.target.value.trim().toLowerCase();
+          const hit = fl.options.find((o) => lotwTitle(o.label).toLowerCase() === want || o.label.toLowerCase() === want || o.value === want);
+          if (hit) { L.fields.DXCC = hit.value; L.dxccText = ""; change(); }
+          else if (!want) { L.fields.DXCC = ""; L.dxccText = ""; change(); }
+          else { er.DXCC = `${e.target.value.trim()} isn't in the list. Pick an entity from the suggestions.`; lotwRenderEditor(key); }
+        } });
+      kids.push(h("div", { class: "lotw-fieldwrap" }, lotwField(id, fl.label + (fl.required ? " *" : ""), control, err), list));
+      continue;
+    }
+    if (fl.kind === "select") {
+      if (!fl.options.length && !fl.required) continue;
+      control = h("select", { class: "select", "data-lotw-focus": key, onchange: (e) => { L.fields[fl.id] = e.target.value; change(); } },
+        new Option(fl.required ? "Choose" : "Not set", ""), fl.options.map((o) => new Option(o.label, o.value, false, o.value === L.fields[fl.id])));
+    } else {
+      const upper = fl.id === "CALL" || fl.id === "GRIDSQUARE";
+      control = h("input", { type: "text", class: upper ? "upper" : null, value: L.fields[fl.id] || "", maxlength: fl.maxLength || 30,
+        autocomplete: "off", autocapitalize: upper ? "characters" : "off", autocorrect: "off", spellcheck: "false", "data-lotw-focus": key,
+        oninput: (e) => { L.fields[fl.id] = e.target.value; delete er[fl.id]; } });
+    }
+    kids.push(lotwField(id, fl.label + (fl.required ? " *" : ""), control, err));
+  }
+  if (L.problem) kids.push(h("div", { class: "lotw-problem", role: "status", text: L.problem }));
+  if (er._) kids.push(h("div", { class: "lotw-err", role: "alert", text: er._ }));
+  kids.push(h("div", { class: "btn-row" },
+    h("button", { type: "submit", class: "btn small primary", disabled: L.loading && !L.spec.length }, L.replacing ? "Save changes" : "Add location"),
+    h("button", { type: "button", class: "btn small", onclick: () => lotwClose(L.replacing ? `loc-edit-${L.replacing}` : "loc-add") }, "Cancel")));
+  return kids;
+}
+async function lotwSaveLoc(e) {
+  e.preventDefault();
+  const L = lotwUi.loc;
+  L.errors = {};
+  if (!L.name.trim()) L.errors.name = "Name the station location";
+  for (const fl of L.spec) if (fl.required && !String(L.fields[fl.id] || "").trim()) L.errors[fl.id] = `${fl.label} is required`;
+  if (Object.keys(L.errors).length) { lotwRenderEditor(); $("lotwEditor").querySelector(".lotw-field.bad input, .lotw-field.bad select")?.focus(); return; }
+  const fields = {};
+  for (const [k, v] of Object.entries(L.fields)) if (String(v || "").trim()) fields[k] = String(v).trim();
+  let message = "";
+  const ok = await act("lotwSaveLocation", JSON.stringify({ location: { name: L.name.trim(), fields }, replacing: L.replacing }), null, (m) => { message = m; toast(m); });
+  if (ok) {
+    // The first location becomes the one automatic uploads use. Wait for it before re-reading the page.
+    if (!L.replacing && !lotwUi.last?.d.lotw.location) await act("set", `lotwLocation=${L.name.trim()}`, null, () => {});
+    setTimeout(loadSettings, 150);
+    lotwUi.note = { text: message, ok: true }; document.activeElement?.blur(); lotwClose(L.replacing ? `loc-edit-${L.name.trim()}` : "loc-add");
+    return;
+  }
+  setTimeout(loadSettings, 150);
+  const target = lotwFieldFor(message, L);
+  L.errors[target || "_"] = message;
+  lotwRenderEditor();
+  $("lotwEditor").querySelector(".lotw-field.bad input, .lotw-field.bad select")?.focus();
+}
+function lotwOpenEditor(d, existing) {
+  lotwOpen("loc", null);
+  lotwUi.loc = lotwNewLocation(d, existing);
+  lotwRefresh();
+  lotwLoadSpec(true);
+}
+
+// ---- The section ----
+
+function lotwSection(d, ctx) {
+  lotwUi.last = { d, ctx };
+  const { can, row, ro, toggle, seg, pick } = ctx;
+  const w = d.lotw, nat = w.native || {}, certs = nat.certificates || [], pending = nat.pending || [], locs = nat.stationLocations || [];
+  const busy = w.busy === true;
+  const off = !can;
+  const sub = (title, ...actions) => h("div", { class: "lotw-sub" }, h("h5", { text: title }), h("div", { class: "btn-row" }, actions));
+  const none = w.route === "none";
+  // Only the locations the chosen signer can use; with Automatic both, marked by who signs.
+  const locChoices = (w.locations || []).map((x) => (typeof x === "string" ? { id: x, label: x, source: "tqsl" } : x))
+    .filter((x) => w.signer === "tqsl" ? x.source === "tqsl" : w.signer === "builtin" ? x.source === "qsoStudio" : true)
+    .map((x) => (w.signer === "auto" || !w.signer ? { ...x, label: `${x.label} (${x.source === "tqsl" ? "TQSL" : "built in"})` } : x));
+  const routeText = w.route === "builtin" ? "QSO Studio's built-in signer" : w.route === "tqsl" ? "TQSL" : "Nothing set up yet";
+  const importTqsl = (key) => !w.tqslFolder ? null : h("button", { class: "btn small", "data-lotw-focus": key, disabled: off,
+    title: "Certificates, keys and station locations from TQSL",
+    onclick: () => lotwDo("lotwImportTqsl", null) }, "Import from TQSL");
+  const wholeLog = () => lotwDo("lotwUploadLog", null, { confirm: { title: "Upload the whole log to LoTW?",
+    text: (w.route === "builtin" ? "QSO Studio signs every QSO in the log with your certificate. " : "Every QSO goes through TQSL. ")
+      + "Contacts logged from a different place need a matching station location. QSOs already on LoTW are skipped.", ok: "Upload" } });
+
+  const rows = [
+    seg("Sign with", "lotwSigner", w.signer || "auto", [["auto", "Automatic"], ["builtin", "Built in"], ["tqsl", "TQSL"]]),
+    toggle("Upload each QSO to LoTW as it's logged", "lotwUpload", w.upload),
+    ro("Signing with", routeText),
+    row(w.status, h("div", { class: "btn-row" },
+      w.queued > 0 || w.storageFailed ? h("button", { class: "btn small", disabled: off || busy, onclick: () => lotwDo("lotwRetry", null) }, "Retry now") : null,
+      h("button", { class: "btn small", disabled: off || busy || none, title: none ? "Add a certificate first" : null, onclick: wholeLog }, "Upload whole log")),
+      w.queued > 0 ? `${w.queued} QSO${w.queued === 1 ? "" : "s"} waiting` : null),
+    none ? h("div", { class: "set-note", text: w.tqslFolder
+      ? "Choose Import from TQSL below to bring in its certificates and station locations, or add your certificate from a .p12 backup and a station location. You don't need TQSL running."
+      : "To upload to LoTW, import your certificate below (from a .p12 backup) and add a station location. You don't need TQSL for that." }) : null,
+    /reach LoTW/i.test(w.status || "") ? h("div", { class: "set-note warn", text: "QSO Studio couldn't connect to LoTW. Check the internet connection. If this computer reaches the internet through a proxy, QSO Studio can't use it yet, so uploads wait until it has a direct connection." }) : null,
+    nat.storageError ? h("div", { class: "set-note warn", role: "alert", text: nat.storageError }) : null,
+    ...(nat.warnings || []).map((t) => h("div", { class: "set-note warn", text: t })),
+    lotwUi.note ? h("div", { class: "set-note" + (lotwUi.note.ok ? "" : " warn"), role: "status", text: lotwUi.note.text }) : null,
+
+    sub("Certificates", importTqsl("import-tqsl"),
+      h("button", { class: "btn small", "data-lotw-focus": "import-p12", disabled: off, "aria-expanded": String(lotwUi.panel === "p12"), onclick: () => lotwUi.panel === "p12" ? lotwClose("import-p12") : lotwOpen("p12", "pick-file") }, "Import .p12"),
+      h("button", { class: "btn small", "data-lotw-focus": "import-tq6", disabled: off, "aria-expanded": String(lotwUi.panel === "tq6"), onclick: () => lotwUi.panel === "tq6" ? lotwClose("import-tq6") : lotwOpen("tq6", "pick-file") }, "Load .tq6")),
+    lotwUi.panel === "p12" || lotwUi.panel === "tq6" ? lotwImportPanel(lotwUi.panel) : null,
+    ...(certs.length ? certs.map((c) => lotwCertItem(c, can))
+      : [h("div", { class: "empty lotw-empty", text: w.tqslFolder ? "No certificates yet. Import your callsign certificate from TQSL, or from a .p12 backup."
+        : "No certificates yet. Import your callsign certificate from a .p12 backup." })]),
+    ...pending.map((p) => h("div", { class: "set-note", text: `Waiting for ARRL's certificate for ${p.call} (requested ${p.created}). When you have the .tq6 file, choose Load .tq6.` })),
+    h("div", { class: "set-note", text: w.tqslFolder ? "To request or renew a certificate, use TQSL, then choose Import from TQSL here."
+      : "To request or renew a certificate, use TQSL, then back it up as a .p12 file and choose Import .p12 here." }),
+
+    sub("Station locations", importTqsl("import-tqsl-loc"),
+      h("button", { class: "btn small primary", "data-lotw-focus": "loc-add", disabled: off, onclick: () => lotwOpenEditor(d, null) }, "Add location")),
+    lotwUi.panel === "loc" && lotwUi.loc && !lotwUi.loc.replacing
+      ? h("form", { class: "lotw-form", id: "lotwEditor", "aria-label": "New station location", novalidate: true, onsubmit: lotwSaveLoc }, lotwEditorBody()) : null,
+    ...(locs.length ? locs.flatMap((l) => {
+      const editing = lotwUi.panel === "loc" && lotwUi.loc && lotwUi.loc.replacing === l.name;
+      return [h("div", { class: "lotw-item" },
+        h("div", { class: "lotw-head" }, h("div", { class: "lotw-title" }, h("strong", { text: l.name }), h("span", { class: "lotw-entity", text: join(l.call, l.grid, lotwTitle(l.entity)) }))),
+        h("div", { class: "btn-row" },
+          h("button", { class: "btn small", "data-lotw-focus": `loc-edit-${l.name}`, disabled: off, "aria-label": `Edit ${l.name}`, onclick: () => lotwOpenEditor(d, l) }, "Edit"),
+          h("button", { class: "btn small danger-outline", disabled: off, "aria-label": `Remove ${l.name}`,
+            onclick: () => lotwDo("lotwRemoveLocation", l.name, { confirm: { title: `Remove the station location ${l.name}?`, text: "QSOs already uploaded are not affected.", ok: "Remove", cls: "danger" } }) }, "Remove"))),
+        editing ? h("form", { class: "lotw-form", id: "lotwEditor", "aria-label": `Edit ${l.name}`, novalidate: true, onsubmit: lotwSaveLoc }, lotwEditorBody()) : null];
+    }) : [h("div", { class: "empty lotw-empty", text: "No station locations yet. Add one for each place you operate from." })]),
+    locChoices.length
+      ? row("Location for automatic uploads", pick("lotwLocation", w.location, locChoices, "Choose"),
+        w.signer === "tqsl" ? "TQSL's locations" : w.signer === "builtin" ? "QSO Studio's locations"
+          : "Built in is used for QSO Studio's locations, TQSL for its own. Used when a QSO doesn't say where it was made") : ro("Location for automatic uploads", w.location),
+    row("Matched confirmations", h("button", { class: "btn small", onclick: () => goToSection($("awardSettings").querySelector("h4")) }, "Manage confirmations")),
+  ].filter(Boolean);
+  const sec = ctx.section("LoTW", rows, "QSO Studio signs your contacts with your LoTW certificate and uploads them, like TQSL does. TQSL is optional. Passwords are never saved. If you're offline, QSOs wait, even across restarts, and are retried every 5 minutes.");
+  sec.id = "lotwSection";
+  return sec;
+}
+
 async function loadSettings() {
   if (historyPending) return;
   const seq = ++settingsSeq;
@@ -4302,6 +4669,8 @@ async function loadSettings() {
   body.classList.remove("busy");
   if (typing && body.contains(typing) && typing.tagName === "INPUT"
     && (typing.type === "text" || (typing.type === "date" && typing.value !== typing.defaultValue))) { delete seen.settings; return; }
+  // Same for a LoTW password or station location field.
+  if (typing && typing.closest?.(".lotw-form") && /^(INPUT|SELECT)$/.test(typing.tagName) && typing.type !== "file") { delete seen.settings; return; }
   const can = !S?.scout?.locked && !wsprLocked();
   $("settingsHint").hidden = can;
   setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${wsprLocked() ? "WSPR" : "Band Scout"}.`);
@@ -4492,21 +4861,7 @@ async function loadSettings() {
           d.log.sounds.map((x) => new Option(x, x, false, x === d.log.logSound))),
         h("button", { class: "btn small", title: "Play it", disabled: !can || !d.log.soundOnLog, onclick: () => act("testSound") }, "▶"))),
     ], "Every QSO goes into QSO Studio's own log. Worked-before (new country, band, grid) also counts anything in WSJT-X's log."),
-    !d.local ? null : section("LoTW", [
-      d.lotw.tqsl === false
-        ? row("Upload each QSO to LoTW as it's logged", h("span", { class: "val warn", text: "TQSL isn't installed. Get it from arrl.org/tqsl." }))
-        : toggle("Upload each QSO to LoTW as it's logged", "lotwUpload", d.lotw.upload),
-      d.lotw.locations && d.lotw.locations.length
-        ? row("TQSL station location", pick("lotwLocation", d.lotw.location,
-            d.lotw.locations.map((x) => (typeof x === "string" ? { id: x, label: x } : x)), "Choose"))
-        : ro("TQSL station location", d.lotw.location),
-      row(d.lotw.status, h("div", { class: "btn-row" },
-        d.lotw.queued > 0 || d.lotw.storageFailed ? h("button", { class: "btn small", disabled: !can || d.lotw.busy, onclick: () => act("lotwRetry") }, "Retry now") : null,
-        h("button", { class: "btn small", disabled: !can || d.lotw.busy || d.lotw.tqsl === false,
-          onclick: () => act("lotwUploadLog", null, { title: "Upload the whole log to LoTW?", text: "Every QSO goes through TQSL, including field contacts. Check the signing location for mixed-location logs. QSOs already on LoTW are skipped.", ok: "Upload" }) }, "Upload whole log"))),
-      row("Matched confirmations", h("button", { class: "btn small",
-        onclick: () => goToSection($("awardSettings").querySelector("h4")) }, "Manage confirmations")),
-    ], "Signed and uploaded with ARRL's TQSL, like GridTracker does. If TQSL or the internet isn't available, QSOs wait (even across restarts) and are retried every 5 minutes. TQSL skips anything already uploaded, so nothing is sent twice."),
+    !d.local ? null : lotwSection(d, { can, row, ro, toggle, seg, pick, section }),
     !d.local || !d.qrz ? null : (() => {
       const q = d.qrz, busy = q.busy === true;
       // QRZ doesn't use the radio, so Band Scout and WSPR don't pause it. Re-read the page after

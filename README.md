@@ -33,8 +33,9 @@ package for your computer under **Assets**. To compile the app yourself, see [Bu
 - **For on-air operation**, use a [CAT-compatible radio](#radios) and a working audio connection.
   On Linux, install `libwebkit2gtk-4.1`, `libgtk-3` and `libasound2` for the desktop app.
   Your account may need membership in `dialout` for serial port access.
-- **Optional software** includes WSJT-X for its [`jt9` decoder](#decoding) and ARRL TQSL for
-  [LoTW uploads](#lotw). Some radios also need Hamlib.
+- **Optional software** includes WSJT-X for its [`jt9` decoder](#decoding). [LoTW uploads](#lotw)
+  need your LoTW callsign certificate. QSO Studio signs with it itself, or through ARRL's TQSL
+  if you prefer. Some radios also need Hamlib.
 
 ### First launch
 
@@ -290,8 +291,9 @@ or format converter is required for these steps.
 2. **Confirm the activation while idle.** Enter one or more parks with optional
    location codes, a summit, or both. A field grid applies to on-air messages,
    reception history, distance calculations, reporting and the local log. The
-   saved home grid remains in Settings. A different field grid suspends automatic
-   LoTW uploads for those contacts. Use the correct station location when signing.
+   saved home grid remains in Settings. With a different field grid, automatic LoTW
+   uploads use a [station location](#lotw) for that grid when you have one. Otherwise
+   they are suspended for those contacts. Use the correct station location when signing.
 3. **Operate from the Dashboard.** Use Call, Answer or Manual Call CQ for each
    contact. Automatic contacts stay in the ordinary log without portable tags.
    Confirm the other station's exact call, parks, summit and any separate station
@@ -824,18 +826,47 @@ below on your machine before using it. Unset the variable and restart to restore
 
 ## LoTW
 
-With uploads enabled, QSO Studio uses TQSL to sign and upload logged contacts, except
-when using a different portable field grid. Review mixed-location logs before using
-**Upload whole log**, which does include those contacts. If TQSL or the internet is
-unavailable, uploads are queued, survive restarts, and are retried every 5 minutes. Pick the TQSL
-station location in **Settings › LoTW**, where Upload whole log sends everything (TQSL skips what's
-already there).
+With uploads enabled, QSO Studio signs each logged contact with your LoTW callsign
+certificate and uploads it. If the internet or LoTW is unavailable, uploads are queued,
+survive restarts and are retried every 5 minutes. Contacts waiting for a certificate's
+password go as soon as you enter it. When LoTW rejects a built-in upload, automatic
+retries pause for the current session. To try again, update the certificate or station
+location in Settings, or select **Retry now**. The activity log shows LoTW's reason.
+
+**Settings › LoTW** has the certificates, station locations and the choice of signer:
+
+- **Certificates.** **Import from TQSL** copies your callsign certificates, their keys
+  and your station locations from TQSL. You can also import a `.p12` backup (**Save the
+  callsign certificate** in TQSL) or load ARRL's `.tq6` for a request made in TQSL.
+  QSO Studio keeps its own copies, readable only by your user account. A key
+  protected by a password asks for it once each time QSO Studio starts. The password
+  is never saved. **Back up** saves a `.p12` file TQSL can import. Settings warns
+  60 days before a certificate expires. Renew it in TQSL, then import again.
+- **Station locations** are the call sign, DXCC entity, grid, zones and, for some
+  entities, state, county or province. They are checked the way TQSL checks them.
+  Contacts are signed with the chosen location. If QSO Studio doesn't have that location,
+  contacts wait until you import it or choose another. They are never signed with a
+  different one. A contact logged at a [field grid](#pota-and-sota) is queued only when
+  exactly one of your locations for the call has exactly that grid, and is signed with it.
+  A queued contact whose grid, state or zone differs from the selected location
+  waits for a matching location. The activity log identifies the mismatch. A contact
+  outside the date range of your certificates waits for one that covers its QSO date.
+- **Signer.** **Automatic** signs in QSO Studio when it has the station location and a
+  certificate for its call sign. Otherwise it uses TQSL, if TQSL has that location.
+  **Built in** and **TQSL** use only that one. TQSL signs with the TQSL station location
+  of the same name. It can't sign field-grid contacts.
+
+**Upload whole log** signs everything in the log and skips contacts already uploaded
+from QSO Studio. Each signer keeps its own record of what it has uploaded. LoTW
+ignores contacts it already has.
 
 If the upload queue cannot be read, QSO Studio leaves the file intact. If a queue update
 cannot be saved, new uploads may be only in memory. Keep the app open, back up and repair
 `lotw_queue.json` or restore write access, then select **Settings › LoTW › Retry now**.
 With automatic uploads enabled, storage is also retried every five minutes. After an
-interrupted queue update, TQSL may see a previously uploaded contact again.
+interrupted queue update, a contact may be signed again. LoTW keeps only one copy.
+
+QSO Studio is not made, endorsed or supported by the ARRL.
 
 ## QRZ Logbook
 
@@ -887,7 +918,7 @@ alone only hides the window and can still operate real hardware.
 | No decodes | Check **Settings › Audio**, the waterfall, band and mode. Look in **Activity** for audio or radio errors. |
 | Radio won't connect | Check the [radio type](#radios), port and speed, and whether WSJT-X owns the radio. On Linux, check serial port permissions. |
 | Phone can't connect | Check [network sharing](#phone-and-tablet) on the station computer and use the address shown there. |
-| Uploads are waiting | Check TQSL, the station location in **Settings › LoTW** and internet access. [Queued uploads](#lotw) retry every five minutes. |
+| Uploads are waiting | Check the certificate (and its password), the station location in **Settings › LoTW** and internet access. The activity log says what's missing. [Queued uploads](#lotw) retry every five minutes. |
 | Log or settings warning | Follow the [file recovery instructions](#files) before restarting. |
 
 ## Running without a window
@@ -926,6 +957,11 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `portable-catalog.json` | Local park and summit lists, saved references and source dates |
 | `catalog-imports/` | Optional operator-supplied POTA and SOTA CSV files |
 | `lotw_queue.json` | Contacts waiting to upload |
+| `lotw-certificates.json` | Your LoTW callsign certificates and keys, readable only by you. Keys keep the password they were imported with. |
+| `lotw-locations.json` | LoTW station locations |
+| `lotw-signed.jsonl` | Contacts uploaded by QSO Studio's signer, so the whole log can be sent again |
+| `LoTW/` | Upload files: the last few LoTW rejected, and TQSL's failed ones for a week |
+| `LoTW/Backups/` | Certificate backups (`.p12`) saved from Settings › LoTW |
 | `regions.json` | States and regions already looked up, by grid |
 | `qsostudio_log.pending.json` | Pending local ADIF writes. Keep this file during recovery. |
 | `qsostudio_log.lock` | Coordinates log updates across instances |
@@ -1165,11 +1201,12 @@ crates/
   ftx/       FT8/FT4, FT2, WSPR, SuperFox reception, optional jt9 and QSO sequencing
   radio/     CAT (Yaesu, Kenwood, FX-4CR, Icom, FT-817, Hamlib's rigctld), PTT, serial ports, unkey-on-crash
   audio/     radio audio in and out, resampling, the waterfall
-  data/      the log and statistics, LoTW, PSK Reporter, propagation, regions
+  data/      the log and statistics, LoTW queue, PSK Reporter, propagation, regions
+  lotw/      LoTW signing: certificates, station locations, TQSL's upload format
   station/   the station: decoding, Tx timing, logging; the web page's server and API
   app/       the program: window, menus, command line
 Sources/FTX/ FT8/FT4 encoder and decoder (C, from ft8_lib)
-Resources/   icons, country file (cty.dat), jt9 notice
+Resources/   icons, country file (cty.dat), jt9 notice, TQSL's config.xml
   web/         the page (Leaflet in web/vendor)
 packaging/   Info.plist, Linux desktop entry and installer, package.sh
 Tests/       sample recordings, C decoder tests
@@ -1190,5 +1227,12 @@ The parts below keep their own licenses.
   Group, and FFTW: GPLv3, optionally bundled by `build.sh` on macOS and run as a separate program
   (`Resources/JT9-NOTICE.txt`)
 - Country file `cty.dat` by AD1C ([country-files.com](https://www.country-files.com))
+- `config.xml` from [TrustedQSL](https://www.arrl.org/tqsl-download) (TQSL), version 11.35,
+  compressed in `Resources/tqsl/`: Copyright © 2001-2015 American Radio Relay League, Inc.;
+  portions © 2003-2026 The TrustedQSL Developers. BSD-style licence (`Resources/tqsl/LICENSE.txt`).
+  The licence does not allow "Logbook of the World", "LoTW" or ARRL's marks in a product name
+  without permission, or the use of the ARRL's or contributors' names to endorse or promote
+  products. QSO Studio is not made, endorsed or supported by the ARRL. QSO Studio's signer
+  follows TQSL's file formats. A newer `config.xml` from an installed TQSL is used when present.
 - [Leaflet](https://leafletjs.com) 1.9.4 for the web page's maps: BSD-2-Clause
   (`Resources/web/vendor/LICENSE-leaflet.txt`). Map tiles and imagery © Esri and its partners.
