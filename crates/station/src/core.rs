@@ -44,6 +44,26 @@ pub fn next_id() -> u64 {
 pub const TUNE_LIMIT: f64 = 120.0;
 /// How long before the audio the transmitter is keyed.
 pub const PTT_LEAD: f64 = 0.4;
+/// Time to hand a new waveform to the audio output before it plays.
+const HANDOFF: f64 = 0.05;
+
+/// How much of the start of a message sent in `slot` is cut when it's scheduled at `now`, with
+/// the radio keyed `lead` seconds before the audio (negative: time to spare).
+fn tx_cut(m: FtxMode, slot: i64, now: f64, lead: f64) -> f64 {
+    now + lead + HANDOFF - (m.start_of_slot(slot) + m.tx_start())
+}
+
+/// `slot`, or when its start would be cut by more than the late limit, the next period of the
+/// same parity that can start on time.
+fn on_time_slot(m: FtxMode, slot: i64, now: f64, lead: f64) -> i64 {
+    let over = tx_cut(m, slot, now, lead) - Inner::late_limit(m);
+    if over <= 0.0 {
+        return slot;
+    }
+    let behind = (over / m.period()).ceil() as i64;
+    slot + behind + (behind & 1)
+}
+
 /// The nearest gap with room for our signal: 500 Hz and up, as most stations' receive passbands
 /// start there.
 pub const LOWEST_TX_HZ: i32 = 500;
@@ -2861,7 +2881,11 @@ impl Inner {
         }
     }
 
-    /// How late into a period a transmission may still start (the message start is cut).
+    /// How much of a message's start may be cut when it starts late. The rest still decodes:
+    /// in synthetic tests with WSJT-X's jt9 and the built-in decoder, cutting 2.5 s of FT8
+    /// costs about 1 dB near the decoding threshold, and 1 s of FT4 about 2 dB. WSJT-X starts
+    /// until 75% of the period has gone (mainwindow.cpp guiUpdate: `fTR < 0.75`), which can
+    /// leave too little of the message to decode.
     pub fn late_limit(m: FtxMode) -> f64 {
         match m {
             FtxMode::Ft8 => 2.5,
@@ -2878,7 +2902,7 @@ impl Inner {
         if m == FtxMode::Ft2 {
             return self.earliest_ft2_slot(now);
         }
-        if now > m.start_of_slot(s) + m.tx_start() + Self::late_limit(m) {
+        if tx_cut(m, s, now, PTT_LEAD.max(self.s.tx_delay)) > Self::late_limit(m) {
             s + 1
         } else {
             s
@@ -3131,12 +3155,13 @@ impl Inner {
             return;
         };
         let mut slot = plan.slot;
-        let late_limit = Self::late_limit(m);
-        if m != FtxMode::Ft2 && now > m.start_of_slot(slot) + m.tx_start() + late_limit {
-            if hound_tx.is_some() { return; }
+        let lead = PTT_LEAD.max(self.s.tx_delay);
+        if m != FtxMode::Ft2 {
             // Too late for that period: the next one of the same parity (computed, not stepped).
-            let behind = ((now - (m.start_of_slot(slot) + m.tx_start() + late_limit)) / m.period()).ceil() as i64;
-            slot += behind + (behind & 1);
+            slot = on_time_slot(m, slot, now, lead);
+            if slot != plan.slot && hound_tx.is_some() {
+                return;
+            }
             if slot - plan.slot > 4 {
                 self.log("Transmission for an old period dropped");
                 return;
@@ -3165,17 +3190,16 @@ impl Inner {
             (play_at, ptt_at)
         } else {
             // Preserve the late-start policy for longer modes.
-            let lead = PTT_LEAD.max(self.s.tx_delay);
             let mut play_at = m.start_of_slot(slot) + m.tx_start();
-            if now + lead + 0.05 > play_at {
-                let skip = ((now + lead + 0.05 - play_at) * sr) as usize;
+            if now + lead + HANDOFF > play_at {
+                let skip = ((now + lead + HANDOFF - play_at) * sr) as usize;
                 samples.drain(..skip.min(samples.len()));
                 if skip > 0 {
                     // Over 1/8 symbol, as the waveform's own start ramps.
                     let symbol = if m == FtxMode::Ft4 { 0.048 } else { 0.16 };
                     fade_in(&mut samples, (symbol / 8.0 * sr) as usize);
                 }
-                play_at = now + lead + 0.05;
+                play_at = now + lead + HANDOFF;
                 if plan.kind != TxKind::Cq || skip > 0 {
                     self.log(format!("Transmission started {:.1} s late (the start of the message is cut)", skip as f64 / sr));
                 }
@@ -6039,6 +6063,43 @@ mod tests {
         let mut short = vec![1.0f32; 3];
         fade_in(&mut short, 40);
         assert_eq!(short[0], 0.0);
+    }
+
+    #[test]
+    fn late_starts_never_cut_more_than_the_late_limit() {
+        for m in [FtxMode::Ft8, FtxMode::Ft4] {
+            let slot = 2_000_000;
+            let start = m.start_of_slot(slot);
+            let wave = start + m.tx_start();
+            for lead in [PTT_LEAD, 0.5] {
+                // In time: the radio keys `lead` before the waveform.
+                assert_eq!(on_time_slot(m, slot, wave - lead - HANDOFF - 0.01, lead), slot);
+                assert!(tx_cut(m, slot, wave - lead - HANDOFF - 0.01, lead) < 0.0);
+                // Late, but within the limit, counting the PTT lead: the same period, cut.
+                let latest = wave + Inner::late_limit(m) - lead - HANDOFF;
+                assert_eq!(on_time_slot(m, slot, latest - 0.001, lead), slot, "{m}");
+                assert!(tx_cut(m, slot, latest - 0.001, lead) <= Inner::late_limit(m));
+                // Any later: the next period of the same parity, never the other one.
+                assert_eq!(on_time_slot(m, slot, latest + 0.001, lead), slot + 2, "{m}");
+                assert_eq!(on_time_slot(m, slot, start + m.period() + 0.1, lead), slot + 2);
+                assert_eq!(on_time_slot(m, slot, latest + 2.0 * m.period() + 0.001, lead), slot + 4);
+            }
+        }
+    }
+
+    #[test]
+    fn replies_are_decided_in_time_to_key_the_next_period() {
+        for m in [FtxMode::Ft8, FtxMode::Ft4] {
+            // The decoded audio holds a whole frame sent at DT 0, with room for a late clock.
+            assert!(m.decode_at() >= m.tx_start() + m.tx_duration() + 0.5, "{m}");
+            // The external decoder's deadline still keys the radio on time for the next period.
+            let decided = m.start_of_slot(0) + m.decode_at() + Jt9Decoder::period_timeout(m);
+            assert!(tx_cut(m, 1, decided, PTT_LEAD) <= 0.0, "{m}: {}", tx_cut(m, 1, decided, PTT_LEAD));
+            // With the longest Tx delay, at most a fraction of the first symbol is cut.
+            assert!(tx_cut(m, 1, decided, 0.5) <= 0.05 + 1e-9, "{m}");
+            // A whole FT8 or FT4 frame fits a period with the radio keyed before it.
+            assert!(m.tx_start() - PTT_LEAD >= 0.0 && m.tx_start() + m.tx_duration() < m.period());
+        }
     }
 
     #[test]
