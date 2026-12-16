@@ -3857,12 +3857,20 @@ impl Inner {
         if self.s.lotw_upload && !simulate() {
             if self.s.field_grid.is_none() {
                 self.lotw.add(&q.call, &record);
-            } else if let Some(location) = self.lotw.field_location(&self.s.my_call, self.s.operating_grid()) {
+            } else if let Some(location) =
+                // TQSL signs with one location, so only QSO Studio's signer takes these.
+                (self.lotw.signer() != "tqsl").then(|| self.lotw.field_location(&self.s.my_call, self.s.operating_grid())).flatten()
+            {
                 // Signed with the station location for the field grid, never the home one.
                 self.lotw.add_at(&q.call, &record, Some(location));
             } else {
                 // A saved TQSL station location can sign a field contact at the wrong QTH.
-                self.log("Field grid in use. Add a LoTW station location for this grid in Settings › LoTW to upload it.".to_string());
+                let how = if self.lotw.signer() == "tqsl" {
+                    "Choose Automatic or Built in under Signer in Settings › LoTW, and add a station location with exactly this grid"
+                } else {
+                    "Add one LoTW station location with exactly this grid in Settings › LoTW"
+                };
+                self.log(format!("Field grid in use, so this contact isn't queued for LoTW. {how}."));
             }
         }
         let country = self.cty.entity(&q.call).map(|e| e.name.clone());
@@ -4568,6 +4576,7 @@ mod tests {
         let imported = api.perform("lotwImportP12", Some(&import), true);
         assert!(imported.ok && imported.message.contains("added K1ABC (4242)"), "{}", imported.message);
         assert!(api.perform("lotwImportTqsl", None, true).message.contains("dry run") || std::env::var_os("TQSLDIR").is_some());
+        assert!(api.perform("lotwRefreshTqsl", None, true).message.contains("dry run") || std::env::var_os("TQSLDIR").is_some());
         assert!(!api.perform("set", Some("lotwSigner=other"), true).ok);
         assert!(api.perform("set", Some("lotwSigner=builtin"), true).ok);
         assert_eq!(Settings::load().0.lotw_signer, "builtin");
@@ -4580,6 +4589,9 @@ mod tests {
         assert_eq!(lotw["route"], "builtin");
         assert_eq!(lotw["native"]["certificates"][0]["call"], "K1ABC");
         assert_eq!(lotw["native"]["certificates"][0]["key"], "ready");
+        assert_eq!(lotw["native"]["certificates"][0]["source"], "p12");
+        assert_eq!(lotw["native"]["certificates"][0]["protected"], false);
+        assert_eq!(lotw["tqslFolder"], false);
         assert_eq!(lotw["locations"][0], serde_json::json!({"id": "Home", "label": "Home · K1ABC", "source": "qsoStudio"}));
         let query = HashMap::from([("location".to_string(), serde_json::json!({"name": "", "fields": {"CALL": "K1ABC", "DXCC": "291", "US_STATE": "CT"}}).to_string())]);
         assert!(api.api("lotwLocationForm", &query, false).is_none());

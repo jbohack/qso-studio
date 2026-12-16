@@ -339,7 +339,8 @@ impl Snapshot {
     /// Sends a signed file. A copy is written to `work_dir` while it is sent. Only a file
     /// LoTW rejected is kept, to look at (the newest few): any other attempt is signed again.
     pub fn send(&self, file: &[u8], work_dir: &Path) -> Outcome {
-        let name = format!("qso-studio-{}.tq8", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+        // Down to the nanosecond, so a quick Retry now never overwrites the last rejected file.
+        let name = format!("qso-studio-{}.tq8", chrono::Utc::now().format("%Y%m%d-%H%M%S%.9f"));
         let path: PathBuf = work_dir.join(&name);
         let _ = std::fs::create_dir_all(work_dir);
         prune_rejected(work_dir, KEEP_REJECTED - 1);

@@ -812,7 +812,9 @@ below on your machine before using it. Unset the variable and restart to restore
 
 With uploads enabled, QSO Studio signs each logged contact with your LoTW callsign
 certificate and uploads it. If the internet or LoTW is unavailable, uploads are queued,
-survive restarts and are retried every 5 minutes.
+survive restarts and are retried every 5 minutes. Contacts waiting for a certificate's
+password go as soon as you enter it. If LoTW rejects an upload, it isn't sent again
+until you fix the problem and select **Retry now**. The activity log shows LoTW's reason.
 
 **Settings › LoTW** has the certificates, station locations and the choice of signer:
 
@@ -825,12 +827,17 @@ survive restarts and are retried every 5 minutes.
   60 days before a certificate expires. Renew it in TQSL, then import again.
 - **Station locations** are the call sign, DXCC entity, grid, zones and, for some
   entities, state, county or province. They are checked the way TQSL checks them.
-  Contacts are signed with the chosen location. A contact logged at a [field grid](#pota-and-sota)
-  is signed with the location for that grid. A contact whose own grid, state or
-  zone doesn't match the location is not signed, and the activity log says why.
-- **Signer.** **Automatic** uses QSO Studio's signer once a certificate is imported,
-  and TQSL until then. **Built in** and **TQSL** use only that one. TQSL signs with the
-  TQSL station location of the same name.
+  Contacts are signed with the chosen location. If QSO Studio doesn't have that location,
+  contacts wait until you import it or choose another. They are never signed with a
+  different one. A contact logged at a [field grid](#pota-and-sota) is queued only when
+  exactly one of your locations for the call has exactly that grid, and is signed with it.
+  A contact whose own grid, state or zone doesn't match the location is not signed, and
+  the activity log says why. A contact dated after your certificate's QSO end date
+  waits for the renewed certificate.
+- **Signer.** **Automatic** signs in QSO Studio when it has the station location and a
+  certificate for its call sign. Otherwise it uses TQSL, if TQSL has that location.
+  **Built in** and **TQSL** use only that one. TQSL signs with the TQSL station location
+  of the same name. It can't sign field-grid contacts.
 
 **Upload whole log** signs everything in the log and skips contacts already uploaded
 from QSO Studio. Each signer keeps its own record of what it has uploaded. LoTW
@@ -934,7 +941,8 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `lotw-certificates.json` | Your LoTW callsign certificates and keys, readable only by you. Keys keep the password they were imported with. |
 | `lotw-locations.json` | LoTW station locations |
 | `lotw-signed.jsonl` | Contacts uploaded by QSO Studio's signer, so the whole log can be sent again |
-| `LoTW/` | Signed upload files not yet accepted, and certificate backups |
+| `LoTW/` | Upload files: the last few LoTW rejected, and TQSL's failed ones for a week |
+| `LoTW/Backups/` | Certificate backups (`.p12`) saved from Settings › LoTW |
 | `regions.json` | States and regions already looked up, by grid |
 | `qsostudio_log.pending.json` | Pending local ADIF writes. Keep this file during recovery. |
 | `qsostudio_log.lock` | Coordinates log updates across instances |

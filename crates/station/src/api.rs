@@ -262,10 +262,6 @@ impl Handler for Api {
             }
             let lotw = me.lotw.clone();
             drop(me);
-            if action == "lotwRefreshTqsl" {
-                lotw.refresh_tqsl();
-                return ActionResult::ok();
-            }
             return match lotw.perform(action, value) {
                 Ok(message) => ActionResult::ok_with(message),
                 Err(message) => ActionResult::fail(message),
@@ -907,8 +903,12 @@ impl Inner {
                 devices.iter().map(|d| json!({"id": d.name, "label": d.name})).collect(),
             )
         };
-        // Remembered at startup (or on lotwRefreshTqsl): no files are read under the station lock.
+        // Remembered from the last look (no files are read under the station lock). Looks again
+        // in the background when that was over 30 seconds ago, so TQSL changes show up.
         let locations = if simulated || !local { Vec::new() } else { self.lotw.tqsl_locations() };
+        if local && !simulated {
+            self.lotw.refresh_tqsl_soon();
+        }
         use crate::settings::DecoderChoice;
         let decoder = if self.native_only {
             "Native (environment override)"
@@ -959,6 +959,7 @@ impl Inner {
                 json!({"upload": self.s.lotw_upload, "location": self.s.lotw_location, "status": self.lotw.status(), "queued": self.lotw.queued(),
                      "busy": self.lotw.busy(), "storageFailed": self.lotw.storage_failed(),
                      "tqsl": !simulated && self.lotw.tqsl_installed(),
+                     "tqslFolder": !simulated && self.lotw.tqsl_folder(),
                      "signer": self.lotw.signer(), "route": route,
                      "native": self.lotw.native_summary(&self.s.my_call, &self.s.lotw_location),
                      "locations": choices})
@@ -1200,9 +1201,6 @@ impl Inner {
             }
             "lotwUploadLog" => {
                 let through = match self.lotw.route(&self.s.lotw_location) {
-                    Ok(qso_data::lotw::Route::Tqsl(_)) if self.s.lotw_location.is_empty() => {
-                        return ActionResult::fail("Choose your station location in Settings › LoTW.")
-                    }
                     Ok(qso_data::lotw::Route::Tqsl(_)) => "through TQSL",
                     Ok(qso_data::lotw::Route::Builtin) => "signed by QSO Studio",
                     Err(why) => return ActionResult::fail(format!("{why}.")),

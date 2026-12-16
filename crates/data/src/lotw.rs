@@ -8,13 +8,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use qso_lotw::location::StationLocation as LotwLocation;
 use qso_lotw::batch::{Disposition, Item};
-use qso_lotw::native::Native;
+use qso_lotw::native::{Index, Native};
 use qso_lotw::upload::Outcome;
 
 /// A QSO waiting to go to LoTW: its call (for messages), its ADIF record, and when it was logged.
@@ -72,12 +72,45 @@ pub struct LoTW {
     signer: Mutex<String>,
     /// What's known about an installed TQSL, found off the station lock.
     tqsl: Mutex<TqslCache>,
+    /// What routing needs from `native`, so the station loop never waits for it.
+    index: Mutex<Index>,
+    /// Settings actions, one at a time (each works on a copy of `native`).
+    ops: Mutex<()>,
+    last_refresh: Mutex<Option<Instant>>,
+    refreshing: AtomicBool,
 }
 
 #[derive(Default, Clone)]
 struct TqslCache {
     path: Option<PathBuf>,
+    /// TQSL's settings folder exists.
+    folder: bool,
     locations: Vec<StationLocation>,
+}
+
+/// How a batch went, to settle the queue with.
+#[derive(Default)]
+struct Settle {
+    /// Queue indices that leave the queue.
+    done: Vec<usize>,
+    /// (message, calls) for each upload that went through.
+    uploaded: Vec<(String, Vec<String>)>,
+    /// Activity-log lines.
+    reports: Vec<String>,
+    /// Why the rest waits.
+    failure: Option<String>,
+    /// LoTW rejected the file: don't resend it every 5 minutes.
+    rejected: bool,
+}
+
+/// Locks, recovering from a panic elsewhere: every value guarded here stays consistent between
+/// statements, and a poisoned lock must never stop uploads or the station loop.
+fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "internal error".into())
 }
 
 /// Which program signs.
@@ -90,6 +123,7 @@ pub enum Route {
 const NOT_INSTALLED: &str = "TQSL isn't installed (get it from arrl.org/tqsl)";
 const NO_LOCATION: &str = "Choose your station location in Settings › LoTW";
 const NO_SIGNER: &str = "Add your LoTW certificate in Settings › LoTW, or install TQSL";
+const FIELD_NEEDS_BUILTIN: &str = "Contacts logged at a field grid need QSO Studio's signer. Choose Automatic or Built in under Signer in Settings › LoTW";
 
 type Report = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -107,7 +141,7 @@ impl LoTW {
             Ok(queue) => (queue, None),
             Err(error) => (Vec::new(), Some(format!("couldn't read the LoTW queue ({error})"))),
         };
-        LoTW {
+        let lotw = LoTW {
             queue_path,
             work_dir: dir.join("LoTW"),
             state: Mutex::new(State {
@@ -127,7 +161,13 @@ impl LoTW {
             native: Mutex::new(Native::open(dir, qso_lotw::config::bundled_shared())),
             signer: Mutex::new("auto".into()),
             tqsl: Mutex::new(TqslCache::default()),
-        }
+            index: Mutex::new(Index::default()),
+            ops: Mutex::new(()),
+            last_refresh: Mutex::new(None),
+            refreshing: AtomicBool::new(false),
+        };
+        lotw.refresh_index();
+        lotw
     }
 
     /// In QSO Studio's data folder.
@@ -137,12 +177,12 @@ impl LoTW {
 
     /// Called (no lock held, possibly on a background thread) when the queue or status changes.
     pub fn set_on_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
-        *self.on_change.lock().unwrap() = Some(f);
+        *lk(&self.on_change) = Some(f);
     }
 
     /// Messages for the activity log ("LoTW: uploaded 1 QSO (K1ABC)").
     pub fn set_report(&self, f: Report) {
-        *self.report.lock().unwrap() = Some(f);
+        *lk(&self.report) = Some(f);
     }
 
     pub fn version(&self) -> u64 {
@@ -151,34 +191,34 @@ impl LoTW {
 
     /// How many QSOs are waiting.
     pub fn queued(&self) -> usize {
-        self.state.lock().unwrap().queue.len()
+        lk(&self.state).queue.len()
     }
 
     /// An unreadable file or a failed final dequeue can require a retry even
     /// when no contacts are visible in the in-memory queue.
     pub fn storage_failed(&self) -> bool {
-        self.state.lock().unwrap().queue_error.is_some()
+        lk(&self.state).queue_error.is_some()
     }
 
     pub fn queue(&self) -> Vec<Pending> {
-        self.state.lock().unwrap().queue.clone()
+        lk(&self.state).queue.clone()
     }
 
     pub fn busy(&self) -> bool {
-        self.state.lock().unwrap().busy
+        lk(&self.state).busy
     }
 
     pub fn last_result(&self) -> String {
-        let st = self.state.lock().unwrap();
+        let st = lk(&self.state);
         st.queue_error.as_ref().unwrap_or(&st.last_result).clone()
     }
 
     pub fn last_upload(&self) -> Option<f64> {
-        self.state.lock().unwrap().last_upload
+        lk(&self.state).last_upload
     }
 
     fn emit(&self, notes: Notes, changed: bool) {
-        let report = self.report.lock().unwrap().clone();
+        let report = lk(&self.report).clone();
         if let Some(r) = report {
             for m in notes.reports {
                 r(m);
@@ -186,7 +226,7 @@ impl LoTW {
         }
         if changed {
             self.version.fetch_add(1, Ordering::SeqCst);
-            let f = self.on_change.lock().unwrap().clone();
+            let f = lk(&self.on_change).clone();
             if let Some(f) = f {
                 f();
             }
@@ -229,8 +269,12 @@ impl LoTW {
         v
     }
 
-    /// TQSL's settings folder: ~/.tqsl, or %APPDATA%\TrustedQSL on Windows.
+    /// TQSL's settings folder: TQSLDIR (as TQSL itself honours), else ~/.tqsl, or
+    /// %APPDATA%\TrustedQSL on Windows.
     pub fn tqsl_dir() -> PathBuf {
+        if let Some(d) = std::env::var_os("TQSLDIR").filter(|d| !d.is_empty()) {
+            return PathBuf::from(d);
+        }
         if cfg!(windows) {
             if let Some(a) = std::env::var_os("APPDATA") {
                 return PathBuf::from(a).join("TrustedQSL");
@@ -250,21 +294,53 @@ impl LoTW {
     /// Looks for TQSL, its station locations and a newer configuration file. Reads files: call
     /// it at startup or on a background thread, never under the station lock.
     pub fn refresh_tqsl(&self) {
-        let cache = TqslCache { path: Self::find_tqsl(), locations: Self::station_locations() };
+        let cache = TqslCache { path: Self::find_tqsl(), folder: Self::tqsl_dir().is_dir(), locations: Self::station_locations() };
         let cfg = qso_lotw::config::current();
-        *self.tqsl.lock().unwrap() = cache;
-        self.native.lock().unwrap().cfg = cfg;
+        *lk(&self.tqsl) = cache;
+        lk(&self.native).cfg = cfg;
+        *lk(&self.last_refresh) = Some(Instant::now());
+        self.refresh_index();
         self.emit(Notes::default(), true);
+    }
+
+    /// Refreshes the TQSL cache on a background thread when it is more than 30 seconds old.
+    /// Cheap enough to call on every Settings request, under the station lock: it only starts
+    /// a thread. Not in a dry run unless TQSLDIR points at a test folder.
+    pub fn refresh_tqsl_soon(self: &Arc<Self>) {
+        if paths::simulate() && std::env::var_os("TQSLDIR").is_none() {
+            return;
+        }
+        if lk(&self.last_refresh).is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        if self.refreshing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = Arc::clone(self);
+        let started = std::thread::Builder::new().name("lotw-tqsl".into()).spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| this.refresh_tqsl()));
+            *lk(&this.last_refresh) = Some(Instant::now());
+            this.refreshing.store(false, Ordering::SeqCst);
+        });
+        if started.is_err() {
+            self.refreshing.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Whether TQSL was found (as of the last refresh).
     pub fn tqsl_installed(&self) -> bool {
-        self.tqsl.lock().unwrap().path.is_some()
+        lk(&self.tqsl).path.is_some()
+    }
+
+    /// Whether TQSL's settings folder exists (as of the last refresh), so Settings can offer to
+    /// import from it.
+    pub fn tqsl_folder(&self) -> bool {
+        lk(&self.tqsl).folder
     }
 
     /// TQSL's station locations (as of the last refresh).
     pub fn tqsl_locations(&self) -> Vec<StationLocation> {
-        self.tqsl.lock().unwrap().locations.clone()
+        lk(&self.tqsl).locations.clone()
     }
 
     // MARK: Built-in signer
@@ -272,28 +348,57 @@ impl LoTW {
     /// "auto" (built in when a certificate is here, else TQSL), "builtin" or "tqsl".
     pub fn set_signer(&self, choice: &str) {
         let choice = if matches!(choice, "builtin" | "tqsl") { choice } else { "auto" };
-        *self.signer.lock().unwrap() = choice.to_string();
+        *lk(&self.signer) = choice.to_string();
     }
 
     pub fn signer(&self) -> String {
-        self.signer.lock().unwrap().clone()
+        lk(&self.signer).clone()
     }
 
-    /// The program that signs now, or why none can.
-    pub fn route(&self, location: &str) -> Result<Route, &'static str> {
-        let tqsl = self.tqsl.lock().unwrap().path.clone();
+    fn refresh_index(&self) {
+        let index = lk(&self.native).index();
+        *lk(&self.index) = index;
+    }
+
+    /// The program that signs a contact with the chosen location now, or why none can.
+    pub fn route(&self, location: &str) -> Result<Route, String> {
+        self.route_for(None, location)
+    }
+
+    /// The program that signs one contact: `field` is the location it was logged with (a field
+    /// grid's), `chosen` the one chosen in Settings. Reads only cached state, so the station
+    /// loop never waits for an import or unlock.
+    ///
+    /// In "auto", QSO Studio signs when it has the location and a certificate for its call.
+    /// Otherwise TQSL signs when it is installed and has the chosen location; failing that,
+    /// QSO Studio keeps the contact waiting with the reason.
+    fn route_for(&self, field: Option<&str>, chosen: &str) -> Result<Route, String> {
+        let tqsl = lk(&self.tqsl).clone();
+        let index = lk(&self.index).clone();
+        let tqsl_has = |name: &str| !name.is_empty() && (tqsl.locations.is_empty() || tqsl.locations.iter().any(|l| l.name == name));
         match self.signer().as_str() {
-            "tqsl" => tqsl.map(Route::Tqsl).ok_or(NOT_INSTALLED),
             "builtin" => Ok(Route::Builtin),
+            "tqsl" => match (field, tqsl.path) {
+                (Some(_), _) => Err(FIELD_NEEDS_BUILTIN.into()),
+                (None, None) => Err(NOT_INSTALLED.into()),
+                (None, Some(_)) if chosen.is_empty() => Err(NO_LOCATION.into()),
+                (None, Some(t)) => Ok(Route::Tqsl(t)),
+            },
             _ => {
-                if self.native.lock().unwrap().has_certificate() {
-                    Ok(Route::Builtin)
-                } else if let Some(t) = tqsl {
-                    Ok(Route::Tqsl(t))
-                } else if location.is_empty() {
-                    Err(NO_LOCATION)
-                } else {
-                    Err(NO_SIGNER)
+                if field.is_some() {
+                    return Ok(Route::Builtin);
+                }
+                if !index.has_certificate() && tqsl.path.is_none() {
+                    return Err(if chosen.is_empty() { NO_LOCATION } else { NO_SIGNER }.into());
+                }
+                if chosen.is_empty() {
+                    // QSO Studio can still find the only location for the contact's call.
+                    return if index.has_certificate() { Ok(Route::Builtin) } else { Err(NO_LOCATION.into()) };
+                }
+                let covered = index.locations.get(chosen).is_some_and(|call| index.cert_calls.contains(call));
+                match tqsl.path {
+                    Some(t) if !covered && tqsl_has(chosen) => Ok(Route::Tqsl(t)),
+                    _ => Ok(Route::Builtin),
                 }
             }
         }
@@ -301,96 +406,139 @@ impl LoTW {
 
     /// The built-in signer's state, for Settings (memory only).
     pub fn native_summary(&self, my_call: &str, location: &str) -> serde_json::Value {
-        self.native.lock().unwrap().summary(my_call, location)
+        lk(&self.native).summary(my_call, location)
     }
 
     /// The built-in signer's station locations (memory only).
     pub fn native_locations(&self) -> Vec<LotwLocation> {
-        self.native.lock().unwrap().locations()
+        lk(&self.native).locations()
     }
 
     /// Warnings about certificates and locations (memory only).
     pub fn health(&self, my_call: &str, location: &str) -> Vec<String> {
-        self.native.lock().unwrap().health(my_call, location)
+        lk(&self.native).health(my_call, location)
     }
 
-    /// The station location for a contact at a field grid, if one matches (memory only).
+    /// The station location for a contact at a field grid, if exactly one matches (memory only).
     pub fn field_location(&self, call: &str, grid: &str) -> Option<String> {
-        self.native.lock().unwrap().field_location(call, grid)
+        lk(&self.native).field_location(call, grid)
     }
 
     /// Replaces the network, for tests.
     pub fn set_transport(&self, t: Arc<dyn qso_lotw::upload::Transport>) {
-        self.native.lock().unwrap().set_transport(t);
+        lk(&self.native).set_transport(t);
     }
 
-    /// Certificate and location actions from Settings. Reads and writes files: call it without
-    /// the station lock. Returns the message to show.
+    /// Certificate and location actions from Settings. Reads and writes files and decrypts
+    /// keys: call it without the station lock. The work runs on a copy, so the station loop
+    /// and Settings never wait for it. Returns the message to show.
     pub fn perform(&self, action: &str, value: Option<&str>) -> Result<String, String> {
-        let v: serde_json::Value = match value {
+        let _one_at_a_time = lk(&self.ops);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.perform_inner(action, value)))
+            .unwrap_or_else(|_| Err("Something went wrong with that LoTW action. Nothing was changed".into()));
+        if result.is_ok() && action != "lotwLock" {
+            // Contacts waiting for this (a password, a certificate, a location) go now.
+            let mut st = lk(&self.state);
+            st.retry_at = f64::NEG_INFINITY;
+            st.last_failure.clear();
+        }
+        self.refresh_index();
+        self.emit(Notes::default(), true);
+        result
+    }
+
+    fn perform_inner(&self, action: &str, value: Option<&str>) -> Result<String, String> {
+        use zeroize::Zeroizing;
+        let mut v: serde_json::Value = match value {
             Some(text) if text.trim_start().starts_with('{') => serde_json::from_str(text).map_err(|_| "Invalid LoTW action value")?,
             Some(text) => serde_json::Value::String(text.to_string()),
             None => serde_json::Value::Null,
         };
+        // Passwords leave the parsed value and are wiped from memory when dropped.
+        let mut secret = |k: &str| -> Zeroizing<String> {
+            match v.get_mut(k).map(serde_json::Value::take) {
+                Some(serde_json::Value::String(s)) => Zeroizing::new(s),
+                _ => Zeroizing::new(String::new()),
+            }
+        };
+        let password = secret("password");
+        let key_password = secret("keyPassword");
         let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
         let bytes = |k: &str| -> Result<Vec<u8>, String> {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD.decode(text(k).trim()).map_err(|_| "The file couldn't be read".to_string())
         };
-        let result = match action {
-            "lotwImportTqsl" => {
+        // Changes are made on a copy and kept only when they succeed.
+        let change = |f: &mut dyn FnMut(&mut Native) -> Result<String, String>| -> Result<String, String> {
+            let mut work = lk(&self.native).clone();
+            let message = f(&mut work)?;
+            lk(&self.native).adopt(work);
+            Ok(message)
+        };
+        match action {
+            "lotwImportTqsl" | "lotwRefreshTqsl" => {
                 if paths::simulate() && std::env::var_os("TQSLDIR").is_none() {
-                    return Err("Importing from TQSL is disabled in a dry run".into());
+                    return Err("TQSL's files aren't read in a dry run".into());
                 }
-                let dir = qso_lotw::tqsl_store::default_dir();
-                // Read TQSL's files before taking the lock.
-                let tqsl = qso_lotw::tqsl_store::TqslStore::read(&dir)?;
-                self.native.lock().unwrap().import_tqsl(&tqsl)
+                if action == "lotwRefreshTqsl" {
+                    self.refresh_tqsl();
+                    return Ok(String::new());
+                }
+                let tqsl = qso_lotw::tqsl_store::TqslStore::read(&qso_lotw::tqsl_store::default_dir())?;
+                change(&mut |n| n.import_tqsl(&tqsl))
             }
             "lotwImportP12" => {
                 let data = bytes("data")?;
-                self.native.lock().unwrap().import_p12(&data, &text("password"), &text("keyPassword"))
+                change(&mut |n| n.import_p12(&data, &password, &key_password))
             }
             "lotwImportTq6" => {
                 let data = bytes("data")?;
-                self.native.lock().unwrap().import_tq6(&data)
+                change(&mut |n| n.import_tq6(&data))
             }
-            "lotwUnlock" => self.native.lock().unwrap().unlock(&text("id"), &text("password")),
+            "lotwUnlock" => {
+                let id = text("id");
+                change(&mut |n| n.unlock(&id, &password))
+            }
             "lotwLock" => {
-                self.native.lock().unwrap().lock();
+                lk(&self.native).lock();
                 Ok("Certificates locked".into())
             }
-            "lotwRemoveCertificate" => self.native.lock().unwrap().remove_certificate(v.as_str().unwrap_or(&text("id"))),
+            "lotwRemoveCertificate" => {
+                let id = v.as_str().map(str::to_string).unwrap_or_else(|| text("id"));
+                change(&mut |n| n.remove_certificate(&id))
+            }
             "lotwExportCertificate" => {
                 let id = text("id");
-                let data = self.native.lock().unwrap().export_p12(&id, &text("password"))?;
-                let path = self.work_dir.join(format!("certificate-{}.p12", id.replace(|c: char| !c.is_ascii_alphanumeric(), "_")));
-                qso_lotw::write_file_private(&path, &data).map_err(|e| format!("Couldn't save the backup ({e})"))?;
+                let mut native = lk(&self.native).clone();
+                let data = Zeroizing::new(native.export_p12(&id, &password)?);
+                // Not in the upload folder: old files there are cleared after a week.
+                let dir = self.work_dir.join("Backups");
+                let path = dir.join(format!("certificate-{}.p12", id.replace(|c: char| !c.is_ascii_alphanumeric(), "_")));
+                fs::create_dir_all(&dir).and_then(|()| qso_lotw::write_file_private(&path, &data)).map_err(|e| format!("Couldn't save the backup ({e})"))?;
                 Ok(format!("Saved the backup to {}", path.display()))
             }
             "lotwSaveLocation" => {
                 let loc: LotwLocation = serde_json::from_value(v.get("location").cloned().unwrap_or_default()).map_err(|_| "Invalid station location")?;
-                let replacing = v.get("replacing").and_then(|r| r.as_str()).filter(|r| !r.is_empty());
-                self.native.lock().unwrap().save_location(replacing, &loc).map(|l| format!("Saved station location {}", l.name))
+                let replacing = v.get("replacing").and_then(|r| r.as_str()).filter(|r| !r.is_empty()).map(str::to_string);
+                change(&mut |n| n.save_location(replacing.as_deref(), &loc).map(|l| format!("Saved station location {}", l.name)))
             }
             "lotwRemoveLocation" => {
                 let name = v.as_str().map(str::to_string).unwrap_or_else(|| text("name"));
-                self.native.lock().unwrap().remove_location(&name).map(|()| format!("Removed station location {name}"))
+                change(&mut |n| n.remove_location(&name).map(|()| format!("Removed station location {name}")))
             }
             _ => Err("Unknown action".into()),
-        };
-        self.emit(Notes::default(), true);
-        result
+        }
     }
 
     /// The editor's fields for a location (dependent lists filled in), for GET requests.
     pub fn location_form(&self, loc: &LotwLocation) -> serde_json::Value {
-        self.native.lock().unwrap().location_form(loc)
+        let cfg = Arc::clone(&lk(&self.native).cfg);
+        loc.form(&cfg)
     }
 
     /// DXCC entities for the location editor.
     pub fn entities(&self) -> serde_json::Value {
-        self.native.lock().unwrap().entities()
+        lk(&self.native).entities()
     }
 
     // MARK: Queue
@@ -403,7 +551,7 @@ impl LoTW {
     pub fn add_at(&self, call: &str, record: &str, location: Option<String>) {
         let mut notes = Notes::default();
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = lk(&self.state);
             st.queue.push(Pending { call: call.into(), record: record.into(), since: qso_common::now(), location });
             st.queue_needs_save = true;
             st.retry_at = f64::NEG_INFINITY;
@@ -412,13 +560,15 @@ impl LoTW {
         self.emit(notes, true);
     }
 
-    /// Sends what's waiting. Call it often: after a failure it waits 5 minutes (unless forced).
+    /// Sends what's waiting. Call it often: after a failure it waits 5 minutes, and after LoTW
+    /// rejects a file it waits for Retry now or a change in Settings › LoTW (unless forced).
     pub fn pump(self: &Arc<Self>, location: &str, force: bool) {
         let mut notes = Notes::default();
-        let batch: Vec<(usize, Pending)>;
-        let route;
+        let mut builtin: Vec<(usize, Pending)> = Vec::new();
+        let mut tqsl: Option<(PathBuf, Vec<(usize, Pending)>)> = None;
+        let mut blocked: Vec<String> = Vec::new();
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = lk(&self.state);
             if st.busy || (st.queue.is_empty() && st.queue_error.is_none()) || !(force || qso_common::now() >= st.retry_at) {
                 return;
             }
@@ -429,30 +579,15 @@ impl LoTW {
                 self.emit(notes, changed);
                 return;
             }
-            route = match self.route(location) {
-                Ok(Route::Tqsl(_)) if location.is_empty() => Err(NO_LOCATION),
-                r => r,
-            };
-            let route_ok = match &route {
-                Ok(r) => r.clone(),
-                Err(p) => {
-                    Self::fail(&mut st, p, &mut notes);
-                    drop(st);
-                    self.emit(notes, true);
-                    return;
+            for (i, p) in st.queue.iter().enumerate() {
+                match self.route_for(p.location.as_deref(), location) {
+                    Ok(Route::Builtin) => builtin.push((i, p.clone())),
+                    Ok(Route::Tqsl(path)) => tqsl.get_or_insert_with(|| (path, Vec::new())).1.push((i, p.clone())),
+                    Err(why) => blocked.push(why),
                 }
-            };
-            // TQSL signs a batch with one location: contacts logged for another wait for the
-            // built-in signer.
-            batch = st
-                .queue
-                .iter()
-                .cloned()
-                .enumerate()
-                .filter(|(_, p)| matches!(route_ok, Route::Builtin) || p.location.as_deref().is_none_or(|l| l == location))
-                .collect();
-            if batch.is_empty() {
-                Self::fail(&mut st, "Contacts logged at a field grid need the built-in signer (Settings › LoTW)", &mut notes);
+            }
+            if builtin.is_empty() && tqsl.is_none() {
+                Self::fail(&mut st, &blocked[0], &mut notes);
                 drop(st);
                 self.emit(notes, true);
                 return;
@@ -462,97 +597,119 @@ impl LoTW {
         self.emit(notes, true);
         let this = Arc::clone(self);
         let location = location.to_string();
-        let route = route.unwrap_or(Route::Builtin);
-        let spawned = std::thread::Builder::new().name("lotw".into()).spawn(move || match route {
-            Route::Tqsl(tqsl) => {
-                let records: Vec<String> = batch.iter().map(|(_, p)| p.record.clone()).collect();
-                let (ok, message) = run_tqsl(&records, &tqsl, &location, &this.work_dir);
-                let calls = batch.iter().map(|(_, p)| p.call.clone()).collect();
-                if ok {
-                    let done: Vec<usize> = batch.iter().map(|(i, _)| *i).collect();
-                    this.finish(&done, Some((message, calls)), None, Vec::new());
-                } else {
-                    this.finish(&[], None, Some(message), Vec::new());
+        let spawned = std::thread::Builder::new().name("lotw".into()).spawn(move || {
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut s = Settle::default();
+                if !builtin.is_empty() {
+                    this.sign_and_send(&builtin, &location, &mut s);
                 }
-            }
-            Route::Builtin => this.sign_and_send(&batch, &location),
+                if let Some((path, batch)) = &tqsl {
+                    let records: Vec<String> = batch.iter().map(|(_, p)| p.record.clone()).collect();
+                    let (ok, message) = run_tqsl(&records, path, &location, &this.work_dir);
+                    if ok {
+                        s.done.extend(batch.iter().map(|(i, _)| *i));
+                        s.uploaded.push((message, batch.iter().map(|(_, p)| p.call.clone()).collect()));
+                    } else {
+                        s.failure.get_or_insert(message);
+                    }
+                }
+                if let Some(why) = blocked.first() {
+                    let n = blocked.len();
+                    s.failure.get_or_insert(format!("{n} QSO{} can't be sent yet: {why}", plural(n)));
+                }
+                s
+            }));
+            let settle = run.unwrap_or_else(|panic| Settle {
+                failure: Some(format!("signing stopped unexpectedly ({})", panic_text(&panic))),
+                ..Settle::default()
+            });
+            this.finish(settle);
         });
         if spawned.is_err() {
-            self.state.lock().unwrap().busy = false;
+            lk(&self.state).busy = false;
             self.emit(Notes::default(), true);
         }
     }
 
     /// The built-in signer's run (on the background thread): sign, send, then settle each
     /// queued contact.
-    fn sign_and_send(&self, batch: &[(usize, Pending)], location: &str) {
+    fn sign_and_send(&self, batch: &[(usize, Pending)], location: &str, s: &mut Settle) {
         let items: Vec<Item> = batch
             .iter()
             .map(|(_, p)| Item { record: adif::parse(p.record.as_bytes()).into_iter().next().unwrap_or_default(), location: p.location.clone() })
             .collect();
-        let snapshot = self.native.lock().unwrap().snapshot();
+        let snapshot = lk(&self.native).snapshot();
         let signed = snapshot.sign(&items, location, env!("CARGO_PKG_VERSION"));
-        let mut done = Vec::new();
-        let mut reports = Vec::new();
-        let mut uploaded_calls = Vec::new();
-        let mut failure = signed.first_waiting().map(str::to_string);
+        if let Some(w) = signed.first_waiting() {
+            s.failure.get_or_insert(w.to_string());
+        }
         for ((i, p), d) in batch.iter().zip(&signed.results) {
             match d {
-                Disposition::Duplicate => done.push(*i),
+                Disposition::Duplicate => s.done.push(*i),
                 Disposition::Refused(why) => {
-                    done.push(*i);
-                    reports.push(format!("LoTW: didn't sign {} ({why})", p.call));
+                    s.done.push(*i);
+                    s.reports.push(format!("LoTW: didn't sign {} ({why})", p.call));
                 }
                 _ => {}
             }
         }
-        let mut success = None;
         if let Some(file) = &signed.file {
             match snapshot.send(file, &self.work_dir) {
                 Outcome::Accepted(_) => {
-                    if let Err(e) = self.native.lock().unwrap().commit(&signed.entries) {
-                        reports.push(format!("LoTW: couldn't record the upload ({e}). The log may send these QSOs again"));
+                    if let Err(e) = lk(&self.native).commit(&signed.entries) {
+                        s.reports.push(format!("LoTW: couldn't record the upload ({e}). The log may send these QSOs again"));
                     }
+                    let mut calls = Vec::new();
                     for ((i, p), d) in batch.iter().zip(&signed.results) {
                         if *d == Disposition::Signed {
-                            done.push(*i);
-                            uploaded_calls.push(p.call.clone());
+                            s.done.push(*i);
+                            calls.push(p.call.clone());
                         }
                     }
-                    let n = uploaded_calls.len();
-                    success = Some((format!("uploaded {n} QSO{}", plural(n)), uploaded_calls));
+                    let n = calls.len();
+                    s.uploaded.push((format!("uploaded {n} QSO{}", plural(n)), calls));
                 }
-                Outcome::Rejected(m) => failure = Some(format!("LoTW rejected the upload: {m}")),
-                Outcome::Unexpected(m) | Outcome::Failed(m) => failure = Some(m),
+                Outcome::Rejected(m) => {
+                    // LoTW answers for the whole file, so no contact can be singled out.
+                    s.rejected = true;
+                    s.failure = Some(format!("LoTW rejected the upload: {m}"));
+                }
+                Outcome::Unexpected(m) | Outcome::Failed(m) => {
+                    s.failure.get_or_insert(m);
+                }
             }
-        } else if failure.is_none() && !done.is_empty() {
-            let dupes = signed.count(|d| *d == Disposition::Duplicate);
-            if dupes > 0 {
-                let calls = batch.iter().zip(&signed.results).filter(|(_, d)| **d == Disposition::Duplicate).map(|((_, p), _)| p.call.clone()).collect();
-                success = Some((if dupes == 1 { "already on LoTW".into() } else { format!("all {dupes} QSOs were already on LoTW") }, calls));
+        } else {
+            let dupes: Vec<String> =
+                batch.iter().zip(&signed.results).filter(|(_, d)| **d == Disposition::Duplicate).map(|((_, p), _)| p.call.clone()).collect();
+            if !dupes.is_empty() && s.failure.is_none() {
+                let n = dupes.len();
+                s.uploaded.push((if n == 1 { "already on LoTW".into() } else { format!("all {n} QSOs were already on LoTW") }, dupes));
             }
         }
-        self.finish(&done, success, failure, reports);
     }
 
     #[cfg(test)]
     fn finish_batch(&self, batch: &[Pending], ok: bool, message: &str) {
+        let mut s = Settle::default();
         if ok {
-            let done: Vec<usize> = (0..batch.len()).collect();
-            self.finish(&done, Some((message.to_string(), batch.iter().map(|p| p.call.clone()).collect())), None, Vec::new());
+            s.done = (0..batch.len()).collect();
+            s.uploaded.push((message.to_string(), batch.iter().map(|p| p.call.clone()).collect()));
         } else {
-            self.finish(&[], None, Some(message.to_string()), Vec::new());
+            s.failure = Some(message.to_string());
         }
+        self.finish(s);
     }
 
     /// Settles a batch: `done` (indices into the queue as it was when the batch started; only
     /// additions can happen meanwhile) leave the queue.
-    fn finish(&self, done: &[usize], success: Option<(String, Vec<String>)>, failure: Option<String>, reports: Vec<String>) {
+    fn finish(&self, s: Settle) {
+        // Certificates expire with time: keep routing current.
+        self.refresh_index();
         let mut notes = Notes::default();
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = lk(&self.state);
             st.busy = false;
-            let mut done = done.to_vec();
+            let mut done = s.done;
             done.sort_unstable();
             done.dedup();
             for i in done.iter().rev() {
@@ -560,19 +717,33 @@ impl LoTW {
                     st.queue.remove(*i);
                 }
             }
-            if let Some((message, calls)) = success {
+            for (message, calls) in s.uploaded {
                 st.last_upload = Some(qso_common::now());
                 st.last_failure.clear();
                 st.last_result = message.clone();
                 notes.reports.push(format!("LoTW: {message} ({})", calls.join(", ")));
             }
-            notes.reports.extend(reports);
+            notes.reports.extend(s.reports);
             if !done.is_empty() {
                 st.queue_needs_save = true;
                 self.persist_queue(&mut st, &mut notes);
             }
-            if let Some(f) = failure {
-                Self::fail(&mut st, &f, &mut notes);
+            match s.failure {
+                Some(f) if s.rejected => {
+                    // Sending the same file again gets the same answer: wait for the operator.
+                    st.retry_at = f64::INFINITY;
+                    st.last_result = format!("{f}. Fix it, then choose Retry now");
+                    if f != st.last_failure {
+                        st.last_failure = f.clone();
+                        let n = st.queue.len();
+                        notes.reports.push(format!(
+                            "LoTW: {f}. {n} QSO{} waiting. Not retried automatically: fix the problem, then choose Retry now in Settings › LoTW",
+                            plural(n)
+                        ));
+                    }
+                }
+                Some(f) => Self::fail(&mut st, &f, &mut notes),
+                None => {}
             }
         }
         self.emit(notes, true);
@@ -584,15 +755,12 @@ impl LoTW {
         let route;
         let records: Vec<String>;
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = lk(&self.state);
             if st.busy {
                 return;
             }
-            route = match self.route(location) {
-                Ok(Route::Tqsl(_)) if location.is_empty() => Err(NO_LOCATION),
-                r => r,
-            };
-            if let Err(p) = route {
+            route = self.route(location);
+            if let Err(p) = &route {
                 Self::fail(&mut st, p, &mut notes);
                 drop(st);
                 self.emit(notes, true);
@@ -622,12 +790,13 @@ impl LoTW {
         let location = location.to_string();
         let route = route.unwrap_or(Route::Builtin);
         let spawned = std::thread::Builder::new().name("lotw".into()).spawn(move || {
-            let (ok, message) = match route {
+            let (ok, message) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match route {
                 Route::Tqsl(tqsl) => run_tqsl(&records, &tqsl, &location, &this.work_dir),
                 Route::Builtin => this.sign_log(&records, &location),
-            };
+            }))
+            .unwrap_or_else(|panic| (false, format!("signing stopped unexpectedly ({})", panic_text(&panic))));
             {
-                let mut st = this.state.lock().unwrap();
+                let mut st = lk(&this.state);
                 st.busy = false;
                 if ok {
                     st.last_upload = Some(qso_common::now());
@@ -638,7 +807,7 @@ impl LoTW {
             this.emit(Notes { reports: vec![format!("LoTW: {message}")] }, true);
         });
         if spawned.is_err() {
-            self.state.lock().unwrap().busy = false;
+            lk(&self.state).busy = false;
             self.emit(Notes::default(), true);
         }
     }
@@ -649,7 +818,7 @@ impl LoTW {
             .iter()
             .map(|r| Item { record: adif::parse(r.as_bytes()).into_iter().next().unwrap_or_default(), location: None })
             .collect();
-        let snapshot = self.native.lock().unwrap().snapshot();
+        let snapshot = lk(&self.native).snapshot();
         let signed = snapshot.sign(&items, location, env!("CARGO_PKG_VERSION"));
         let n = signed.count(|d| *d == Disposition::Signed);
         let dupes = signed.count(|d| *d == Disposition::Duplicate);
@@ -671,7 +840,7 @@ impl LoTW {
         };
         match snapshot.send(file, &self.work_dir) {
             Outcome::Accepted(_) => {
-                let saved = self.native.lock().unwrap().commit(&signed.entries);
+                let saved = lk(&self.native).commit(&signed.entries);
                 let warn = if saved.is_err() { " (couldn't record the upload)" } else { "" };
                 (true, format!("uploaded {n} QSO{}{extra}{warn}", plural(n)))
             }
@@ -751,7 +920,7 @@ impl LoTW {
 
     /// Shown in Settings and sent to the web page on every refresh.
     pub fn status(&self) -> String {
-        let st = self.state.lock().unwrap();
+        let st = lk(&self.state);
         if st.busy {
             return "Uploading…".into();
         }
@@ -1138,6 +1307,7 @@ mod tests {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lotw/tests/fixtures/tqsl-store");
         let tqsl = qso_lotw::tqsl_store::TqslStore::read(&fixtures).unwrap();
         l.native.lock().unwrap().import_tqsl(&tqsl).unwrap();
+        l.refresh_index();
         if unlock {
             l.perform("lotwUnlock", Some(r#"{"id":"K1ABC","password":"test-pass"}"#)).unwrap();
         }
@@ -1232,7 +1402,8 @@ mod tests {
         );
         assert_eq!(l.perform("lotwUnlock", Some(r#"{"id":"K1ABC","password":"nope"}"#)).unwrap_err(), "Wrong password for the private key");
         l.perform("lotwUnlock", Some(r#"{"id":"K1ABC","password":"test-pass"}"#)).unwrap();
-        l.pump("Home", true);
+        // Unlocking ends the 5-minute wait: the next regular pump sends.
+        l.pump("Home", false);
         settle(&l);
         assert_eq!(l.queued(), 0);
         let _ = fs::remove_dir_all(dir);
@@ -1257,15 +1428,163 @@ mod tests {
         let dir = temp("auto");
         let l = LoTW::new(&dir);
         assert_eq!(l.signer(), "auto");
-        assert_eq!(l.route(""), Err(NO_LOCATION));
-        assert_eq!(l.route("Home"), Err(NO_SIGNER));
+        assert_eq!(l.route(""), Err(NO_LOCATION.to_string()));
+        assert_eq!(l.route("Home"), Err(NO_SIGNER.to_string()));
         l.set_signer("tqsl");
-        assert_eq!(l.route("Home"), Err(NOT_INSTALLED));
+        assert_eq!(l.route("Home"), Err(NOT_INSTALLED.to_string()));
         l.set_signer("nonsense");
         assert_eq!(l.signer(), "auto");
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../lotw/tests/fixtures/tqsl-store");
         l.native.lock().unwrap().import_tqsl(&qso_lotw::tqsl_store::TqslStore::read(&fixtures).unwrap()).unwrap();
+        l.refresh_index();
         assert_eq!(l.route("Home"), Ok(Route::Builtin));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+
+    fn tqsl_with(l: &LoTW, names: &[&str]) {
+        *l.tqsl.lock().unwrap() = TqslCache {
+            path: Some(PathBuf::from("/nonexistent/tqsl")),
+            folder: true,
+            locations: names.iter().map(|n| StationLocation { name: n.to_string(), call: "K1ABC".into() }).collect(),
+        };
+    }
+
+    #[test]
+    fn auto_signer_routes_each_contact() {
+        let (l, _, _, dir) = builtin("auto-route", accepted(), false);
+        l.set_signer("auto");
+        let tqsl = Route::Tqsl(PathBuf::from("/nonexistent/tqsl"));
+        // QSO Studio has Home and a certificate for its call.
+        assert_eq!(l.route("Home"), Ok(Route::Builtin));
+        tqsl_with(&l, &["Home", "Club"]);
+        assert_eq!(l.route("Home"), Ok(Route::Builtin));
+        // Only TQSL has Club: TQSL signs it.
+        assert_eq!(l.route("Club"), Ok(tqsl.clone()));
+        // A location for a call QSO Studio has no certificate for: TQSL, when it has it.
+        let w9 = r#"{"location":{"name":"Club","fields":{"CALL":"W9XYZ","DXCC":"291","GRIDSQUARE":"EN52","US_STATE":"IL"}}}"#;
+        l.perform("lotwSaveLocation", Some(w9)).unwrap();
+        assert_eq!(l.route("Club"), Ok(tqsl.clone()));
+        tqsl_with(&l, &["Home"]);
+        assert_eq!(l.route("Club"), Ok(Route::Builtin), "TQSL lacks Club: kept, waiting for a certificate");
+        // Field-grid contacts are only ever signed here.
+        assert_eq!(l.route_for(Some("Portable"), "Club"), Ok(Route::Builtin));
+        l.set_signer("tqsl");
+        assert_eq!(l.route_for(Some("Portable"), "Home"), Err(FIELD_NEEDS_BUILTIN.to_string()));
+        assert_eq!(l.route("Home"), Ok(tqsl));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn field_contacts_under_tqsl_say_why_they_wait() {
+        let (l, net, reports, dir) = builtin("field-tqsl", accepted(), true);
+        l.set_signer("tqsl");
+        tqsl_with(&l, &["Home"]);
+        l.add_at("N0CALL", &ft8("N0CALL", "FN42"), Some("Portable".into()));
+        l.pump("Home", true);
+        settle(&l);
+        assert_eq!(l.queued(), 1);
+        assert!(net.posts.lock().unwrap().is_empty());
+        assert!(reports.lock().unwrap().last().unwrap().contains("need QSO Studio's signer"), "{:?}", reports.lock().unwrap());
+        assert!(l.status().contains("need QSO Studio's signer"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_chosen_location_only_tqsl_has_waits_without_tqsl() {
+        let (l, net, reports, dir) = builtin("gone", accepted(), true);
+        l.add("W9XYZ", &ft8("W9XYZ", "FN42"));
+        l.pump("Club", true);
+        settle(&l);
+        assert_eq!(l.queued(), 1);
+        assert!(net.posts.lock().unwrap().is_empty());
+        assert!(reports.lock().unwrap().last().unwrap().starts_with("LoTW: Station location Club isn't in QSO Studio"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rejected_file_waits_for_retry_now() {
+        let rejected = qso_lotw::upload::Sent::Response(200, "<!-- .UPL. rejected --><!-- .UPLMESSAGE. Certificate not valid -->".into());
+        let (l, net, reports, dir) = builtin("rejected", rejected, true);
+        l.add("W9XYZ", &ft8("W9XYZ", "FN31"));
+        l.pump("Home", true);
+        settle(&l);
+        assert_eq!(l.queued(), 1);
+        assert!(reports.lock().unwrap().last().unwrap().contains("Not retried automatically"), "{:?}", reports.lock().unwrap());
+        assert!(l.status().contains("Retry now"));
+        // Not resent on the regular pump, however long it waits.
+        l.state.lock().unwrap().retry_at -= 1e9;
+        l.pump("Home", false);
+        settle(&l);
+        assert_eq!(net.posts.lock().unwrap().len(), 1);
+        // Retry now sends again; only the newest rejected files are kept.
+        for _ in 0..4 {
+            l.pump("Home", true);
+            settle(&l);
+        }
+        assert_eq!(net.posts.lock().unwrap().len(), 5);
+        assert_eq!(fs::read_dir(dir.join("LoTW")).unwrap().filter(|e| e.as_ref().unwrap().path().is_file()).count(), qso_lotw::native::KEEP_REJECTED);
+        // A change in Settings › LoTW (here, unlocking again) tries again too.
+        l.perform("lotwUnlock", Some(r#"{"id":"K1ABC","password":"test-pass"}"#)).unwrap_err();
+        l.perform("lotwLock", None).unwrap();
+        l.perform("lotwUnlock", Some(r#"{"id":"K1ABC","password":"test-pass"}"#)).unwrap();
+        l.pump("Home", false);
+        settle(&l);
+        assert_eq!(net.posts.lock().unwrap().len(), 6);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    struct Crash;
+
+    impl qso_lotw::upload::Transport for Crash {
+        fn post(&self, _: &str, _: &str, _: &[u8]) -> qso_lotw::upload::Sent {
+            panic!("network stack failed");
+        }
+    }
+
+    #[test]
+    fn a_panic_while_uploading_never_stops_uploads() {
+        let (l, _, reports, dir) = builtin("panic", accepted(), true);
+        l.set_transport(Arc::new(Crash));
+        l.add("W9XYZ", &ft8("W9XYZ", "FN31"));
+        l.pump("Home", true);
+        settle(&l);
+        assert!(!l.busy());
+        assert_eq!(l.queued(), 1);
+        assert!(reports.lock().unwrap().last().unwrap().contains("signing stopped unexpectedly (network stack failed)"));
+        // A poisoned lock is recovered: the next attempt goes through.
+        let net = Arc::new(Lotw { answer: accepted(), posts: Mutex::new(Vec::new()) });
+        let poison = Arc::new(l.native_locations().len());
+        let l2 = Arc::clone(&l);
+        let _ = std::thread::spawn(move || {
+            let _guard = l2.native.lock().unwrap();
+            panic!("poison {poison}");
+        })
+        .join();
+        assert!(l.native.is_poisoned());
+        l.set_transport(net.clone());
+        l.pump("Home", true);
+        settle(&l);
+        assert_eq!(l.queued(), 0);
+        assert_eq!(net.posts.lock().unwrap().len(), 1);
+        // Upload whole log too.
+        let log = dir.join("log.adi");
+        fs::write(&log, ft8("N0CALL", "FN31")).unwrap();
+        l.set_transport(Arc::new(Crash));
+        l.upload_log(&log, "Home");
+        settle(&l);
+        assert!(!l.busy());
+        assert!(reports.lock().unwrap().last().unwrap().contains("signing stopped unexpectedly"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn certificate_backups_are_kept_apart_from_upload_files() {
+        let (l, _, _, dir) = builtin("backup", accepted(), true);
+        assert_eq!(l.perform("lotwExportCertificate", Some(r#"{"id":"4242","password":""}"#)).unwrap_err(), "Choose a password for the backup");
+        let saved = l.perform("lotwExportCertificate", Some(r#"{"id":"4242","password":"backup-pass"}"#)).unwrap();
+        assert!(saved.contains("Backups") && dir.join("LoTW/Backups/certificate-4242.p12").is_file(), "{saved}");
+        assert_eq!(l.perform("lotwNope", None).unwrap_err(), "Unknown action");
         let _ = fs::remove_dir_all(dir);
     }
 
