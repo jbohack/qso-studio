@@ -53,11 +53,14 @@ enum Navigation {
 /// `file:` or custom-scheme link.
 fn navigation(own: &str, url: &str) -> Navigation {
     let lower = url.to_ascii_lowercase();
-    let own = own.to_ascii_lowercase();
     if !own.is_empty() {
-        let same_origin = lower == own
-            || lower.strip_prefix(&own).is_some_and(|rest| rest.starts_with(['/', '?', '#']));
-        if same_origin {
+        let matches_origin = |origin| {
+            lower.strip_prefix(origin).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+        };
+        // Webviews can omit HTTP's default port when serializing the station URL.
+        if matches_origin(own)
+            || (own == "http://127.0.0.1:80" && matches_origin("http://127.0.0.1"))
+        {
             return Navigation::Here;
         }
     }
@@ -235,5 +238,17 @@ mod tests {
         }
         // A new window never opens inside this one, even for the station's own address.
         assert_eq!(navigation("", "http://127.0.0.1:8075/"), Navigation::Browser);
+    }
+
+    #[test]
+    fn the_default_http_port_can_be_omitted_by_the_webview() {
+        let own = "http://127.0.0.1:80";
+        for u in ["http://127.0.0.1/", "http://127.0.0.1:80/", "http://127.0.0.1#log"] {
+            assert_eq!(navigation(own, u), Navigation::Here, "{u}");
+        }
+        for u in ["http://127.0.0.1:8000/", "http://127.0.0.1.example/", "http://127.0.0.1@other.example/"] {
+            assert_eq!(navigation(own, u), Navigation::Browser, "{u}");
+        }
+        assert_eq!(navigation(OWN, "http://127.0.0.1/"), Navigation::Browser);
     }
 }
