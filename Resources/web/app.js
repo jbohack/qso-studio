@@ -42,6 +42,21 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const pref = (k, d) => { const v = localStorage.getItem("qs." + k); return v == null ? d : JSON.parse(v); };
 const setPref = (k, v) => localStorage.setItem("qs." + k, JSON.stringify(v));
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+// Only controls with a stable identity can recover focus after their container is replaced.
+function swap(el, kids) {
+  const active = document.activeElement;
+  const key = el.contains(active) ? active.dataset.focusKey : null;
+  el.replaceChildren(...kids);
+  if (key == null) return;
+  const matches = [...el.querySelectorAll("[data-focus-key]")].filter((control) => control.dataset.focusKey === key);
+  if (matches.length !== 1) return;
+  const control = matches[0];
+  // At a stepper limit, move to the other button in the same stepper.
+  const target = !control.matches(":disabled") ? control : control.parentElement.matches(".stepper")
+    ? control.parentElement.querySelector(":scope > button:enabled") : null;
+  target?.focus({ preventScroll: true });
+}
+
 /** Replace a container's children only when what it shows changed (no flicker, keeps scroll). */
 function fill(el, sig, build) {
   if (el._sig === sig) return false;
@@ -104,12 +119,15 @@ async function getJSON(path, ms = 6000) {
 }
 
 let toastTimer = 0;
-function toast(msg) {
+function toast(msg, ok = true) {
   const t = $("toast");
   delete t.dataset.lotw;
+  // A refusal reads differently from a confirmation: red edge, announced at once.
+  t.classList.toggle("bad", ok === false);
+  t.setAttribute("role", ok === false ? "alert" : "status");
   t.textContent = msg; t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.hidden = true), 3200);
+  toastTimer = setTimeout(() => (t.hidden = true), ok === false ? 5000 : 3200);
 }
 
 /** Runs a control on the Mac. `confirm`: ask first (a sheet). */
@@ -283,6 +301,9 @@ function setPage(id) {
   const inMore = !PAGES.find((p) => p.id === id).tab;
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.p === id || (inMore && b.dataset.p === "more"));
   for (const b of document.querySelectorAll("#sideNav button")) b.classList.toggle("on", b.dataset.p === id);
+  for (const b of document.querySelectorAll("#sideNav button, #tabs button")) {
+    if (b.classList.contains("on") && (b.dataset.p === id)) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  }
   $("topPage").textContent = PAGES.find((p) => p.id === id).title;
   window.scrollTo(0, 0);
   onPageShown();
@@ -535,7 +556,7 @@ function renderShell() {
   if (skip) sk.textContent = "Skip " + s.qsoCall;
   // As in the Mac sidebar: the radio and the audio, each with a dot, and Connect when it isn't.
   const r = s.radio, au = s.audio;
-  const radioLine = r.state === "connected" ? `CAT · ${r.port}` : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
+  const radioLine = r.state === "connected" ? join("CAT", r.port) : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
   const canConnect = s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial");
   fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
@@ -594,8 +615,9 @@ function segment(el, items, current, onPick, disabled, label) {
   const sig = JSON.stringify([items, current, disabled]);
   if (el._sig !== sig) {
     el._sig = sig;
-    el.replaceChildren(...items.map(([v, label, title]) => h("button", {
-      class: v === current ? "on" : "", "aria-pressed": String(v === current), title, disabled, onclick: () => v !== current && onPick(v),
+    swap(el, items.map(([v, label, title]) => h("button", {
+      class: v === current ? "on" : "", "aria-pressed": String(v === current), "data-focus-key": JSON.stringify(v),
+      title, disabled, onclick: () => v !== current && onPick(v),
     }, label)));
   }
 }
@@ -2277,7 +2299,7 @@ function renderPota() {
   notice.hidden = !potaRosterSpot || !usable;
   if (notice.hidden) fill(notice, null, () => []);
   else fill(notice, JSON.stringify(potaRosterSpot), () => [
-    h("span", { text: `${potaRosterSpot.program} spot for ${potaRosterSpot.call} · ${potaRosterSpot.reference}. The roster shows locally heard stations. ` }),
+    h("span", { text: `${join(`${potaRosterSpot.program} spot for ${potaRosterSpot.call}`, potaRosterSpot.reference)}. The roster shows locally heard stations. ` }),
     h("button", { class: "btn small", type: "button", onclick: () => { potaRosterSpot = null; updateCallFilter(""); renderPota(); } }, "Clear"),
   ]);
   if (page === "pota") renderPotaPage();
@@ -4286,7 +4308,22 @@ async function loadSettings() {
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
-  const row = (label, control, small) => h("div", { class: "set-row" }, h("div", { class: "lab" }, label, small ? h("small", { text: small }) : null), control);
+  // The visible label also names the field, so a screen reader announces "Grid, edit text".
+  let rowSeq = 0;
+  const row = (label, control, small, focusKey = label) => {
+    const id = `setLab${++rowSeq}`;
+    const focusable = "button, input, select, textarea, a[href]";
+    const controls = control?.matches?.(focusable) ? [control] : (control?.querySelectorAll?.(focusable) ?? []);
+    for (const item of controls) {
+      const name = item.getAttribute("aria-label") || item.getAttribute("href")
+        || (item.tagName === "BUTTON" ? item.textContent : item.getAttribute("type"));
+      item.dataset.focusKey = JSON.stringify([typeof focusKey === "string" ? focusKey : focusKey?.textContent, item.tagName, name]);
+      if (item.matches("input, select, textarea") && !item.hasAttribute("aria-label") && !item.hasAttribute("aria-labelledby")) {
+        item.setAttribute("aria-labelledby", id);
+      }
+    }
+    return h("div", { class: "set-row" }, h("div", { class: "lab", id }, label, small ? h("small", { text: small }) : null), control);
+  };
   const ro = (label, value) => row(label, h("span", { class: "val", text: value || "—" }));
   const toggle = (label, k, v, small) => row(label, h("label", { class: "switch" },
     h("input", { type: "checkbox", checked: v, disabled: !can && !(wsprLocked() && k === "privacyMode" && !v),
@@ -4339,7 +4376,7 @@ async function loadSettings() {
   };
   const sounds = a.sounds;
   const fx4cr = d.radio.fx4cr;
-  $("setBody").replaceChildren(...[
+  swap($("setBody"), [
     d.local ? section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
       d.alerts.privacyMode ? ro("Call sign", d.station.call) : row("Call sign", text("myCall", d.station.call, "K1ABC", 12, true)),
@@ -4354,7 +4391,7 @@ async function loadSettings() {
       return section("Radio", [
         row(r.text, r.connected
           ? h("button", { class: "btn small", onclick: () => act("disconnect", null, { title: "Disconnect the radio?", ok: "Disconnect" }).then(() => setTimeout(loadSettings, 600)) }, "Disconnect")
-          : h("button", { class: "btn small primary", disabled: (!can && S.scout?.phase !== "checkDial") || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect")),
+          : h("button", { class: "btn small primary", disabled: (!can && S.scout?.phase !== "checkDial") || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect"), null, "Radio connection"),
         row("Radio type", pick("rigType", r.kind, r.kinds, "")),
         ...(r.kind === "hamlib" ? [r.hamlibFound
           ? row("Model", pick("hamlibModel", r.hamlibModel, r.hamlibModels, "Choose your radio's model"))
@@ -4383,11 +4420,15 @@ async function loadSettings() {
       d.local ? seg("Channel", "inRight", a.right ? 1 : 0, [[0, "Left / Mono"], [1, "Right"]]) : null,
       d.local ? row("Output (to radio)", pick("audioOut", a.out, a.outputs, "Choose the radio's audio output")) : null,
       row("Tx level", (() => {
-        // A slider (0 to −30 dB), sent when it's let go.
-        const lab = h("span", { class: "mono slider-val", text: a.attenuation === 0 ? "Full" : `−${a.attenuation.toFixed(1)} dB` });
-        const r = h("input", { type: "range", class: "slider", min: 0, max: 30, step: 0.5, value: a.attenuation, disabled: !can,
-          oninput: (e) => { const v = +e.target.value; lab.textContent = v === 0 ? "Full" : `−${v.toFixed(1)} dB`; },
-          onchange: (e) => set("attenuation", +e.target.value) });
+        // The setting is attenuation (0 to 30 dB). The slider shows level, so right is louder as on any
+        // other level control: its position is 30 minus the attenuation.
+        const MAXATT = 30;
+        const text = (att) => (att === 0 ? "Full" : `−${att.toFixed(1)} dB`);
+        const lab = h("span", { class: "mono slider-val", text: text(a.attenuation) });
+        const r = h("input", { type: "range", class: "slider", min: 0, max: MAXATT, step: 0.5, value: MAXATT - a.attenuation, disabled: !can,
+          oninput: (e) => { lab.textContent = text(MAXATT - +e.target.value); e.target.setAttribute("aria-valuetext", lab.textContent); },
+          onchange: (e) => set("attenuation", MAXATT - +e.target.value) });
+        r.setAttribute("aria-valuetext", text(a.attenuation));
         return h("div", { class: "slider-row" }, r, lab);
       })()),
       step("PTT to audio delay", "txDelay", a.txDelay, 0, 0.5, 0.1, (v) => `${v.toFixed(1)} s`),
@@ -4485,7 +4526,7 @@ async function loadSettings() {
           h("a", { class: "btn small" + (pending > 0 ? " primary" : ""), href: "https://logbook.qrz.com/", target: "_blank", rel: "noopener noreferrer",
             title: "Open your QRZ logbook, then Settings › LoTW Settings › Import", onclick: imported, onauxclick: (e) => e.button === 1 && imported() }, "Import on QRZ"),
           h("button", { class: "btn small", disabled: busy, onclick: () => qrz("qrzCheck") }, busy ? "Checking…" : "Check LoTW")),
-          "Since your last QRZ import"),
+          "Since your last QRZ import", "QRZ import and check"),
         // LoTW opened in 2003. The minimum also keeps a year typed digit by digit (0002, 0020,
         // 0201) from being sent before it's finished.
         row("Last QRZ import", h("input", { type: "date", value: since.slice(0, 10), min: "2003-01-01", max: new Date().toISOString().slice(0, 10),

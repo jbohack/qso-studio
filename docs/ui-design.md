@@ -56,7 +56,7 @@ visible, including inside segmented controls.
 | `--large` | 32 px | 50 px |
 | `--control-font` | 13 px | 15 px |
 | `--compact-font` | 12 px | 13.5 px |
-| `--heading-font` | 15 px | 17 px |
+| `--title-font` | 13 px | 15 px |
 | `--control-gap` | 8 px | 8 px |
 
 These heights are minimums for buttons. Let long labels wrap and stack groups
