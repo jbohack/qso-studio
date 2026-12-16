@@ -10,9 +10,9 @@ cd "$(dirname "$0")/.."
 TARGET="${1:-}"
 VERSION="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
 if [[ -n "$TARGET" ]]; then
-    cargo build --release -p qso-studio --target "$TARGET"; BIN="target/$TARGET/release"
+    cargo build --locked --release -p qso-studio --target "$TARGET"; BIN="target/$TARGET/release"
 else
-    cargo build --release -p qso-studio; BIN="target/release"
+    cargo build --locked --release -p qso-studio; BIN="target/release"
 fi
 ARCH="$(uname -m)"; [[ -n "$TARGET" ]] && ARCH="${TARGET%%-*}"
 rm -rf dist && mkdir -p dist
