@@ -45,6 +45,11 @@ pub fn identify(p: &mut dyn Port) -> Option<(Ft817, String)> {
 
 impl Protocol for Ft817 {
     fn set_freq(&self, hz: u64) -> Vec<u8> {
+        // Eight BCD digits of 10 Hz steps reach 999.99 MHz; above that the digits would wrap to
+        // another frequency. Nothing is sent instead (the radio tops out at 470 MHz anyway).
+        if hz > 999_999_990 {
+            return Vec::new();
+        }
         cmd(freq_bcd(hz), 0x01)
     }
 
@@ -99,6 +104,7 @@ mod tests {
         assert_eq!(f.read_meters(&mut p).po, Some(100));
         assert_eq!(f.set_freq(14_074_000), vec![0x01, 0x40, 0x74, 0x00, 0x01]);
         assert_eq!(f.set_freq(7_074_500), vec![0x00, 0x70, 0x74, 0x50, 0x01]);
+        assert!(f.set_freq(1_296_000_000).is_empty());
         assert_eq!(f.ptt(true), vec![0, 0, 0, 0, 0x08]);
         assert_eq!(f.ptt(false), vec![0, 0, 0, 0, 0x88]);
     }

@@ -16,6 +16,8 @@ const ME: u8 = 0xE0;
 const BROADCAST: u8 = 0x00;
 const ACK: u8 = 0xFB;
 const NAK: u8 = 0xFA;
+/// The jam code a device puts on the bus when two frames collide: nothing it spoiled is valid.
+const JAM: u8 = 0xFC;
 const WAIT: Duration = Duration::from_millis(400);
 
 pub struct Icom {
@@ -72,23 +74,38 @@ impl Icom {
     }
 
     /// Asks `body` (command, sub-command…) and returns the answer's data after `strip` bytes
-    /// (the echoed command and sub-command). None: no answer, or refused (NAK).
+    /// (the echoed command and sub-command). None: no answer, or refused (NAK). A frame spoiled
+    /// by a collision on the bus (the jam code FC) is asked again once.
     fn query(&self, p: &mut dyn Port, body: &[u8], strip: usize) -> Option<Vec<u8>> {
         let (addr, want) = (self.addr, body[..strip].to_vec());
-        let done = move |buf: &[u8]| reply(buf, Some(addr), &want).is_some();
-        let out = p.ask(&self.frame(body), WAIT, &done)?;
-        match reply(&out, Some(self.addr), &body[..strip])? {
-            Answer::Data(d) => Some(d),
-            _ => None,
+        for _ in 0..2 {
+            let w = want.clone();
+            let done = move |buf: &[u8]| reply(buf, Some(addr), &w).is_some();
+            let out = p.ask(&self.frame(body), WAIT, &done)?;
+            match reply(&out, Some(self.addr), &body[..strip]) {
+                Some(Answer::Data(d)) => return Some(d),
+                Some(_) => return None,
+                None if collided(&out) => continue,
+                None => return None,
+            }
         }
+        None
     }
 
-    /// Sends a setting and waits for the radio's OK. False if it refused or didn't answer.
+    /// Sends a setting and waits for the radio's OK. False if it refused or didn't answer. A
+    /// frame spoiled by a collision on the bus is sent again once.
     fn set(&self, p: &mut dyn Port, body: &[u8]) -> bool {
         let addr = self.addr;
-        let done = move |buf: &[u8]| matches!(reply(buf, Some(addr), &[]), Some(Answer::Ack | Answer::Nak));
-        let Some(out) = p.ask(&self.frame(body), WAIT, &done) else { return false };
-        reply(&out, Some(self.addr), &[]) == Some(Answer::Ack)
+        for _ in 0..2 {
+            let done = move |buf: &[u8]| matches!(reply(buf, Some(addr), &[]), Some(Answer::Ack | Answer::Nak));
+            let Some(out) = p.ask(&self.frame(body), WAIT, &done) else { return false };
+            match reply(&out, Some(self.addr), &[]) {
+                Some(a) => return a == Answer::Ack,
+                None if collided(&out) => continue,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// A 0-255 level or meter, as 2 BCD bytes ("02 55").
@@ -96,6 +113,11 @@ impl Icom {
         let d = self.query(p, &[cmd, sub], 2)?;
         (d.len() >= 2).then(|| bcd_be(&d[..2]))
     }
+}
+
+/// Whether a collision's jam code is in what came back (outside the frames' own preamble).
+fn collided(buf: &[u8]) -> bool {
+    buf.contains(&JAM)
 }
 
 pub fn frame(to: u8, body: &[u8]) -> Vec<u8> {
@@ -384,6 +406,26 @@ pub(crate) mod tests {
         assert_eq!(i.set_freq(7_074_000), vec![0xFE, 0xFE, 0x94, 0xE0, 0x05, 0x00, 0x40, 0x07, 0x07, 0x00, 0xFD]);
         assert_eq!(i.ptt(true), vec![0xFE, 0xFE, 0x94, 0xE0, 0x1C, 0x00, 0x01, 0xFD]);
         assert_eq!(i.ptt(false), vec![0xFE, 0xFE, 0x94, 0xE0, 0x1C, 0x00, 0x00, 0xFD]);
+    }
+
+    /// A collision spoils the first answer (jam code FC): the question is asked again.
+    #[test]
+    fn a_collision_is_asked_again() {
+        let mut jammed = false;
+        let mut p = Scripted::new(move |cmd| {
+            if !jammed && cmd.len() > 5 && cmd[4] == 0x03 {
+                jammed = true;
+                return vec![0xFE, 0xFE, 0xFC, 0xFC];
+            }
+            ic7300(cmd)
+        });
+        let i = Icom::new(0x94);
+        assert_eq!(i.read_freq(&mut p), Some(14_074_000));
+        assert_eq!(p.sent.iter().filter(|c| c[4] == 0x03).count(), 2);
+        // Not an endless loop: asked again once, then given up on.
+        let mut p = Scripted::new(|_| vec![0xFC, 0xFC]);
+        assert_eq!(i.read_freq(&mut p), None);
+        assert_eq!(p.sent.len(), 2);
     }
 
     #[test]
