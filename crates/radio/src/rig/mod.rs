@@ -168,6 +168,13 @@ pub trait Protocol: Send + Sync {
     fn reads_own_tx(&self) -> bool {
         false
     }
+    /// After QSO Studio's own unkey (a frame no answer is awaited for) the radio can be read back
+    /// with `read_own_tx` and the unkey sent again if it was lost. Only where a lost frame is a
+    /// real possibility and the read is cheap and unambiguous: CI-V (frames can collide on the
+    /// bus). Not the ASCII radios: their "TX2" / IF flag can't tell our key from the mic's.
+    fn resends_lost_unkey(&self) -> bool {
+        false
+    }
     /// The radio still answers (after reads of the dial went unanswered).
     fn alive(&self, p: &mut dyn Port) -> bool {
         self.read_freq(p).is_some()

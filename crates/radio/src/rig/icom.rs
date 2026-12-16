@@ -318,6 +318,10 @@ impl Protocol for Icom {
     fn reads_own_tx(&self) -> bool {
         true
     }
+
+    fn resends_lost_unkey(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

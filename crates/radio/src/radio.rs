@@ -265,6 +265,9 @@ struct Io {
     check_id: u64,
     checked: Option<(u64, i64, Instant)>,
     line_keyed: bool,
+    /// QSO Studio keyed the radio and hasn't unkeyed it yet: its unkey is then confirmed (a lost
+    /// frame is sent again). Never set for a radio keyed by someone else.
+    keyed_by_us: bool,
     /// An unkey that couldn't be written: tried again on every poll until it is.
     unkey_owed: bool,
     receive_only: bool,
@@ -317,6 +320,8 @@ enum Task {
     VerifyMove(i64, u32),
     /// Wakes the CAT thread when the PTT watchdog is due.
     Watchdog,
+    /// Checks our own unkey took (attempt number): sends it again if the radio still reads keyed.
+    ConfirmUnkey(u32),
 }
 
 enum Event {
@@ -334,6 +339,12 @@ struct Opened {
     /// The rigctld started for this radio (stopped when the port closes).
     daemon: Option<hamlib::Daemon>,
 }
+
+/// How long after our unkey the radio is asked whether it took, and between the repeats. At most
+/// two repeats: about 0.4 s in all.
+const CONFIRM_FIRST: Duration = Duration::from_millis(80);
+const CONFIRM_REPEAT: Duration = Duration::from_millis(100);
+const CONFIRM_MAX_REPEATS: u32 = 2;
 
 fn elapsed(t: Option<Instant>) -> Duration {
     t.map(|t| t.elapsed()).unwrap_or(Duration::MAX)
@@ -423,7 +434,15 @@ impl Io {
     fn unkey_locked(&mut self, immediate: bool) {
         self.check_id += 1;
         self.checked = None;
-        self.unkey_owed = !self.ptt_locked(false) && self.writer.is_some();
+        let ours = std::mem::take(&mut self.keyed_by_us);
+        let wrote = self.ptt_locked(false);
+        self.unkey_owed = !wrote && self.writer.is_some();
+        // The off frame has no answer to wait for and can be lost (a CI-V collision): read the
+        // radio back shortly after, on the CAT thread, so nothing waits here. Only for an unkey
+        // of ours, never for a radio someone else keyed.
+        if ours && wrote && !immediate && self.ptt == PttMethod::Cat && self.proto.as_ref().is_some_and(|p| p.resends_lost_unkey()) {
+            self.schedule(CONFIRM_FIRST, Task::ConfirmUnkey(0));
+        }
         if self.split_shift == 0 && !(immediate && self.restore_pending) {
             return;
         }
@@ -565,6 +584,7 @@ impl Radio {
                 check_id: 0,
                 checked: None,
                 line_keyed: false,
+                keyed_by_us: false,
                 unkey_owed: false,
                 receive_only: false,
                 tx_generation: 0,
@@ -1177,6 +1197,7 @@ impl Radio {
                         io.moved_at = Some(Instant::now());
                         io.restore_pending = false;
                     }
+                    io.keyed_by_us = true;
                     if !io.ptt_locked(true) {
                         // The key didn't go out (the port is gone, or the line refused): never
                         // report a transmission that isn't happening. A partly written
@@ -1525,6 +1546,9 @@ impl Cat {
                 Task::RestoreDial(attempt) => self.restore_dial(attempt),
                 Task::VerifyMove(shift, attempt) => self.verify_move(shift, attempt),
                 Task::Watchdog => self.inner.watchdog(),
+                Task::ConfirmUnkey(attempt) => {
+                    self.confirm_unkey(attempt, true);
+                }
             }
         }
         let now = Instant::now();
@@ -1588,14 +1612,25 @@ impl Cat {
     /// radio is stopped with the port, so its answer is waited for first (1.5 s at most): stopped
     /// before carrying out the unkey, it would leave a radio keyed by CAT transmitting.
     fn release(&mut self) {
-        let vox = {
+        let (vox, confirm) = {
             let mut io = self.inner.io();
             if io.writer.is_none() {
                 return;
             }
+            let ours = io.keyed_by_us && io.ptt == PttMethod::Cat && io.proto.as_ref().is_some_and(|p| p.resends_lost_unkey());
             io.unkey_locked(true);
-            io.ptt == PttMethod::Vox
+            (io.ptt == PttMethod::Vox, ours)
         };
+        if confirm {
+            // The port closes next: wait out the confirmation here, a few tenths of a second at most.
+            thread::sleep(CONFIRM_FIRST);
+            for attempt in 0..=CONFIRM_MAX_REPEATS {
+                if !self.confirm_unkey(attempt, false) {
+                    break;
+                }
+                thread::sleep(CONFIRM_REPEAT);
+            }
+        }
         if self.daemon.is_some() && !vox {
             self.with(|p, port| p.confirm_unkey(port));
         }
@@ -1692,6 +1727,8 @@ impl Cat {
     }
 
     fn close_port(&mut self) {
+        // A confirmation of the old link's unkey must not read the next link.
+        self.tasks.retain(|(_, t)| !matches!(t, Task::ConfirmUnkey(_)));
         self.reader = None;
         self.proto = None;
         let mut io = self.inner.io();
@@ -1709,6 +1746,7 @@ impl Cat {
         io.check_id += 1;
         io.checked = None;
         io.line_keyed = false;
+        io.keyed_by_us = false;
         io.unkey_owed = false; // the next connect unkeys
         io.line_deadline = None;
         io.beacon_watch = None;
@@ -1862,6 +1900,38 @@ impl Cat {
         if valid(&io) && io.split_shift == shift {
             io.checked = Some((dial, shift, expires));
         }
+    }
+
+    /// Reads the radio back after our unkey. If it still reads keyed the off frame was lost: it is
+    /// sent again (up to `CONFIRM_MAX_REPEATS` times) and checked again. Returns true when another
+    /// check is due: `release` (the port closes next) waits for it itself and loops on that,
+    /// otherwise (`schedule`) the next check is queued like `RestoreDial`'s.
+    fn confirm_unkey(&mut self, attempt: u32, schedule: bool) -> bool {
+        {
+            let io = self.inner.io();
+            // Keyed again, or the link changed: this unkey is no longer the question.
+            if io.writer.is_none() || (schedule && io.line_keyed) || io.ptt != PttMethod::Cat {
+                return false;
+            }
+        }
+        let Some(Some(keyed)) = self.with(|p, port| p.read_own_tx(port)) else { return false };
+        if !keyed {
+            return false;
+        }
+        if attempt >= CONFIRM_MAX_REPEATS {
+            self.inner.problem("The radio still looks keyed after QSO Studio told it to stop transmitting. Check it and unkey it by hand.");
+            return false;
+        }
+        {
+            let mut io = self.inner.io();
+            if io.line_keyed || !io.ptt_locked(false) {
+                return false;
+            }
+            if schedule {
+                io.schedule(CONFIRM_REPEAT, Task::ConfirmUnkey(attempt + 1));
+            }
+        }
+        true
     }
 
     /// Puts the dial back to the receive dial and checks it took.

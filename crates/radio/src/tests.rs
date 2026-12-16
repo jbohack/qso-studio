@@ -843,6 +843,100 @@ mod protocols {
         wait_for("dial", 3.0, || r.dial_hz() == sim.lock().unwrap().dial && r.split_ready());
     }
 
+    /// An IC-7300 whose first `lose` "PTT off" frames never reach it (a collision on the bus), and
+    /// which can be keyed by its own mic (`mic`). It reports its transmit state truthfully.
+    fn lossy_ic7300(sim: Arc<Mutex<Sim>>, lose: Arc<Mutex<u32>>) -> ByteRadio {
+        ByteRadio::new(move |cmd| {
+            let mut s = sim.lock().unwrap();
+            let body = &cmd[4..cmd.len() - 1];
+            let reply: Vec<u8> = match body {
+                [0x19, 0x00] => vec![0x19, 0x00, 0x94],
+                [0x03] => [vec![0x03], crate::rig::icom::freq_bcd(s.dial)].concat(),
+                [0x1C, 0x00, 0] if *lose.lock().unwrap() > 0 => {
+                    *lose.lock().unwrap() -= 1;
+                    return Vec::new(); // never heard
+                }
+                [0x1C, 0x00, on] => {
+                    s.tx = *on == 1;
+                    vec![0xFB]
+                }
+                [0x1C, 0x00] => vec![0x1C, 0x00, s.tx as u8],
+                [0x26, ..] => vec![0xFB],
+                _ => vec![0xFA],
+            };
+            let mut out = cmd.to_vec();
+            out.extend([0xFE, 0xFE, 0xE0, 0x94]);
+            out.extend(reply);
+            out.push(0xFD);
+            out
+        })
+    }
+
+    fn off_frames(rig: &ByteRadio) -> usize {
+        rig.written().iter().filter(|w| w.len() == 8 && w[4..7] == [0x1C, 0x00, 0x00]).count()
+    }
+
+    #[test]
+    fn icom_lost_unkey_is_sent_again() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let lose = Arc::new(Mutex::new(2));
+        let rig = lossy_ic7300(sim.clone(), lose.clone());
+        let r = radio();
+        r.connect_link_as(RigKind::Icom, "/dev/cu.usbserial-IC", 19_200, rig.link());
+        connected(&r, &sim);
+        wait_for("settled", 3.0, || off_frames(&rig) >= 1);
+        rig.clear_log();
+        *lose.lock().unwrap() = 2;
+        r.key_line(true, 16.0, 0);
+        assert!(sim.lock().unwrap().tx);
+        r.key_line(false, 0.0, 0);
+        assert!(sim.lock().unwrap().tx, "the first off frame was lost");
+        wait_for("sent again and confirmed", 2.0, || !sim.lock().unwrap().tx);
+        assert_eq!(off_frames(&rig), 3, "one frame, two repeats at most");
+    }
+
+    #[test]
+    fn icom_still_keyed_after_the_repeats_is_reported() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let lose = Arc::new(Mutex::new(0));
+        let rig = lossy_ic7300(sim.clone(), lose.clone());
+        let r = radio();
+        let problems = Arc::new(Mutex::new(Vec::<String>::new()));
+        let p = problems.clone();
+        r.set_on_split_problem(Some(Arc::new(move |t: &str| p.lock().unwrap().push(t.to_string()))));
+        r.connect_link_as(RigKind::Icom, "/dev/cu.usbserial-IC", 19_200, rig.link());
+        connected(&r, &sim);
+        wait_for("settled", 3.0, || off_frames(&rig) >= 1);
+        rig.clear_log();
+        r.key_line(true, 16.0, 0);
+        *lose.lock().unwrap() = 100;
+        r.key_line(false, 0.0, 0);
+        wait_for("the operator is told", 2.0, || !problems.lock().unwrap().is_empty());
+        assert!(problems.lock().unwrap()[0].contains("still looks keyed"));
+        assert_eq!(off_frames(&rig), 3, "the off frame and two repeats, no more");
+        r.disconnect();
+    }
+
+    #[test]
+    fn icom_keyed_by_the_mic_is_left_alone() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let rig = lossy_ic7300(sim.clone(), Arc::new(Mutex::new(0)));
+        let r = radio();
+        r.connect_link_as(RigKind::Icom, "/dev/cu.usbserial-IC", 19_200, rig.link());
+        connected(&r, &sim);
+        wait_for("settled", 3.0, || off_frames(&rig) >= 1);
+        // Our own transmission, cleanly ended, then the operator keys the mic a moment later.
+        r.key_line(true, 16.0, 0);
+        r.key_line(false, 0.0, 0);
+        std::thread::sleep(Duration::from_millis(400));
+        rig.clear_log();
+        sim.lock().unwrap().tx = true;
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(off_frames(&rig), 0, "an unkey was sent over the operator's mic PTT");
+        assert!(sim.lock().unwrap().tx);
+        r.disconnect();
+    }
+
     #[test]
     fn icom_end_to_end() {
         let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
