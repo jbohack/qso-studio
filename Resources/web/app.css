@@ -1158,3 +1158,41 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 .activation-outlook-list { margin: 6px 0; padding-left: 20px; }
 .activation-outlook-list li { padding: 4px 0; }
 .activation-outlook-list .hint { display: block; }
+
+/* ---------- Settings › LoTW: certificates and station locations ---------- */
+
+.set-note.warn { color: var(--warn); }
+.lotw-sub { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 12px 12px 6px; border-bottom: 0.5px solid var(--line); }
+.lotw-sub h5 { margin: 0; font-size: 13px; font-weight: 600; }
+.lotw-sub .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.lotw-item { padding: 10px 12px; border-bottom: 0.5px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+.lotw-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.lotw-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; font-size: 14.5px; overflow-wrap: anywhere; }
+.lotw-entity { color: var(--muted); font-size: 13px; }
+.lotw-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+.lotw-pill { font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--chip); color: var(--muted); }
+.lotw-pill.good { color: var(--good); background: color-mix(in srgb, var(--good) 14%, transparent); }
+.lotw-pill.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
+.lotw-pill.bad { color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.lotw-meta { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.lotw-meta.warn { color: var(--warn); }
+.lotw-form .btn-row, .lotw-item .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.lotw-empty { padding: 14px 12px; border-bottom: 0.5px solid var(--line); }
+.lotw-form { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 12px; border-bottom: 0.5px solid var(--line); background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.lotw-item > .lotw-form { margin: 4px -12px -10px; border-bottom: 0; }
+.lotw-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.lotw-field > label { font-size: 12.5px; font-weight: 600; }
+.lotw-field :is(input[type=text], input[type=password], .select) { border: 0; background: var(--seg); border-radius: 8px; padding: 7px 10px; width: 100%; min-width: 0; font-size: 15px; min-height: var(--control); }
+.lotw-field input.upper { text-transform: uppercase; }
+.lotw-field.bad :is(input, select) { outline: 1.5px solid var(--danger); }
+.lotw-hint { color: var(--muted); font-size: 12px; }
+.lotw-err { color: var(--danger); font-size: 12.5px; font-weight: 600; }
+.lotw-problem { color: var(--warn); font-size: 12.5px; }
+.lotw-file { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lotw-filename { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; min-width: 0; }
+.lotw-file input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+@media (min-width: 640px) {
+  #lotwEditor { display: grid; grid-template-columns: 1fr 1fr; align-items: start; }
+  #lotwEditor > :is(.btn-row, .lotw-problem, .lotw-err, .empty, .lotw-fieldwrap) { grid-column: 1 / -1; }
+  #lotwEditor > .lotw-field:first-child { grid-column: 1 / -1; }
+}
