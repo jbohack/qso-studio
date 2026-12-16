@@ -42,11 +42,25 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const pref = (k, d) => { const v = localStorage.getItem("qs." + k); return v == null ? d : JSON.parse(v); };
 const setPref = (k, v) => localStorage.setItem("qs." + k, JSON.stringify(v));
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+/** Swap a container's children and put the keyboard focus back on the same control (by position),
+ *  so a re-render after Space or Enter doesn't drop it to the page. */
+const FOCUSABLE = "button, input, select, textarea, summary, a[href]";
+function swap(el, kids) {
+  const active = document.activeElement;
+  const at = active && active !== document.body && el.contains(active) ? [...el.querySelectorAll(FOCUSABLE)].indexOf(active) : -1;
+  el.replaceChildren(...kids);
+  if (at < 0) return;
+  // A stepper that just hit its limit is disabled now: move to its other button instead of the page.
+  const now = el.querySelectorAll(FOCUSABLE)[at];
+  const target = now && !now.disabled ? now : [now?.nextElementSibling, now?.previousElementSibling].find((n) => n && n.matches(FOCUSABLE) && !n.disabled);
+  target?.focus({ preventScroll: true });
+}
+
 /** Replace a container's children only when what it shows changed (no flicker, keeps scroll). */
 function fill(el, sig, build) {
   if (el._sig === sig) return false;
   el._sig = sig;
-  el.replaceChildren(...[].concat(build()).filter(Boolean));
+  swap(el, [].concat(build()).filter(Boolean));
   return true;
 }
 
@@ -541,7 +555,7 @@ function renderShell() {
   if (skip) sk.textContent = "Skip " + s.qsoCall;
   // As in the Mac sidebar: the radio and the audio, each with a dot, and Connect when it isn't.
   const r = s.radio, au = s.audio;
-  const radioLine = r.state === "connected" ? `CAT · ${r.port}` : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
+  const radioLine = r.state === "connected" ? join("CAT", r.port) : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
   const canConnect = s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial");
   fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
@@ -600,7 +614,7 @@ function segment(el, items, current, onPick, disabled, label) {
   const sig = JSON.stringify([items, current, disabled]);
   if (el._sig !== sig) {
     el._sig = sig;
-    el.replaceChildren(...items.map(([v, label, title]) => h("button", {
+    swap(el, items.map(([v, label, title]) => h("button", {
       class: v === current ? "on" : "", "aria-pressed": String(v === current), title, disabled, onclick: () => v !== current && onPick(v),
     }, label)));
   }
@@ -2283,7 +2297,7 @@ function renderPota() {
   notice.hidden = !potaRosterSpot || !usable;
   if (notice.hidden) fill(notice, null, () => []);
   else fill(notice, JSON.stringify(potaRosterSpot), () => [
-    h("span", { text: `${potaRosterSpot.program} spot for ${potaRosterSpot.call} · ${potaRosterSpot.reference}. The roster shows locally heard stations. ` }),
+    h("span", { text: `${join(`${potaRosterSpot.program} spot for ${potaRosterSpot.call}`, potaRosterSpot.reference)}. The roster shows locally heard stations. ` }),
     h("button", { class: "btn small", type: "button", onclick: () => { potaRosterSpot = null; updateCallFilter(""); renderPota(); } }, "Clear"),
   ]);
   if (page === "pota") renderPotaPage();
@@ -4352,7 +4366,7 @@ async function loadSettings() {
   };
   const sounds = a.sounds;
   const fx4cr = d.radio.fx4cr;
-  $("setBody").replaceChildren(...[
+  swap($("setBody"), [
     d.local ? section("Station", [
       // Privacy mode shows masks, not the call and grid: nothing to edit there.
       d.alerts.privacyMode ? ro("Call sign", d.station.call) : row("Call sign", text("myCall", d.station.call, "K1ABC", 12, true)),
@@ -4396,11 +4410,15 @@ async function loadSettings() {
       d.local ? seg("Channel", "inRight", a.right ? 1 : 0, [[0, "Left / Mono"], [1, "Right"]]) : null,
       d.local ? row("Output (to radio)", pick("audioOut", a.out, a.outputs, "Choose the radio's audio output")) : null,
       row("Tx level", (() => {
-        // A slider (0 to −30 dB), sent when it's let go.
-        const lab = h("span", { class: "mono slider-val", text: a.attenuation === 0 ? "Full" : `−${a.attenuation.toFixed(1)} dB` });
-        const r = h("input", { type: "range", class: "slider", min: 0, max: 30, step: 0.5, value: a.attenuation, disabled: !can,
-          oninput: (e) => { const v = +e.target.value; lab.textContent = v === 0 ? "Full" : `−${v.toFixed(1)} dB`; },
-          onchange: (e) => set("attenuation", +e.target.value) });
+        // The setting is attenuation (0 to 30 dB). The slider shows level, so right is louder as on any
+        // other level control: its position is 30 minus the attenuation.
+        const MAXATT = 30;
+        const text = (att) => (att === 0 ? "Full" : `−${att.toFixed(1)} dB`);
+        const lab = h("span", { class: "mono slider-val", text: text(a.attenuation) });
+        const r = h("input", { type: "range", class: "slider", min: 0, max: MAXATT, step: 0.5, value: MAXATT - a.attenuation, disabled: !can,
+          oninput: (e) => { lab.textContent = text(MAXATT - +e.target.value); e.target.setAttribute("aria-valuetext", lab.textContent); },
+          onchange: (e) => set("attenuation", MAXATT - +e.target.value) });
+        r.setAttribute("aria-valuetext", text(a.attenuation));
         return h("div", { class: "slider-row" }, r, lab);
       })()),
       step("PTT to audio delay", "txDelay", a.txDelay, 0, 0.5, 0.1, (v) => `${v.toFixed(1)} s`),
