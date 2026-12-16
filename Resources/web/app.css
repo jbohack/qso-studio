@@ -148,7 +148,7 @@ body.stale #main { opacity: .5; transition: opacity .3s; }
 .seg button { border: 0; background: none; border-radius: 7px; padding: 6px 12px; font-size: 14px; font-weight: 500; min-height: calc(var(--compact) - 4px); white-space: nowrap; }
 .seg button.on { background: var(--segOn); box-shadow: 0 1px 3px rgba(0, 0, 0, .15); font-weight: 600; }
 .seg-full { display: flex; width: 100%; margin-bottom: 8px; }
-.seg-full button { flex: 1; }
+.seg-full button { flex: 1 1 0; min-width: 0; padding-inline: 6px; }
 .seg-small button { padding: 3px 8px; font-size: 12px; }
 
 .select { border: 0; border-radius: var(--control-radius); background: var(--seg); padding: 7px 10px; min-height: var(--control); font-size: var(--control-font); font-weight: 500; }
@@ -988,7 +988,7 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 .pota-card form > .btn, .pota-card > .btn { justify-self: start; }
 .pota-fields, .pota-actions { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: center; }
 .pota-fields { align-items: flex-end; }
-.pota-fields label { flex: 1 1 125px; min-width: 0; display: grid; gap: 4px; }
+.pota-fields label { flex: 1 1 125px; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .pota-fields .search { min-width: 0; width: 100%; }
 .pota-current:empty { display: none; }
 .pota-activation { border-block-start: 3px solid var(--accent); }
@@ -1107,7 +1107,7 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 .atlas-tools > summary { cursor: pointer; font-weight: 650; }
 .atlas-body { display: grid; gap: 12px; margin-top: 12px; }
 .atlas-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; }
-.atlas-fields > label { min-width: 0; display: grid; align-content: end; gap: 4px; }
+.atlas-fields > label { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); align-content: end; gap: 4px; }
 .atlas-fields > button { justify-self: start; }
 .atlas-fields .select { width: 100%; }
 .atlas-wide { grid-column: 1 / -1; }
