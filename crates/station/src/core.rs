@@ -13,7 +13,7 @@ use crate::receive::{Period, Receiver as ReceiveIdentity, Reception};
 use crate::settings::{DecoderChoice, Origin, Settings, OPERATING_KEYS};
 use crate::timer::{self, WorkItem};
 use crate::{fmt, sound, superhound};
-use qso_audio::{ExactPlayback, RxAudio, RxState, TxAudio};
+use qso_audio::{ExactPlayback, PlaybackStart, RxAudio, RxState, TxAudio};
 use qso_common::{adif, paths, Bands, Calls, Coord, CqInfo, FtxMode, Geo, Report};
 use qso_data::{CountryFile, LoTW, LogEntry, LogStats, PskContext, PskReporter, RegionLookup, SpaceWeather};
 use qso_ftx::{EngineContext, Event, OpMode, QSOEngine as QsoEngine, QSORecord as QsoRecord, Step, TxKind, TxPlan};
@@ -29,7 +29,7 @@ pub fn dx(cty: &CountryFile, my_call: &str, call: &str) -> bool {
     }
 }
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -244,8 +244,20 @@ struct PendingTx {
     shift: i32,
     ticket: Option<u64>,
     exact: Option<Arc<ExactPlayback>>,
+    signoff: Option<SignoffTx>,
     on: Arc<WorkItem>,
     off: Arc<WorkItem>,
+}
+
+/// Match a keyed sign-off to the first sample reported by the audio output.
+struct SignoffTx {
+    call: String,
+    band: String,
+    mode: FtxMode,
+    generation: u64,
+    play_at: f64,
+    keyed: Arc<AtomicBool>,
+    audio_start: Arc<PlaybackStart>,
 }
 
 impl PendingTx {
@@ -443,6 +455,8 @@ pub struct Inner {
     tx_slots: HashSet<i64>,
     pending: Vec<PendingTx>,
     sent_in_slot: HashMap<i64, (String, i32)>,
+    /// Contacts the engine finished on roger reports, held until our RR73 or their sign-off.
+    unsent_log: Vec<QsoRecord>,
     last_follow: f64,
     disconnected_by_hand: bool,
     last_alert: HashMap<String, f64>,
@@ -572,6 +586,7 @@ impl Inner {
             tx_slots: HashSet::new(),
             pending: Vec::new(),
             sent_in_slot: HashMap::new(),
+            unsent_log: Vec::new(),
             last_follow: 0.0,
             disconnected_by_hand: false,
             last_alert: HashMap::new(),
@@ -729,10 +744,16 @@ impl Inner {
         if simulate() || self.s.imported_wsjtx_log {
             return;
         }
-        self.s.imported_wsjtx_log = true;
-        self.save_station_settings();
-        if let Some(n) = files::import_wsjtx_log() {
-            self.log(format!("Copied WSJT-X's log ({n} QSOs) into QSO Studio's log"));
+        match files::import_wsjtx_log() {
+            Ok(copied) => {
+                self.s.imported_wsjtx_log = true;
+                self.save_station_settings();
+                if let Some(n) = copied {
+                    self.log(format!("Copied WSJT-X's log ({n} QSOs) into QSO Studio's log"));
+                }
+            }
+            // Nothing was written: the copy is tried again at the next start.
+            Err(e) => self.log(format!("Couldn't copy WSJT-X's log into QSO Studio's log ({e}). QSO Studio tries again at the next start.")),
         }
     }
 
@@ -904,8 +925,12 @@ impl Inner {
         if s.my_call != my_call {
             self.sequence_epoch += 1;
         }
+        let my_grid = self.s.operating_grid().to_uppercase();
+        if s.my_call != my_call || s.my_grid != my_grid {
+            self.unsent_log.clear();
+        }
         s.my_call = my_call;
-        s.my_grid = self.s.operating_grid().to_uppercase();
+        s.my_grid = my_grid;
         s.mode = if one_shot && s.mode == OpMode::Run { OpMode::Run } else { op };
         s.cq_parity = if self.s.tx_first { 0 } else { 1 };
         s.cq_word = self.s.cq_word.clone();
@@ -1602,6 +1627,8 @@ impl Inner {
             self.log("The computer was asleep: stopped");
         }
         self.watch_swr();
+        self.record_started_signoffs(now);
+        self.expire_unsent_log(now);
         if !simulate() {
             self.check_tx_output();
         }
@@ -2402,6 +2429,7 @@ impl Inner {
             return;
         }
         let was_running = self.engine.running();
+        self.log_on_signoff(&decodes, now);
         let ctx = self.context();
         let events = self.engine.process(slot, &decodes, heard, &ctx, now);
         self.handle(events);
@@ -2416,7 +2444,96 @@ impl Inner {
         }
     }
 
+    /// As WSJT-X: a contact finished on their roger report is logged when our RR73 goes out. Until
+    /// then they haven't had our roger, and a Halt, Stop or skipped transmission would leave a
+    /// contact in the log that they never completed. One finished on their RR73, RRR or 73 is
+    /// complete for both sides and is logged at once.
+    fn hold_until_sent(&mut self, q: QsoRecord) {
+        let now = qso_common::now();
+        self.expire_unsent_log(now);
+        let ours_to_finish = self.engine.target().is_some_and(|t| t.step == Step::Rr73 && Calls::same(&t.call, &q.call));
+        if !ours_to_finish {
+            self.log_qso(q);
+            return;
+        }
+        // The engine deduplicates by band and mode. It can see the same call after switching bands.
+        self.unsent_log.retain(|old| !(Calls::same(&old.call, &q.call) && old.band == q.band && old.mode == q.mode));
+        self.unsent_log.push(q);
+    }
+
+    /// A sign-off is sent once PTT succeeded and the scheduled waveform actually starts.
+    fn record_started_signoffs(&mut self, now: f64) {
+        if self.unsent_log.is_empty() {
+            return;
+        }
+        let radio = &self.radio;
+        let simulated = simulate();
+        let started = self.pending.iter_mut().find_map(|p| {
+            let signoff = p.signoff.as_ref()?;
+            if !signoff.keyed.load(Ordering::Acquire) {
+                return None;
+            }
+            let at = if simulated {
+                signoff.play_at
+            } else {
+                signoff.audio_start.at()?
+            };
+            if at <= now && at < p.off_at && signoff.generation == radio.tx_generation() {
+                p.signoff.take().map(|signoff| (signoff, at))
+            } else {
+                None
+            }
+        });
+        if let Some((signoff, at)) = started {
+            if let Some(i) = self.unsent_log.iter().position(|q| {
+                Calls::same(&q.call, &signoff.call) && q.band == signoff.band && q.mode == signoff.mode
+                    && at >= q.end && at - q.end < 180.0
+            }) {
+                self.log_held(i, at);
+            }
+        }
+    }
+
+    /// Their RR73, RRR or 73 completes the held contact whether or not our RR73 went out.
+    fn log_on_signoff(&mut self, decodes: &[Decode], now: f64) {
+        self.expire_unsent_log(now);
+        if self.unsent_log.is_empty() {
+            return;
+        }
+        for d in decodes.iter().filter(|d| d.ap == 0) {
+            let band = d.band();
+            for m in QsoEngine::directed(&d.message) {
+                if !m.is_signoff() || !Calls::same(&m.to, &self.s.my_call) {
+                    continue;
+                }
+                if let Some(i) = self.unsent_log.iter().position(|q| band == q.band && d.mode == q.mode && Calls::same(&m.from, &q.call)) {
+                    self.log_held(i, now);
+                }
+            }
+        }
+    }
+
+    fn log_held(&mut self, i: usize, now: f64) {
+        let mut q = self.unsent_log.remove(i);
+        q.end = q.end.max(now);
+        self.log_qso(q);
+    }
+
+    /// Match the engine's three-minute duplicate window.
+    fn expire_unsent_log(&mut self, now: f64) {
+        let mut i = 0;
+        while i < self.unsent_log.len() {
+            if now - self.unsent_log[i].end >= 180.0 {
+                let q = self.unsent_log.remove(i);
+                self.log(format!("{} not logged: our RR73 never went out", q.call));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn handle(&mut self, events: Vec<Event>) {
+        self.expire_unsent_log(qso_common::now());
         for e in events {
             match e {
                 Event::Info(s) => self.log(s),
@@ -2433,7 +2550,7 @@ impl Inner {
                     self.log(format!("Tx watchdog: no replies for {m} minutes, stopped"));
                     self.notice = Some(format!("Stopped after {m} minutes with no replies (Tx watchdog). Press Start to go again."));
                 }
-                Event::Logged(q) => self.log_qso(q),
+                Event::Logged(q) => self.hold_until_sent(q),
             }
         }
     }
@@ -2757,7 +2874,6 @@ impl Inner {
                 cancelled = true;
             }
         }
-        self.pending.retain(|p| !p.on.is_cancelled());
         if current {
             self.tx.stop();
             self.radio.ptt(false, 0.0, 0);
@@ -2768,6 +2884,8 @@ impl Inner {
             self.tx.stop(); // the queued audio, too
             self.tx_text.clear();
         }
+        self.record_started_signoffs(now);
+        self.pending.retain(|p| !p.on.is_cancelled());
     }
 
     /// Stops transmitting now (and the automation).
@@ -3226,9 +3344,18 @@ impl Inner {
         self.cancel_pending_tx(false);
         // The timer thread may run immediately. Never arm it for a waveform
         // the output refused, or cancel its release after it has already keyed.
-        let queued = dry_run || match &exact {
-            Some(exact) => self.tx.play_exact(&samples, play_at, self.gain(), exact.clone()),
-            None => self.tx.play(&samples, play_at, self.gain()),
+        let kind = plan.kind;
+        let signoff = plan.call.filter(|_| hound_tx.is_none() && matches!(kind, TxKind::Rr73 | TxKind::SeventyThree)).and_then(|call| {
+            let band = Bands::name(dial);
+            self.unsent_log.iter().any(|q| Calls::same(&q.call, &call) && q.mode == m && q.band == band).then(|| SignoffTx {
+                call, band, mode: m, generation: self.radio.tx_generation(), play_at,
+                keyed: Arc::new(AtomicBool::new(false)), audio_start: Arc::new(PlaybackStart::default()),
+            })
+        });
+        let queued = dry_run || match (&signoff, &exact) {
+            (Some(signoff), _) => self.tx.play_tracked(&samples, play_at, self.gain(), exact.clone(), signoff.audio_start.clone()),
+            (None, Some(exact)) => self.tx.play_exact(&samples, play_at, self.gain(), exact.clone()),
+            (None, None) => self.tx.play(&samples, play_at, self.gain()),
         };
         if !queued {
             self.halt_tx();
@@ -3261,7 +3388,6 @@ impl Inner {
             "{} {:9.3} Tx {:<4} {:6} {:4.1} {:4} {}",
             files::all_stamp(m.start_of_slot(slot)), dial as f64 / 1e6, m.name(), 0, 0.0, freq, text,
         );
-        let kind = plan.kind;
         let off = {
             let radio = radio.clone();
             let jobs = jobs.clone();
@@ -3277,6 +3403,7 @@ impl Inner {
                     files::all_log(vec![all_line]);
                 }
                 let _ = jobs.send(Box::new(move |me: &mut Inner| {
+                    me.record_started_signoffs(qso_common::now());
                     me.transmitting = false;
                     if me.radio.tx_generation() == tx_generation && me.mode() == m {
                         if sent {
@@ -3296,6 +3423,7 @@ impl Inner {
         };
         let on = {
             let off = off.clone();
+            let signoff_keyed = signoff.as_ref().map(|tx| tx.keyed.clone());
             let text = text.clone();
             let tx = self.tx.clone();
             let exact = exact.clone();
@@ -3404,6 +3532,9 @@ impl Inner {
                 } else {
                     files::all_log(vec![all_line]);
                 }
+                if let Some(keyed) = signoff_keyed {
+                    keyed.store(true, Ordering::Release);
+                }
                 timer::log_timing("PTT on", ptt_at);
                 let _ = jobs.send(Box::new(move |me: &mut Inner| {
                     if me.radio.tx_generation() == tx_generation {
@@ -3415,7 +3546,7 @@ impl Inner {
             })
         };
         let off_at = play_at + duration + 0.12;
-        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, ticket, exact, on: on.clone(), off: off.clone() });
+        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, ticket, exact, signoff, on: on.clone(), off: off.clone() });
         if self.pending.len() > 20 {
             let n = self.pending.len() - 20;
             self.pending.drain(..n);
@@ -6017,6 +6148,128 @@ mod tests {
         }
     }
 
+    /// Their message to us (K1ABC), as decoded in the current period, so a reply goes out next.
+    fn heard(me: &Inner, message: &str) -> Decode {
+        let m = me.mode();
+        Decode::new(m.slot(qso_common::now()), m, -5, 0.1, 1200, message, me.dial_hz())
+    }
+
+    /// Answers `d` as a double-click does, through the station's event handling.
+    fn answer(me: &mut Inner, d: &Decode) {
+        let ctx = me.context();
+        let events = me.engine.call_manually(d, &ctx, qso_common::now(), None);
+        me.handle(events);
+    }
+
+    #[test]
+    fn a_contact_finished_on_their_roger_is_logged_when_our_rr73_goes_out() {
+        if !in_simulated_child("core::tests::a_contact_finished_on_their_roger_is_logged_when_our_rr73_goes_out") {
+            return;
+        }
+        let (api, jobs) = simulated_station(|s| s.mode = "FT4".into());
+        let run_jobs = |until: f64| {
+            while qso_common::now() < until {
+                let job = jobs.recv_timeout(Duration::from_millis(20));
+                let mut me = api.inner.lock().unwrap();
+                if let Ok(job) = job {
+                    job(&mut me);
+                }
+                me.record_started_signoffs(qso_common::now());
+            }
+        };
+        // Their R-report: we have everything, but they don't have our roger until RR73 goes out.
+        {
+            let mut me = api.inner.lock().unwrap();
+            let d = heard(&me, "K1ABC KD0TST R-05");
+            answer(&mut me, &d);
+            assert!(me.qsos.is_empty(), "logged before our RR73 was sent");
+            assert_eq!(me.unsent_log.len(), 1);
+            let mut plan = me.engine.plan().cloned().unwrap();
+            assert!(plan.message.ends_with("RR73"), "{}", plan.message);
+            plan.slot += 2;
+            me.schedule(plan);
+            // Trigger PTT independently while the later audio is still pending.
+            let pending = me.pending.last().unwrap();
+            pending.on.perform();
+            assert!(pending.signoff.as_ref().unwrap().keyed.load(Ordering::Acquire));
+            while let Ok(job) = jobs.try_recv() {
+                job(&mut me);
+            }
+            assert!(me.qsos.is_empty(), "PTT alone logged a contact before audio");
+            me.halt_tx();
+            assert!(me.qsos.is_empty(), "a halted RR73 was logged");
+            assert_eq!(me.unsent_log.len(), 1, "a retry must still be able to log it");
+        }
+
+        // They send R-report again. This time the waveform starts and we log once.
+        let until = {
+            let mut me = api.inner.lock().unwrap();
+            let d = heard(&me, "K1ABC KD0TST R-05");
+            answer(&mut me, &d);
+            let plan = me.engine.plan().cloned().unwrap();
+            me.schedule(plan);
+            me.pending.last().unwrap().signoff.as_ref().unwrap().play_at + 0.25
+        };
+        run_jobs(until);
+        let mut me = api.inner.lock().unwrap();
+        assert_eq!(me.qsos.len(), 1, "{:?}", me.events.iter().map(|e| &e.text).collect::<Vec<_>>());
+        assert_eq!((me.qsos[0].call.as_str(), me.qsos[0].rcvd.as_str()), ("KD0TST", "-05"));
+        assert!(me.unsent_log.is_empty());
+        // A repeated RR73 (they asked again) logs nothing more.
+        me.record_started_signoffs(qso_common::now());
+        assert_eq!(me.qsos.len(), 1);
+        me.halt_tx();
+    }
+
+    #[test]
+    fn a_held_contact_completes_on_their_signoff_and_expires_unsent() {
+        if !in_simulated_child("core::tests::a_held_contact_completes_on_their_signoff_and_expires_unsent") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|_| {});
+        let mut me = api.inner.lock().unwrap();
+
+        let d = heard(&me, "K1ABC KD0TST R-05");
+        answer(&mut me, &d);
+        let signoff = heard(&me, "K1ABC KD0TST 73");
+
+        // Exercise a second hold directly. Calling the same station again here would
+        // ask the engine to resend the first sign-off instead of emitting a new QSO.
+        let mut other = me.unsent_log[0].clone();
+        other.mode = FtxMode::Ft4;
+        other.rcvd = "-11".into();
+        me.hold_until_sent(other);
+        me.set_mode(FtxMode::Ft4);
+        assert_eq!(me.unsent_log.len(), 2);
+        assert!(me.qsos.is_empty());
+
+        // Their 73 closes the matching FT8 contact without an outgoing RR73.
+        me.log_on_signoff(&[signoff], qso_common::now());
+        assert_eq!(me.qsos.len(), 1);
+        assert_eq!(me.qsos[0].mode, FtxMode::Ft8);
+        assert_eq!(me.qsos[0].rcvd, "-05");
+        assert_eq!(me.unsent_log.len(), 1);
+        me.halt_tx();
+
+        // A sign-off after the duplicate window can't revive the held FT4 contact.
+        let signoff = heard(&me, "K1ABC KD0TST 73");
+        me.log_on_signoff(&[signoff], qso_common::now() + 181.0);
+        assert!(me.unsent_log.is_empty());
+        assert_eq!(me.qsos.len(), 1);
+        assert!(me.events.front().is_some_and(|e| e.text == "KD0TST not logged: our RR73 never went out"));
+
+        // Their RR73 after our R-report can still be logged immediately.
+        me.s.my_call = "KD0TST".into();
+        me.s.my_grid = "DM79".into();
+        me.sync_engine();
+        let d = heard(&me, "KD0TST K1ABC RR73");
+        answer(&mut me, &d);
+        assert_eq!(me.qsos.len(), 2);
+        assert_eq!(me.qsos[0].call, "K1ABC");
+        assert!(me.unsent_log.is_empty());
+
+    }
+
     #[test]
     fn halt_cancels_both_timer_jobs_even_near_the_ptt_deadline() {
         let now = 100.0;
@@ -6028,6 +6281,7 @@ mod tests {
                 shift: 0,
                 ticket: None,
                 exact: None,
+                signoff: None,
                 on: WorkItem::new(|| panic!("cancelled key job ran")),
                 off: WorkItem::new(|| panic!("cancelled unkey job ran")),
             };

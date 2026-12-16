@@ -59,15 +59,24 @@ impl Worker {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let incoming = pending.clone();
         std::thread::Builder::new().name("log-views".into()).spawn(move || {
-            let mut index = Index::new(paths);
+            let mut index = Index::new(paths.clone());
             let mut poll_requested = false;
             loop {
                 match rx.recv_timeout(Duration::from_secs(5)) {
                     Ok(()) => {
-                        let Pending { refresh, retired } = std::mem::take(&mut *incoming.lock().unwrap());
+                        let Pending { refresh, retired } = std::mem::take(&mut *incoming.lock().unwrap_or_else(|e| e.into_inner()));
                         drop(retired);
                         if let Some(Refresh { appends, full, work }) = refresh {
-                            work(&mut index, appends, full);
+                            let worked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut index, appends, full)));
+                            if worked.is_err() {
+                                // A log this index can't read must not stop every later view
+                                // update: start over, so the next refresh rebuilds in full.
+                                index = Index::new(paths.clone());
+                                let note: Job = Box::new(|me: &mut Inner| me.log("Couldn't read the log for the Log, Goals and Awards views. Check the log file, then reload it."));
+                                if jobs.send(note).is_err() {
+                                    break;
+                                }
+                            }
                             poll_requested = false;
                         }
                     }
@@ -93,12 +102,12 @@ impl Worker {
         full: bool,
         work: impl FnOnce(&mut Index, Vec<LogAppend>, bool) + Send + 'static,
     ) {
-        self.pending.lock().unwrap().push(Refresh { appends, full, work: Box::new(work) });
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(Refresh { appends, full, work: Box::new(work) });
         let _ = self.wake.try_send(());
     }
 
     pub(crate) fn retire(&self, value: impl Send + 'static) {
-        self.pending.lock().unwrap().retired.push(Box::new(value));
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).retired.push(Box::new(value));
         let _ = self.wake.try_send(());
     }
 }
@@ -449,6 +458,20 @@ mod tests {
         let result = fixture.refresh(&mut index, Vec::new(), false);
         fixture.matching_rebuild(&result);
         assert!(result.goals.unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn a_refresh_that_panics_leaves_later_refreshes_working() {
+        let dir = std::env::temp_dir().join(format!("qso-log-views-panic-{}", std::process::id()));
+        let (jobs, notes) = mpsc::channel();
+        let worker = Worker::start(jobs, vec![dir.join("log.adi"), dir.join("other.adi")]).unwrap();
+        worker.refresh(Vec::new(), true, |_, _, _| panic!("unreadable log (expected by this test)"));
+        assert!(notes.recv_timeout(Duration::from_secs(5)).is_ok(), "the failure is reported");
+        let (done, finished) = mpsc::channel();
+        worker.refresh(Vec::new(), true, move |index, _, full| {
+            let _ = done.send((full, index.stamp.is_none()));
+        });
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)).unwrap(), (true, true));
     }
 
     #[test]

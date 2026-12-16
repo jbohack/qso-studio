@@ -103,12 +103,28 @@ impl ExactPlayback {
     }
 }
 
+/// A receipt for the output time of a specific waveform's first sample.
+#[derive(Default)]
+pub struct PlaybackStart(AtomicU64);
+
+impl PlaybackStart {
+    pub fn at(&self) -> Option<f64> {
+        let bits = self.0.load(Ordering::Acquire);
+        (bits != 0).then(|| f64::from_bits(bits))
+    }
+
+    fn started(&self, at: f64) {
+        self.0.store(at.to_bits(), Ordering::Release);
+    }
+}
+
 /// A transmission waiting for, or being played by, the callback.
 pub(crate) struct Scheduled {
     pub(crate) seq: u64,
     pub(crate) samples: Arc<Vec<f32>>,
     pub(crate) at: f64,
     exact: Option<Arc<ExactPlayback>>,
+    start: Option<Arc<PlaybackStart>>,
     permit: Option<Arc<AtomicBool>>,
 }
 
@@ -201,9 +217,13 @@ impl Player {
             }
             c.pos = Some(skip);
             o = start_frame;
+            let started = utc0 + start_frame as f64 / sr;
+            if let Some(start) = &c.s.start {
+                start.started(started);
+            }
             report = Some(PlayReport {
                 requested: c.s.at,
-                started: utc0 + start_frame as f64 / sr,
+                started,
                 skipped_samples: skip,
                 latency,
             });
@@ -318,21 +338,18 @@ impl Shared {
         self.playing.store(false, Ordering::SeqCst);
     }
 
-    fn schedule(
-        &self, gen: u64, previous_seq: u64, samples: Arc<Vec<f32>>, at: f64, exact: Option<Arc<ExactPlayback>>,
-        permit: Option<Arc<AtomicBool>>,
-    ) -> bool {
+    fn schedule(&self, gen: u64, mut frame: Scheduled) -> bool {
         self.free_retired();
         let d = lock(&self.data);
         if gen != self.gen.load(Ordering::SeqCst) || !self.is_open_locked(&d) {
             return false;
         }
         let mut pending = lock(&self.pending);
-        if self.stop_seq.load(Ordering::SeqCst) != previous_seq {
+        if self.stop_seq.load(Ordering::SeqCst) != frame.seq {
             return false;
         }
-        let seq = self.stop_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        *pending = Some(Scheduled { seq, samples, at, exact, permit });
+        frame.seq = self.stop_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        *pending = Some(frame);
         true
     }
 
@@ -524,15 +541,22 @@ impl TxAudio {
     /// Plays `samples` (at `sample_rate`) starting at UTC time `at`, scaled by `gain` (0...1).
     /// Replaces anything scheduled or playing. False when the output isn't open.
     pub fn play(&self, samples: &[f32], at: f64, gain: f32) -> bool {
-        self.play_with_policy(samples, at, gain, None)
+        self.play_with_policy(samples, at, gain, None, None)
     }
 
     /// Plays a whole frame after PTT authorizes it. A late or unkeyed frame is dropped.
     pub fn play_exact(&self, samples: &[f32], at: f64, gain: f32, exact: Arc<ExactPlayback>) -> bool {
-        self.play_with_policy(samples, at, gain, Some(exact))
+        self.play_with_policy(samples, at, gain, Some(exact), None)
     }
 
-    fn play_with_policy(&self, samples: &[f32], at: f64, gain: f32, exact: Option<Arc<ExactPlayback>>) -> bool {
+    /// Queue a waveform and report when its first sample reaches the output.
+    pub fn play_tracked(&self, samples: &[f32], at: f64, gain: f32, exact: Option<Arc<ExactPlayback>>, start: Arc<PlaybackStart>) -> bool {
+        self.play_with_policy(samples, at, gain, exact, Some(start))
+    }
+
+    fn play_with_policy(
+        &self, samples: &[f32], at: f64, gain: f32, exact: Option<Arc<ExactPlayback>>, start: Option<Arc<PlaybackStart>>,
+    ) -> bool {
         let gen = self.shared.gen.load(Ordering::SeqCst);
         let previous_seq = self.shared.stop_seq.load(Ordering::SeqCst);
         if !self.is_open() {
@@ -540,7 +564,7 @@ impl TxAudio {
         }
         let g = gain.clamp(0.0, 1.0);
         let scaled = samples.iter().map(|v| v * g).collect();
-        self.shared.schedule(gen, previous_seq, Arc::new(scaled), at, exact, None)
+        self.shared.schedule(gen, Scheduled { seq: previous_seq, samples: Arc::new(scaled), at, exact, start, permit: None })
     }
 
     /// Queue a pre-scaled complete frame. If key-up isn't authorized when the
@@ -548,7 +572,7 @@ impl TxAudio {
     pub fn play_complete(&self, samples: Arc<Vec<f32>>, at: f64, permit: Arc<AtomicBool>) -> bool {
         let gen = self.shared.gen.load(Ordering::SeqCst);
         let previous_seq = self.shared.stop_seq.load(Ordering::SeqCst);
-        self.shared.schedule(gen, previous_seq, samples, at, None, Some(permit))
+        self.shared.schedule(gen, Scheduled { seq: previous_seq, samples, at, exact: None, start: None, permit: Some(permit) })
     }
 
     /// Stops what's playing (and what's scheduled).
@@ -785,7 +809,7 @@ mod tests {
     use super::*;
 
     fn sched(seq: u64, n: usize, at: f64) -> Scheduled {
-        Scheduled { seq, samples: Arc::new((1..=n).map(|i| i as f32).collect()), at, exact: None, permit: None }
+        Scheduled { seq, samples: Arc::new((1..=n).map(|i| i as f32).collect()), at, exact: None, start: None, permit: None }
     }
 
     /// Runs the player over buffers of `frames` starting at `utc0`, returning the whole output.
@@ -800,6 +824,25 @@ mod tests {
             out.extend(buf);
         }
         (out, reps)
+    }
+
+    #[test]
+    fn only_the_waveform_that_starts_gets_a_receipt() {
+        let mut player = Player::default();
+        let cancelled = Arc::new(PlaybackStart::default());
+        let started = Arc::new(PlaybackStart::default());
+        let mut first = sched(1, 400, 100.02);
+        first.start = Some(cancelled.clone());
+        let mut replacement = sched(2, 400, 100.02);
+        replacement.start = Some(started.clone());
+
+        player.update(Some(first), 1);
+        run(&mut player, 100.0, 48_000.0, 480, 1);
+        assert_eq!(cancelled.at(), None);
+        player.update(Some(replacement), 2);
+        run(&mut player, 100.02, 48_000.0, 480, 1);
+        assert_eq!(cancelled.at(), None);
+        assert_eq!(started.at(), Some(100.02));
     }
 
     #[test]
@@ -962,11 +1005,11 @@ mod tests {
         let gen = tx.shared.gen.load(Ordering::SeqCst);
         let seq = tx.shared.stop_seq.load(Ordering::SeqCst);
         tx.stop();
-        assert!(!tx.shared.schedule(gen, seq, Arc::new(vec![0.5; 10]), 101.0, None, None));
+        assert!(!tx.shared.schedule(gen, sched(seq, 10, 101.0)));
         reset(&tx.shared);
         initialize_output();
         let seq = tx.shared.stop_seq.load(Ordering::SeqCst);
-        assert!(!tx.shared.schedule(gen, seq, Arc::new(vec![0.5; 10]), 101.0, None, None));
+        assert!(!tx.shared.schedule(gen, sched(seq, 10, 101.0)));
         tx.shared.stream_error(gen, cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
         assert!(tx.is_open());
         assert!(tx.play(&[0.5; 10], 101.0, 1.0));

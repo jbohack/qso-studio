@@ -491,6 +491,10 @@ impl Scout {
             self.version += 1;
             return Ok(());
         }
+        if let Some(Err(_)) = &self.recovery {
+            // No dial reading can match a record that can't be read: say how to resolve it.
+            return Err("The recovery record can't be checked. Put the radio back on its original dial, move scout-recovery-v1.json aside and restart QSO Studio.");
+        }
         if self.recovery.is_none() {
             if let Some(s) = &mut self.survey {
                 if s.phase == Phase::CheckDial && s.original_hz == read.hz {
@@ -506,7 +510,12 @@ impl Scout {
 
     fn clear_record(&mut self) {
         let path = self.path.clone();
-        self.cleanup = Some(file_job(move || fs::remove_file(path)));
+        // Already gone (removed by hand after the return was checked) is cleared, not a failure
+        // that would keep the station stopped until a restart.
+        self.cleanup = Some(file_job(move || match fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }));
     }
 
     pub(crate) fn token(&self, slot: i64, mode: FtxMode) -> Option<(u64, usize)> {
@@ -923,8 +932,29 @@ mod tests {
         fs::write(&path, b"invalid").unwrap();
         f.scout = Scout::new(path.clone());
         assert!(f.scout.locked());
-        assert!(f.scout.verify(now, "test radio", read).is_err());
+        assert!(f.scout.verify(now, "test radio", read).unwrap_err().contains("scout-recovery-v1.json aside"));
         assert_eq!(fs::read(&path).unwrap(), b"invalid");
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_record_removed_by_hand_after_the_check_still_clears() {
+        let mut f = Fixture::new();
+        let path = f.scout.path.clone();
+        let record = Recovery { original_hz: START_HZ, rig: "test radio".into() };
+        write_record(path.clone(), record).recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        f.scout = Scout::new(path.clone());
+        let now = f.start + Duration::from_secs(1);
+        let read = f.read(990, START_HZ, 1);
+        f.scout.verify(now, "test radio", read).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(f.tick(1200, 1.2, Some(f.read(1190, START_HZ, 1)), true), None);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while f.scout.locked() {
+            assert!(Instant::now() < deadline, "the station stayed locked");
+            f.tick(1300, 1.3, Some(f.read(1290, START_HZ, 1)), true);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(f.scout.recovery.is_none());
     }
 }

@@ -338,6 +338,12 @@ impl Disk {
             && sequence.parse::<u64>().is_ok()
     }
 
+    /// Files a file manager leaves in any folder it shows (.DS_Store, Thumbs.db). They aren't
+    /// history, and refusing them would turn history off the first time someone looks.
+    fn is_system_file(name: &str) -> bool {
+        name == ".DS_Store" || name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini")
+    }
+
     fn shards(dir: &Path) -> io::Result<BTreeMap<i64, u64>> {
         let mut days = BTreeMap::new();
         match dir.symlink_metadata() {
@@ -351,6 +357,9 @@ impl Disk {
             let name = entry.file_name();
             if !entry.file_type()?.is_file() {
                 return Err(io::Error::other("Invalid history shard file"));
+            }
+            if name.to_str().is_some_and(Self::is_system_file) {
+                continue;
             }
             // A crash during replacement can leave an uncommitted staging file behind. The
             // authoritative day shard is intact, and that lost update stays a coverage gap.
@@ -378,6 +387,14 @@ impl Disk {
         let dir = self.retired();
         for day in Self::shards(&dir)?.keys() {
             fs::remove_file(dir.join(format!("{day}.json")))?;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let system = entry.file_name().to_str().is_some_and(Self::is_system_file);
+                if system && entry.file_type().is_ok_and(|t| t.is_file()) {
+                    fs::remove_file(entry.path())?;
+                }
+            }
         }
         match fs::remove_dir(dir) {
             Ok(()) => Ok(()),

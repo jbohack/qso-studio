@@ -90,7 +90,12 @@ fn read_qsos(status: u16, reader: impl Read, unconfirmed: bool) -> Result<QsoRep
 
 /// All windows and the scheduler share one cooldown. Never retry within a request.
 fn paced<T>(run: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
-    let mut next = NEXT.try_lock().map_err(|_| BUSY)?;
+    // A download that panicked leaves the lock poisoned, not busy: later ones must still run.
+    let mut next = match NEXT.try_lock() {
+        Ok(next) => next,
+        Err(std::sync::TryLockError::Poisoned(next)) => next.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Err(BUSY),
+    };
     if next.is_some_and(|at| at > Instant::now()) {
         return Err(COOLING);
     }
@@ -204,6 +209,14 @@ fn request<T>(login: &str, password: &str, query: &[(&str, &str)], read: impl Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicked_download_does_not_leave_downloads_busy() {
+        // The only test that uses the shared pacing; nothing here reaches the network.
+        let panicked = std::panic::catch_unwind(|| paced::<()>(|| panic!("download failure (expected by this test)")));
+        assert!(panicked.is_err() && NEXT.is_poisoned());
+        assert_eq!(paced(|| Ok(())), Err(COOLING));
+    }
 
     #[test]
     fn validate_dates_and_credentials_without_network_access() {

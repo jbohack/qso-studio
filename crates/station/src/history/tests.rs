@@ -383,6 +383,44 @@ fn baselines_exclude_today_other_locations_scouts_and_unmonitored_days() {
 }
 
 #[test]
+fn file_manager_files_leave_history_working() {
+    let path = dir("system-files");
+    let history = path.join("history-v1");
+    fs::create_dir_all(&history).unwrap();
+    fs::write(history.join(".DS_Store"), b"Finder").unwrap();
+    fs::write(history.join("Thumbs.db"), b"Explorer").unwrap();
+    let at = (TODAY - 1) as f64 * 86_400.0 + 3600.0;
+    let mut disk = store::Disk::new(path.clone());
+    disk.record(&period(at, FtxMode::Ft8, Ok(&["CQ JA1ABC PM95"])), TODAY).unwrap();
+    disk.flush(90, TODAY).unwrap();
+    assert_eq!(disk.days().len(), 1);
+    // Clearing still removes everything, the file manager's files included.
+    disk.clear().unwrap();
+    assert!(disk.days().is_empty());
+    assert!(!history.exists() && !path.join("history-v1-retired").exists());
+    drop(disk);
+    fs::remove_file(path.join("history-v1.lock")).unwrap();
+    fs::remove_dir(path).unwrap();
+}
+
+#[test]
+fn clearing_keeps_unknown_hidden_files() {
+    let path = dir("hidden-backup");
+    let history = path.join("history-v1");
+    fs::create_dir_all(&history).unwrap();
+    let backup = history.join(".backup");
+    fs::write(&backup, b"backup").unwrap();
+    let mut disk = store::Disk::new(path.clone());
+    assert!(disk.clear().is_err());
+    assert_eq!(fs::read(&backup).unwrap(), b"backup");
+    drop(disk);
+    fs::remove_file(backup).unwrap();
+    fs::remove_dir(history).unwrap();
+    fs::remove_file(path.join("history-v1.lock")).unwrap();
+    fs::remove_dir(path).unwrap();
+}
+
+#[test]
 fn unreadable_shards_are_preserved() {
     let path = dir("unreadable");
     let history = path.join("history-v1");

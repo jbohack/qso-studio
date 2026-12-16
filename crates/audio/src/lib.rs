@@ -17,7 +17,7 @@ use std::sync::Arc;
 pub use devices::{AudioDevices, DeviceInfo};
 pub use resample::Resampler;
 pub use rx::{RxAudio, RxState, RxStatus};
-pub use tx::{ExactPlayback, PlayReport, TxAudio, TxStatus};
+pub use tx::{ExactPlayback, PlaybackStart, PlayReport, TxAudio, TxStatus};
 
 /// Told that a status `version` bumped. Called on an audio thread with no lock held.
 pub type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
