@@ -153,10 +153,10 @@ a.btn.danger-outline { color: var(--danger); }
 .seg button.on { background: var(--segOn); box-shadow: 0 1px 3px rgba(0, 0, 0, .15); font-weight: 600; }
 .seg-full { display: flex; width: 100%; margin-bottom: 8px; }
 .seg-full button { flex: 1; }
-/* Three long labels on a 320 px phone: let these share the width below their natural size. Other
-   segmented controls keep buttons at least as wide as their labels, so the selected pill's
-   rounded edge never cuts through the text. */
-.prop-views button { min-width: 0; padding-inline: 6px; }
+/* Three long labels on a 320 px phone: share the width equally and wrap a label onto a second
+   line rather than run past the selected pill. Elsewhere (and on the desktop) segmented buttons
+   stay at least as wide as their labels, so the rounded edge never cuts through the text. */
+html:not(.desk) .prop-views button { min-width: 0; padding-inline: 6px; white-space: normal; line-height: 1.2; }
 .seg-small button { padding: 3px 8px; font-size: 12px; }
 
 .select { border: 0; border-radius: var(--control-radius); background: var(--seg); padding: 7px 10px; min-height: var(--control); font-size: var(--control-font); font-weight: 500; }
