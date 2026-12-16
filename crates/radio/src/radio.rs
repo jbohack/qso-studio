@@ -339,6 +339,14 @@ fn elapsed(t: Option<Instant>) -> Duration {
     t.map(|t| t.elapsed()).unwrap_or(Duration::MAX)
 }
 
+/// A caller's number of seconds as a Duration, within an hour. A NaN (a bad time calculation
+/// upstream) must not panic inside `Duration::from_secs_f64` with the radio locked, or leave
+/// the transmitter with no time limit: it gets the default limit.
+fn limit_seconds(seconds: f64) -> Duration {
+    let s = if seconds.is_nan() { DEFAULT_MAX_SECONDS } else { seconds.clamp(0.0, 3600.0) };
+    Duration::from_secs_f64(s)
+}
+
 fn shifted(hz: u64, shift: i64) -> u64 {
     (hz as i64 + shift).max(0) as u64
 }
@@ -1142,7 +1150,7 @@ impl Radio {
             let was_keyed = io.line_keyed;
             io.line_keyed = on;
             io.beacon_watch = beacon_dial.map(|dial| (dial, Instant::now() + Duration::from_secs(2)));
-            io.line_deadline = on.then(|| Instant::now() + Duration::from_secs_f64(max_seconds.clamp(0.0, 3600.0)));
+            io.line_deadline = on.then(|| Instant::now() + limit_seconds(max_seconds));
             if !on {
                 io.unkeyed_at = Some(Instant::now());
             } else if let Some(due) = io.watchdog_due().filter(|_| !simulated) {
@@ -1169,11 +1177,21 @@ impl Radio {
                         io.moved_at = Some(Instant::now());
                         io.restore_pending = false;
                     }
-                    if !io.ptt_locked(true) && (ticket.is_some() || exact.is_some()) {
+                    if !io.ptt_locked(true) {
+                        // The key didn't go out (the port is gone, or the line refused): never
+                        // report a transmission that isn't happening. A partly written
+                        // command may still have keyed the radio, so unkey it too.
                         io.line_keyed = false;
                         io.line_deadline = None;
                         io.beacon_watch = None;
                         io.unkey_locked(false);
+                        drop(io);
+                        self.inner.update(|p| {
+                            let ch = p.status.transmitting;
+                            p.status.transmitting = false;
+                            ch
+                        });
+                        self.inner.problem("Transmission skipped: the radio couldn't be keyed.");
                         return false;
                     }
                     if moving {
@@ -1763,7 +1781,7 @@ impl Cat {
     }
 
     fn poll_faster(&mut self, seconds: f64) {
-        let until = Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 3600.0));
+        let until = Instant::now() + limit_seconds(seconds);
         self.fast_until = Some(self.fast_until.map_or(until, |f| f.max(until)));
         if !self.poll_fast {
             self.poll_fast = true;

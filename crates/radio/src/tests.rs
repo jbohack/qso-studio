@@ -444,6 +444,37 @@ fn a_failed_unkey_is_sent_again() {
 }
 
 #[test]
+fn a_key_that_does_not_go_out_is_not_a_transmission() {
+    let r = ready();
+    r.mock.state().fail_writes.push("TX1;");
+    r.radio.key_line(true, 16.0, 0);
+    assert!(!r.radio.transmitting(), "published a transmission that never keyed");
+    assert!(!r.mock.state().cat_tx);
+    wait_for("the operator is told", 2.0, || !r.problems.lock().unwrap().is_empty());
+    // An unkey went out in case a partly written command had keyed it, and nothing is owed
+    // or held: the next key works.
+    assert!(r.mock.commands().iter().any(|c| c == "TX0;"));
+    r.mock.state().fail_writes.clear();
+    r.radio.key_line(true, 16.0, 0);
+    assert!(r.radio.transmitting() && r.mock.state().cat_tx);
+    r.radio.key_line(false, 0.0, 0);
+}
+
+#[test]
+fn a_nonsense_time_limit_cannot_panic_or_leave_the_key_unlimited() {
+    let r = ready();
+    r.radio.key_line(true, f64::NAN, 0);
+    assert!(r.radio.transmitting());
+    r.radio.key_line(false, 0.0, 0);
+    r.radio.key_line(true, f64::INFINITY, 0);
+    assert!(r.radio.transmitting());
+    r.radio.key_line(false, 0.0, 0);
+    r.radio.poll_faster(f64::NAN);
+    assert!(r.radio.is_connected());
+    assert!(!r.mock.state().cat_tx);
+}
+
+#[test]
 fn a_key_left_by_the_last_link_is_unkeyed_on_connect() {
     // A lost link (or a killed QSO Studio) left CAT Tx on: "TX;" reads "TX1;".
     let r = rig_with(|m| m.state().cat_tx = true, PttMethod::Cat);
