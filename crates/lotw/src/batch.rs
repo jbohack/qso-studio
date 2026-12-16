@@ -7,7 +7,7 @@ use crate::signed::{self, Seen, Signed};
 use crate::store::Store;
 use crate::stations::Stations;
 use chrono::NaiveDateTime;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub const NO_LOCATION: &str = "Choose your station location in Settings › LoTW";
 
@@ -16,6 +16,8 @@ pub enum Disposition {
     Signed,
     /// Uploaded before; nothing to do.
     Duplicate,
+    /// Shares a signed record in this file. Only settled once LoTW accepts it.
+    InBatchDuplicate,
     /// Can never be signed as logged (the reason says why). Not retried.
     Refused(String),
     /// Needs something first (a certificate, its password, a location). Retried.
@@ -88,8 +90,8 @@ pub fn sign(ctx: &Signing, items: &[Item]) -> Batch {
     let Signing { cfg, store, stations, done, chosen, now, version } = *ctx;
     let mut writer = crate::gabbi::Writer::new(cfg, version);
     let mut results = Vec::with_capacity(items.len());
-    let mut entries = Vec::new();
-    let mut in_batch: HashSet<String> = HashSet::new();
+    let mut entries: Vec<signed::Entry> = Vec::new();
+    let mut in_batch = HashMap::<String, usize>::new();
     for item in items {
         let d = (|| -> Disposition {
             let contact = match crate::contact::from_adif(cfg, &item.record) {
@@ -102,12 +104,11 @@ pub fn sign(ctx: &Signing, items: &[Item]) -> Batch {
             };
             let checked = match loc.check_contact(cfg, &loc.call(), &contact) {
                 Ok(l) => l,
-                Err(e) => return Disposition::Refused(format!("{} doesn't match station location {}: {e}", contact.call, loc.name)),
+                Err(e) => return Disposition::Waiting(format!("{} doesn't match station location {}: {e}", contact.call, loc.name)),
             };
             let (cert, key) = match store.pick(&loc.call(), loc.dxcc(), contact.date, now) {
                 Ok(x) => x,
-                Err(u) if u.can_wait() => return Disposition::Waiting(u.to_string()),
-                Err(u) => return Disposition::Refused(u.to_string()),
+                Err(u) => return Disposition::Waiting(u.to_string()),
             };
             let details = match contact.sign_data(cfg) {
                 Ok(d) => d,
@@ -122,15 +123,19 @@ pub fn sign(ctx: &Signing, items: &[Item]) -> Batch {
                 }
                 Seen::New => {}
             }
-            if !in_batch.insert(dupe_key.clone()) {
-                return Disposition::Duplicate;
+            if let Some(&i) = in_batch.get(&dupe_key) {
+                if entries[i].station.eq_ignore_ascii_case(&station) {
+                    return Disposition::InBatchDuplicate;
+                }
+                return Disposition::Waiting(format!("{} appears more than once with different station details", contact.describe()));
             }
             match writer.add(cfg, &cert, &key, &checked, &contact) {
                 Ok(_) => {
+                    in_batch.insert(dupe_key.clone(), entries.len());
                     entries.push(signed::Entry { key: dupe_key, station });
                     Disposition::Signed
                 }
-                Err(e) => Disposition::Refused(e),
+                Err(e) => Disposition::Waiting(e),
             }
         })();
         results.push(d);
@@ -197,20 +202,27 @@ mod tests {
         let b = sign(&Signing { cfg: &cfg, store: &store, stations: &stations, done: &done, chosen: "Home", now: now(), version: "0.2.0" }, &items);
         assert!(b.file.is_none());
         assert_eq!(b.results[0], Disposition::Waiting("Enter the password for K1ABC's LoTW certificate in Settings › LoTW".into()));
-        assert!(matches!(&b.results[1], Disposition::Refused(r) if r.contains("doesn't match station location Home")));
+        assert!(matches!(&b.results[1], Disposition::Waiting(r) if r.contains("doesn't match station location Home")));
         assert_eq!(b.results[4], Disposition::Refused("Invalid amateur CALL (Q1XYZ)".into()));
 
         store.unlock("4242", "test-pass").unwrap();
         let b = sign(&Signing { cfg: &cfg, store: &store, stations: &stations, done: &done, chosen: "Home", now: now(), version: "0.2.0" }, &items);
         assert_eq!(b.results[0], Disposition::Signed);
         assert_eq!(b.results[2], Disposition::Signed);
-        assert_eq!(b.results[3], Disposition::Duplicate);
+        assert_eq!(b.results[3], Disposition::InBatchDuplicate);
         assert_eq!(b.entries.len(), 2);
         assert!(b.file.is_some());
         // Once accepted, the same contacts are duplicates.
         done.commit(&b.entries).unwrap();
         let b = sign(&Signing { cfg: &cfg, store: &store, stations: &stations, done: &done, chosen: "Home", now: now(), version: "0.2.0" }, &items[..1]);
         assert_eq!(b.results, [Disposition::Duplicate]);
+        assert!(b.file.is_none());
+        // A certificate covering an older QSO can be imported later.
+        let mut older = record("KD0TST", "FN42");
+        older.insert("qso_date".into(), "20000101".into());
+        let items = [Item { record: older, location: Some("Portable".into()) }];
+        let b = sign(&Signing { cfg: &cfg, store: &store, stations: &stations, done: &done, chosen: "Home", now: now(), version: "0.2.0" }, &items);
+        assert!(matches!(&b.results[0], Disposition::Waiting(r) if r.contains("QSO date 2000-01-01 is outside")));
         assert!(b.file.is_none());
         // No location chosen and two for the call: wait for a choice.
         let items = [Item { record: record("DL1ABC", "FN31"), location: None }];

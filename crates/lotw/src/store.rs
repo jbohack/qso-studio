@@ -67,7 +67,7 @@ pub enum Unusable {
     NoCertificate(String),
     /// Certificates for the call, but for another DXCC entity.
     OtherEntity(String, i32),
-    /// The QSO date is before every certificate's QSO range (TQSL won't sign it).
+    /// The QSO date falls outside the available certificates' QSO ranges.
     OutsideDates(String),
     /// The QSO date is after the end of every certificate's QSO range: a renewed certificate
     /// will cover it, so the contact waits for one.
@@ -77,13 +77,6 @@ pub enum Unusable {
     NoKey(String),
     /// The key needs its password.
     Locked(String, String),
-}
-
-impl Unusable {
-    /// Whether waiting (for a certificate, a renewal or a password) can fix it.
-    pub fn can_wait(&self) -> bool {
-        !matches!(self, Unusable::OutsideDates(_))
-    }
 }
 
 impl std::fmt::Display for Unusable {
@@ -197,10 +190,20 @@ impl Store {
 
     /// Adds or updates a certificate (and its key, if given). Keeps an existing key when the
     /// new copy has none.
-    fn put(&mut self, cert: &Cert, key_pem: Option<String>, request: BTreeMap<String, String>, source: &str, report: &mut ImportReport) {
+    fn put(
+        &mut self,
+        cert: &Cert,
+        key_pem: Option<String>,
+        request: BTreeMap<String, String>,
+        source: &str,
+        report: &mut ImportReport,
+    ) -> Result<(), String> {
         let label = format!("{} ({})", cert.call, cert.serial);
         match self.index(&cert.serial) {
             Some(i) => {
+                if self.parsed[i].der != cert.der {
+                    return Err(format!("A different certificate already uses serial {}", cert.serial));
+                }
                 let e = &mut self.file.certs[i];
                 if e.key.is_none() && key_pem.is_some() {
                     e.key = key_pem;
@@ -223,6 +226,7 @@ impl Store {
                 report.added.push(label);
             }
         }
+        Ok(())
     }
 
     fn add_authorities(&mut self, certs: &[Cert]) {
@@ -243,7 +247,7 @@ impl Store {
             let request = rec
                 .map(|r| r.fields.iter().filter(|(k, _)| k.starts_with("TQSL_CRQ_")).map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default();
-            self.put(cert, key_pem, request, "tqsl", &mut report);
+            self.put(cert, key_pem, request, "tqsl", &mut report)?;
         }
         // Keys waiting for ARRL's answer to a request made in TQSL, so its .tq6 can be loaded here.
         for rec in &tqsl.keys {
@@ -284,13 +288,7 @@ impl Store {
             let public = key::public_key_der(&private);
             let Some(cert) = certs.iter().find(|c| c.public_key == public && c.is_callsign_cert()) else { continue };
             let pem = key::encode(&private, Some(key_password).filter(|p| !p.is_empty()))?;
-            self.put(cert, Some(pem.to_string()), BTreeMap::new(), "p12", &mut report);
-            // Replace a key-less copy's missing key and unlock it for this session.
-            if let Some(i) = self.index(&cert.serial) {
-                if self.file.certs[i].key.is_none() {
-                    self.file.certs[i].key = Some(pem.to_string());
-                }
-            }
+            self.put(cert, Some(pem.to_string()), BTreeMap::new(), "p12", &mut report)?;
             self.unlocked.insert(cert.serial.clone(), private);
             matched = true;
         }
@@ -342,7 +340,7 @@ impl Store {
                     ))
                 }
             };
-            self.put(cert, key_pem, request, "tq6", &mut report);
+            self.put(cert, key_pem, request, "tq6", &mut report)?;
         }
         let mut authorities = pems("rootcert");
         authorities.extend(pems("cacert"));
@@ -363,8 +361,7 @@ impl Store {
     /// Decrypts a key for this session. The password is not kept.
     pub fn unlock(&mut self, serial: &str, password: &str) -> Result<(), KeyError> {
         let i = self.index(serial).ok_or(KeyError::Unreadable("no such certificate".into()))?;
-        let pem = self.file.certs[i].key.clone().ok_or(KeyError::Unreadable("no private key".into()))?;
-        let k = key::decode(&pem, Some(password))?;
+        let k = self.decode_key(i, Some(password))?;
         self.unlocked.insert(serial.to_string(), k);
         Ok(())
     }
@@ -380,8 +377,16 @@ impl Store {
             return Ok(k.clone());
         }
         let i = self.index(serial).ok_or(KeyError::Unreadable("no such certificate".into()))?;
+        self.decode_key(i, None)
+    }
+
+    fn decode_key(&self, i: usize, password: Option<&str>) -> Result<PrivateKey, KeyError> {
         let pem = self.file.certs[i].key.as_deref().ok_or(KeyError::Unreadable("no private key".into()))?;
-        key::decode(pem, None)
+        let private = key::decode(pem, password)?;
+        if key::public_key_der(&private) != self.parsed[i].public_key {
+            return Err(KeyError::Unreadable("private key does not match the certificate".into()));
+        }
+        Ok(private)
     }
 
     /// The certificate to sign a contact with, as TQSL picks it: same call and DXCC entity,
@@ -411,7 +416,7 @@ impl Store {
                 )));
             }
             return Err(Unusable::OutsideDates(format!(
-                "QSO date {date} is outside {call}'s certificate ({}). Request a certificate for that date in TQSL, then import it and use Upload whole log",
+                "QSO date {date} is outside {call}'s certificate ({}). Request a certificate for that date in TQSL, then import it in Settings › LoTW",
                 ranges.join(", ")
             )));
         }
@@ -577,10 +582,9 @@ mod tests {
         assert_eq!(s.pick("K1ABC", 1, day("2026-12-14"), now).unwrap_err(), Unusable::OtherEntity("K1ABC".into(), 1));
         assert_eq!(s.pick("W9XYZ", 291, day("2026-12-14"), now).unwrap_err(), Unusable::NoCertificate("W9XYZ".into()));
         assert!(matches!(s.pick("K1ABC", 291, day("2000-01-01"), now), Err(Unusable::OutsideDates(_))));
-        assert!(!s.pick("K1ABC", 291, day("2000-01-01"), now).unwrap_err().can_wait());
         // After the certificate's QSO end date: kept for a renewed certificate.
         let later = s.pick("K1ABC", 291, day("2036-01-02"), at("2036-01-03")).unwrap_err();
-        assert!(matches!(later, Unusable::AfterEnd(_)) && later.can_wait(), "{later:?}");
+        assert!(matches!(later, Unusable::AfterEnd(_)), "{later:?}");
         assert!(later.to_string().contains("needs a renewed certificate"));
         assert_eq!(s.unlock("4242", "nope").unwrap_err(), KeyError::WrongPassword);
         s.unlock("4242", "test-pass").unwrap();
@@ -614,6 +618,18 @@ mod tests {
         old.import_tqsl(&tqsl).unwrap();
         old.remove("4242").unwrap();
         assert_eq!(old.pick("K1ABC", 291, day("2012-05-01"), now).unwrap_err(), Unusable::Expired("K1ABC".into()));
+    }
+
+    #[test]
+    fn rejects_a_private_key_from_a_different_certificate() {
+        let mut store = Store::open(&temp("wrong-key")).unwrap();
+        let tqsl = TqslStore::read(&fixtures().join("tqsl-store")).unwrap();
+        store.import_tqsl(&tqsl).unwrap();
+        let i = store.index("4242").unwrap();
+        store.file.certs[i].key = Some(include_str!("../tests/fixtures/old-key-plain.pem").into());
+        assert!(matches!(store.private_key("4242"), Err(KeyError::Unreadable(message)) if message.contains("does not match")));
+        assert!(matches!(store.unlock("4242", "test-pass"), Err(KeyError::Unreadable(message)) if message.contains("does not match")));
+        assert!(!store.unlocked.contains_key("4242"));
     }
 
     #[test]

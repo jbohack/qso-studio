@@ -224,8 +224,18 @@ impl Native {
     pub fn import_tqsl(&mut self, tqsl: &TqslStore) -> Result<String, String> {
         let cfg = Arc::clone(&self.cfg);
         let certs = self.store()?.import_tqsl(tqsl)?;
-        let (added, skipped) = self.stations()?.import(&cfg, &tqsl.locations)?;
         let mut msg = format!("Certificates: {}", certs.describe());
+        // The certificates are already saved. Keep them in memory even if the location
+        // file cannot be saved, and leave the current locations intact in that case.
+        let (added, skipped) = match self.stations().and_then(|stations| {
+            let mut imported = stations.clone();
+            let changes = imported.import(&cfg, &tqsl.locations)?;
+            *stations = imported;
+            Ok(changes)
+        }) {
+            Ok(changes) => changes,
+            Err(e) => return Ok(format!("{msg}. Station locations couldn't be imported ({e})")),
+        };
         if !added.is_empty() {
             msg += &format!(". Station locations added: {}", added.join(", "));
         }
@@ -356,6 +366,21 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retains_certificates_when_imported_locations_cannot_be_saved() {
+        let dir = std::env::temp_dir().join(format!("qso-lotw-native-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = Arc::new(Config::bundled());
+        let mut n = Native::open(&dir, Arc::clone(&cfg));
+        std::fs::create_dir_all(dir.join(LOCATIONS_FILE)).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tqsl-store");
+        let msg = n.import_tqsl(&TqslStore::read(&fixtures).unwrap()).unwrap();
+        assert!(msg.contains("added K1ABC") && msg.contains("Station locations couldn't be imported"));
+        assert!(n.has_certificate());
+        assert!(Native::open(&dir, cfg).has_certificate());
+        assert!(n.locations().is_empty());
+    }
 
     #[test]
     fn field_locations_and_health() {

@@ -813,8 +813,9 @@ below on your machine before using it. Unset the variable and restart to restore
 With uploads enabled, QSO Studio signs each logged contact with your LoTW callsign
 certificate and uploads it. If the internet or LoTW is unavailable, uploads are queued,
 survive restarts and are retried every 5 minutes. Contacts waiting for a certificate's
-password go as soon as you enter it. If LoTW rejects an upload, it isn't sent again
-until you fix the problem and select **Retry now**. The activity log shows LoTW's reason.
+password go as soon as you enter it. When LoTW rejects a built-in upload, automatic
+retries pause for the current session. To try again, update the certificate or station
+location in Settings, or select **Retry now**. The activity log shows LoTW's reason.
 
 **Settings › LoTW** has the certificates, station locations and the choice of signer:
 
@@ -831,9 +832,9 @@ until you fix the problem and select **Retry now**. The activity log shows LoTW'
   contacts wait until you import it or choose another. They are never signed with a
   different one. A contact logged at a [field grid](#pota-and-sota) is queued only when
   exactly one of your locations for the call has exactly that grid, and is signed with it.
-  A contact whose own grid, state or zone doesn't match the location is not signed, and
-  the activity log says why. A contact dated after your certificate's QSO end date
-  waits for the renewed certificate.
+  A queued contact whose grid, state or zone differs from the selected location
+  waits for a matching location. The activity log identifies the mismatch. A contact
+  outside the date range of your certificates waits for one that covers its QSO date.
 - **Signer.** **Automatic** signs in QSO Studio when it has the station location and a
   certificate for its call sign. Otherwise it uses TQSL, if TQSL has that location.
   **Built in** and **TQSL** use only that one. TQSL signs with the TQSL station location

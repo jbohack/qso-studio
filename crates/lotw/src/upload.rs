@@ -25,6 +25,7 @@ impl Transport for Https {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(20))
             .timeout(Duration::from_secs(180))
+            .redirects(0)
             .user_agent(&format!("QSO Studio/{}", env!("CARGO_PKG_VERSION")))
             .build();
         match agent.post(url).set("Content-Type", content_type).send_bytes(body) {
@@ -84,10 +85,10 @@ pub fn send(transport: &dyn Transport, file_name: &str, data: &[u8]) -> Outcome 
     let (content_type, body) = multipart(file_name, data, chrono::Utc::now());
     match transport.post(UPLOAD_URL, &content_type, &body) {
         Sent::Failed(e) => Outcome::Failed(format!("couldn't reach LoTW ({e})")),
-        Sent::Response(code, html) => match read_response(&html) {
-            Outcome::Unexpected(m) if code != 200 => Outcome::Unexpected(format!("{m}, HTTP {code}")),
-            other => other,
-        },
+        Sent::Response(code, _) if !(200..300).contains(&code) => {
+            Outcome::Unexpected(format!("LoTW sent an unexpected response (HTTP {code})"))
+        }
+        Sent::Response(_, html) => read_response(&html),
     }
 }
 
@@ -125,5 +126,16 @@ mod tests {
     #[test]
     fn network_failures_retry() {
         assert_eq!(send(&Down, "x.tq8", b""), Outcome::Failed("couldn't reach LoTW (timed out)".into()));
+    }
+
+    #[test]
+    fn failed_http_status_cannot_acknowledge_an_upload() {
+        struct FailedResponse;
+        impl Transport for FailedResponse {
+            fn post(&self, _: &str, _: &str, _: &[u8]) -> Sent {
+                Sent::Response(503, "<!-- .UPL. accepted -->".into())
+            }
+        }
+        assert!(matches!(send(&FailedResponse, "x.tq8", b""), Outcome::Unexpected(m) if m.contains("503")));
     }
 }

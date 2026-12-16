@@ -436,7 +436,12 @@ impl LoTW {
         let _one_at_a_time = lk(&self.ops);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.perform_inner(action, value)))
             .unwrap_or_else(|_| Err("Something went wrong with that LoTW action. Nothing was changed".into()));
-        if result.is_ok() && action != "lotwLock" {
+        if result.is_ok()
+            && matches!(
+                action,
+                "lotwImportTqsl" | "lotwImportP12" | "lotwImportTq6" | "lotwUnlock" | "lotwRemoveCertificate" | "lotwSaveLocation" | "lotwRemoveLocation"
+            )
+        {
             // Contacts waiting for this (a password, a certificate, a location) go now.
             let mut st = lk(&self.state);
             st.retry_at = f64::NEG_INFINITY;
@@ -554,7 +559,9 @@ impl LoTW {
             let mut st = lk(&self.state);
             st.queue.push(Pending { call: call.into(), record: record.into(), since: qso_common::now(), location });
             st.queue_needs_save = true;
-            st.retry_at = f64::NEG_INFINITY;
+            if st.retry_at != f64::INFINITY {
+                st.retry_at = f64::NEG_INFINITY;
+            }
             self.persist_queue(&mut st, &mut notes);
         }
         self.emit(notes, true);
@@ -661,9 +668,13 @@ impl LoTW {
                     }
                     let mut calls = Vec::new();
                     for ((i, p), d) in batch.iter().zip(&signed.results) {
-                        if *d == Disposition::Signed {
-                            s.done.push(*i);
-                            calls.push(p.call.clone());
+                        match d {
+                            Disposition::Signed => {
+                                s.done.push(*i);
+                                calls.push(p.call.clone());
+                            }
+                            Disposition::InBatchDuplicate => s.done.push(*i),
+                            _ => {}
                         }
                     }
                     let n = calls.len();
@@ -1371,20 +1382,30 @@ mod tests {
 
     #[test]
     fn builtin_signer_keeps_contacts_it_cannot_send() {
-        let (l, net, reports, dir) = builtin("builtin-down", qso_lotw::upload::Sent::Failed("timed out".into()), true);
-        l.add("W9XYZ", &ft8("W9XYZ", "FN31"));
+        let (l, net, _, dir) = builtin("builtin-down", qso_lotw::upload::Sent::Failed("timed out".into()), true);
+        let record = ft8("KD0TST", "");
+        l.add("KD0TST", &record);
+        l.add("KD0TST", &record);
         l.pump("Home", true);
         settle(&l);
-        assert_eq!(l.queued(), 1);
-        assert_eq!(LoTW::new(&dir).queued(), 1);
+        assert_eq!(l.queued(), 2);
+        assert_eq!(LoTW::new(&dir).queued(), 2);
         assert_eq!(net.posts.lock().unwrap().len(), 1);
-        assert_eq!(reports.lock().unwrap().last().unwrap(), "LoTW: couldn't reach LoTW (timed out). 1 QSO waiting, retrying every 5 minutes");
+        assert_eq!(l.last_result(), "couldn't reach LoTW (timed out)");
         // The next attempt signs again: the unsent file isn't kept.
         assert_eq!(fs::read_dir(dir.join("LoTW")).map(|d| d.count()).unwrap_or(0), 0);
         // Not retried before 5 minutes unless forced.
         l.pump("Home", false);
         settle(&l);
         assert_eq!(net.posts.lock().unwrap().len(), 1);
+        let retry = Arc::new(Lotw { answer: accepted(), posts: Mutex::new(Vec::new()) });
+        l.set_transport(retry.clone());
+        l.pump("Home", true);
+        settle(&l);
+        assert_eq!(retry.posts.lock().unwrap().len(), 1);
+        assert_eq!(l.last_result(), "uploaded 1 QSO");
+        assert_eq!(l.queued(), 0);
+        assert_eq!(LoTW::new(&dir).queued(), 0);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1410,16 +1431,21 @@ mod tests {
     }
 
     #[test]
-    fn builtin_signer_refuses_a_contact_at_another_location() {
-        let (l, net, reports, dir) = builtin("builtin-qth", accepted(), true);
+    fn builtin_signer_waits_for_the_matching_location() {
+        let (l, net, _, dir) = builtin("builtin-qth", accepted(), true);
         // Logged at FN42 but the chosen location is at FN31: not signed at the wrong place.
-        l.add("W9XYZ", &ft8("W9XYZ", "FN42"));
+        l.add("KD0TST", &ft8("KD0TST", "FN42"));
         l.pump("Home", true);
         settle(&l);
-        assert_eq!(l.queued(), 0);
+        assert_eq!(l.queued(), 1);
+        assert_eq!(LoTW::new(&dir).queued(), 1);
         assert!(net.posts.lock().unwrap().is_empty());
-        assert!(reports.lock().unwrap().iter().any(|m| m.starts_with("LoTW: didn't sign W9XYZ (W9XYZ doesn't match station location Home: logged at grid FN42")));
+        assert!(l.last_result().starts_with("KD0TST doesn't match station location Home: logged at grid FN42"));
         assert_eq!(l.field_location("K1ABC", "FN42"), Some("Portable".into()));
+        l.pump("Portable", true);
+        settle(&l);
+        assert_eq!(l.queued(), 0);
+        assert_eq!(net.posts.lock().unwrap().len(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1514,6 +1540,7 @@ mod tests {
         assert!(l.status().contains("Retry now"));
         // Not resent on the regular pump, however long it waits.
         l.state.lock().unwrap().retry_at -= 1e9;
+        l.add("KD0TST", &ft8("KD0TST", ""));
         l.pump("Home", false);
         settle(&l);
         assert_eq!(net.posts.lock().unwrap().len(), 1);
