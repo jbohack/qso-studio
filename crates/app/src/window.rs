@@ -31,14 +31,47 @@ fn set_dock_icon() {
     unsafe { app.setApplicationIconImage(Some(&image)) };
 }
 
-/// Shows `url` in a window until it's closed, then runs `on_close` (on the main thread, which this
-/// must be called on). Returns an error if the window or web view can't be made (no WebView2 on
-/// an old Windows, no WebKitGTK on Linux): the caller opens the browser instead.
 /// From the menu bar to the event loop.
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Quit,
+}
+
+/// Where a link goes: the window, the system browser, or nowhere.
+#[derive(Debug, PartialEq)]
+enum Navigation {
+    Here,
+    Browser,
+    Refuse,
+}
+
+/// Decides a navigation from the page. `own` is the station's origin ("http://127.0.0.1:8075").
+/// Only that exact origin stays in the window (a bare prefix test would also let
+/// "http://127.0.0.1:80750/" and "http://127.0.0.1:8075.example.com/" in). Only web and mail links
+/// are handed to the system: a page must not be able to launch other programs through a
+/// `file:` or custom-scheme link.
+fn navigation(own: &str, url: &str) -> Navigation {
+    let lower = url.to_ascii_lowercase();
+    if !own.is_empty() {
+        let matches_origin = |origin| {
+            lower.strip_prefix(origin).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+        };
+        // Webviews can omit HTTP's default port when serializing the station URL.
+        if matches_origin(own)
+            || (own == "http://127.0.0.1:80" && matches_origin("http://127.0.0.1"))
+        {
+            return Navigation::Here;
+        }
+    }
+    if lower.starts_with("about:") || lower.starts_with("data:") {
+        return Navigation::Here;
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        Navigation::Browser
+    } else {
+        Navigation::Refuse
+    }
 }
 
 /// macOS: a menu bar, which a Mac app is expected to have. Edit makes ⌘C, ⌘V, ⌘X, ⌘A and ⌘Z
@@ -105,6 +138,9 @@ fn mac_menu(proxy: tao::event_loop::EventLoopProxy<UserEvent>) -> Option<muda::M
     Some(menu)
 }
 
+/// Shows `url` in a window until it's closed, then runs `on_close` (on the main thread, which this
+/// must be called on). Returns an error if the window or web view can't be made (no WebView2 on
+/// an old Windows, no WebKitGTK on Linux): the caller opens the browser instead.
 pub fn run(url: String, on_close: impl FnOnce() + 'static) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
@@ -124,16 +160,18 @@ pub fn run(url: String, on_close: impl FnOnce() + 'static) -> Result<(), String>
         // The page's computer layout, whatever the pointer reports.
         .with_initialization_script("window.QSO_APP = true;")
         // Only this page in the window; anything else (a QRZ or PSK Reporter link) in the browser.
-        .with_navigation_handler(move |u| {
-            if u.starts_with(&own) || u.starts_with("about:") || u.starts_with("data:") {
-                true
-            } else {
+        .with_navigation_handler(move |u| match navigation(&own, &u) {
+            Navigation::Here => true,
+            Navigation::Browser => {
                 let _ = webbrowser::open(&u);
                 false
             }
+            Navigation::Refuse => false,
         })
         .with_new_window_req_handler(|u, _| {
-            let _ = webbrowser::open(&u);
+            if navigation("", &u) == Navigation::Browser {
+                let _ = webbrowser::open(&u);
+            }
             wry::NewWindowResponse::Deny
         });
 
@@ -173,4 +211,44 @@ pub fn run(url: String, on_close: impl FnOnce() + 'static) -> Result<(), String>
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWN: &str = "http://127.0.0.1:8075";
+
+    #[test]
+    fn only_the_stations_own_origin_stays_in_the_window() {
+        for u in ["http://127.0.0.1:8075", "http://127.0.0.1:8075/", "http://127.0.0.1:8075/#log", "http://127.0.0.1:8075?x=1", "about:blank"] {
+            assert_eq!(navigation(OWN, u), Navigation::Here, "{u}");
+        }
+        for u in ["http://127.0.0.1:80750/", "http://127.0.0.1:8075.example.com/", "http://127.0.0.1:8075@evil.example/"] {
+            assert_eq!(navigation(OWN, u), Navigation::Browser, "{u}");
+        }
+    }
+
+    #[test]
+    fn other_sites_open_in_the_browser_and_other_schemes_are_refused() {
+        assert_eq!(navigation(OWN, "https://www.qrz.com/db/K1ABC"), Navigation::Browser);
+        assert_eq!(navigation(OWN, "mailto:someone@example.com"), Navigation::Browser);
+        for u in ["file:///etc/passwd", "ms-settings:network", "javascript:alert(1)", "smb://host/share", ""] {
+            assert_eq!(navigation(OWN, u), Navigation::Refuse, "{u}");
+        }
+        // A new window never opens inside this one, even for the station's own address.
+        assert_eq!(navigation("", "http://127.0.0.1:8075/"), Navigation::Browser);
+    }
+
+    #[test]
+    fn the_default_http_port_can_be_omitted_by_the_webview() {
+        let own = "http://127.0.0.1:80";
+        for u in ["http://127.0.0.1/", "http://127.0.0.1:80/", "http://127.0.0.1#log"] {
+            assert_eq!(navigation(own, u), Navigation::Here, "{u}");
+        }
+        for u in ["http://127.0.0.1:8000/", "http://127.0.0.1.example/", "http://127.0.0.1@other.example/"] {
+            assert_eq!(navigation(own, u), Navigation::Browser, "{u}");
+        }
+        assert_eq!(navigation(OWN, "http://127.0.0.1/"), Navigation::Browser);
+    }
 }

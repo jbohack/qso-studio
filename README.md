@@ -878,7 +878,8 @@ alone only hides the window and can still operate real hardware.
 
 - `qso-studio --headless` runs only the web page, for a radio computer with no screen.
 - `--browser` opens the page in the default browser instead of a window.
-- `--port N` sets the port (default 8075). Use `--port 0` to let the system pick a free port.
+- `--port N` or `--port=N` sets the port (default 8075). Use `--port 0` to let the system pick a free port.
+- `--help` shows the command-line options and `--version` prints the version. Invalid options or port values exit with status 2.
 
 A second launch can open an existing QSO Studio session on the same port and in the same mode
 (live or simulated). If another service owns the port, choose another port or close that service.
