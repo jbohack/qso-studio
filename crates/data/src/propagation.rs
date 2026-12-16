@@ -143,6 +143,14 @@ const KP_URL: &str = "https://services.swpc.noaa.gov/products/noaa-planetary-k-i
 const FLUX_URL: &str = "https://services.swpc.noaa.gov/json/f107_cm_flux.json";
 const XRAY_URL: &str = "https://services.swpc.noaa.gov/json/goes/primary/xrays-1-day.json";
 const REFRESH: Duration = Duration::from_secs(15 * 60);
+/// HamQSL's numbers change a few times a day and its operator asks clients not to poll it often:
+/// the NOAA feeds are refreshed every cycle, HamQSL at most this often.
+const HAMQSL_MIN_INTERVAL: f64 = 3600.0;
+
+/// Whether HamQSL may be asked again (`last` is when it last answered).
+fn hamqsl_due(last: Option<f64>, now: f64) -> bool {
+    last.is_none_or(|t| now - t >= HAMQSL_MIN_INTERVAL || now < t)
+}
 
 /// Space weather from two public feeds (no account, nothing about you is sent):
 /// - N0NBH / HamQSL: current indices and band-condition estimates,
@@ -152,6 +160,8 @@ pub struct SpaceWeather {
     version: AtomicU64,
     started: AtomicBool,
     background_paused: AtomicBool,
+    /// When HamQSL last answered with usable data.
+    hamqsl_at: Mutex<Option<f64>>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -162,6 +172,7 @@ impl Default for SpaceWeather {
             version: AtomicU64::new(0),
             started: AtomicBool::new(false),
             background_paused: AtomicBool::new(false),
+            hamqsl_at: Mutex::new(None),
             on_change: Mutex::new(None),
         }
     }
@@ -244,9 +255,15 @@ impl SpaceWeather {
 
     fn fetch_all(&self) {
         let mut problems: Vec<&str> = Vec::new();
-        match fetch_hamqsl() {
-            Some(c) => self.update(|s| s.current = c),
-            None => problems.push("hamqsl.com"),
+        let hamqsl_last = *self.hamqsl_at.lock().unwrap();
+        if hamqsl_due(hamqsl_last, qso_common::now()) {
+            match fetch_hamqsl() {
+                Some(c) => {
+                    *self.hamqsl_at.lock().unwrap() = Some(qso_common::now());
+                    self.update(|s| s.current = c);
+                }
+                None => problems.push("hamqsl.com"),
+            }
         }
         match get(KP_URL).and_then(|b| parse_kp(&b)) {
             Some(v) => self.update(|s| s.kp = v),
@@ -563,6 +580,14 @@ mod tests {
     <signalnoise>S1-S2 &amp; more</signalnoise>
   </solardata>
 </solar>"#;
+
+    #[test]
+    fn hamqsl_is_not_asked_more_than_hourly() {
+        assert!(hamqsl_due(None, 1000.0));
+        assert!(!hamqsl_due(Some(1000.0), 1000.0 + 900.0));
+        assert!(hamqsl_due(Some(1000.0), 1000.0 + 3600.0));
+        assert!(hamqsl_due(Some(5000.0), 1000.0)); // the clock went back
+    }
 
     #[test]
     fn hamqsl() {
