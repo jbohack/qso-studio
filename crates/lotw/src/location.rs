@@ -174,7 +174,8 @@ impl StationLocation {
                 }
             } else {
                 let mut v = if def.upper_case() { value.to_uppercase() } else { value };
-                v.truncate(def.len.max(1));
+                // By characters: a byte limit could fall inside a character.
+                v = v.chars().take(def.len.max(1)).collect();
                 if def.id == "IOTA" {
                     v = v.to_uppercase();
                     if !valid_iota(&v) {
@@ -335,7 +336,12 @@ impl StationLocation {
         if !c.my_grid.is_empty() {
             let station = self.grid().to_string();
             if station.is_empty() {
-                loc.fields.insert("GRIDSQUARE".into(), c.my_grid.to_uppercase());
+                // As TQSL does, only a valid grid is copied into the location.
+                let mut grids = Vec::new();
+                for g in c.my_grid.split(',') {
+                    grids.push(verify_grid(g, true).ok_or_else(|| format!("MY_GRIDSQUARE {} isn't a valid grid square", c.my_grid.trim()))?);
+                }
+                loc.fields.insert("GRIDSQUARE".into(), grids.join(","));
             } else if !grids_match(&station, &c.my_grid)? {
                 return Err(format!("logged at grid {} but the station location is at {station}", c.my_grid.to_uppercase()));
             }
@@ -454,7 +460,13 @@ pub(crate) fn in_map(cq: i64, itu: i64, check_cq: bool, check_itu: bool, map: &s
 
 /// TQSL's tqsl_verifyGridFormat: upper-cased, 2/4/6 characters (or up to 12 when allowed).
 pub fn verify_grid(grid: &str, twelve: bool) -> Option<String> {
-    let mut g: String = grid.trim().to_uppercase();
+    let g = grid.trim();
+    // Grids are ASCII; anything else (a garbled log field) is invalid, and truncating it by
+    // bytes could split a character.
+    if !g.is_ascii() {
+        return None;
+    }
+    let mut g = g.to_uppercase();
     g.truncate(if twelve { 12 } else { 6 });
     let b = g.as_bytes();
     let ok_len = matches!(b.len(), 2 | 4 | 6) || (twelve && matches!(b.len(), 8 | 10 | 12));
@@ -581,6 +593,32 @@ mod tests {
         canada.fields.insert("DXCC".into(), "1".into());
         let ids: Vec<String> = canada.form(&cfg)["fields"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap().to_string()).collect();
         assert!(ids.contains(&"CA_PROVINCE".to_string()) && !ids.contains(&"US_STATE".to_string()));
+    }
+
+    #[test]
+    fn non_ascii_text_never_panics() {
+        let cfg = Config::bundled();
+        assert_eq!(verify_grid(&format!("FN31a{}", "é".repeat(5)), true), None);
+        assert_eq!(verify_grid("FN31é", false), None);
+        let mut loc = home();
+        loc.fields.insert("GRIDSQUARE".into(), format!("FN31a{}", "é".repeat(5)));
+        assert!(loc.normalized(&cfg).unwrap_err().contains("isn't a valid grid square"));
+        let mut loc = home();
+        loc.fields.insert("IOTA".into(), format!("a{}", "é".repeat(6)));
+        assert!(loc.normalized(&cfg).unwrap_err().contains("isn't an IOTA reference"));
+        // A garbled log grid isn't copied into a location without one.
+        let mut no_grid = home();
+        no_grid.fields.remove("GRIDSQUARE");
+        let mut rec = std::collections::HashMap::new();
+        for (k, v) in [("call", "W9XYZ"), ("mode", "FT8"), ("band", "20m"), ("qso_date", "20261214"), ("time_on", "2249")] {
+            rec.insert(k.to_string(), v.to_string());
+        }
+        rec.insert("my_gridsquare".into(), "FN3é".into());
+        let c = crate::contact::from_adif(&cfg, &rec).unwrap();
+        assert!(no_grid.check_contact(&cfg, "K1ABC", &c).unwrap_err().contains("isn't a valid grid square"));
+        rec.insert("my_gridsquare".into(), "fn31pr".into());
+        let c = crate::contact::from_adif(&cfg, &rec).unwrap();
+        assert_eq!(no_grid.check_contact(&cfg, "K1ABC", &c).unwrap().grid(), "FN31PR");
     }
 
     #[test]

@@ -1209,8 +1209,8 @@ mod tests {
         assert_eq!(LoTW::new(&dir).queued(), 1);
         assert_eq!(net.posts.lock().unwrap().len(), 1);
         assert_eq!(reports.lock().unwrap().last().unwrap(), "LoTW: couldn't reach LoTW (timed out). 1 QSO waiting, retrying every 5 minutes");
-        // The signed file stays in the LoTW folder until it's accepted.
-        assert_eq!(fs::read_dir(dir.join("LoTW")).unwrap().count(), 1);
+        // The next attempt signs again: the unsent file isn't kept.
+        assert_eq!(fs::read_dir(dir.join("LoTW")).map(|d| d.count()).unwrap_or(0), 0);
         // Not retried before 5 minutes unless forced.
         l.pump("Home", false);
         settle(&l);

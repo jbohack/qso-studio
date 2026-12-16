@@ -11,6 +11,7 @@ use crate::tqsl_store::TqslStore;
 use crate::upload::{self, Outcome, Transport};
 use chrono::NaiveDateTime;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ pub const CERTIFICATES_FILE: &str = "lotw-certificates.json";
 pub const LOCATIONS_FILE: &str = "lotw-locations.json";
 pub const SIGNED_FILE: &str = "lotw-signed.jsonl";
 
+#[derive(Clone)]
 pub struct Native {
     pub cfg: Arc<Config>,
     store: Result<Store, String>,
@@ -35,6 +37,21 @@ pub struct Snapshot {
     pub signed: Signed,
     pub transport: Arc<dyn Transport>,
     pub problem: Option<String>,
+}
+
+/// What routing needs to know, cheap to copy, so the station loop never waits for imports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Index {
+    /// Calls with a current callsign certificate and its key here (locked or not).
+    pub cert_calls: HashSet<String>,
+    /// Station location name -> its call.
+    pub locations: HashMap<String, String>,
+}
+
+impl Index {
+    pub fn has_certificate(&self) -> bool {
+        !self.cert_calls.is_empty()
+    }
 }
 
 fn now() -> NaiveDateTime {
@@ -79,26 +96,52 @@ impl Native {
 
     /// Whether a current certificate with its key is here (the built-in signer can work).
     pub fn has_certificate(&self) -> bool {
-        let Ok(store) = &self.store else { return false };
+        self.index().has_certificate()
+    }
+
+    pub fn index(&self) -> Index {
         let now = now();
-        store.certs().iter().any(|c| c.is_callsign_cert() && store.has_key(&c.serial) && !store.expired(c, now) && !store.superseded(c))
+        let cert_calls = match &self.store {
+            Ok(store) => store
+                .certs()
+                .iter()
+                .filter(|c| c.is_callsign_cert() && store.has_key(&c.serial) && !store.expired(c, now) && !store.superseded(c))
+                .map(|c| c.call.clone())
+                .collect(),
+            Err(_) => HashSet::new(),
+        };
+        let locations = self.locations().into_iter().map(|l| (l.name.clone(), l.call())).collect();
+        Index { cert_calls, locations }
+    }
+
+    /// Takes the certificates and locations from a copy that was changed off the lock. The
+    /// upload record stays: it may have grown meanwhile.
+    pub fn adopt(&mut self, changed: Native) {
+        self.store = changed.store;
+        self.stations = changed.stations;
     }
 
     pub fn locations(&self) -> Vec<StationLocation> {
         self.stations.as_ref().map(|s| s.list().to_vec()).unwrap_or_default()
     }
 
-    /// The location for a contact made at a field grid: one for this call whose grid is that
-    /// grid (or the 4-character square of it).
+    /// The location for a contact made at a field grid: the one location for this call with
+    /// exactly that grid (one of its grids, compared at full precision, at least 4
+    /// characters). None when no location or more than one matches: a nearby square, or the
+    /// home location by default, could put the contact in the wrong county or park.
     pub fn field_location(&self, call: &str, grid: &str) -> Option<String> {
-        let grid = grid.trim().to_uppercase();
+        let grid = crate::location::verify_grid(grid, true).filter(|g| g.len() >= 4)?;
         let call = call.trim().to_uppercase();
         let stations = self.stations.as_ref().ok()?;
-        let hit = |l: &&StationLocation| {
-            let g = l.grid().to_uppercase();
-            l.call() == call && !g.is_empty() && (g == grid || (grid.len() >= 4 && g.len() >= 4 && g[..4] == grid[..4] && (g.len() == 4 || grid.len() == 4)))
-        };
-        stations.list().iter().find(|l| hit(l) && l.grid().eq_ignore_ascii_case(&grid)).or_else(|| stations.list().iter().find(hit)).map(|l| l.name.clone())
+        let hits: Vec<&StationLocation> = stations
+            .list()
+            .iter()
+            .filter(|l| l.call() == call && l.grid().split(',').any(|g| g.trim().eq_ignore_ascii_case(&grid)))
+            .collect();
+        match hits.as_slice() {
+            [only] => Some(only.name.clone()),
+            _ => None,
+        }
     }
 
     /// Warnings for Settings and the activity log: certificates about to expire, none for the
@@ -255,6 +298,25 @@ impl Native {
     }
 }
 
+/// How many rejected upload files to keep.
+pub const KEEP_REJECTED: usize = 3;
+
+/// Removes all but the newest `keep` of QSO Studio's upload files.
+fn prune_rejected(work_dir: &Path, keep: usize) {
+    let Ok(items) = std::fs::read_dir(work_dir) else { return };
+    let mut files: Vec<PathBuf> = items
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("qso-studio-") && n.ends_with(".tq8")))
+        .collect();
+    // The names carry the time, so they sort oldest first.
+    files.sort();
+    let extra = files.len().saturating_sub(keep);
+    for f in &files[..extra] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
 fn capitalise(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -274,14 +336,16 @@ impl Snapshot {
         batch::sign(&ctx, items)
     }
 
-    /// Sends a signed file. Keeps a copy in `work_dir` until LoTW accepts it.
+    /// Sends a signed file. A copy is written to `work_dir` while it is sent. Only a file
+    /// LoTW rejected is kept, to look at (the newest few): any other attempt is signed again.
     pub fn send(&self, file: &[u8], work_dir: &Path) -> Outcome {
         let name = format!("qso-studio-{}.tq8", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
         let path: PathBuf = work_dir.join(&name);
         let _ = std::fs::create_dir_all(work_dir);
+        prune_rejected(work_dir, KEEP_REJECTED - 1);
         let _ = crate::write_private(&path, file);
         let outcome = upload::send(self.transport.as_ref(), &name, file);
-        if matches!(outcome, Outcome::Accepted(_)) {
+        if !matches!(outcome, Outcome::Rejected(_)) {
             let _ = std::fs::remove_file(&path);
         }
         outcome
@@ -302,11 +366,22 @@ mod tests {
         let msg = n.import_tqsl(&TqslStore::read(&fixtures).unwrap()).unwrap();
         assert!(msg.contains("added K1ABC (1717), K1ABC (4242)") && msg.contains("Station locations added: Home, Portable"), "{msg}");
         assert!(n.has_certificate());
-        assert_eq!(n.field_location("k1abc", "FN42ab").as_deref(), Some("Portable"));
+        assert!(n.index().cert_calls.contains("K1ABC"));
+        assert_eq!(n.index().locations.get("Portable").map(String::as_str), Some("K1ABC"));
+        // Exactly the field grid, for this call, and only one such location.
+        assert_eq!(n.field_location("k1abc", "FN42"), Some("Portable".into()));
+        assert_eq!(n.field_location("k1abc", "FN42ab"), None);
         assert_eq!(n.field_location("K1ABC", "FN31pr").as_deref(), Some("Home"));
-        assert_eq!(n.field_location("K1ABC", "FN31").as_deref(), Some("Home"));
+        assert_eq!(n.field_location("K1ABC", "FN31"), None);
+        assert_eq!(n.field_location("K1ABC", "FN31pq"), None);
         assert_eq!(n.field_location("K1ABC", "EM10"), None);
         assert_eq!(n.field_location("W9XYZ", "FN31pr"), None);
+        assert_eq!(n.field_location("K1ABC", "FN3é"), None);
+        let mut twin = n.locations()[0].clone();
+        twin.name = "Park".into();
+        n.save_location(None, &twin).unwrap();
+        assert_eq!(n.field_location("K1ABC", "FN31pr"), None, "two locations at FN31pr: ambiguous");
+        n.remove_location("Park").unwrap();
         assert_eq!(n.health("W9XYZ", "Home"), ["No current LoTW certificate for W9XYZ"]);
         let mut canada = n.locations()[0].clone();
         canada.name = "Canada".into();

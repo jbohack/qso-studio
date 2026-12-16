@@ -80,10 +80,11 @@ fn decode_traditional(pem: &str, password: Option<&str>) -> Result<PrivateKey, K
 }
 
 fn hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) || !b.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    b.chunks(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok()).collect()
 }
 
 fn bytes_to_key(password: &[u8], salt: &[u8], len: usize) -> Zeroizing<Vec<u8>> {
@@ -130,8 +131,10 @@ pub fn public_key_der(key: &PrivateKey) -> Vec<u8> {
     key.to_public_key().to_public_key_der().map(|d| d.as_bytes().to_vec()).unwrap_or_default()
 }
 
-/// A PEM to store: PKCS #8, encrypted with PBES2 (AES-256, PBKDF2-SHA256) when a password
-/// is given, else plain (as TQSL stores keys whose owner chose no password).
+/// A PEM to store: PKCS #8, encrypted with PBES2 (scrypt with log_n 14, r 8, p 1, and
+/// AES-256-CBC, the pkcs8 crate's default) when a password is given, else plain (as TQSL
+/// stores keys whose owner chose no password). Only QSO Studio reads this file; the .p12
+/// backup for TQSL uses PBKDF2 instead.
 pub fn encode(key: &PrivateKey, password: Option<&str>) -> Result<Zeroizing<String>, String> {
     let (label, der) = match password.filter(|p| !p.is_empty()) {
         Some(pw) => ("ENCRYPTED PRIVATE KEY", key.to_pkcs8_encrypted_der(pw).map_err(|e| e.to_string())?),
@@ -161,6 +164,15 @@ mod tests {
     use super::*;
 
     const DATA: &str = "5FN31PR8HARTFORDCT20MW9XYZ14.076740FT82026-12-1422:49:44Z";
+
+    #[test]
+    fn odd_dek_info_is_unreadable_not_a_panic() {
+        assert_eq!(hex("0A0b"), Some(vec![10, 11]));
+        assert_eq!(hex("é0"), None);
+        assert_eq!(hex("0g"), None);
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: DES-EDE3-CBC,ééééééééé\n\nAAAA\n-----END RSA PRIVATE KEY-----\n";
+        assert!(decode(pem, Some("x")).is_err());
+    }
 
     #[test]
     fn signature_matches_openssl() {

@@ -28,6 +28,9 @@ struct Entry {
     /// The request details (TQSL_CRQ_* fields), kept for renewals.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     request: BTreeMap<String, String>,
+    /// Where it came from: "tqsl", "p12" or "tq6" (empty in files from before this was kept).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    source: String,
 }
 
 /// A key made for a certificate request, waiting for ARRL's .tq6.
@@ -64,8 +67,11 @@ pub enum Unusable {
     NoCertificate(String),
     /// Certificates for the call, but for another DXCC entity.
     OtherEntity(String, i32),
-    /// The QSO date is outside every certificate's range (the contact can't be signed).
+    /// The QSO date is before every certificate's QSO range (TQSL won't sign it).
     OutsideDates(String),
+    /// The QSO date is after the end of every certificate's QSO range: a renewed certificate
+    /// will cover it, so the contact waits for one.
+    AfterEnd(String),
     Expired(String),
     /// The certificate has no private key here.
     NoKey(String),
@@ -85,7 +91,7 @@ impl std::fmt::Display for Unusable {
         match self {
             Unusable::NoCertificate(c) => write!(f, "No LoTW certificate for {c}. Add it in Settings › LoTW"),
             Unusable::OtherEntity(c, d) => write!(f, "No LoTW certificate for {c} in DXCC entity {d}"),
-            Unusable::OutsideDates(why) => write!(f, "{why}"),
+            Unusable::OutsideDates(why) | Unusable::AfterEnd(why) => write!(f, "{why}"),
             Unusable::Expired(c) => write!(f, "The LoTW certificate for {c} has expired. Renew it, then load the new one"),
             Unusable::NoKey(c) => write!(f, "The LoTW certificate for {c} has no private key here. Import a .p12 backup of it"),
             Unusable::Locked(c, _) => write!(f, "Enter the password for {c}'s LoTW certificate in Settings › LoTW"),
@@ -191,13 +197,14 @@ impl Store {
 
     /// Adds or updates a certificate (and its key, if given). Keeps an existing key when the
     /// new copy has none.
-    fn put(&mut self, cert: &Cert, key_pem: Option<String>, request: BTreeMap<String, String>, report: &mut ImportReport) {
+    fn put(&mut self, cert: &Cert, key_pem: Option<String>, request: BTreeMap<String, String>, source: &str, report: &mut ImportReport) {
         let label = format!("{} ({})", cert.call, cert.serial);
         match self.index(&cert.serial) {
             Some(i) => {
                 let e = &mut self.file.certs[i];
                 if e.key.is_none() && key_pem.is_some() {
                     e.key = key_pem;
+                    e.source = source.to_string();
                     report.updated.push(label.clone());
                 }
                 if e.request.is_empty() {
@@ -211,7 +218,7 @@ impl Store {
                 if key_pem.is_none() {
                     report.without_key.push(label.clone());
                 }
-                self.file.certs.push(Entry { cert: cert.pem(), key: key_pem, request });
+                self.file.certs.push(Entry { cert: cert.pem(), key: key_pem, request, source: source.to_string() });
                 self.parsed.push(cert.clone());
                 report.added.push(label);
             }
@@ -236,7 +243,7 @@ impl Store {
             let request = rec
                 .map(|r| r.fields.iter().filter(|(k, _)| k.starts_with("TQSL_CRQ_")).map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default();
-            self.put(cert, key_pem, request, &mut report);
+            self.put(cert, key_pem, request, "tqsl", &mut report);
         }
         // Keys waiting for ARRL's answer to a request made in TQSL, so its .tq6 can be loaded here.
         for rec in &tqsl.keys {
@@ -277,7 +284,7 @@ impl Store {
             let public = key::public_key_der(&private);
             let Some(cert) = certs.iter().find(|c| c.public_key == public && c.is_callsign_cert()) else { continue };
             let pem = key::encode(&private, Some(key_password).filter(|p| !p.is_empty()))?;
-            self.put(cert, Some(pem.to_string()), BTreeMap::new(), &mut report);
+            self.put(cert, Some(pem.to_string()), BTreeMap::new(), "p12", &mut report);
             // Replace a key-less copy's missing key and unlock it for this session.
             if let Some(i) = self.index(&cert.serial) {
                 if self.file.certs[i].key.is_none() {
@@ -335,7 +342,7 @@ impl Store {
                     ))
                 }
             };
-            self.put(cert, key_pem, request, &mut report);
+            self.put(cert, key_pem, request, "tq6", &mut report);
         }
         let mut authorities = pems("rootcert");
         authorities.extend(pems("cacert"));
@@ -396,7 +403,17 @@ impl Store {
                 .iter()
                 .map(|c| format!("{} to {}", c.qso_not_before.map(|d| d.to_string()).unwrap_or_default(), c.qso_not_after.map(|d| d.to_string()).unwrap_or_default()))
                 .collect();
-            return Err(Unusable::OutsideDates(format!("QSO date {date} is outside {call}'s certificate ({})", ranges.join(", "))));
+            let last_end = same.iter().filter_map(|c| c.qso_not_after).max();
+            if last_end.is_some_and(|end| date > end) {
+                return Err(Unusable::AfterEnd(format!(
+                    "QSO date {date} is after the end of {call}'s certificate ({}). It needs a renewed certificate: renew it in TQSL, then import it in Settings › LoTW",
+                    ranges.join(", ")
+                )));
+            }
+            return Err(Unusable::OutsideDates(format!(
+                "QSO date {date} is outside {call}'s certificate ({}). Request a certificate for that date in TQSL, then import it and use Upload whole log",
+                ranges.join(", ")
+            )));
         }
         let current: Vec<&Cert> = in_range.iter().copied().filter(|c| !self.expired(c, now) && !self.superseded(c)).collect();
         let Some(cert) = current.iter().find(|c| self.has_key(&c.serial)).copied() else {
@@ -477,6 +494,8 @@ impl Store {
                     "expiresSoon": !expired && days_left <= WARNING_DAYS,
                     "renewable": !expired && days_left <= RENEWAL_DAYS,
                     "key": self.key_state(&c.serial),
+                "protected": self.index(&c.serial).and_then(|i| self.file.certs[i].key.as_deref()).is_some_and(key::is_encrypted),
+                "source": self.index(&c.serial).map(|i| self.file.certs[i].source.as_str()).unwrap_or(""),
                 })
             })
             .collect()
@@ -558,6 +577,11 @@ mod tests {
         assert_eq!(s.pick("K1ABC", 1, day("2026-12-14"), now).unwrap_err(), Unusable::OtherEntity("K1ABC".into(), 1));
         assert_eq!(s.pick("W9XYZ", 291, day("2026-12-14"), now).unwrap_err(), Unusable::NoCertificate("W9XYZ".into()));
         assert!(matches!(s.pick("K1ABC", 291, day("2000-01-01"), now), Err(Unusable::OutsideDates(_))));
+        assert!(!s.pick("K1ABC", 291, day("2000-01-01"), now).unwrap_err().can_wait());
+        // After the certificate's QSO end date: kept for a renewed certificate.
+        let later = s.pick("K1ABC", 291, day("2036-01-02"), at("2036-01-03")).unwrap_err();
+        assert!(matches!(later, Unusable::AfterEnd(_)) && later.can_wait(), "{later:?}");
+        assert!(later.to_string().contains("needs a renewed certificate"));
         assert_eq!(s.unlock("4242", "nope").unwrap_err(), KeyError::WrongPassword);
         s.unlock("4242", "test-pass").unwrap();
         let (cert, _) = s.pick("K1ABC", 291, day("2026-12-14"), now).unwrap();
@@ -577,6 +601,9 @@ mod tests {
         assert_eq!(summary[0]["id"], "4242");
         assert_eq!(summary[0]["entity"], "UNITED STATES OF AMERICA");
         assert_eq!(summary[1]["expired"], true);
+        assert_eq!(summary[0]["source"], "tqsl");
+        assert_eq!(summary[0]["protected"], true);
+        assert_eq!(summary[1]["protected"], false);
         // Importing again changes nothing.
         let mut again = again;
         assert_eq!(again.import_tqsl(&tqsl).unwrap().describe(), "nothing new");

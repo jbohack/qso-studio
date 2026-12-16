@@ -26,6 +26,10 @@ impl Element {
     }
 }
 
+/// Deeper than any TQSL file (about 5 levels). A limit keeps a crafted file from building a
+/// tree whose drop would overflow the stack.
+const MAX_DEPTH: usize = 64;
+
 /// Parses a document into its root element. TQSL writes some of these files gzip-compressed and
 /// reads them either way, so a gzip header is undone first.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Element, String> {
@@ -49,6 +53,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Element, String> {
     loop {
         match r.read_event().map_err(|e| e.to_string())? {
             Event::Start(e) => {
+                if stack.len() > MAX_DEPTH {
+                    return Err("XML nested too deeply".into());
+                }
                 stack.push(Element { name: e.name().as_ref().to_string(), attrs: attrs(&e)?, ..Element::default() });
             }
             Event::Empty(e) => {
@@ -95,6 +102,15 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Element, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_deep_nesting() {
+        let deep = |n: usize| format!("<tqsldata>{}{}</tqsldata>", "<a>".repeat(n), "</a>".repeat(n));
+        assert!(parse(deep(MAX_DEPTH - 1).as_bytes()).is_ok());
+        assert_eq!(parse(deep(MAX_DEPTH).as_bytes()).unwrap_err(), "XML nested too deeply");
+        // A million levels: refused at once, nothing deep is ever built.
+        assert!(parse(deep(1_000_000).as_bytes()).is_err());
+    }
 
     #[test]
     fn parses_nested_elements_and_entities() {

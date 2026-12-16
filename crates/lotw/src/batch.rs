@@ -51,16 +51,17 @@ impl Batch {
     }
 }
 
-/// Which location signs a contact: the one it was logged with, else the chosen one, else the
-/// only location for the contact's own call sign.
+/// Which location signs a contact: the one it was logged with, else the chosen one, else (when
+/// none is chosen) the only location for the contact's own call sign.
 pub fn choose_location<'a>(stations: &'a Stations, item: &Item, chosen: &str) -> Result<&'a StationLocation, String> {
     if let Some(name) = item.location.as_deref().filter(|n| !n.is_empty()) {
         return stations.get(name).ok_or_else(|| format!("The station location {name} is gone. Add it again in Settings › LoTW"));
     }
     if !chosen.is_empty() {
-        if let Some(l) = stations.get(chosen) {
-            return Ok(l);
-        }
+        // Never another location instead: it could be at another grid, county or park.
+        return stations
+            .get(chosen)
+            .ok_or_else(|| format!("Station location {chosen} isn't in QSO Studio. Import it from TQSL or choose another in Settings › LoTW"));
     }
     let call = item.record.get("station_callsign").map(|c| c.trim().to_uppercase()).unwrap_or_default();
     let mine: Vec<&StationLocation> = stations.list().iter().filter(|l| !call.is_empty() && l.call() == call).collect();
@@ -215,5 +216,12 @@ mod tests {
         let items = [Item { record: record("DL1ABC", "FN31"), location: None }];
         let b = sign(&Signing { cfg: &cfg, store: &store, stations: &stations, done: &done, chosen: "", now: now(), version: "0.2.0" }, &items);
         assert_eq!(b.results, [Disposition::Waiting(NO_LOCATION.into())]);
+        // A chosen location QSO Studio doesn't have (only in TQSL): wait, never use another.
+        let items = [Item { record: record("DL1ABC", "FN42"), location: None }];
+        let b = sign(&Signing { cfg: &cfg, store: &store, stations: &stations, done: &done, chosen: "Club", now: now(), version: "0.2.0" }, &items);
+        assert_eq!(
+            b.results,
+            [Disposition::Waiting("Station location Club isn't in QSO Studio. Import it from TQSL or choose another in Settings › LoTW".into())]
+        );
     }
 }
