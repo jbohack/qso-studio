@@ -92,22 +92,6 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Element, String> {
     Ok(stack.pop().unwrap_or_default())
 }
 
-/// Escapes text for an element's content or an attribute value.
-pub(crate) fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +104,5 @@ mod tests {
         assert_eq!(a.all("b").map(|b| b.text.as_str()).collect::<Vec<_>>(), ["K1ABC & W9XYZ", "two"]);
         assert_eq!(a.child("c").unwrap().attr("y"), Some("2"));
         assert!(parse(b"<a><b></a>").is_err());
-        assert_eq!(escape("a<b>&\"'"), "a&lt;b&gt;&amp;&quot;&apos;");
     }
 }

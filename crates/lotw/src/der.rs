@@ -1,4 +1,4 @@
-//! Just enough DER to read callsign certificates and write certificate requests. A general
+//! Just enough DER to read callsign certificates. A general
 //! X.509 library would reject some of what TQSL accepts, and we only need a few fields.
 
 #[derive(Debug, Clone, Copy)]
@@ -84,65 +84,21 @@ pub(crate) fn int_decimal(v: &[u8]) -> String {
     if s.is_empty() { "0".into() } else { s.into() }
 }
 
-// Writing.
-
-pub(crate) fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    let len = value.len();
-    if len < 0x80 {
-        out.push(len as u8);
-    } else {
-        let bytes: Vec<u8> = len.to_be_bytes().iter().copied().skip_while(|&b| b == 0).collect();
-        out.push(0x80 | bytes.len() as u8);
-        out.extend(bytes);
-    }
-    out.extend_from_slice(value);
-    out
-}
-
-pub(crate) fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
-    tlv(0x30, &parts.concat())
-}
-
-pub(crate) fn set(parts: &[Vec<u8>]) -> Vec<u8> {
-    tlv(0x31, &parts.concat())
-}
-
-pub(crate) fn oid(dotted: &str) -> Vec<u8> {
-    let nums: Vec<u64> = dotted.split('.').map(|n| n.parse().unwrap_or(0)).collect();
-    let mut v = Vec::new();
-    let mut push = |mut n: u64| {
-        let mut bytes = vec![(n & 0x7f) as u8];
-        n >>= 7;
-        while n > 0 {
-            bytes.push(0x80 | (n & 0x7f) as u8);
-            n >>= 7;
-        }
-        bytes.reverse();
-        v.extend(bytes);
-    };
-    push(nums[0] * 40 + nums.get(1).copied().unwrap_or(0));
-    for &n in nums.iter().skip(2) {
-        push(n);
-    }
-    tlv(0x06, &v)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn round_trips() {
-        let o = oid("1.3.6.1.4.1.12348.1.1");
+        let o = [0x06, 0x09, 0x2b, 0x06, 0x01, 0x04, 0x01, 0xe0, 0x3c, 0x01, 0x01, 0x00];
         let (t, rest) = read(&o).unwrap();
-        assert!(rest.is_empty());
+        assert_eq!(rest, [0x00]);
         assert_eq!(oid_text(t.value), "1.3.6.1.4.1.12348.1.1");
         assert_eq!(int_decimal(&[0x10, 0x92]), "4242");
         assert_eq!(int_decimal(&[0x00]), "0");
         assert_eq!(int_decimal(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0]), "18446744073709551616");
-        let long = tlv(0x04, &[7u8; 300]);
-        assert_eq!(&long[..4], &[0x04, 0x82, 0x01, 0x2c]);
+        let mut long = vec![0x04, 0x82, 0x01, 0x2c];
+        long.extend([7u8; 300]);
         assert_eq!(read(&long).unwrap().0.value.len(), 300);
         assert!(read(&[0x30, 0x05, 0x00]).is_err());
     }
