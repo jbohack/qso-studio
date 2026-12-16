@@ -760,6 +760,18 @@ fn open_input(
     Ok((stream, rate, chans as u16))
 }
 
+/// How long before its callback a buffer was captured. A backend that reports nonsense here (a
+/// timestamp from another clock) would shift a whole period's audio against the UTC grid and
+/// make every decode in it fail, so a delay no real input has counts as none: the ring then
+/// follows the callback's own time.
+fn capture_delay(secs: f64) -> f64 {
+    if secs.is_finite() && (0.0..=0.5).contains(&secs) {
+        secs
+    } else {
+        0.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_input<T>(
     shared: &Arc<Shared>,
@@ -786,7 +798,7 @@ where
             }
             // When the first sample was captured, in UTC.
             let ts = info.timestamp();
-            let delay = ts.callback.duration_since(ts.capture).as_secs_f64();
+            let delay = capture_delay(ts.callback.duration_since(ts.capture).as_secs_f64());
             let first_utc = qso_common::now() - delay;
             let frames = data.len() / chans;
             let mono: Vec<f32> = (0..frames).map(|i| data[i * chans + ch].to_sample::<f32>()).collect();
@@ -833,6 +845,16 @@ mod tests {
         assert!(!rx.period_samples(t, 13000).1);
         rx.inject(12_000, t + 1.0, &[0.0; 12000]);
         assert!(!rx.period_samples(t + 1.1, 9000).1);
+    }
+
+    #[test]
+    fn implausible_capture_delays_are_ignored() {
+        assert_eq!(capture_delay(0.0), 0.0);
+        assert_eq!(capture_delay(0.021), 0.021);
+        assert_eq!(capture_delay(0.5), 0.5);
+        assert_eq!(capture_delay(3_600.0), 0.0);
+        assert_eq!(capture_delay(f64::NAN), 0.0);
+        assert_eq!(capture_delay(-1.0), 0.0);
     }
 
     #[test]
