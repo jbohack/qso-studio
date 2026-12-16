@@ -28,7 +28,7 @@ pub struct WsjtxSettings {
     pub network_port: String,
     /// For settings read from WSJT-X.ini: the keys it really had, with usable values. `None` (a
     /// value built in code) means every field counts. See `has`.
-    present: Option<std::collections::BTreeSet<&'static str>>,
+    pub present: Option<std::collections::BTreeSet<&'static str>>,
 }
 
 impl Default for WsjtxSettings {
