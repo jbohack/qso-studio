@@ -87,7 +87,8 @@ pub fn parse(buf: &[u8], name: &str) -> Option<Reply> {
     let text = String::from_utf8_lossy(buf);
     let head = format!("{name}:");
     // Every piece but the last ended with '\n'; the last is a line still arriving.
-    let whole: Vec<&str> = text.split('\n').collect();
+    // A rigctld on Windows may end its lines with "\r\n".
+    let whole: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let whole = &whole[..whole.len() - 1];
     let start = whole.iter().position(|l| *l == head || l.starts_with(&format!("{head} ")))?;
     let mut body = Vec::new();
@@ -168,6 +169,9 @@ impl Protocol for Hamlib {
     fn read_freq(&self, p: &mut dyn Port) -> Option<u64> {
         let r = run(p, "get_freq", "")?;
         let hz = value(&r, "Frequency")?.parse::<f64>().ok()?.round() as u64;
+        if hz == 0 {
+            return None; // a radio that's off or not answering, not a dial at 0 Hz
+        }
         self.last_hz.store(hz, Ordering::Relaxed);
         Some(hz)
     }
@@ -477,7 +481,13 @@ pub fn start(model: u32, port: &str, baud: u32, ptt: Option<&PttLine>) -> Result
         cmd.args(["-P", l.line, "-p", &crate::ports::open_path(&l.port)]);
     }
     let log = std::env::temp_dir().join(format!("qso-studio-rigctld-{}.log", std::process::id()));
-    let err = std::fs::File::create(&log).map_err(|e| format!("Couldn't start rigctld ({e})"))?;
+    // In a folder every user can write (/tmp): never open through a link someone left there.
+    let _ = std::fs::remove_file(&log);
+    let err = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&log)
+        .map_err(|e| format!("Couldn't start rigctld ({e})"))?;
     quiet(&mut cmd).stdout(Stdio::null()).stderr(err);
     die_with_us(&mut cmd);
     let child = cmd.spawn().map_err(|e| format!("Couldn't start {} ({e})", exe.display()))?;
@@ -599,6 +609,7 @@ mod tests {
         assert_eq!(parse(b"get_freq:\nFrequency: 7074000\n", "get_freq"), None);
         assert_eq!(parse(b"get_level: SWR\nRPRT -11\n", "get_level"), Some(Reply::Err(-11)));
         assert_eq!(parse(b"set_ptt: 1\nRPRT 0\n", "get_freq"), None);
+        assert_eq!(parse(b"get_freq:\r\nFrequency: 7074000\r\nRPRT 0\r\n", "get_freq"), Some(Reply::Ok(vec!["Frequency: 7074000".into()])));
     }
 
     #[test]
@@ -699,6 +710,12 @@ mod tests {
         assert!(!h.confirm_unkey(&mut p));
         let mut p = flaky(vec![], "");
         assert!(!h.confirm_unkey(&mut p));
+    }
+
+    #[test]
+    fn a_dial_of_zero_is_no_answer() {
+        let mut p = Scripted::new(|_| b"get_freq:\nFrequency: 0\nRPRT 0\n".to_vec());
+        assert_eq!(Hamlib::new("Dummy").read_freq(&mut p), None);
     }
 
     #[test]

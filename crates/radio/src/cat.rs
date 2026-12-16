@@ -33,6 +33,10 @@ pub fn model(id: &str) -> String {
         "ID0310;" => "FT-950",
         "ID0241;" => "FT-450",
         "ID0244;" => "FT-450D",
+        "ID0251;" => "FT-2000",
+        "ID0252;" => "FT-2000D",
+        "ID0101;" | "ID0102;" | "ID0103;" => "FTdx9000",
+        "ID0840;" => "FTX-1",
         _ => {
             let inner = id.get(2..id.len().saturating_sub(1).max(2)).unwrap_or("");
             return format!("Yaesu {inner}");
@@ -132,6 +136,10 @@ mod tests {
         assert_eq!(model("ID0310;"), "FT-950");
         assert_eq!(model("ID0241;"), "FT-450");
         assert_eq!(model("ID0244;"), "FT-450D");
+        assert_eq!(model("ID0251;"), "FT-2000");
+        assert_eq!(model("ID0252;"), "FT-2000D");
+        assert_eq!(model("ID0102;"), "FTdx9000");
+        assert_eq!(model("ID0840;"), "FTX-1");
         assert_eq!(model("ID0999;"), "Yaesu 0999");
         assert_eq!(model(""), "Yaesu ");
         assert_eq!(model("I"), "Yaesu ");
