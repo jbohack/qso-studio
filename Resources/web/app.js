@@ -4601,7 +4601,8 @@ function lotwSection(d, ctx) {
       h("button", { class: "btn small", "data-lotw-focus": "import-tq6", disabled: off, "aria-expanded": String(lotwUi.panel === "tq6"), onclick: () => lotwUi.panel === "tq6" ? lotwClose("import-tq6") : lotwOpen("tq6", "pick-file") }, "Load .tq6")),
     lotwUi.panel === "p12" || lotwUi.panel === "tq6" ? lotwImportPanel(lotwUi.panel) : null,
     ...(certs.length ? certs.map((c) => lotwCertItem(c, can))
-      : [h("div", { class: "empty lotw-empty", text: "No certificates yet. Import your callsign certificate from TQSL, or from a .p12 backup." })]),
+      : [h("div", { class: "empty lotw-empty", text: w.tqslFolder ? "No certificates yet. Import your callsign certificate from TQSL, or from a .p12 backup."
+        : "No certificates yet. Import your callsign certificate from a .p12 backup." })]),
     ...pending.map((p) => h("div", { class: "set-note", text: `Waiting for ARRL's certificate for ${p.call} (requested ${p.created}). When you have the .tq6 file, choose Load .tq6.` })),
     h("div", { class: "set-note", text: w.tqslFolder ? "To request or renew a certificate, use TQSL, then choose Import from TQSL here."
       : "To request or renew a certificate, use TQSL, then back it up as a .p12 file and choose Import .p12 here." }),
