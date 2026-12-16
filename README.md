@@ -10,7 +10,7 @@ contacts in ADIF and can upload them to Logbook of the World (LoTW).
 [Getting started](#getting-started) · [Radios](#radios) · [Operating](#operating) ·
 [Phone and tablet](#phone-and-tablet) · [FAQ](#faq) · [Support](#support)
 
-[![Windows CI](https://github.com/jbohack/qso-studio/actions/workflows/windows-ci.yml/badge.svg)](https://github.com/jbohack/qso-studio/actions/workflows/windows-ci.yml)
+[![CI](https://github.com/jbohack/qso-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/jbohack/qso-studio/actions/workflows/ci.yml)
 [![License GPL v3 or later](https://img.shields.io/badge/license-GPLv3%2B-blue)](LICENSE)
 
 ![QSO Studio Dashboard showing a simulated FT4 contact, live map, waterfall and ranked CQs](docs/dashboard.png)
@@ -1018,13 +1018,19 @@ the app if it was running.
 
 ### Testing
 
-[GitHub Actions](.github/workflows/ci.yml) runs the first three checks on Linux, macOS and Windows
-for pull requests and pushes to `main`. Use stable Rust with Clippy and a C compiler.
+[GitHub Actions](.github/workflows/ci.yml) runs workspace tests and a headless build on
+Linux, macOS and Windows for pull requests and pushes to `main`. Linux also runs Clippy
+and Windows checks the C decoder against a WAV recording. Changes limited to `README.md`
+and `docs/` skip CI. New updates cancel older runs for the same PR or branch.
+
+Use stable Rust with Clippy and a C compiler. The `ci` profile keeps release optimizations
+for DSP, disables LTO and uses parallel code generation. To reproduce release checks,
+replace `--profile ci` with `--release` in the first three commands.
 
 ```sh
-cargo test --locked --workspace --release
-cargo clippy --locked --workspace --release --all-targets -- -D warnings
-cargo build --locked --release -p qso-studio --no-default-features
+cargo test --locked --workspace --profile ci
+cargo clippy --locked --workspace --profile ci --all-targets -- -D warnings
+cargo build --locked --profile ci -p qso-studio --no-default-features
 
 # Compare verified log updates to complete rebuilds on disposable logs
 cargo test --locked --release -p qso-station --lib log_view_latency -- --ignored --nocapture
@@ -1185,8 +1191,6 @@ data=$(mktemp -d) &&
   app). With `QSOSTUDIO_WEB_DIR=$PWD/Resources/web`, the app serves the files from there, so a
   page reload picks up edits. The data comes from `/api/<name>` (`crates/station/src/api.rs`).
   See the [interface guide](docs/ui-design.md) for shared controls, labels and layout checks.
-- **Windows CI** runs the release tests, Clippy, a headless build and a C decoder recording
-  check on branch pushes and pull requests.
 - **Releases** run through `.github/workflows/build.yml` on version tags. The workflow tests
   and packages Windows (ZIP and installer), macOS and Linux (x86-64 and ARM64), then publishes
   a GitHub Release. To release, set `version` in Cargo.toml, commit, then

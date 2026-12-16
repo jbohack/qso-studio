@@ -2,8 +2,10 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore: [README.md, 'docs/**']
   push:
     branches: [main]
+    paths-ignore: [README.md, 'docs/**']
 
 permissions:
   contents: read
@@ -18,6 +20,7 @@ env:
 jobs:
   check:
     name: Check (${{ matrix.os }})
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -31,14 +34,44 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          # PRs can restore the main cache. Avoid uploading a separate cache per PR.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Linux libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libasound2-dev libudev-dev libwebkit2gtk-4.1-dev libgtk-3-dev
       - name: Test
-        run: cargo test --locked --workspace --release
+        run: cargo test --locked --workspace --profile ci
       - name: Clippy
-        run: cargo clippy --locked --workspace --release --all-targets -- -D warnings
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --workspace --profile ci --all-targets -- -D warnings
       - name: Headless build (no window)
-        run: cargo build --locked --release -p qso-studio --no-default-features
+        run: cargo build --locked --profile ci -p qso-studio --no-default-features
+      - name: Decode a WAV recording with the C test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ftx = 'Sources/FTX'
+          $sources = Get-ChildItem $ftx, "$ftx/ft8", "$ftx/fft", "$ftx/common" -Filter '*.c' -File |
+            Select-Object -ExpandProperty FullName
+          $engineTest = Join-Path $env:RUNNER_TEMP 'qso-engine-test.exe'
+          gcc -O3 -ffast-math -I $ftx Tests/engine_test.c @sources -lm -o $engineTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:VERBOSE = '1'
+          $decodes = & $engineTest 'Tests/wav/191111_110115.wav'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Match the original decoded message without exposing contacts in CI logs.
+          $expected = '4483173D571861A9E098F8C16CB4036DC70FCA897405A7E2FD3C9847B45FBDFB'
+          foreach ($line in $decodes) {
+            $fields = $line.Trim() -split '\s+', 4
+            if ($fields.Count -ne 4) { continue }
+            $bytes = [Text.Encoding]::UTF8.GetBytes($fields[3])
+            if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -eq $expected) {
+              exit 0
+            }
+          }
+          throw 'Expected decoder regression message was missing'
