@@ -107,12 +107,18 @@ impl Raw {
 
 type PassSender = SyncSender<(Instant, Vec<Raw>)>;
 
-fn raw_rows(rows: &[ffi::qs_decode_t], frequency_scale: f32) -> Vec<Raw> {
+/// What a Deep progress callback needs: where to send each pass, and the DT correction.
+struct PassContext<'a> {
+    sender: &'a PassSender,
+    dt_offset: f64,
+}
+
+fn raw_rows(rows: &[ffi::qs_decode_t], frequency_scale: f32, dt_offset: f64) -> Vec<Raw> {
     rows.iter()
         .map(|r| Raw {
             text: trim_ws(&text_of(&r.text)).to_string(),
             freq: (r.freq_hz * frequency_scale).round() as i32,
-            dt: r.dt as f64,
+            dt: r.dt as f64 + dt_offset,
             snr: r.snr,
             ap: r.ap,
         })
@@ -124,15 +130,16 @@ unsafe extern "C" fn report_pass(
     rows: *const ffi::qs_decode_t,
     count: c_int,
 ) {
-    // SAFETY: decode_native lends its sender to this synchronous callback.
+    // SAFETY: decode_native lends its pass context to this synchronous callback.
     // The C decoder has joined all measurement workers and passes a nonempty
     // slice of the output array. Copy it before C resumes the search.
-    let sender = unsafe { &*context.cast::<PassSender>() };
+    let pass = unsafe { &*context.cast::<PassContext>() };
     let batch = raw_rows(
         unsafe { std::slice::from_raw_parts(rows, count as usize) },
         1.0,
+        pass.dt_offset,
     );
-    let _ = sender.try_send((Instant::now(), batch));
+    let _ = pass.sender.try_send((Instant::now(), batch));
 }
 
 /// Trims whitespace at both ends: spaces and tabs (not line breaks).
@@ -262,6 +269,10 @@ impl FtxDecoder {
 
 pub(crate) struct NativeDecoder {
     ptr: *mut ffi::qs_decoder_t,
+    /// Added to the engine's DT, which counts from the start of the whole waveform. WSJT-X
+    /// counts FT4 DT from the first Costas symbol, one ramp symbol later (ft4_decode.f90:
+    /// `xdt=ibest/666.67 - 0.5` over the sync and data symbols only).
+    dt_offset: f64,
 }
 
 // SAFETY: see the type's documentation: the C decoder has no thread affinity, and every call that
@@ -273,7 +284,12 @@ impl NativeDecoder {
         // SAFETY: plain constructor; returns NULL only when out of memory.
         let ptr = unsafe { ffi::qs_decoder_new(tone_protocol(mode), min_hz, max_hz) };
         assert!(!ptr.is_null(), "qs_decoder_new: out of memory");
-        Self { ptr }
+        // FT2 converts its half-rate DT itself (Ft2Decoder::decode).
+        let dt_offset = match mode {
+            FtxMode::Ft4 => FtxMode::TX_START - mode.tx_start(),
+            FtxMode::Ft8 | FtxMode::Ft2 => 0.0,
+        };
+        Self { ptr, dt_offset }
     }
 
     /// A-priori hints for replies to this station and the current contact.
@@ -309,11 +325,12 @@ impl NativeDecoder {
     ) -> Vec<Raw> {
         let mut out = vec![ffi::qs_decode_t::default(); 200];
         let n = samples.len().min(i32::MAX as usize) as i32;
+        let pass = passes.map(|sender| PassContext { sender, dt_offset: self.dt_offset });
         // SAFETY: valid decoder; `samples` has `n` floats and `out` has room for `out.len()`.
-        // The sender outlives every synchronous callback and is only read via context.
+        // The pass context outlives every synchronous callback and is only read via context.
         let k = unsafe {
             let capacity = out.len() as i32;
-            if let Some(sender) = passes {
+            if let Some(pass) = &pass {
                 ffi::qs_decode_with_progress(
                     self.ptr,
                     samples.as_ptr(),
@@ -322,7 +339,7 @@ impl NativeDecoder {
                     out.as_mut_ptr(),
                     capacity,
                     report_pass,
-                    std::ptr::from_ref(sender).cast_mut().cast(),
+                    std::ptr::from_ref(pass).cast_mut().cast(),
                 )
             } else {
                 ffi::qs_decode(
@@ -335,7 +352,7 @@ impl NativeDecoder {
                 )
             }
         };
-        raw_rows(&out[..k.max(0) as usize], frequency_scale)
+        raw_rows(&out[..k.max(0) as usize], frequency_scale, self.dt_offset)
     }
 }
 
