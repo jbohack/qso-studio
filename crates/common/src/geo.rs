@@ -89,6 +89,8 @@ impl Geo {
     /// A GridTracker-style path: the great circle from a to b, bowed toward the pole so it reads
     /// as an arc on the map.
     pub fn arc(a: Coord, b: Coord, bow: f64, steps: usize) -> Vec<Coord> {
+        // Zero steps would divide 0 by 0 below and give NaN points.
+        let steps = steps.max(1);
         let r = std::f64::consts::PI / 180.0;
         let vec = |c: Coord| ((c.lat * r).cos() * (c.lon * r).cos(), (c.lat * r).cos() * (c.lon * r).sin(), (c.lat * r).sin());
         let p = vec(a);
@@ -166,5 +168,8 @@ mod tests {
         assert_eq!(Geo::compass(359.0), "N");
         assert_eq!(Geo::compass(-90.0), "W");
         assert_eq!(Geo::arc(c, d, 0.16, 64).len(), 65);
+        let zero_steps = Geo::arc(c, Maidenhead::coordinate("DM79").unwrap(), 0.16, 0);
+        assert_eq!(zero_steps.len(), 2);
+        assert!(zero_steps.iter().all(|p| p.lat.is_finite() && p.lon.is_finite()));
     }
 }

@@ -80,6 +80,9 @@ pub struct PskReporter {
 }
 
 pub const INTERVAL: f64 = 300.0;
+/// After PSK Reporter says it is busy or limiting us, wait this long (in addition to INTERVAL)
+/// before asking again, so retries don't keep us throttled.
+const BUSY_BACKOFF: f64 = 600.0;
 pub const KEEP: f64 = 24.0 * 3600.0;
 const FIRST_WINDOW: i64 = 6 * 3600;
 const QUERY_URL: &str = "https://retrieve.pskreporter.info/query";
@@ -256,6 +259,7 @@ impl PskReporter {
                 }
                 Err(HttpError::Status(429 | 503)) => {
                     st.snap.error = Some("PSK Reporter is busy".into());
+                    st.last_attempt = qso_common::now() + BUSY_BACKOFF;
                 }
                 Err(_) => {
                     st.snap.error = Some("Couldn't reach PSK Reporter".into());
@@ -819,6 +823,22 @@ mod tests {
         assert!(received.recv_timeout(Duration::from_secs(2)).unwrap().contains("senderCallsign=K1ABC"));
         reporter.refresh();
         assert!(received.recv_timeout(Duration::from_millis(50)).is_err());
+    }
+
+    #[test]
+    fn busy_answer_backs_off_longer_than_the_normal_interval() {
+        let fetcher: Fetcher = Arc::new(|_: &str| Err(HttpError::Status(429)));
+        let p = Arc::new(PskReporter::with_fetcher(cty(), fetcher));
+        p.set_context(Arc::new(|| PskContext { call: "K1ABC".into(), grid: "FN42".into(), active: true, background_paused: false }));
+        p.tick();
+        for _ in 0..100 {
+            if p.snapshot().error.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(p.snapshot().error.as_deref(), Some("PSK Reporter is busy"));
+        assert!(p.next_fetch() > qso_common::now() + INTERVAL + BUSY_BACKOFF - 5.0);
     }
 
     #[test]

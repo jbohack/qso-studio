@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::time::Duration;
 
-/// The User-Agent of every request: the app's name, nothing about the user.
-pub const USER_AGENT: &str = "QSO Studio";
+/// The User-Agent of every request: the app's name and version, nothing about the user. Services
+/// such as Nominatim ask for an identifiable client, and a version lets them tell releases apart.
+pub const USER_AGENT: &str = concat!("QSO Studio/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HttpError {
@@ -245,5 +246,6 @@ mod tests {
         assert_eq!(start_of_utc_day(1_714_571_100.0), 1_714_521_600.0);
         assert_eq!(prefix("ABCDEFGH", 6), "ABCDEF");
         assert_eq!(prefix("AB", 6), "AB");
+        assert!(USER_AGENT.starts_with("QSO Studio/") && !USER_AGENT.contains('@'));
     }
 }

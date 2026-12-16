@@ -60,7 +60,9 @@ pub fn append(fields: &[(&str, String)], path: &Path) -> bool {
             }
         }
         f.write_all(record(fields).as_bytes())?;
-        f.flush()
+        f.flush()?;
+        // A QSO is worth the extra wait: make sure it is on disk if the power or the app dies next.
+        f.sync_data()
     };
     go().is_ok()
 }

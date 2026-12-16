@@ -266,11 +266,15 @@ impl Settings {
         if !w.audio_out.is_empty() {
             self.audio_out = w.audio_out.clone();
         }
-        self.in_right = w.in_right;
+        if w.has("in_right") {
+            self.in_right = w.in_right;
+        }
         if !w.serial_port.is_empty() {
             self.serial_port = w.serial_port.clone();
         }
-        self.baud = w.baud;
+        if w.has("baud") {
+            self.baud = w.baud;
+        }
         // The radio as WSJT-X has it; one QSO Studio can't reach (DX Lab, HRD, OmniRig) is left as it was.
         if let Some((kind, model)) = qso_radio::rig::for_wsjtx_rig(&w.rig) {
             self.rig_type = kind;
@@ -279,14 +283,27 @@ impl Settings {
                 self.rig_address = w.network_port.clone();
             }
         }
-        if let Some(m) = PttMethod::from_name(&w.ptt_method) {
-            self.ptt_method = m;
+        if w.has("ptt_method") {
+            if let Some(m) = PttMethod::from_name(&w.ptt_method) {
+                self.ptt_method = m;
+            }
+        }
+        if w.has("ptt_port") {
             self.ptt_port = w.ptt_port.clone();
         }
-        self.tx_freq = w.tx_freq;
-        self.attenuation = w.out_attenuation;
-        self.tx_delay = w.tx_delay;
-        self.tx_first = w.tx_first;
+        // Only what WSJT-X.ini really had: a missing key must not reset the operator's own value.
+        if w.has("tx_freq") {
+            self.tx_freq = w.tx_freq;
+        }
+        if w.has("attenuation") {
+            self.attenuation = w.out_attenuation;
+        }
+        if w.has("tx_delay") {
+            self.tx_delay = w.tx_delay;
+        }
+        if w.has("tx_first") {
+            self.tx_first = w.tx_first;
+        }
         kept
     }
 
@@ -494,5 +511,24 @@ mod tests {
         w.rig = "DX Lab Suite Commander".into();
         s.apply_wsjtx(&w);
         assert_eq!(s.rig_type, RigKind::Icom);
+    }
+
+    #[test]
+    fn wsjtx_import_keeps_values_its_ini_lacks() {
+        let mut s = Settings::default();
+        (s.baud, s.tx_delay, s.tx_freq) = (9_600, 0.35, 1_800);
+        (s.ptt_method, s.ptt_port) = (PttMethod::Dtr, "COM10".into());
+        (s.in_right, s.tx_first) = (true, true);
+        let w = WsjtxSettings::parse("[Configuration]\nMyCall=K1ABC\nCATSerialRate=0\nTxFirst=unknown\nAudioInputChannel=unknown\n").unwrap();
+        s.apply_wsjtx(&w);
+        assert_eq!((s.baud, s.tx_delay, s.tx_freq), (9_600, 0.35, 1_800));
+        assert_eq!((s.ptt_method, s.ptt_port.as_str()), (PttMethod::Dtr, "COM10"));
+        assert!(s.in_right && s.tx_first);
+
+        let w = WsjtxSettings::parse("[Configuration]\nMyCall=K1ABC\nCATSerialRate=4800\nTxFreq=1000\nTxFirst=false\nAudioInputChannel=Left\nPTTMethod=PTT_method_CAT\nPTTport=CAT\n").unwrap();
+        s.apply_wsjtx(&w);
+        assert_eq!((s.baud, s.tx_delay, s.tx_freq), (4_800, 0.35, 1_000));
+        assert_eq!((s.ptt_method, s.ptt_port.as_str()), (PttMethod::Cat, ""));
+        assert!(!s.in_right && !s.tx_first);
     }
 }
