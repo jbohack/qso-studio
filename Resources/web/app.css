@@ -152,7 +152,11 @@ a.btn.danger-outline { color: var(--danger); }
 .seg button { border: 0; background: none; border-radius: 7px; padding: 6px 12px; font-size: 14px; font-weight: 500; min-height: calc(var(--compact) - 4px); white-space: nowrap; }
 .seg button.on { background: var(--segOn); box-shadow: 0 1px 3px rgba(0, 0, 0, .15); font-weight: 600; }
 .seg-full { display: flex; width: 100%; margin-bottom: 8px; }
-.seg-full button { flex: 1 1 0; min-width: 0; padding-inline: 6px; }
+.seg-full button { flex: 1; }
+/* Three long labels on a 320 px phone: let these share the width below their natural size. Other
+   segmented controls keep buttons at least as wide as their labels, so the selected pill's
+   rounded edge never cuts through the text. */
+.prop-views button { min-width: 0; padding-inline: 6px; }
 .seg-small button { padding: 3px 8px; font-size: 12px; }
 
 .select { border: 0; border-radius: var(--control-radius); background: var(--seg); padding: 7px 10px; min-height: var(--control); font-size: var(--control-font); font-weight: 500; }
