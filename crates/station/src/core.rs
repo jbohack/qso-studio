@@ -46,6 +46,8 @@ pub const TUNE_LIMIT: f64 = 120.0;
 pub const PTT_LEAD: f64 = 0.4;
 /// Time to hand a new waveform to the audio output before it plays.
 const HANDOFF: f64 = 0.05;
+/// While operating, how long a decode waits for the period's last audio to arrive.
+const OPERATING_AUDIO_WAIT: f64 = 0.1;
 
 /// How much of the start of a message sent in `slot` is cut when it's scheduled at `now`, with
 /// the radio keyed `lead` seconds before the audio (negative: time to spare).
@@ -1656,9 +1658,12 @@ impl Inner {
             self.log(format!("Automation stopped: {p}"));
         }
         // Decode (or account for our own transmission) once per period.
-        // Wait briefly for the last audio callback while idle or before an FT2 decode.
+        // Wait briefly for the last audio callback, as WSJT-X decodes once the period's samples
+        // have arrived (mainwindow.cpp dataSink, at m_hsymStop). Without them the period counts
+        // as missing audio and gets no Deep pass. While operating, wait less to reply on time.
         // FT2 rejects partial capture and still has a separate deadline to reply.
-        let awaiting_audio = (!self.running || self.super_hound.is_some() || m == FtxMode::Ft2) && !simulate() && into >= m.decode_at() && into < m.decode_at() + 0.2
+        let wait = if self.running && self.super_hound.is_none() && m != FtxMode::Ft2 { OPERATING_AUDIO_WAIT } else { 0.2 };
+        let awaiting_audio = !simulate() && into >= m.decode_at() && into < m.decode_at() + wait
             && self.rx.newest_time() < m.start_of_slot(slot) + m.decode_at();
         if into >= m.decode_at() && !awaiting_audio && !self.processed.contains(&slot) {
             self.processed.insert(slot);
@@ -6109,6 +6114,9 @@ mod tests {
             assert!(tx_cut(m, 1, decided, PTT_LEAD) <= 0.0, "{m}: {}", tx_cut(m, 1, decided, PTT_LEAD));
             // With the longest Tx delay, at most a fraction of the first symbol is cut.
             assert!(tx_cut(m, 1, decided, 0.5) <= 0.05 + 1e-9, "{m}");
+            // Waiting the longest for the last audio cuts at most a symbol of FT8 and less of FT4.
+            let late = decided + OPERATING_AUDIO_WAIT;
+            assert!(tx_cut(m, 1, late, 0.5) <= 0.16, "{m}: {}", tx_cut(m, 1, late, 0.5));
             // A whole FT8 or FT4 frame fits a period with the radio keyed before it.
             assert!(m.tx_start() - PTT_LEAD >= 0.0 && m.tx_start() + m.tx_duration() < m.period());
         }
