@@ -35,6 +35,8 @@ fn outputs_for_settings() -> Vec<DeviceInfo> {
 #[derive(Default)]
 struct Devices {
     ports: Vec<Value>,
+    /// The same ports with their other names, to show a saved port under the name it's listed by.
+    port_infos: Vec<qso_radio::ports::PortInfo>,
     inputs: Vec<Value>,
     outputs: Vec<DeviceInfo>,
     hamlib_found: bool,
@@ -58,8 +60,10 @@ impl Devices {
             Vec::new()
         };
         let hamlib_port = (hamlib_found && kind == RigKind::Hamlib && model > 0).then(|| (model, hamlib::port_type(model)));
+        let port_infos = qso_radio::ports::port_infos();
         Devices {
-            ports: qso_radio::ports::port_infos().into_iter().map(|p| json!({"id": p.name, "label": p.label})).collect(),
+            ports: port_infos.iter().map(|p| json!({"id": p.name, "label": p.label})).collect(),
+            port_infos,
             inputs: AudioDevices::inputs().into_iter().map(|n| json!({"id": n, "label": n})).collect(),
             outputs: outputs_for_settings(),
             hamlib_found,
@@ -878,12 +882,12 @@ impl Inner {
         json!({
             "connected": self.radio_connected(), "text": text,
             "kind": kind.name(), "fx4cr": self.fx4cr_profile(), "kinds": RIG_TYPES.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(),
-            "serial": serial, "port": self.s.serial_port, "baud": self.s.baud, "bauds": BAUDS, "ports": ports, "portHint": port_hint(),
+            "serial": serial, "port": shown_port(&self.s.serial_port, &found.port_infos), "baud": self.s.baud, "bauds": BAUDS, "ports": ports, "portHint": port_hint(),
             "civ": self.s.civ_address,
             "hamlibFound": kind.is_hamlib() && found.hamlib_found, "hamlibModel": if self.s.hamlib_model == 0 { String::new() } else { self.s.hamlib_model.to_string() }, "hamlibModels": if kind == RigKind::Hamlib { found.hamlib_models.as_slice() } else { &[] },
             "address": address, "rigAddress": self.s.rig_address,
             "addressHint": if kind == RigKind::Rigctld { "127.0.0.1:4532" } else { "127.0.0.1:12345" },
-            "ptt": self.s.ptt_method.name(), "pttPort": self.s.ptt_port,
+            "ptt": self.s.ptt_method.name(), "pttPort": shown_port(&self.s.ptt_port, &found.port_infos),
             "canConnect": self.radio_reachable() && !self.wsjtx_running, "connectAtLaunch": self.s.connect_at_launch,
             "swrLimit": self.s.swr_limit,
         })
@@ -1541,6 +1545,14 @@ fn port_hint() -> &'static str {
     }
 }
 
+/// A saved port as Settings lists it: WSJT-X's (and older QSO Studio's) /dev/ttyUSB0 is the same
+/// port as the /dev/serial/by-id name Linux lists, and \\.\com5 the same as COM5. Shown under the
+/// listed name so it isn't offered as "(not found)"; the saved setting is unchanged, and opens the
+/// same device either way. A port that isn't there keeps its own name.
+fn shown_port(saved: &str, ports: &[qso_radio::ports::PortInfo]) -> String {
+    qso_radio::ports::match_port(saved, ports).unwrap_or_else(|| saved.to_string())
+}
+
 /// Serial speeds offered.
 const BAUDS: [u32; 8] = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
 
@@ -1555,3 +1567,27 @@ const RIG_TYPES: [(&str, &str); 8] = [
     ("hamlib", "Another radio (Hamlib, as WSJT-X)"),
     ("rigctld", "Hamlib rigctld already running"),
 ];
+
+#[cfg(test)]
+mod shown_port_tests {
+    use super::shown_port;
+    use qso_radio::ports::PortInfo;
+
+    #[test]
+    fn a_saved_tty_name_is_shown_under_its_listed_by_id_name() {
+        let by_id = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0";
+        let ports = [PortInfo {
+            name: by_id.into(),
+            label: "ttyUSB0 · USB Serial".into(),
+            usb: None,
+            role: None,
+            aliases: vec!["/dev/ttyUSB0".into()],
+        }];
+        assert_eq!(shown_port("/dev/ttyUSB0", &ports), by_id);
+        assert_eq!(shown_port("ttyUSB0", &ports), by_id);
+        assert_eq!(shown_port(by_id, &ports), by_id);
+        // Not plugged in, or nothing saved: left as it is.
+        assert_eq!(shown_port("/dev/ttyUSB9", &ports), "/dev/ttyUSB9");
+        assert_eq!(shown_port("", &ports), "");
+    }
+}
