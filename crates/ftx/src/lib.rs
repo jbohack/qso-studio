@@ -18,7 +18,7 @@ pub use engine::{
     TxKind, TxPlan,
 };
 pub use fast::{Ft2Decoder, Ft2Encoder};
-pub use ftx::{Decode, FtxDecoder, FtxEncoder, Raw};
+pub use ftx::{Decode, EarlyDecoder, FtxDecoder, FtxEncoder, Raw};
 pub use jt9::{JT9Context, JT9Decoder};
 pub use jtdx::JtdxDecoder;
 pub use qso_common::FtxMode;
