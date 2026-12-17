@@ -725,8 +725,8 @@ fn open_output(shared: &Arc<Shared>, device: &str) -> Result<cpal::Stream, Strin
         cpal::SampleFormat::U64 => build!(u64),
         _ => return Err(format!("“{device}” has no output format")),
     }
-    .map_err(|e| format!("Couldn't start audio output: {e}"))?;
-    stream.play().map_err(|e| format!("Couldn't start audio output: {e}"))?;
+    .map_err(|e| start_error(&info.name, e))?;
+    stream.play().map_err(|e| start_error(&info.name, e))?;
     let mut d = lock(&shared.data);
     d.open = true;
     d.device_name = device.to_string();
@@ -736,6 +736,15 @@ fn open_output(shared: &Arc<Shared>, device: &str) -> Result<cpal::Stream, Strin
     d.opened_at = Some(Instant::now());
     d.last_error = None;
     Ok(stream)
+}
+
+/// Why the output didn't start; a busy device says what usually holds it.
+fn start_error(name: &str, e: cpal::Error) -> String {
+    if e.kind() == cpal::ErrorKind::DeviceBusy {
+        crate::devices::busy_message(name, false)
+    } else {
+        format!("Couldn't start audio output: {e}")
+    }
 }
 
 fn build_output<T>(shared: &Arc<Shared>, dev: &cpal::Device, cfg: cpal::StreamConfig, gen: u64) -> Result<cpal::Stream, cpal::Error>

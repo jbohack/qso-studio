@@ -12,6 +12,11 @@
 //!   what a friendly name like "USB Audio CODEC" or a PulseAudio/PipeWire source name
 //!   ("alsa_input.usb-Burr-Brown_from_TI_USB_Audio_CODEC-00.analog-stereo") is matched against.
 //!
+//! - Linux (sound server): PulseAudio's, or PipeWire's through pipewire-pulse, sinks and sources
+//!   by their own names ("alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback"),
+//!   listed after ALSA's. WSJT-X saves these names on most Linux desktops; opened through the server,
+//!   they work while the server holds the card, which its ALSA PCMs then don't ("device busy").
+//!
 //! Listing devices never opens a stream.
 
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -301,14 +306,14 @@ impl AudioDevices {
 
     /// The name of the system's default output (where system sounds play).
     pub fn default_output_name() -> Option<String> {
-        let host = cpal::default_host();
+        let host = system_host();
         let d = host.default_output_device()?;
         Some(info_for(&host, &d, true).name)
     }
 
     /// The name of the system's default input.
     pub fn default_input_name() -> Option<String> {
-        let host = cpal::default_host();
+        let host = system_host();
         let d = host.default_input_device()?;
         Some(info_for(&host, &d, true).name)
     }
@@ -340,18 +345,63 @@ impl AudioDevices {
 
     /// The cpal device for `wanted`, with its listing, best first (see `rank`).
     pub(crate) fn find(wanted: &str, input: bool) -> Result<Vec<(cpal::Device, DeviceInfo)>, AmbiguousDevice> {
-        let host = cpal::default_host();
-        let mut all = enumerate_on_host(&host, input);
+        let mut all = enumerate(input);
         let infos: Vec<DeviceInfo> = all.iter().map(|(_, i)| i.clone()).collect();
-        let wasapi = host.id().name().eq_ignore_ascii_case("wasapi");
+        let wasapi = system_host().id().name().eq_ignore_ascii_case("wasapi");
         let order = Self::rank_for_host(wanted, &infos, wasapi)?;
         let mut slots: Vec<Option<(cpal::Device, DeviceInfo)>> = all.drain(..).map(Some).collect();
         Ok(order.into_iter().filter_map(|i| slots[i].take()).collect())
     }
 }
 
+/// What to say when `name` can't be opened because something else has it. On Linux that's
+/// usually the sound server (PipeWire or PulseAudio), which keeps a card's ALSA PCMs busy:
+/// the same card's sound-server entry ("alsa_input.usb-…", "alsa_output.usb-…") works.
+pub fn busy_message(name: &str, input: bool) -> String {
+    let (dir, entry) = if input { ("input", "alsa_input") } else { ("output", "alsa_output") };
+    if alsa_pcm_parts(name).1.is_some() {
+        format!(
+            "Audio {dir} {name} is in use, usually by the sound system (PipeWire or PulseAudio): \
+             choose the same card's {entry}.… entry in Settings › Audio"
+        )
+    } else {
+        format!("Audio {dir} {name} is in use by another program")
+    }
+}
+
+/// The system's own audio API: Core Audio, WASAPI, or on Linux ALSA. Not `cpal::default_host`,
+/// which on Linux picks the sound server when one runs (so ALSA's devices, which settings may
+/// name, would no longer be listed); the sound server is listed after it instead.
+pub(crate) fn system_host() -> cpal::Host {
+    #[cfg(target_os = "linux")]
+    if let Ok(alsa) = cpal::host_from_id(cpal::HostId::Alsa) {
+        return alsa;
+    }
+    cpal::default_host()
+}
+
 fn is_alsa(host: &cpal::Host) -> bool {
     host.id().name().eq_ignore_ascii_case("alsa")
+}
+
+/// The Linux sound server's host (PulseAudio, or PipeWire's pipewire-pulse), when one is running.
+#[cfg(target_os = "linux")]
+fn sound_server() -> Option<cpal::Host> {
+    // Checked first: only looks for the server's socket, where connecting can take up to 2 s.
+    if !cpal::available_hosts().contains(&cpal::HostId::PulseAudio) {
+        return None;
+    }
+    cpal::host_from_id(cpal::HostId::PulseAudio).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn is_sound_server(host: &cpal::Host) -> bool {
+    host.id() == cpal::HostId::PulseAudio
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_sound_server(_host: &cpal::Host) -> bool {
+    false
 }
 
 /// ALSA PCMs that are never a radio's audio (or need settings of their own).
@@ -376,6 +426,16 @@ fn info_for(host: &cpal::Host, dev: &cpal::Device, is_default: bool) -> DeviceIn
         return DeviceInfo { is_default, ..DeviceInfo::new("") };
     };
     let shown = desc.name().to_string();
+    if is_sound_server(host) {
+        // Named as the server names it (and WSJT-X saves it); its description is the label.
+        let Ok(id) = dev.id() else {
+            return DeviceInfo { is_default, ..DeviceInfo::new("") };
+        };
+        let name = id.id().to_string();
+        let label = if shown.is_empty() || shown == name { name.clone() } else { format!("{shown}: {name}") };
+        let aliases = if shown.is_empty() || shown == name { vec![] } else { vec![shown] };
+        return DeviceInfo { name, label, aliases, is_default };
+    }
     let extended: Vec<String> = desc.extended().map(|s| s.to_string()).collect();
     if is_alsa(host) {
         let pcm = desc.driver().map(|s| s.to_string()).unwrap_or_else(|| shown.clone());
@@ -397,9 +457,17 @@ fn info_for(host: &cpal::Host, dev: &cpal::Device, is_default: bool) -> DeviceIn
     }
 }
 
-/// Lists the default host's inputs or outputs, with their cpal devices. Never opens a stream.
+/// Lists the default host's inputs or outputs, with their cpal devices, then on Linux the sound
+/// server's. Never opens a stream. The default host comes first, so with nothing saved its
+/// default device is the one chosen, as before.
 fn enumerate(input: bool) -> Vec<(cpal::Device, DeviceInfo)> {
-    enumerate_on_host(&cpal::default_host(), input)
+    #[allow(unused_mut)]
+    let mut all = enumerate_on_host(&system_host(), input);
+    #[cfg(target_os = "linux")]
+    if let Some(server) = sound_server() {
+        all.extend(enumerate_on_host(&server, input));
+    }
+    all
 }
 
 fn enumerate_on_host(host: &cpal::Host, input: bool) -> Vec<(cpal::Device, DeviceInfo)> {
@@ -528,6 +596,30 @@ mod tests {
         let d = [dev("USB Audio CODEC", &[]), dev("Usb Audio Codec", &[])];
         assert_eq!(best("usb audio codec", &d), None);
         assert_eq!(best("USB Audio CODEC", &d), Some("USB Audio CODEC"));
+    }
+
+    #[test]
+    fn a_busy_card_points_to_its_sound_server_entry() {
+        let m = busy_message("plughw:CARD=Device,DEV=0", true);
+        assert!(m.contains("plughw:CARD=Device,DEV=0") && m.contains("alsa_input"), "{m}");
+        assert!(busy_message("hw:CARD=Device,DEV=0", false).contains("alsa_output"));
+        // Not an ALSA card (another system, or the sound server's own entry): no such advice.
+        assert_eq!(busy_message("USB Audio CODEC ", true), "Audio input USB Audio CODEC  is in use by another program");
+    }
+
+    #[test]
+    fn a_sound_server_name_beats_the_alsa_pcm_it_resembles() {
+        // WSJT-X on a PipeWire or PulseAudio desktop saves the server's name for the card: with
+        // the server's entries listed after ALSA's, that exact entry is chosen over the card's
+        // plughw (which the server may be holding).
+        let mut d = linux();
+        let server = "alsa_input.usb-Burr-Brown_from_TI_USB_Audio_CODEC-00.analog-stereo";
+        d.push(dev(server, &["USB Audio CODEC Analog Stereo"]));
+        assert_eq!(best(server, &d), Some(server));
+        // Anything else still finds what it did: ALSA's names, a friendly name, the default.
+        assert_eq!(best("plughw:CARD=CODEC,DEV=0", &d), Some("plughw:CARD=CODEC,DEV=0"));
+        assert_eq!(best("USB Audio CODEC", &d), Some("plughw:CARD=CODEC,DEV=0"));
+        assert_eq!(best("USB Audio CODEC ", &d), Some("plughw:CARD=CODEC,DEV=0"));
     }
 
     #[test]

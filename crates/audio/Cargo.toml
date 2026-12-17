@@ -17,3 +17,9 @@ realfft = "3"
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Linux: the sound server (PulseAudio, or PipeWire through pipewire-pulse) as well as ALSA, so a
+# device WSJT-X saved by its sound-server name ("alsa_input.usb-…") opens that device, through the
+# server, even while the server holds the card. Pure Rust: no libpulse needed.
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18", features = ["pulseaudio"] }
