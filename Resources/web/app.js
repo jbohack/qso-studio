@@ -1392,6 +1392,8 @@ function newMap(el) {
   L.control.scale({ imperial: true, metric: false, position: "bottomright" }).addTo(map);   // as on the Mac map
   map.setView([39, -95], 2);
   map._layer = L.layerGroup().addTo(map);
+  // Finger-sized tap areas for small dots, under every visible marker so a dot always gets its own tap.
+  map.createPane("hits").style.zIndex = 390;
   return map;
 }
 const homeIcon = () => L.divIcon({ className: "", html: `<div class="m-home">${ICON.house}</div>`, iconSize: [22, 22], iconAnchor: [11, 11] });
@@ -1402,14 +1404,14 @@ function escapeHTML(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&a
  *  ones that matter, and on tap what it sent and Call. */
 function heardMarker(layer, s, at, big) {
   const color = s.isTarget ? HUE.mine : HUE[s.kind] || HUE.other;
-  // About a fifth smaller than before, so a busy band stays readable. An invisible larger circle
-  // underneath keeps the tap target finger-sized.
+  // Small, so a busy band stays readable; an invisible larger circle in the "hits" pane, under all
+  // the dots, keeps the tap target finger-sized.
   const rad = s.isTarget ? 5 : big ? 4.6 : 3.7;
   const open = () => stationSheet({ call: s.call, info: s.info, message: s.message,
     listInfo: watchInfo(s), goalReason: S?.privacy ? "" : s.goalReason, goalGrid: S?.privacy ? "" : s.goalGrid,
     fresh: () => !!MAPDATA?.heard.some((row) => row.call === s.call && row.message === s.message &&
       row.goalReason === s.goalReason && row.goalGrid === s.goalGrid) });
-  L.circleMarker(at, { radius: Math.max(rad + 4, 9), stroke: false, fillOpacity: 0 }).on("click", open).addTo(layer);
+  L.circleMarker(at, { pane: "hits", radius: Math.max(rad + 4, 9), stroke: false, fillOpacity: 0 }).on("click", open).addTo(layer);
   if (s.ringed) L.circleMarker(at, { radius: rad + 2.4, color: "#fff", weight: 1, opacity: 0.9, fill: false, interactive: false }).addTo(layer);
   L.circleMarker(at, { radius: rad, color, weight: 1.6, fillColor: color, fillOpacity: s.workedBand ? 0 : 1 }).on("click", open).addTo(layer);
   if (s.labelled) L.marker(at, { icon: labelIcon(s.call, color, s.isTarget), interactive: false, keyboard: false }).addTo(layer);
