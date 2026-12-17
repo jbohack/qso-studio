@@ -97,3 +97,33 @@ fn early_pass_never_reads_audio_from_an_earlier_period() {
         assert_eq!(rows(reused), rows(fresh));
     }
 }
+
+/// All nine recordings mixed into one crowded period: the early pass's cost on a busy band,
+/// next to the final decode it must never hold up. Run with --ignored --nocapture.
+#[test]
+#[ignore = "release timing of the early pass on a crowded period"]
+fn early_pass_timing_on_a_crowded_band() {
+    let periods: Vec<Vec<f32>> = fixtures().iter().map(|(wav, _)| load_wav(wav)).collect();
+    let len = periods.iter().map(Vec::len).min().unwrap();
+    let mixed: Vec<f32> = (0..len).map(|i| periods.iter().map(|p| p[i]).sum::<f32>() / 3.0).collect();
+    let mut early = EarlyDecoder::new(FtxMode::Ft8).unwrap();
+    let mut final_decoder = FtxDecoder::new(FtxMode::Ft8);
+    let (mut early_ms, mut final_ms) = (Vec::new(), Vec::new());
+    let (mut got, mut full) = (Vec::new(), Vec::new());
+    for _ in 0..10 {
+        let t = Instant::now();
+        got = early.decode(early_cut(&mixed));
+        early_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        let t = Instant::now();
+        full = final_decoder.decode(full_cut(&mixed), 2);
+        final_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    early_ms.sort_by(f64::total_cmp);
+    final_ms.sort_by(f64::total_cmp);
+    let missing = got.iter().filter(|g| !full.iter().any(|f| key(&f.text) == key(&g.text))).count();
+    eprintln!(
+        "crowded period: early {} decodes (median {:.1} ms, max {:.1} ms); Normal at 13.9 s {} decodes (median {:.1} ms); {missing} early not in final",
+        got.len(), early_ms[5], early_ms[9], full.len(), final_ms[5]
+    );
+    assert!(early_ms[9] < 400.0);
+}
