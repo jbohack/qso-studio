@@ -257,6 +257,30 @@ pub fn for_wsjtx_rig(rig: &str) -> Option<(RigKind, u32)> {
     }
 }
 
+/// Why WSJT-X's radio (`rig`, as WSJT-X names it) can't be used here, for one `for_wsjtx_rig`
+/// found nothing for: QSO Studio can't reach it through that program, or it needs Hamlib and
+/// Hamlib isn't installed (`hamlib`: None) or doesn't have the model (`hamlib`: its version, if
+/// known). None for no radio.
+pub fn wsjtx_rig_unavailable(rig: &str, hamlib: Option<Option<&str>>) -> Option<String> {
+    let rig = rig.trim();
+    if rig.is_empty() || rig == "None" {
+        return None;
+    }
+    if ["DX Lab Suite Commander", "Ham Radio Deluxe", "OmniRig"].iter().any(|p| rig.starts_with(p)) {
+        return Some(format!("QSO Studio can't control the radio through {rig}: choose the radio itself under Settings › Radio"));
+    }
+    Some(match hamlib {
+        None => format!(
+            "WSJT-X's {rig} needs Hamlib's rigctld, which isn't installed on this computer \
+             (Linux: the libhamlib-utils or hamlib package)"
+        ),
+        Some(version) => {
+            let which = version.map_or("this computer's Hamlib".to_string(), |v| format!("Hamlib {v} on this computer"));
+            format!("WSJT-X's {rig} isn't in {which}: update Hamlib, or choose a model like it under Settings › Radio")
+        }
+    })
+}
+
 // MARK: Helpers shared by the ASCII protocols (Yaesu, Kenwood)
 
 /// Asks an ASCII command and returns the first ";"-ended answer that starts with `prefix`
@@ -303,6 +327,19 @@ pub mod testport;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn why_wsjtx_radio_is_unavailable() {
+        use super::wsjtx_rig_unavailable as why;
+        assert_eq!(why("", None), None);
+        assert_eq!(why("None", Some(None)), None);
+        let missing = why("Xiegu X6200", None).unwrap();
+        assert!(missing.contains("Xiegu X6200") && missing.contains("isn't installed"), "{missing}");
+        let old = why("Xiegu X6200", Some(Some("4.5.5"))).unwrap();
+        assert!(old.contains("Hamlib 4.5.5") && old.contains("update Hamlib"), "{old}");
+        assert!(why("Xiegu X6200", Some(None)).unwrap().contains("this computer's Hamlib"));
+        assert!(why("OmniRig Rig 1", None).unwrap().contains("can't control the radio through OmniRig Rig 1"));
+    }
+
     use super::testport::Scripted;
     use super::*;
 

@@ -4763,8 +4763,8 @@ async function loadSettings() {
           : h("button", { class: "btn small primary", disabled: (!can && S.scout?.phase !== "checkDial") || !r.canConnect, onclick: () => act("connect").then(() => setTimeout(loadSettings, 1500)) }, "Connect"), null, "Radio connection"),
         row("Radio type", pick("rigType", r.kind, r.kinds, "")),
         ...(r.kind === "hamlib" ? [r.hamlibFound
-          ? row("Model", pick("hamlibModel", r.hamlibModel, r.hamlibModels, "Choose your radio's model"))
-          : h("div", { class: "set-note", text: "Hamlib isn't installed on this computer. Install WSJT-X (it includes Hamlib) or Hamlib itself, then open Settings again." })] : []),
+          ? row("Model", pick("hamlibModel", r.hamlibModel, r.hamlibModels, "Choose your radio's model"), r.hamlibNote || null)
+          : h("div", { class: "set-note", text: "Hamlib's rigctld isn't installed on this computer. Install WSJT-X (on macOS and Windows it includes rigctld) or Hamlib (Linux: the libhamlib-utils or hamlib package), then open Settings again." })] : []),
         ...(r.kind === "rigctld" ? [h("div", { class: "set-note", text: "For a rigctld you run yourself (on this computer or another), or one shared with other programs. QSO Studio doesn't start or stop it." })] : []),
         ...(r.serial ? [
           row("Serial port", pick("serialPort", r.port, ports, "Choose the radio's port"), fx4cr

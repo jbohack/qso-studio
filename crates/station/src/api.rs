@@ -42,6 +42,8 @@ struct Devices {
     hamlib_found: bool,
     hamlib_models: Vec<Value>,
     hamlib_port: Option<(u32, PortType)>,
+    /// WSJT-X's radio when this computer's Hamlib doesn't have it, and what to do.
+    hamlib_note: Option<String>,
 }
 
 impl Devices {
@@ -60,6 +62,12 @@ impl Devices {
             Vec::new()
         };
         let hamlib_port = (hamlib_found && kind == RigKind::Hamlib && model > 0).then(|| (model, hamlib::port_type(model)));
+        // WSJT-X's radio that this Hamlib doesn't have (so it isn't in the list to choose).
+        let hamlib_note = (hamlib_found && kind == RigKind::Hamlib)
+            .then(qso_common::WsjtxSettings::load)
+            .flatten()
+            .filter(|w| qso_radio::rig::for_wsjtx_rig(&w.rig).is_none())
+            .and_then(|w| qso_radio::rig::wsjtx_rig_unavailable(&w.rig, Some(hamlib::version().as_deref())));
         let port_infos = qso_radio::ports::port_infos();
         Devices {
             ports: port_infos.iter().map(|p| json!({"id": p.name, "label": p.label})).collect(),
@@ -69,6 +77,7 @@ impl Devices {
             hamlib_found,
             hamlib_models,
             hamlib_port,
+            hamlib_note,
         }
     }
 }
@@ -885,6 +894,7 @@ impl Inner {
             "serial": serial, "port": shown_port(&self.s.serial_port, &found.port_infos), "baud": self.s.baud, "bauds": BAUDS, "ports": ports, "portHint": port_hint(),
             "civ": self.s.civ_address,
             "hamlibFound": kind.is_hamlib() && found.hamlib_found, "hamlibModel": if self.s.hamlib_model == 0 { String::new() } else { self.s.hamlib_model.to_string() }, "hamlibModels": if kind == RigKind::Hamlib { found.hamlib_models.as_slice() } else { &[] },
+            "hamlibNote": found.hamlib_note,
             "address": address, "rigAddress": self.s.rig_address,
             "addressHint": if kind == RigKind::Rigctld { "127.0.0.1:4532" } else { "127.0.0.1:12345" },
             "ptt": self.s.ptt_method.name(), "pttPort": shown_port(&self.s.ptt_port, &found.port_infos),
