@@ -40,7 +40,7 @@ the station changes state.
 | --- | --- | --- |
 | Main action | `.btn.primary` | Start listening |
 | Secondary action | `.btn` | Set dial |
-| Persistent choice | `.btn.toggle.on` or `.seg button.on` | DX only |
+| Persistent choice | `.btn.toggle.on` or `.seg button.on` | DX only, Hide worked today |
 | Stop or interrupt | `.btn.danger-outline` | Halt Tx |
 | Supporting text | `.hint` or `.caption` | Dial guidance |
 
