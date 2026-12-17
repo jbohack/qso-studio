@@ -17,7 +17,7 @@ use qso_audio::{ExactPlayback, PlaybackStart, RxAudio, RxState, TxAudio};
 use qso_common::{adif, paths, Bands, Calls, Coord, CqInfo, FtxMode, Geo, Report};
 use qso_data::{CountryFile, LoTW, LogEntry, LogStats, PskContext, PskReporter, RegionLookup, SpaceWeather};
 use qso_ftx::{EngineContext, Event, OpMode, QSOEngine as QsoEngine, QSORecord as QsoRecord, Step, TxKind, TxPlan};
-use qso_ftx::{Decode, FtxDecoder, FtxEncoder, JT9Context as Jt9Context, JT9Decoder as Jt9Decoder};
+use qso_ftx::{Decode, EarlyDecoder, FtxDecoder, FtxEncoder, JT9Context as Jt9Context, JT9Decoder as Jt9Decoder};
 use qso_radio::{ports, PttMethod, Radio, RigKind, State as RadioState};
 
 /// DX: a call from another country (DXCC entity) than `my_call`'s. A call whose country isn't
@@ -50,6 +50,14 @@ const HANDOFF: f64 = 0.05;
 const FX4CR_HANDOFF: f64 = 0.15;
 /// While operating, how long a decode waits for the period's last audio to arrive.
 const OPERATING_AUDIO_WAIT: f64 = 0.1;
+/// The early pass takes a few milliseconds at Fast depth. One this slow means the computer is
+/// busy: skip it for the next eight periods (two minutes of FT8), so it never competes with
+/// the final decode for the processor.
+const EARLY_SLOW_MS: i64 = 400;
+const EARLY_BACKOFF_PERIODS: i64 = 8;
+/// Too little time is left before the final decode after this (WSJT-X abandons its first
+/// early pass at 13.4 s).
+const EARLY_MARGIN: f64 = 1.0;
 
 /// How much of the start of a message sent in `slot` is cut when it's scheduled at `now`, with
 /// the radio keyed `lead` seconds before the audio (negative: time to spare).
@@ -331,6 +339,12 @@ impl DecodeStamp {
     }
 }
 
+/// Audio received so far in a period, for the display-only early pass.
+struct EarlyJob {
+    samples: Vec<f32>,
+    stamp: DecodeStamp,
+}
+
 /// What the decode worker is asked to decode.
 struct DecodeJob {
     samples: Vec<f32>,
@@ -387,6 +401,14 @@ pub struct Inner {
     reception: Reception,
     /// At most one provisional built-in pass, outside the actionable row history.
     preview: Option<(DecodeStamp, Vec<DecodeRow>, bool)>, // true for late, display-only results
+    /// Display-only rows from the period still being received, until its own decode arrives.
+    /// Kept apart from `preview`, which may still hold the previous period's late rows.
+    early: Option<(DecodeStamp, Vec<DecodeRow>)>,
+    /// A rendezvous with the early worker (None in tests): a busy worker skips a period.
+    early_tx: Option<SyncSender<EarlyJob>>,
+    /// The last period given an early pass, and the first to try again after a slow one.
+    early_slot: i64,
+    early_resume: i64,
     /// Operator actions can invalidate sequencing while leaving received messages valid.
     sequence_epoch: u64,
 
@@ -530,6 +552,10 @@ impl Inner {
             decode_tx,
             reception: Reception::default(),
             preview: None,
+            early: None,
+            early_tx: None,
+            early_slot: i64::MIN,
+            early_resume: i64::MIN,
             sequence_epoch: 0,
             last_tx_at: None,
             settings_version: 0,
@@ -1363,12 +1389,27 @@ impl Inner {
             return vec![]; // a period's decodes can land just after the next starts
         }
         let mut v = self.recent_rows(Kind::Cq, heard, &self.s.my_call);
-        let rank = |r: &DecodeRow| {
-            (if r.worked_band { 0 } else { 1 }) * 1000
-                + (if r.new_country { 3 } else if r.new_country_band { 2 } else if r.new_grid { 1 } else { 0 }) * 100
-                + r.snr.unwrap_or(-30)
-        };
-        v.sort_by_key(|r| std::cmp::Reverse(rank(r)));
+        v.sort_by_key(|r| std::cmp::Reverse(Self::cq_rank(r)));
+        v
+    }
+
+    fn cq_rank(r: &DecodeRow) -> i32 {
+        (if r.worked_band { 0 } else { 1 }) * 1000
+            + (if r.new_country { 3 } else if r.new_country_band { 2 } else if r.new_grid { 1 } else { 0 }) * 100
+            + r.snr.unwrap_or(-30)
+    }
+
+    /// CQs from the early pass of the period being received, ranked like CQs Now. Display only:
+    /// they can be called once the final decode of the period lists them.
+    pub fn early_cqs(&self) -> Vec<DecodeRow> {
+        let mut seen = HashSet::new();
+        let mut v: Vec<DecodeRow> = self
+            .early_rows(qso_common::now())
+            .iter()
+            .filter(|r| r.kind == Kind::Cq && !Calls::same(&r.call, &self.s.my_call) && seen.insert(r.call.clone()))
+            .cloned()
+            .collect();
+        v.sort_by_key(|r| std::cmp::Reverse(Self::cq_rank(r)));
         v
     }
 
@@ -1715,6 +1756,7 @@ impl Inner {
                 self.finish_slot(slot, m);
             }
         }
+        self.early_slot_tick(slot, into, m, now);
         if now - self.last_follow > 3.0 {
             self.last_follow = now;
             self.follow_wsjtx();
@@ -1783,6 +1825,7 @@ impl Inner {
             self.halt_tx();
         }
         self.preview = None;
+        self.early = None;
         self.reception.invalidate();
     }
 
@@ -1964,6 +2007,7 @@ impl Inner {
 
     pub(crate) fn clear_preview(&mut self) {
         self.preview = None;
+        self.early = None;
     }
 
     fn preview_decodes(&mut self, stamp: DecodeStamp, mut decodes: Vec<Decode>, now: f64) {
@@ -1973,6 +2017,83 @@ impl Inner {
         decodes.sort_by_key(|d| d.freq);
         let rows = decodes.iter().map(|d| self.classify(d, true)).collect();
         self.preview = Some((stamp, rows, false));
+        // The whole period's first pass supersedes the early one.
+        self.drop_early_through(stamp.period);
+    }
+
+    fn drop_early_through(&mut self, period: Period) {
+        if self.early.as_ref().is_some_and(|(s, _)| s.period.epoch == period.epoch && s.period.slot <= period.slot) {
+            self.early = None;
+        }
+    }
+
+    /// Starts the display-only early pass once per FT8 period, from the audio received so far,
+    /// as WSJT-X decodes FT8 early (mainwindow.cpp dataSink, `m_earlyDecode`). The final decode
+    /// at `decode_at` is unchanged and stays the only batch that can be acted on.
+    fn early_slot_tick(&mut self, slot: i64, into: f64, m: FtxMode, now: f64) {
+        let Some(at) = EarlyDecoder::at(m) else { return };
+        if into < at || into >= m.decode_at() - EARLY_MARGIN || self.early_slot == slot {
+            return;
+        }
+        if !matches!(self.rx.state(), RxState::Running(_)) || !self.early_allowed(slot, m) {
+            self.early_slot = slot;
+            return;
+        }
+        // Only audio that has arrived: never zero padding, or the ring's older contents.
+        let start = m.start_of_slot(slot);
+        let received = ((self.rx.newest_time() - start).min(m.decode_at()) * RxAudio::RATE) as usize;
+        if received < (at * RxAudio::RATE) as usize {
+            return; // the next audio callback is due within milliseconds
+        }
+        self.early_slot = slot;
+        let stamp = self.decode_stamp(slot, m);
+        let (samples, continuous) = self.rx.period_samples(start, received);
+        if !continuous || !self.preview_allowed(stamp, now, false) {
+            return;
+        }
+        if let Some(tx) = &self.early_tx {
+            let _ = tx.try_send(EarlyJob { samples, stamp });
+        }
+    }
+
+    /// The early pass is skipped whenever it could cost the reply time: while transmitting or
+    /// tuning, at Fast depth (as WSJT-X does), after a final decode that used its whole reply
+    /// budget or reduced the operating depth, and for a while after a slow early pass.
+    fn early_allowed(&self, slot: i64, m: FtxMode) -> bool {
+        let heard = !self.tx_slots.contains(&slot) && !self.tuning && !self.transmitting
+            && !self.tuner_busy() && !self.radio.transmitting_on_its_own();
+        let budget = (Jt9Decoder::period_timeout(m) * 1000.0) as i64;
+        heard && slot >= self.early_resume && self.s.depth >= 2
+            && self.last_decode_ms < budget
+            && Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms) == self.s.depth
+            && self.super_hound.is_none() && self.beacon.is_none() && !self.wspr_locked() && !self.scout_capturing()
+            && !self.s.privacy_mode && !self.shutting_down
+    }
+
+    fn early_decodes(&mut self, stamp: DecodeStamp, mut decodes: Vec<Decode>, ms: i64, now: f64) {
+        if ms > EARLY_SLOW_MS {
+            self.early_resume = stamp.period.slot + EARLY_BACKOFF_PERIODS;
+            self.log(format!("Early decodes paused for {EARLY_BACKOFF_PERIODS} periods: the last one took {ms} ms"));
+        }
+        if decodes.is_empty() || !self.preview_allowed(stamp, now, false) {
+            return;
+        }
+        // Never replace a preview from the final decode of this period.
+        if self.preview.as_ref().is_some_and(|(s, _, late)| !late && s.period.epoch == stamp.period.epoch
+            && s.period.slot >= stamp.period.slot) {
+            return;
+        }
+        decodes.sort_by_key(|d| d.freq);
+        let rows = decodes.iter().map(|d| self.classify(d, true)).collect();
+        self.early = Some((stamp, rows));
+    }
+
+    /// Display-only rows from the period being received. Never callable, logged or reported.
+    pub(crate) fn early_rows(&self, now: f64) -> &[DecodeRow] {
+        match &self.early {
+            Some((stamp, rows)) if self.preview_allowed(*stamp, now, false) => rows,
+            _ => &[],
+        }
     }
 
     pub(crate) fn preview_is_late(&self) -> bool {
@@ -2012,6 +2133,7 @@ impl Inner {
         if self.preview.as_ref().is_some_and(|(s, _, _)| s.period.epoch == period.epoch && s.period.slot <= period.slot) {
             self.preview = None;
         }
+        self.drop_early_through(period);
         self.diagnostics.decoded(period.receiver.mode, ms.max(0) as u64, by == "own-late");
         let same_sequence = stamp.sequence_epoch == self.sequence_epoch;
         if !same_sequence {
@@ -4296,6 +4418,7 @@ impl Station {
         let (dec_tx, dec_rx) = mpsc::sync_channel::<DecodeJob>(1);
         let superfox_rx = crate::superfox::SuperFoxRx::from_env(settings.privacy_mode);
         let mut state = Inner::new(settings, origin, jobs_tx.clone(), dec_tx);
+        state.early_tx = Some(spawn_early_decoder(jobs_tx.clone()));
         state.catalog = Some(Arc::new(crate::catalog::Store::open(files::support_dir())));
         state.superfox_rx = superfox_rx;
         match crate::sfrx::AudioRx::from_env(jobs_tx.clone()) {
@@ -4494,6 +4617,28 @@ fn fade_in(samples: &mut [f32], n: usize) {
 /// A grid's first four characters (by character: a log may hold anything in its grid field).
 fn grid4(g: &str) -> String {
     g.chars().take(4).collect::<String>().to_uppercase()
+}
+
+/// Runs the early pass on its own thread, so it can never hold up the final decode's worker.
+/// The channel is a rendezvous: a period that arrives while it is busy is skipped, not queued.
+fn spawn_early_decoder(jobs: Sender<Job>) -> SyncSender<EarlyJob> {
+    let (tx, rx) = mpsc::sync_channel::<EarlyJob>(0);
+    std::thread::Builder::new()
+        .name("early-decode".into())
+        .spawn(move || {
+            let mut decoders: HashMap<FtxMode, Option<EarlyDecoder>> = HashMap::new();
+            for job in rx {
+                let stamp = job.stamp;
+                let m = stamp.period.receiver.mode;
+                let Some(decoder) = decoders.entry(m).or_insert_with(|| EarlyDecoder::new(m)).as_mut() else { continue };
+                let t0 = Instant::now();
+                let decodes = stamp.to_decodes(&decoder.decode(&job.samples));
+                let ms = t0.elapsed().as_millis() as i64;
+                let _ = jobs.send(Box::new(move |me: &mut Inner| me.early_decodes(stamp, decodes, ms, qso_common::now())));
+            }
+        })
+        .expect("early decode thread");
+    tx
 }
 
 /// Hybrid runs the native pass alongside `jt9`. Explicit external choices only
@@ -5745,6 +5890,197 @@ mod tests {
         me.preview_decodes(stamp, vec![local.clone()], now);
         me.decoded(stamp, vec![local], 800, "own-late", now, None);
         assert!(me.rows.is_empty() && me.preview_rows(now).is_empty());
+    }
+
+    #[test]
+    fn early_rows_are_read_only_and_replaced_by_the_final_batch() {
+        if !in_simulated_child("core::tests::early_rows_are_read_only_and_replaced_by_the_final_batch") {
+            return;
+        }
+        use crate::web::Handler;
+        let (jobs, _rx) = mpsc::channel();
+        let (tx, _jobs) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.my_call = "K1ABC".into();
+        settings.my_grid = "FN42".into();
+        settings.privacy_mode = false;
+        let mut station = Inner::new(settings, origin, jobs, tx);
+        let mode = FtxMode::Ft8;
+        let now = qso_common::now();
+        let slot = mode.slot(now);
+        station.reception.observe(station.receive_identity(), mode.start_of_slot(slot - 1), false);
+        // The previous period was delivered and has a late, read-only row.
+        let last = station.decode_stamp(slot - 1, mode);
+        station.decoded(last, vec![], 70, "own", now, None);
+        let late = qso_ftx::Raw { text: "CQ W9XYZ EN52".into(), freq: 900, dt: 0.1, snr: -22, ap: 0 };
+        station.late_decodes(last, deep::Source::Native, vec![late], now);
+        assert_eq!(station.preview_rows(now).len(), 1);
+        let stamp = station.decode_stamp(slot, mode);
+        let early = Decode::new(slot, mode, -8, 0.1, 1200, "CQ KD0TST DM79", stamp.period.receiver.dial);
+        let reply = Decode::new(slot, mode, -9, 0.2, 1500, "K1ABC N0CALL FN31", stamp.period.receiver.dial);
+        let diagnostics = station.diagnostics.clone();
+        let api = crate::api::Api { inner: Arc::new(Mutex::new(station)), diagnostics };
+        let get = |path| serde_json::from_slice::<serde_json::Value>(&api.api(path, &HashMap::new(), true).unwrap()).unwrap();
+        let before = get("state")["versions"].clone();
+        {
+            let mut me = api.inner.lock().unwrap();
+            me.early_decodes(stamp, vec![early.clone(), reply.clone()], 5, now);
+            assert_eq!(me.early_rows(now).len(), 2);
+            assert!(me.rows.is_empty() && me.roster.is_empty() && me.qsos.is_empty());
+            assert!(!me.grid_cache.contains_key("KD0TST") && !me.grid_cache.contains_key("N0CALL"));
+            assert!(me.engine.plan().is_none() && me.engine.target().is_none());
+            assert!(me.calling_me().is_empty() && me.new_cqs().is_empty());
+            // The previous period's late rows stay until this period's own decode.
+            assert_eq!(me.preview_rows(now).len(), 1);
+        }
+        let state = get("state");
+        assert_eq!(state["versions"]["rows"], before["rows"]);
+        assert_eq!(state["mode"]["earlyAt"], 41.0 * 0.288);
+        let cqs = state["earlyCqs"].as_array().unwrap();
+        assert_eq!(cqs.len(), 1);
+        assert_eq!(cqs[0]["call"], "KD0TST");
+        assert!(state["cqs"].as_array().unwrap().is_empty() && state["callers"].as_array().unwrap().is_empty());
+        let rows = get("decodes");
+        let rows = rows["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0]["late"].as_bool(), rows[0]["early"].as_bool()), (Some(true), Some(false)));
+        for row in &rows[1..] {
+            assert_eq!(row["slot"], slot);
+            assert_eq!((row["preview"].as_bool(), row["early"].as_bool(), row["late"].as_bool()), (Some(true), Some(true), Some(false)));
+            assert_eq!(row["canCall"], false);
+            assert!(!api.perform("call", row["id"].as_str(), true).ok);
+        }
+        let newest = rows.iter().map(|r| r["id"].as_str().unwrap().parse::<u64>().unwrap()).max().unwrap();
+        assert_eq!(state["versions"]["preview"], newest.to_string());
+        {
+            let mut me = api.inner.lock().unwrap();
+            // The whole period's first pass replaces the early rows, and a late early pass
+            // never replaces it back.
+            me.preview_decodes(stamp, vec![early.clone()], now);
+            assert!(me.early_rows(now).is_empty());
+            me.early_decodes(stamp, vec![reply.clone()], 5, now);
+            assert!(me.early_rows(now).is_empty());
+            me.early_decodes(stamp, vec![reply.clone()], 5, now);
+            me.decoded(stamp, vec![early.clone()], 90, "own", now, None);
+            assert!(me.early.is_none() && me.early_rows(now).is_empty());
+            assert_eq!(me.rows.len(), 1);
+            // Once delivered, an early result for the period is ignored.
+            me.early_decodes(stamp, vec![reply], 5, now);
+            assert!(me.early_rows(now).is_empty());
+        }
+        let state = get("state");
+        assert!(state["earlyCqs"].as_array().unwrap().is_empty());
+        assert_eq!(state["cqs"][0]["call"], "KD0TST");
+        let rows = get("decodes");
+        assert!(rows["rows"].as_array().unwrap().iter().all(|r| r["early"] == false));
+    }
+
+    #[test]
+    fn early_pass_steps_aside_for_reply_timing_privacy_and_slow_computers() {
+        if !in_simulated_child("core::tests::early_pass_steps_aside_for_reply_timing_privacy_and_slow_computers") {
+            return;
+        }
+        let (jobs, _rx) = mpsc::channel();
+        let (tx, _jobs) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.privacy_mode = false;
+        settings.depth = 3;
+        let mut me = Inner::new(settings, origin, jobs, tx);
+        let mode = FtxMode::Ft8;
+        let slot = 4000;
+        let now = mode.start_of_slot(slot) + 12.0;
+        me.reception.observe(me.receive_identity(), mode.start_of_slot(slot), false);
+        let stamp = me.decode_stamp(slot, mode);
+        let early = Decode::new(slot, mode, -5, 0.1, 1200, "CQ KD0TST DM79", stamp.period.receiver.dial);
+        assert!(me.early_allowed(slot, mode));
+        me.tx_slots.insert(slot);
+        assert!(!me.early_allowed(slot, mode));
+        me.tx_slots.clear();
+        // WSJT-X skips its early decodes at Fast depth.
+        me.s.depth = 1;
+        assert!(!me.early_allowed(slot, mode));
+        me.s.depth = 3;
+        // A final decode that reached the reply deadline, or that cut the operating depth.
+        me.last_decode_ms = 1100;
+        assert!(!me.early_allowed(slot, mode));
+        me.last_decode_ms = 700;
+        assert!(me.early_allowed(slot, mode));
+        me.running = true;
+        assert!(!me.early_allowed(slot, mode));
+        me.running = false;
+        me.last_decode_ms = 0;
+        me.s.privacy_mode = true;
+        assert!(!me.early_allowed(slot, mode));
+        me.early_decodes(stamp, vec![early.clone()], 5, now);
+        assert!(me.early.is_none());
+        me.s.privacy_mode = false;
+        // A slow pass still shows its rows, then pauses the early pass for a while.
+        me.early_decodes(stamp, vec![early.clone()], EARLY_SLOW_MS + 1, now);
+        assert_eq!(me.early_rows(now).len(), 1);
+        assert!(!me.early_allowed(slot + 1, mode) && !me.early_allowed(slot + EARLY_BACKOFF_PERIODS - 1, mode));
+        assert!(me.early_allowed(slot + EARLY_BACKOFF_PERIODS, mode));
+        // A retune or an operator action hides the rows, and the next period never shows them.
+        assert!(me.early_rows(now + mode.period() + 2.0).is_empty());
+        me.sequence_epoch += 1;
+        assert!(me.early_rows(now).is_empty());
+        me.sequence_epoch -= 1;
+        assert_eq!(me.early_rows(now).len(), 1);
+        me.invalidate_receive();
+        assert!(me.early.is_none());
+        // No early pass for FT4: WSJT-X has none, and its period leaves no time for one.
+        me.early_slot_tick(slot, 6.0, FtxMode::Ft4, now);
+        assert_eq!(me.early_slot, i64::MIN);
+        // Silent dry-run audio is never decoded early.
+        me.early_slot_tick(slot, 12.0, mode, now);
+        assert_eq!(me.early_slot, slot);
+    }
+
+    #[test]
+    fn early_worker_decodes_partial_audio_into_display_rows() {
+        if !in_simulated_child("core::tests::early_worker_decodes_partial_audio_into_display_rows") {
+            return;
+        }
+        let (jobs, _rx) = mpsc::channel();
+        let (tx, _jobs) = mpsc::sync_channel(1);
+        let (mut settings, origin) = Settings::load();
+        settings.privacy_mode = false;
+        let mut me = Inner::new(settings, origin, jobs, tx);
+        let (early_jobs, posted) = mpsc::channel::<Job>();
+        let worker = spawn_early_decoder(early_jobs);
+        let mode = FtxMode::Ft8;
+        let slot = mode.slot(qso_common::now());
+        me.reception.observe(me.receive_identity(), mode.start_of_slot(slot), false);
+        let stamp = me.decode_stamp(slot, mode);
+        let (tones, _) = FtxEncoder::tones("CQ K1ABC FN42", mode).unwrap();
+        let wave = FtxEncoder::audio(&tones, mode, 1200.0, 12_000.0);
+        let at = (EarlyDecoder::at(mode).unwrap() * 12_000.0) as usize;
+        // Noise, then a strong signal from 0.5 s, cut where the early pass runs: its last
+        // sync block has not arrived yet.
+        let mut seed = 7u32;
+        let mut samples: Vec<f32> = (0..at).map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            0.05 * ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5)
+        }).collect();
+        for (i, x) in wave.iter().enumerate().take(at - 6000) {
+            samples[6000 + i] += 0.1 * x;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut job = Some(EarlyJob { samples, stamp });
+        while let Some(j) = job.take() {
+            // A rendezvous: only a worker waiting for work accepts a period.
+            if let Err(mpsc::TrySendError::Full(j)) = worker.try_send(j) {
+                assert!(Instant::now() < deadline, "the early worker never became ready");
+                std::thread::sleep(Duration::from_millis(5));
+                job = Some(j);
+            }
+        }
+        let result = posted.recv_timeout(Duration::from_secs(5)).unwrap();
+        result(&mut me);
+        let rows = me.early_rows(qso_common::now());
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].message.as_str(), rows[0].freq), ("CQ K1ABC FN42", 1200));
+        assert!(rows[0].decode.is_none() && me.rows.is_empty() && me.roster.is_empty());
+        assert_eq!(me.early_cqs()[0].call, "K1ABC");
     }
 
     #[test]
