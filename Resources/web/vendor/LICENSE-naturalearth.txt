@@ -1,5 +1,7 @@
-countries.json is derived from Natural Earth (naturalearthdata.com), the 1:110m Admin 0 Countries
-layer, reduced to geometry and the MAPCOLOR7 colour index with coordinates rounded to two decimals.
+political.json is derived from Natural Earth (naturalearthdata.com): the 1:50m Admin 0
+Countries layer (shapes, short names, label points, MIN_LABEL and the MAPCOLOR9 colour index)
+and the 1:50m Admin 1 States, Provinces boundary lines of the United States, Canada and
+Australia, simplified to about 0.02 degrees with coordinates rounded to two decimals.
 
 Natural Earth is in the public domain: made with Natural Earth. Free vector and raster map data
 at naturalearthdata.com.

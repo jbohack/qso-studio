@@ -308,8 +308,14 @@ fieldset:disabled :is(.btn, .seg button, .stepper button, .select, .search, inpu
 .leaflet-popup-content { margin: 10px 12px; font-size: 13px; line-height: 1.35; }
 .leaflet-popup-content .btn { margin-top: 8px; width: 100%; min-height: 36px; }
 .map.clean .leaflet-tile-pane { filter: brightness(.6) saturate(.85); }
-.map.political { background: #bcd7ea; }              /* the ocean, under the country fills */
-@media (prefers-color-scheme: dark) { .map.political { background: #101b29; } }
+.map.political { background: #a9cbe3; }              /* the ocean, under the country fills */
+@media (prefers-color-scheme: dark) { .map.political { background: #0a1320; } }
+.pol-name { width: 0; height: 0; }
+.pol-name > *, .pol-name { white-space: nowrap; }
+.pol-name { display: flex; justify-content: center; align-items: center; overflow: visible;
+  font-size: 9.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--pol-text);
+  text-shadow: 0 0 2px var(--pol-halo), 0 0 3px var(--pol-halo), 0 0 1px var(--pol-halo); pointer-events: none; }
+.pol-name.big { font-size: 11px; letter-spacing: .1em; }
 .leaflet-container .leaflet-control-attribution { font-size: 10px; line-height: 1.3; padding: 1px 5px;
   background: color-mix(in srgb, var(--card) 75%, transparent); color: var(--muted); }
 .leaflet-container .leaflet-control-attribution a { color: inherit; }

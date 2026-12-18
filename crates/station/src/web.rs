@@ -58,7 +58,7 @@ const BUILT_IN: &[(&str, &[u8])] = &[
     ("/vendor/leaflet.js", include_bytes!("../../../Resources/web/vendor/leaflet.js")),
     ("/vendor/leaflet.css", include_bytes!("../../../Resources/web/vendor/leaflet.css")),
     ("/vendor/LICENSE-leaflet.txt", include_bytes!("../../../Resources/web/vendor/LICENSE-leaflet.txt")),
-    ("/vendor/countries.json", include_bytes!("../../../Resources/web/vendor/countries.json")),
+    ("/vendor/political.json", include_bytes!("../../../Resources/web/vendor/political.json")),
     ("/vendor/LICENSE-naturalearth.txt", include_bytes!("../../../Resources/web/vendor/LICENSE-naturalearth.txt")),
     ("/icon-180.png", include_bytes!("../../../Resources/icons/icon-180.png")),
     ("/icon-512.png", include_bytes!("../../../Resources/icons/icon-512.png")),

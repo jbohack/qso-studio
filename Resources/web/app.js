@@ -1350,38 +1350,77 @@ function setMapStyle(v) {
   localStorage.removeItem("qs.mapClean");
 }
 
-// Natural Earth countries (public domain, reduced: see vendor/LICENSE-naturalearth.txt), fetched the
-// first time Political is chosen. Soft fills by Natural Earth's own 7-colour scheme, so no two
-// neighbours match; the dark set is dimmed so dots and lines stay readable on top.
-const POLITICAL_FILL = {
-  light: ["#f4e3b2", "#cfe5bd", "#f5d0b6", "#cfdaef", "#ead0e0", "#c3e6df", "#e9dfb8"],
-  dark: ["#4b4a3a", "#3b4e3d", "#52413b", "#3b4559", "#4d3d4d", "#35514f", "#4a4737"],
+// Political: Natural Earth's 1:50m countries, state and province lines and label points (public
+// domain, reduced: see vendor/LICENSE-naturalearth.txt), fetched the first time it's chosen and
+// drawn here, so it works offline. Fills follow Natural Earth's 9-colour scheme, so no two
+// neighbours match; both sets stay quiet enough for the station dots and lines on top.
+const POLITICAL = {
+  light: { fill: ["#f1d9a7", "#cfe3b4", "#f3cbbb", "#c9dbef", "#e4cfe5", "#f4e8ad", "#bfe1d9", "#ead3bd", "#d6d1ee"],
+           border: "#5f6b7a", state: "#8a94a3", text: "#2f3742", halo: "rgba(255,255,255,.85)" },
+  dark: { fill: ["#375c76", "#37765c", "#4e3776", "#763751", "#377476", "#374076", "#37763d", "#713776", "#764437"],
+          border: "#d5dce6", state: "#aab3c0", text: "#eef2f7", halo: "rgba(6,12,22,.85)" },
 };
-let countriesLoad = null;
-function loadCountries() {
-  if (!countriesLoad) countriesLoad = fetch("vendor/countries.json").then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
-    .catch((e) => { countriesLoad = null; throw e; });
-  return countriesLoad;
+let politicalLoad = null;
+function loadPolitical() {
+  if (!politicalLoad) politicalLoad = fetch("vendor/political.json").then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .catch((e) => { politicalLoad = null; throw e; });
+  return politicalLoad;
 }
 function politicalLayer(map, dark) {
-  for (const [name, z] of [["political", 250], ["politicalLabels", 350]]) if (!map.getPane(name)) map.createPane(name).style.zIndex = z;
-  const fill = POLITICAL_FILL[dark ? "dark" : "light"];
-  const group = L.layerGroup();
-  const countries = L.geoJSON(null, {
-    pane: "political", interactive: false,
-    style: (f) => ({ fillColor: fill[(f.properties.c || 1) - 1] || fill[0], fillOpacity: 1, color: dark ? "#8d97a8" : "#8a95a3", weight: 0.6, opacity: dark ? 0.7 : 0.9 }),
-    attribution: "Made with Natural Earth",
-  });
-  group.addLayer(countries);
-  // Esri's reference tiles carry the borders and place names (light text on dark, as in Detailed).
-  group.addLayer(L.tileLayer(ESRI + (dark ? "Canvas/World_Dark_Gray_Reference" : "Reference/World_Boundaries_and_Places") + "/MapServer/tile/{z}/{y}/{x}",
-    { maxZoom: 16, pane: "politicalLabels", attribution: "© Esri, HERE, Garmin, © OpenStreetMap contributors" }));
-  loadCountries().then((geo) => {
+  for (const [name, z] of [["political", 250], ["politicalLabels", 350]]) {
+    if (!map.getPane(name)) {
+      map.createPane(name).style.zIndex = z;
+      map.getPane(name).style.pointerEvents = "none";
+    }
+  }
+  const c = POLITICAL[dark ? "dark" : "light"];
+  const renderer = L.canvas({ pane: "political", padding: 0.5 });
+  const shapes = L.layerGroup();
+  const labels = L.layerGroup();
+  // [marker, rank, width]: names appear as the map zooms in, most important first, and only
+  // where they fit without touching another name.
+  const named = [];
+  const showNames = () => {
+    const z = map.getZoom(), size = map.getSize(), placed = [];
+    for (const [m, rank, w] of named) {
+      let on = rank <= z + 0.5;
+      if (on) {
+        const p = map.latLngToContainerPoint(m.getLatLng());
+        const box = [p.x - w / 2 - 4, p.y - 8, p.x + w / 2 + 4, p.y + 8];
+        on = box[2] > 0 && box[0] < size.x && box[3] > 0 && box[1] < size.y
+          && !placed.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1]);
+        if (on) placed.push(box);
+      }
+      if (on && !labels.hasLayer(m)) labels.addLayer(m);
+      else if (!on && labels.hasLayer(m)) labels.removeLayer(m);
+    }
+  };
+  const group = L.layerGroup([shapes, labels]);
+  group.getAttribution = () => "Made with Natural Earth";
+  group.on("add", () => { map.on("zoomend moveend", showNames); showNames(); });
+  group.on("remove", () => map.off("zoomend moveend", showNames));
+  loadPolitical().then((geo) => {
+    if (!map.hasLayer(group)) return;        // another style was chosen meanwhile
     // The map repeats east and west of the date line, so draw the land there too.
-    const shift = (c, d) => typeof c[0] === "number" ? [c[0] + d, c[1]] : c.map((x) => shift(x, d));
-    for (const d of [-360, 0, 360]) countries.addData({ type: "FeatureCollection", features: geo.features.map((f) =>
-      ({ type: "Feature", properties: f.properties, geometry: { type: f.geometry.type, coordinates: shift(f.geometry.coordinates, d) } })) });
-  }).catch(() => {});                       // offline: the plain ocean and the place names still show
+    const flip = (rings, d) => rings.map((r) => r.map(([x, y]) => [y, x + d]));
+    for (const d of [-360, 0, 360]) {
+      for (const k of geo.countries) {
+        L.polygon(k.p.map((poly) => flip(poly, d)), { renderer, interactive: false, fillColor: c.fill[(k.c || 1) - 1] || c.fill[0],
+          fillOpacity: 1, color: c.border, weight: 0.7, opacity: dark ? 0.55 : 0.75, smoothFactor: 0.6 }).addTo(shapes);
+        const big = k.r <= 2.5;
+        named.push([L.marker([k.at[0], k.at[1] + d], { pane: "politicalLabels", interactive: false, keyboard: false,
+          icon: L.divIcon({ className: "pol-name" + (big ? " big" : ""), html: escapeHTML(k.n), iconSize: [0, 0] }) }),
+          k.r || 9, k.n.length * (big ? 8.4 : 7.2)]);
+      }
+      L.polyline(geo.states.map((line) => line.map(([x, y]) => [y, x + d])), { renderer, interactive: false,
+        color: c.state, weight: 0.6, opacity: dark ? 0.6 : 0.8, dashArray: "3 3" }).addTo(shapes);
+    }
+    named.sort((a, b) => a[1] - b[1]);
+    const box = map.getContainer();
+    box.style.setProperty("--pol-text", c.text);
+    box.style.setProperty("--pol-halo", c.halo);
+    showNames();
+  }).catch(() => {});                       // offline before the first load: the plain ocean shows
   return group;
 }
 
