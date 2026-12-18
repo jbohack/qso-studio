@@ -3249,6 +3249,13 @@ impl Inner {
             return;
         }
         self.s.mode = m.name().into();
+        // Its period number belongs to the old mode: FT8 counts half as many periods as FT4, so
+        // "calling them at …" would stay up long after the call was halted here.
+        if let Some((_, text)) = self.late_notice.take() {
+            if self.notice.as_deref() == Some(text.as_str()) {
+                self.notice = None;
+            }
+        }
         self.decoder_in_use.clear();
         self.invalidate_receive();
         self.goals.reset_preference();
@@ -6728,6 +6735,25 @@ mod tests {
             me.rows.push_back(row);
         }
         assert_eq!(me.clock_dt(), Some((0.2, 3)));
+    }
+
+    #[test]
+    fn a_mode_change_clears_the_late_call_notice() {
+        if !in_simulated_child("core::tests::a_mode_change_clears_the_late_call_notice") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|s| s.mode = "FT4".into());
+        let mut me = api.inner.lock().unwrap();
+        let m = me.mode();
+        let current = m.slot(qso_common::now());
+        let d = Decode::new(current - 1, m, -10, 0.1, 1200, "CQ N0CALL FN42", me.dial_hz());
+        me.note_missed_period(&d, current + 2);
+        assert!(me.late_notice.is_some() && me.notice.as_deref().is_some_and(|n| n.starts_with("Too late")));
+        // FT8 period numbers are half FT4's: the tick would never reach the planned one.
+        me.set_mode(FtxMode::Ft8);
+        me.tick();
+        assert!(me.late_notice.is_none());
+        assert!(me.notice.as_deref().is_none_or(|n| !n.starts_with("Too late")), "{:?}", me.notice);
     }
 
     #[test]
