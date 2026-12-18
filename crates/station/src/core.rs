@@ -1409,20 +1409,6 @@ impl Inner {
             + r.snr.unwrap_or(-30)
     }
 
-    /// CQs from the early pass of the period being received, ranked like CQs Now. Display only:
-    /// they can be called once the final decode of the period lists them.
-    pub fn early_cqs(&self) -> Vec<DecodeRow> {
-        let mut seen = HashSet::new();
-        let mut v: Vec<DecodeRow> = self
-            .early_rows(qso_common::now())
-            .iter()
-            .filter(|r| r.kind == Kind::Cq && !Calls::same(&r.call, &self.s.my_call) && seen.insert(r.call.clone()))
-            .cloned()
-            .collect();
-        v.sort_by_key(|r| std::cmp::Reverse(Self::cq_rank(r)));
-        v
-    }
-
     /// Stations calling you (or answering your CQ) in the last two periods, other than the one
     /// you're working: the newest message from each, strongest first. Finished contacts and
     /// sign-offs are left out.
@@ -5978,9 +5964,8 @@ mod tests {
         let state = get("state");
         assert_eq!(state["versions"]["rows"], before["rows"]);
         assert_eq!(state["mode"]["earlyAt"], 41.0 * 0.288);
-        let cqs = state["earlyCqs"].as_array().unwrap();
-        assert_eq!(cqs.len(), 1);
-        assert_eq!(cqs[0]["call"], "KD0TST");
+        // CQs Now waits for the final decode: an early row would only show for a second or two.
+        assert!(state.get("earlyCqs").is_none());
         assert!(state["cqs"].as_array().unwrap().is_empty() && state["callers"].as_array().unwrap().is_empty());
         let rows = get("decodes");
         let rows = rows["rows"].as_array().unwrap();
@@ -6011,7 +5996,6 @@ mod tests {
             assert!(me.early_rows(now).is_empty());
         }
         let state = get("state");
-        assert!(state["earlyCqs"].as_array().unwrap().is_empty());
         assert_eq!(state["cqs"][0]["call"], "KD0TST");
         let rows = get("decodes");
         assert!(rows["rows"].as_array().unwrap().iter().all(|r| r["early"] == false));
@@ -6122,7 +6106,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].message.as_str(), rows[0].freq), ("CQ K1ABC FN42", 1200));
         assert!(rows[0].decode.is_none() && me.rows.is_empty() && me.roster.is_empty());
-        assert_eq!(me.early_cqs()[0].call, "K1ABC");
     }
 
     #[test]

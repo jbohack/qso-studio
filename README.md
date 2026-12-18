@@ -75,7 +75,7 @@ device uses QSO Studio's synthesized chimes.
 | Feature | What you can do |
 |---|---|
 | **Dashboard** | Follow the current contact, map, waterfall, spectrum and ranked CQs in one window. |
-| **Live map** | See who's calling you, today's contacts and lines between stations working each other. Toggle the lines with **QSOs**. Choose **Clean**, **Detailed** or **Political** (coloured countries) in the map legend. |
+| **Live map** | See who's calling you, today's contacts and lines between stations working each other. Toggle the lines with **QSOs**. Choose **Clean**, **Detailed** or **Political** (coloured countries with their names, and US, Canadian and Australian state and province lines) in the map legend. |
 | **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. |
 | **Decoding** | Select Native, WSJT-X, JTDX CE or Hybrid for FT8 and FT4. FT2 uses Native. |
 | **Experimental modes** | [FT2](#ft2-operating), [Super Hound](#super-hound) and [WSPR monitoring and beacon](#wspr) use native codecs. |
@@ -104,11 +104,12 @@ Pick a strategy and press **Start**. Stay with the station while it operates.
 
 | Strategy | What it does |
 |---|---|
-| **Hunt** | Answers CQs, best first |
-| **Run** | Calls CQ and works whoever answers |
-| **Adaptive** | Hunts first. When the band is quiet, calls CQ for a few cycles and then resumes hunting. |
+| **CQ** | Calls CQ and works whoever answers |
+| **Answer** | Answers other stations' CQs, best first |
+| **Adaptive** | Answers CQs first. When the band is quiet, calls CQ for a few cycles and then goes back to answering. |
 
-Adaptive was called Auto in earlier versions. Your saved strategy still works.
+CQ and Answer were called Run and Hunt, and Adaptive was called Auto, in earlier versions. Your
+saved strategy still works.
 
 ### How stations are chosen
 
@@ -121,7 +122,7 @@ Adaptive was called Auto in earlier versions. Your saved strategy still works.
 - **Skipped**: stations already worked on this band today (UTC), contest CQs, and CQs directed
   somewhere you're not (`CQ DX` from your own country, `CQ JA` and so on). DX means another
   country, here and for DX only.
-- **DX only** (the button on the Dashboard, Band Activity and Call Roster): Hunt and Adaptive answer
+- **DX only** (the button on the Dashboard, Band Activity and Call Roster): Answer and Adaptive answer
   only CQs from other countries than yours, CQs go out as `CQ DX` (unless Settings › Directed CQ
   has a word of its own), and the lists and maps show only DX. A station calling you is still
   shown and answered, whatever its country.
@@ -140,7 +141,7 @@ Adaptive was called Auto in earlier versions. Your saved strategy still works.
     spent waiting through its pileup don't count against the contact once it answers.
 - **Late answers are still taken.** Giving up only stops the calling: if the station answers a
   period or two later, the contact goes ahead.
-- **Logged** when RR73 is sent (Run), or when RR73, RRR or 73 is received (Hunt). A station that
+- **Logged** when RR73 is sent (CQ), or when RR73, RRR or 73 is received (Answer). A station that
   repeats its R-report within 3 minutes (it missed your RR73) gets RR73 again, never a second log
   entry. A log entry without a grid takes the one the station sent earlier, if heard.
 - **False decodes ignored.** A decode that needed the decoder's guess at your call ("a2" and up),
@@ -171,13 +172,13 @@ can be active. **Matches goal** filters the roster on this screen only.
 - To highlight several groups alongside the active goal, paste up to 64 exact calls per
   group, choose **Keep watching**, then **Save as watchlist**. Pinned lists add badges and a
   **Watchlists** filter to the roster. They follow their own bands, modes and expiry. Only
-  the active goal can notify or affect Hunt. **Watch** promotes a list to the active goal.
-- Watch leaves normal selection in place. To **Prefer in Hunt**, select Automatic and Hunt
+  the active goal can notify or affect Answer. **Watch** promotes a list to the active goal.
+- Watch leaves normal selection in place. To **Answer first**, select Automatic and Answer
   on the station computer while connected and idle on a matching band and mode. Press
-  **Start** separately. Callers still come first. Among eligible CQs, Hunt considers new
+  **Start** separately. Callers still come first. Among eligible CQs, Answer considers new
   countries first, then goal matches, then its usual priorities. A match never bypasses
-  exclusions or interrupts a contact. Manual, Adaptive and Run keep their usual behavior.
-- Completion or pausing returns Hunt to normal priority. Use **Stop** or **Halt Tx** to stop
+  exclusions or interrupts a contact. Manual, Adaptive and CQ keep their usual behavior.
+- Completion or pausing returns Answer to normal priority. Use **Stop** or **Halt Tx** to stop
   operating. Preference clears on stop, disconnect, sleep, restart, a band or mode change,
   a change of station or goal, or enabling privacy mode. A saved Watch survives restart.
   A phone on the trusted network can view, pause and activate saved goals in Watch.
@@ -468,7 +469,7 @@ Supervise the whole session. It will not resume after a restart.
 | **Dashboard** | Map, current contact, waterfall, CQs from the latest period and clock check |
 | **Band Activity** | Full decode lists (as in WSJT-X), Rx frequency, Tune |
 | **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
-| **[Goals](#goals)** | Watch a call, country or grid, follow progress and optionally prefer matching CQs in Hunt |
+| **[Goals](#goals)** | Watch a call, country or grid, follow progress and optionally answer matching CQs first |
 | **Map** | Stations on the air and the grids you've worked |
 | **Propagation** | Space weather, personal paths, UTC listening history and receive-only Band Scout |
 | **[WSPR](#wspr)** | Monitor WSPR signals, review spots and manage beacon sessions |
@@ -540,7 +541,7 @@ Disable sharing to restore local-only access. The desktop window keeps working.
 - **On the station computer**, use the local page for station identity, connection, radio and
   audio devices, SWR limit, LoTW, file access, privacy, support reports and network sharing.
 - The maps load tiles from Esri. Everything else comes from the computer running QSO Studio
-  (the Political map's country shapes are bundled).
+  (the Political map is bundled and needs no internet).
 
 ## Radios
 
@@ -820,9 +821,9 @@ finds strong signals: the last symbols haven't arrived yet. It uses the built-in
 depth with no a-priori hints, whatever the decoder selection, and takes a few
 milliseconds.
 
-Early rows appear in Band Activity under **Early · receiving**, and early CQs
-are listed first in CQs Now with **Early** in place of **Call**. They are
-read-only, like a Preview. They can't be called, advance a contact, trigger
+Early rows appear in Band Activity under **Early · receiving**. CQs Now
+waits for the final decode, so its list doesn't change twice in two seconds.
+Early rows are read-only, like a Preview. They can't be called, advance a contact, trigger
 alerts or enter the log, PSK Reporter, `ALL.TXT` or the history that guides
 Deep. The final decode at 13.9 s replaces them; call the station from there.
 Privacy mode hides them.
@@ -1267,6 +1268,6 @@ The parts below keep their own licenses.
   follows TQSL's file formats. A newer `config.xml` from an installed TQSL is used when present.
 - [Leaflet](https://leafletjs.com) 1.9.4 for the web page's maps: BSD-2-Clause
   (`Resources/web/vendor/LICENSE-leaflet.txt`). Map tiles and imagery © Esri and its partners.
-- [Natural Earth](https://www.naturalearthdata.com) 1:110m countries for the Political map style:
-  public domain, reduced to shapes and colour indexes (`Resources/web/vendor/LICENSE-naturalearth.txt`).
+- [Natural Earth](https://www.naturalearthdata.com) 1:50m countries and US, Canadian and Australian state and province lines
+  for the Political map style: public domain, simplified (`Resources/web/vendor/LICENSE-naturalearth.txt`).
   Made with Natural Earth.

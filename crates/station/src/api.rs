@@ -542,7 +542,7 @@ impl Inner {
         } else {
             self.last_tx_report.clone()
         };
-        let mut split = vec![format!("{} run", self.run_qsos), format!("{} hunt", self.hunt_qsos)];
+        let mut split = vec![format!("{} CQ", self.run_qsos), format!("{} answered", self.hunt_qsos)];
         if self.manual_qsos > 0 {
             split.push(format!("{} manual", self.manual_qsos));
         }
@@ -667,7 +667,6 @@ impl Inner {
             "myCountry": self.cty.entity(&self.s.my_call).map(|e| e.name.clone()).unwrap_or_default(),
             "callers": self.calling_me().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
             "cqs": self.new_cqs().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
-            "earlyCqs": self.early_cqs().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
         })
     }
 

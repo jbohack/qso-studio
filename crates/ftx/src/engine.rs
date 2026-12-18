@@ -40,8 +40,8 @@ impl OpMode {
     }
     pub fn label(self) -> &'static str {
         match self {
-            OpMode::Run => "Run",
-            OpMode::Hunt => "Hunt",
+            OpMode::Run => "CQ",
+            OpMode::Hunt => "Answer",
             OpMode::Auto => "Adaptive",
         }
     }
@@ -49,7 +49,7 @@ impl OpMode {
         match self {
             OpMode::Run => "Call CQ and work whoever answers.",
             OpMode::Hunt => "Answer other stations' CQs, new countries first, then the best signal.",
-            OpMode::Auto => "Hunt first. When the band is quiet, call CQ for a few cycles, then resume hunting.",
+            OpMode::Auto => "Answer CQs first. When the band is quiet, call CQ for a few cycles, then go back to answering.",
         }
     }
 }

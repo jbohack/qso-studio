@@ -215,10 +215,10 @@ function sheet({ title, text, msg, content, actions = [], list = null }) {
 const ask = (q) => sheet({ title: q.title || q, text: q.text, actions: [{ label: q.ok || "OK", cls: q.cls || "primary" }] });
 
 /** Tap on a station anywhere: what it sent, and Call. */
-async function stationSheet({ call, info, message, id, freq, goalReason, goalGrid, fresh, listInfo }) {
+async function stationSheet({ call, info, message, id, freq, goalReason, goalGrid, fresh, listInfo, allowCall = true }) {
   const can = S && S.canStart && !S.scout?.locked;
   const actions = [];
-  if (id || call) actions.push({ label: "Call " + call, cls: "primary", value: "call", disabled: !can });
+  if (allowCall && (id || call)) actions.push({ label: "Call " + call, cls: "primary", value: "call", disabled: !can });
   if (freq != null) actions.push({ label: `Set Rx to ${freq} Hz`, value: "rx", disabled: !S || !!S.scout?.locked });
   const band = S?.band, mode = S?.mode.name;
   const valid = () => !!S && $("offline").hidden && !S.swrAlert && S.band === band && S.mode.name === mode && (!fresh || fresh());
@@ -244,7 +244,7 @@ async function stationSheet({ call, info, message, id, freq, goalReason, goalGri
   const r = await response;
   if (!r || !valid()) return;
   if ((r === "call" || r === "rx") && S.scout?.locked) return;
-  if (r === "call") act(id ? "call" : "callStation", id || call);
+  if (r === "call" && allowCall) act(id ? "call" : "callStation", id || call);
   if (r === "rx") act("rxFreq", freq);
   if (r === "potaPark" && potaOnline()) openPotaPartner(call);
   if (canDraft && !S.privacy && (r === "watchCall" || r === "watchGrid")) {
@@ -515,7 +515,7 @@ function renderShell() {
     b.disabled = !!s.scout?.locked || wsprLocked();
     b.classList.toggle("on", dx);
     b.setAttribute("aria-pressed", String(dx));
-    b.title = s.scout?.locked ? "Paused during Band Scout" : wsprLocked() ? "Paused during WSPR" : `Show and hunt only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
+    b.title = s.scout?.locked ? "Paused during Band Scout" : wsprLocked() ? "Paused during WSPR" : `Show and answer only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
   renderHideWorked();
   if (renderShell._dx !== dx) {
@@ -717,7 +717,7 @@ function renderDashGoal(goal) {
   button.hidden = !goal;
   setText(button, goal ? `Goal · ${goal.label}` : "");
   button.dataset.compact = goal ? `Goal${goal.matches ? " · " + goal.matches : ""}` : "";
-  button.title = goal ? join("Open Goals", goal.label, goal.status, goal.prefer ? "Prefer in Hunt" : "Watch") : "";
+  button.title = goal ? join("Open Goals", goal.label, goal.status, goal.prefer ? "Answer first" : "Watch") : "";
   button.setAttribute("aria-label", button.title);
 }
 $("dashGoal").addEventListener("click", () => setPage("goals"));
@@ -862,7 +862,7 @@ for (const b of document.querySelectorAll(".hw-toggle")) {
   });
 }
 
-// DX only (one setting, in the app: it also tells Hunt and Adaptive to answer only DX). The lists and
+// DX only (one setting, in the app: it also tells Answer and Adaptive to answer only DX). The lists and
 // maps then show only stations from other countries, but never hide a station calling you, the one
 // you're working, or your own lines.
 const dxOn = () => !!(S && S.dxOnly);
@@ -899,13 +899,17 @@ const stationLink = (call, onclick, worked = false) => h("button", {
   type: "button", class: "call station-link" + (worked ? " worked" : ""), onclick,
   "aria-label": `Details for ${call}`,
 }, call);
-function showCQ(r, working = false) {
+function showCQ(r) {
   const fresh = () => [...S.cqs, ...S.callers].some((current) => current.id === r.id &&
-    current.call === r.call && current.goalReason === r.goalReason && current.goalGrid === r.goalGrid);
-  stationSheet({ call: r.call, id: working ? null : r.id, message: r.message,
+    current.call === r.call && current.working === r.working && current.goalReason === r.goalReason && current.goalGrid === r.goalGrid);
+  stationSheet({ call: r.call, id: r.id, allowCall: !r.working, message: r.message,
     info: join(dB(r.snr), r.country, r.region, r.workedBand ? "worked today" : ""),
     fresh, listInfo: watchInfo(r), goalReason: S.privacy ? "" : r.goalReason, goalGrid: S.privacy ? "" : r.goalGrid });
 }
+
+/** A list row's signal report: the number with a small dB unit, sized to its column. */
+const snrCell = (n) => h("span", { class: "snr", title: n == null ? null : `Signal report ${signed(n)} dB` },
+  n == null ? "" : signed(n), n == null ? null : h("span", { class: "unit", text: "dB" }));
 
 function renderCQs() {
   const s = S, can = s.canStart;
@@ -913,18 +917,34 @@ function renderCQs() {
   const filtered = !!callQ || dxOn() || hw;
   const keep = (r) => dxKeep(r) && workedKeep(r) && callMatch(r.call, r.message);
   const cqs = filtered ? s.cqs.filter(keep) : s.cqs;
-  const early = (s.earlyCqs || []).filter((r) => !filtered || keep(r));
   const fresh = cqs.filter((r) => r.badge === "NEW" || r.badge === "BAND").length;
   $("qTitle").textContent = s.callers.length ? "Calling You · CQs Now" : "CQs Now";
   const qc = $("qCount");
-  qc.textContent = (filtered ? `${cqs.length} of ${s.cqs.length}` + (dxOn() && !callQ ? " · DX" : "") : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length))
-    + (early.length ? ` · ${early.length} early` : "");
+  qc.textContent = filtered ? `${cqs.length} of ${s.cqs.length}` + (dxOn() && !callQ ? " · DX" : "")
+    : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length);
   qc.style.color = fresh ? "var(--new)" : "";
-  fill($("qList"), JSON.stringify([s.callers, early, cqs, can, callQ, s.privacy, hw]), () => {
-    if (!s.callers.length && !early.length && !cqs.length) return h("div", { class: "empty", text: callQ
+  // The station being called or worked: marked in the list, or pinned on top when it is not in it.
+  const c = s.contact || {};
+  const target = c.working ? c.call : "";
+  const calling = c.step === "calling";
+  const tries = `${c.tries || 0} ${c.tries === 1 ? "try" : "tries"}`;
+  const stateLabel = () => h("span", { class: "working-label", title: calling
+    ? `Calling ${c.call}: ${tries} so far` : `In contact with ${c.call} (${c.step || "working"})` },
+    calling ? "Calling" : "Working");
+  const pinned = target && ![...s.callers, ...cqs].some((r) => r.working);
+  const pinnedRow = () => h("div", { class: "row working pinned",
+    title: `${calling ? "Still calling" : "Still working"} ${c.call}.` },
+    h("span", { class: "arrow-out", text: "↗" }),
+    h("div", { class: "mid" },
+      h("div", { class: "l1" }, h("span", { class: "call", text: c.call })),
+      h("div", { class: "l2", text: join(c.country, c.region, calling ? tries : c.step) })),
+    stateLabel());
+  fill($("qList"), JSON.stringify([s.callers, cqs, can, callQ, s.privacy, hw, target, c.step, c.tries, pinned && [c.country, c.region]]), () => {
+    const empty = () => h("div", { class: "empty", text: callQ
       ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : hw && s.cqs.length ? "Every CQ in the latest period is a station you worked today. Turn off Hide worked today to see them." : dxOn() ? `No DX calling CQ in the latest period (DX only: outside ${s.myCountry || "your country"}).` : "Stations calling CQ appear here after each period." });
     const rows = [];
-    for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => !e.target.closest("button") && showCQ(r) },
+    if (pinned) rows.push(pinnedRow());
+    for (const r of s.callers) rows.push(h("div", { class: "row caller" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r) },
       h("span", { class: "arrow-in", text: "↙" }),
       h("div", { class: "mid" },
         h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r)), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
@@ -933,27 +953,19 @@ function renderCQs() {
         h("div", { class: "l2 mono", text: r.message }),
         !s.privacy && r.goalReason ? h("div", { class: "l2 goal-reason", text: r.goalReason }) : null),
       heardCell(r),
-      h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
-    // The period still being received: read-only until its final decode lists the station.
-    for (const r of early) rows.push(h("div", { class: "row early", title: "Decoded before the end of the period. Call it once the final decode lists it." },
-      h("span", { class: "snr", text: dB(r.snr) }),
+      r.working ? stateLabel() : h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
+    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r) },
+      snrCell(r.snr),
       h("div", { class: "mid" },
-        h("div", { class: "l1" }, h("span", { class: "call" + (r.workedBand ? " worked" : ""), text: r.call }),
-          r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
-          r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
-        h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "") })),
-      h("span", { class: "early-label", text: "Early" })));
-    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r, r.working) },
-      h("span", { class: "snr", text: dB(r.snr) }),
-      h("div", { class: "mid" },
-        h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r, r.working), r.workedBand),
+        h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r), r.workedBand),
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
           goalBadge(!s.privacy && r.goalReason), watchBadge(r),
           r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
         h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "", !s.privacy ? r.goalReason : "") })),
       heardCell(r),
-      r.working ? h("span", { class: "working-label", text: "Working" })
+      r.working ? stateLabel()
         : h("button", { class: "btn small", disabled: !can, onclick: () => act("call", r.id) }, "Call")));
+    if (!cqs.length) rows.push(empty());
     return rows;
   });
 }
@@ -1346,38 +1358,80 @@ function setMapStyle(v) {
   localStorage.removeItem("qs.mapClean");
 }
 
-// Natural Earth countries (public domain, reduced: see vendor/LICENSE-naturalearth.txt), fetched the
-// first time Political is chosen. Soft fills by Natural Earth's own 7-colour scheme, so no two
-// neighbours match; the dark set is dimmed so dots and lines stay readable on top.
-const POLITICAL_FILL = {
-  light: ["#f4e3b2", "#cfe5bd", "#f5d0b6", "#cfdaef", "#ead0e0", "#c3e6df", "#e9dfb8"],
-  dark: ["#4b4a3a", "#3b4e3d", "#52413b", "#3b4559", "#4d3d4d", "#35514f", "#4a4737"],
+// Political: Natural Earth's 1:50m countries, state and province lines and label points (public
+// domain, reduced: see vendor/LICENSE-naturalearth.txt), fetched the first time it's chosen and
+// drawn here, so it works offline. Fills follow Natural Earth's 9-colour scheme, so no two
+// neighbours match; both sets stay quiet enough for the station dots and lines on top.
+const POLITICAL = {
+  light: { fill: ["#f1d9a7", "#cfe3b4", "#f3cbbb", "#c9dbef", "#e4cfe5", "#f4e8ad", "#bfe1d9", "#ead3bd", "#d6d1ee"],
+           border: "#5f6b7a", state: "#8a94a3", text: "#2f3742", halo: "rgba(255,255,255,.85)" },
+  dark: { fill: ["#375c76", "#37765c", "#4e3776", "#763751", "#377476", "#374076", "#37763d", "#713776", "#764437"],
+          border: "#d5dce6", state: "#aab3c0", text: "#eef2f7", halo: "rgba(6,12,22,.85)" },
 };
-let countriesLoad = null;
-function loadCountries() {
-  if (!countriesLoad) countriesLoad = fetch("vendor/countries.json").then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
-    .catch((e) => { countriesLoad = null; throw e; });
-  return countriesLoad;
+let politicalLoad = null;
+function loadPolitical() {
+  if (!politicalLoad) politicalLoad = fetch("vendor/political.json").then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .catch((e) => { politicalLoad = null; throw e; });
+  return politicalLoad;
 }
 function politicalLayer(map, dark) {
-  for (const [name, z] of [["political", 250], ["politicalLabels", 350]]) if (!map.getPane(name)) map.createPane(name).style.zIndex = z;
-  const fill = POLITICAL_FILL[dark ? "dark" : "light"];
-  const group = L.layerGroup();
-  const countries = L.geoJSON(null, {
-    pane: "political", interactive: false,
-    style: (f) => ({ fillColor: fill[(f.properties.c || 1) - 1] || fill[0], fillOpacity: 1, color: dark ? "#8d97a8" : "#8a95a3", weight: 0.6, opacity: dark ? 0.7 : 0.9 }),
-    attribution: "Made with Natural Earth",
+  for (const [name, z] of [["political", 250], ["politicalLabels", 350]]) {
+    if (!map.getPane(name)) {
+      map.createPane(name).style.zIndex = z;
+      map.getPane(name).style.pointerEvents = "none";
+    }
+  }
+  const c = POLITICAL[dark ? "dark" : "light"];
+  const renderer = L.canvas({ pane: "political", padding: 0.5 });
+  const shapes = L.layerGroup();
+  const labels = L.layerGroup();
+  // [marker, rank, width]: names appear as the map zooms in, most important first, and only
+  // where they fit without touching another name.
+  const named = [];
+  const showNames = () => {
+    const z = map.getZoom(), size = map.getSize(), placed = [];
+    for (const [m, rank, w] of named) {
+      let on = rank <= z + 0.5;
+      if (on) {
+        const p = map.latLngToContainerPoint(m.getLatLng());
+        const box = [p.x - w / 2 - 4, p.y - 8, p.x + w / 2 + 4, p.y + 8];
+        on = box[2] > 0 && box[0] < size.x && box[3] > 0 && box[1] < size.y
+          && !placed.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1]);
+        if (on) placed.push(box);
+      }
+      if (on && !labels.hasLayer(m)) labels.addLayer(m);
+      else if (!on && labels.hasLayer(m)) labels.removeLayer(m);
+    }
+  };
+  const group = L.layerGroup([shapes, labels]);
+  group.getAttribution = () => "Made with Natural Earth";
+  group.on("add", () => { map.on("zoomend moveend", showNames); showNames(); });
+  group.on("remove", () => {
+    map.off("zoomend moveend", showNames);
+    map.removeLayer(renderer);
   });
-  group.addLayer(countries);
-  // Esri's reference tiles carry the borders and place names (light text on dark, as in Detailed).
-  group.addLayer(L.tileLayer(ESRI + (dark ? "Canvas/World_Dark_Gray_Reference" : "Reference/World_Boundaries_and_Places") + "/MapServer/tile/{z}/{y}/{x}",
-    { maxZoom: 16, pane: "politicalLabels", attribution: "© Esri, HERE, Garmin, © OpenStreetMap contributors" }));
-  loadCountries().then((geo) => {
+  loadPolitical().then((geo) => {
+    if (!map.hasLayer(group)) return;        // another style was chosen meanwhile
     // The map repeats east and west of the date line, so draw the land there too.
-    const shift = (c, d) => typeof c[0] === "number" ? [c[0] + d, c[1]] : c.map((x) => shift(x, d));
-    for (const d of [-360, 0, 360]) countries.addData({ type: "FeatureCollection", features: geo.features.map((f) =>
-      ({ type: "Feature", properties: f.properties, geometry: { type: f.geometry.type, coordinates: shift(f.geometry.coordinates, d) } })) });
-  }).catch(() => {});                       // offline: the plain ocean and the place names still show
+    const flip = (rings, d) => rings.map((r) => r.map(([x, y]) => [y, x + d]));
+    for (const d of [-360, 0, 360]) {
+      for (const k of geo.countries) {
+        L.polygon(k.p.map((poly) => flip(poly, d)), { renderer, interactive: false, fillColor: c.fill[(k.c || 1) - 1] || c.fill[0],
+          fillOpacity: 1, color: c.border, weight: 0.7, opacity: dark ? 0.55 : 0.75, smoothFactor: 0.6 }).addTo(shapes);
+        const big = k.r <= 2.5;
+        named.push([L.marker([k.at[0], k.at[1] + d], { pane: "politicalLabels", interactive: false, keyboard: false,
+          icon: L.divIcon({ className: "pol-name" + (big ? " big" : ""), html: escapeHTML(k.n), iconSize: [0, 0] }) }),
+          k.r || 9, k.n.length * (big ? 8.4 : 7.2)]);
+      }
+      L.polyline(geo.states.map((line) => line.map(([x, y]) => [y, x + d])), { renderer, interactive: false,
+        color: c.state, weight: 0.6, opacity: dark ? 0.6 : 0.8, dashArray: "3 3" }).addTo(shapes);
+    }
+    named.sort((a, b) => a[1] - b[1]);
+    const box = map.getContainer();
+    box.style.setProperty("--pol-text", c.text);
+    box.style.setProperty("--pol-halo", c.halo);
+    showNames();
+  }).catch(() => {});                       // offline before the first load: the plain ocean shows
   return group;
 }
 
@@ -1399,7 +1453,7 @@ function tiles(map, style) {
   box.classList.toggle("political", style === "political");
 }
 function newMap(el) {
-  const map = L.map(el, { worldCopyJump: false, minZoom: 1, zoomSnap: 0.25, attributionControl: true });
+  const map = L.map(el, { worldCopyJump: false, minZoom: 1, maxZoom: 16, zoomSnap: 0.25, attributionControl: true });
   map.attributionControl.setPrefix(false);
   L.control.scale({ imperial: true, metric: false, position: "bottomright" }).addTo(map);   // as on the Mac map
   map.setView([39, -95], 2);
@@ -1980,7 +2034,7 @@ function renderGoals() {
       cards.push(h("div", { class: "panel goal-card goal-current" },
         goalsPart("Active goal"),
         h("div", { class: "goal-card-head" }, h("h3", { text: active.label }),
-          h("span", { class: "badge goal-badge", text: data.prefer ? "Prefer in Hunt" : "Watch" })),
+          h("span", { class: "badge goal-badge", text: data.prefer ? "Answer first" : "Watch" })),
         goalScope(active),
         h("div", { class: "goal-meta", text: join(live?.status || active.status, live?.progress || active.progress, matchingCQs(live?.matches ?? active.matches)) }),
         live?.notice ? h("div", { class: "goal-notice", text: live.notice }) : null,
@@ -1988,17 +2042,17 @@ function renderGoals() {
           goalButton("View path", () => openPropagation("station", active)),
           goalButton("Scout bands", () => openPropagation("scout", active)),
           goalButton("Pause", () => changeGoal("goalPause", active.id), busy),
-          data.local ? goalButton(data.prefer ? "Return to Watch" : "Prefer in Hunt",
+          data.local ? goalButton(data.prefer ? "Return to Watch" : "Answer first",
             () => changeGoal("goalPreference", active.id, { enabled: !data.prefer }), busy || (!data.prefer && !data.canPrefer)) : null,
           ...goalActions(active, busy),
           goalButton("New goal", () => openGoalEditor(), !data.stationReady || busy || !!goalDraft, "primary")),
         h("div", { class: "goal-meta", text: !data.local
-          ? "Use the station computer to enable Hunt preference."
+          ? "Use the station computer to turn on Answer first."
           : !data.prefer && !data.canPrefer
-            ? "To prefer a goal, connect the radio and select Automatic Hunt while idle on a matching band and mode. The goal must be available and incomplete."
-            : "Hunt ranks eligible CQs by new country, then goal match, then the usual score. Completion restores normal priority. Pause keeps the session running." })));
+            ? "To answer a goal's stations first, connect the radio and select Automatic and Answer while idle on a matching band and mode. The goal must be available and incomplete."
+            : "Answer ranks eligible CQs by new country, then goal match, then the usual score. Completion restores normal priority. Pause keeps the session running." })));
     }
-    if (data.local) cards.push(h("div", { class: "goal-meta", text: "To follow several groups, create an ongoing call goal and choose Save as watchlist. Pinned lists highlight calls independently. Only the active goal can notify or affect Hunt." }));
+    if (data.local) cards.push(h("div", { class: "goal-meta", text: "To follow several groups, create an ongoing call goal and choose Save as watchlist. Pinned lists highlight calls independently. Only the active goal can notify or affect Answer." }));
     return cards;
   });
   fill($("goalSaved"), JSON.stringify([data?.items, data?.selectedId, data?.local, busy, ready, !!goalDraft]), () => {
@@ -2276,7 +2330,7 @@ function renderRoster() {
     const hidden = ROSTER.entries.filter((e) => !!e.goalReason);
     const hiddenByDx = hidden.length && hidden.every((e) => !dxKeep(e));
     return h("div", { class: "empty goal-filter-empty" },
-      h("div", { text: hiddenByDx ? "DX only hides these matches and also applies to Hunt."
+      h("div", { text: hiddenByDx ? "DX only hides these matches and also applies to Answer."
         : hidden.length ? "Roster or search filters hide the matching stations."
         : "No matching stations in the current roster." }),
       hidden.length && (f !== "all" || callQ) ? goalButton("Clear screen filters", () => {
@@ -4934,7 +4988,7 @@ async function loadSettings() {
       ro("Decoder in use", o.decoder),
       h("div", { class: "set-note", text: "Native is the default and uses only the built-in decoder. Hybrid runs Native alongside WSJT-X when available. WSJT-X and JTDX CE fall back to Native if unavailable or late. FT2 always uses Native." }),
       o.decoderChoice === "jtdx" && d.local ? h("div", { class: "set-note", text: "Set QSO_STUDIO_JTDX to the full path of jtdxjt9 and restart QSO Studio." }) : null,
-    ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
+    ], "Answer picks new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
     section("Power", [
       row("Field battery saver", d.local ? h("label", { class: "switch" },
         h("input", { type: "checkbox", "aria-label": "Field battery saver", checked: d.fieldBatterySaver === true, disabled: !can,
