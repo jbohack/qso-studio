@@ -74,6 +74,10 @@ impl Calls {
         if x.is_empty() || y.is_empty() {
             return false;
         }
+        // An unresolved hashed call ("<...>") names no one: two of them are not the same station.
+        if !x.bytes().any(|b| b.is_ascii_alphanumeric()) || !y.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
         if x == y {
             return true;
         }
@@ -209,6 +213,9 @@ mod tests {
         assert_eq!(Calls::base("VE3/K1ABC/P"), "K1ABC");
         assert!(Calls::same("K1ABC/P", "k1abc"));
         assert!(!Calls::same("K1ABC", "K1ABD"));
+        assert!(!Calls::same("<...>", "<...>"));
+        assert!(!Calls::same("<...>", "K1ABC"));
+        assert!(Calls::same("<K1ABC>", "K1ABC"));
         assert!(Calls::is_callsign("K1ABC"));
         assert!(!Calls::is_callsign("FN42"));
         assert!(!Calls::is_callsign("RR73"));
