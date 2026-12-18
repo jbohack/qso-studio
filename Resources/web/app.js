@@ -4474,7 +4474,7 @@ function lotwRefresh() {
   if (!last || !host || !host.isConnected) return;
   host.replaceWith(lotwSection(last.d, last.ctx));
   const key = lotwUi.focus; lotwUi.focus = null;
-  if (key) (document.querySelector(`[data-lotw-focus="${key}"]`) || null)?.focus({ preventScroll: false });
+  if (key) (document.querySelector(`[data-lotw-focus="${CSS.escape(key)}"]`) || null)?.focus({ preventScroll: false });
 }
 /** Runs a LoTW control. Failures stay next to the form that caused them. */
 async function lotwDo(action, value, { confirm = null, panelError = false } = {}) {
@@ -4643,7 +4643,7 @@ function lotwRenderEditor(focusKey) {
   if (!host) return;
   const key = focusKey || document.activeElement?.getAttribute?.("data-lotw-focus");
   host.replaceChildren(...lotwEditorBody());
-  if (key) host.querySelector(`[data-lotw-focus="${key}"]`)?.focus({ preventScroll: !focusKey });
+  if (key) host.querySelector(`[data-lotw-focus="${CSS.escape(key)}"]`)?.focus({ preventScroll: !focusKey });
 }
 function lotwFieldFor(message, L) {
   const m = message.toLowerCase();
