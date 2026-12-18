@@ -793,7 +793,7 @@ impl QSOEngine {
             t.sent = Report::format(d.snr);
         }
         if let Some(r) = m.roger_report() {
-            t.rcvd = Report::format(r);
+            t.rcvd = Report::received(r);
             t.step = Step::Rr73;
         } else if m.payload == "RR73" || m.payload == "RRR" {
             t.step = Step::SeventyThree;
@@ -1469,7 +1469,7 @@ impl QSOEngine {
         if m.grid().is_some() || m.payload.is_empty() {
             t.step = Step::Report; // they sent their grid: send a report (Tx2)
         } else if let Some(r) = m.report() {
-            t.rcvd = Report::format(r);
+            t.rcvd = Report::received(r);
             t.step = Step::RogerReport; // they sent a report: R + ours (Tx3)
         } else if let (Some(r), Some((at, record))) =
             (m.roger_report(), self.recent.get(&Calls::base(&m.from)))
@@ -1486,7 +1486,7 @@ impl QSOEngine {
                     false,
                 );
                 t.sent = record.sent.clone();
-                t.rcvd = Report::format(r);
+                t.rcvd = Report::received(r);
             } else {
                 return None;
             }
@@ -1524,12 +1524,12 @@ impl QSOEngine {
         match t.step {
             Step::Calling => {
                 if let Some(r) = m.report() {
-                    t.rcvd = Report::format(r);
+                    t.rcvd = Report::received(r);
                     t.sent = Report::format(t.snr);
                     t.step = Step::RogerReport;
                 } else if let Some(r) = m.roger_report() {
                     // They skipped ahead (they have a report from us from earlier).
-                    t.rcvd = Report::format(r);
+                    t.rcvd = Report::received(r);
                     if t.sent.is_empty() {
                         t.sent = Report::format(t.snr);
                     }
@@ -1543,10 +1543,10 @@ impl QSOEngine {
             }
             Step::Report => {
                 if let Some(r) = m.roger_report() {
-                    t.rcvd = Report::format(r);
+                    t.rcvd = Report::received(r);
                     t.step = Step::Rr73;
                 } else if let Some(r) = m.report() {
-                    t.rcvd = Report::format(r);
+                    t.rcvd = Report::received(r);
                     t.step = Step::RogerReport;
                 } else if m.is_signoff() && !t.rcvd.is_empty() {
                     t.step = Step::SeventyThree;
@@ -1556,7 +1556,7 @@ impl QSOEngine {
                 if m.payload == "RR73" || m.payload == "RRR" || m.payload == "73" {
                     t.step = Step::SeventyThree;
                 } else if let Some(r) = m.roger_report() {
-                    t.rcvd = Report::format(r);
+                    t.rcvd = Report::received(r);
                     t.step = Step::Rr73;
                 }
             }

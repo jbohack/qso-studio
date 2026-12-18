@@ -157,7 +157,12 @@ impl Report {
     }
 
     pub fn format(snr: i32) -> String {
-        let v = snr.clamp(-30, 49);
+        Self::received(snr.max(-30))
+    }
+
+    /// Keep the full on-air range in the log even when we limit our own reports to -30.
+    pub fn received(snr: i32) -> String {
+        let v = snr.clamp(-50, 49);
         format!("{}{:02}", if v < 0 { "-" } else { "+" }, v.abs())
     }
 }
@@ -236,6 +241,8 @@ mod tests {
         assert_eq!(Report::format(-7), "-07");
         assert_eq!(Report::format(3), "+03");
         assert_eq!(Report::format(-40), "-30");
+        assert_eq!(Report::received(-50), "-50");
+        assert_eq!(Report::received(-31), "-31");
     }
 
     #[test]

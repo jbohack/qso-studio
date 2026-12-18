@@ -494,6 +494,19 @@ fn t09_new_country_preempts() {
 }
 
 #[test]
+fn weak_received_report_survives_logging() {
+    let c = ctx();
+    let mut e = engine(OpMode::Hunt);
+    e.process(100, &[d(100, "CQ K1ABC FN42")], true, &c, at(100));
+    e.process(101, &[], false, &c, at(101));
+    e.process(102, &[d(102, "KD0TST K1ABC -42")], true, &c, at(102));
+    assert_eq!(msg(&e).as_deref(), Some("K1ABC KD0TST R-10"));
+    e.process(103, &[], false, &c, at(103));
+    let ev = e.process(104, &[d(104, "KD0TST K1ABC RR73")], true, &c, at(104));
+    assert_eq!(logged(&ev)[0].rcvd, "-42");
+}
+
+#[test]
 fn own_cq_does_not_preempt_a_call() {
     let mut c = ctx();
     c.tier = Arc::new(|call, _| if call == "KD0TST" { 3 } else { 0 });
