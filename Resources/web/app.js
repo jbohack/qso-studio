@@ -1780,7 +1780,7 @@ function renderExternalDecodes() {
       const call = candidates.get(r.superHoundCandidate);
       out.push(h("div", { class: "dline" },
         h("span", { class: "n snr", text: signed(r.snr), title: "Signal-to-noise ratio (dB)" }),
-        h("span", { class: "n dt", text: r.dt.toFixed(1), title: "Time offset (s)" }),
+        h("span", { class: "n dt", text: r.dt == null ? "" : r.dt.toFixed(1), title: "Time offset (s)" }),
         h("span", { class: "n df", text: r.freq, title: "Audio offset (Hz)" }),
         h("span", { class: "bar" }),
         h("span", { class: "m", text: r.message }),
@@ -2293,6 +2293,7 @@ $("rGoalFilter").addEventListener("click", () => {
 });
 
 function renderRoster() {
+  if (!S) return;   // a filter typed before the first state: drawn when it arrives
   const spots = rosterSpots(), spotKey = [[...spots], S.pota?.revision];
   const goal = !S?.privacy && S?.goal;
   if (rosterGoalId !== goal?.id) rosterGoalId = null;
