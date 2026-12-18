@@ -82,6 +82,11 @@ impl Signed {
             std::fs::create_dir_all(dir)?;
         }
         let mut text = String::new();
+        // A write cut short leaves a last line without its newline: don't glue the first new
+        // entry onto it, where it would be unreadable (and sent again).
+        if std::fs::read(&self.path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
+            text.push('\n');
+        }
         for e in entries {
             text += &serde_json::to_string(e).unwrap_or_default();
             text.push('\n');
@@ -120,5 +125,16 @@ mod tests {
         assert_eq!(s.check(&key, "CQZ: 5, GRIDSQUARE: FN31PR, ITUZ: 8"), Seen::Duplicate);
         assert_eq!(s.check(&key, "CQZ: 5, GRIDSQUARE: FN31pr, ITUZ: 8, US_STATE: CT"), Seen::New);
         assert_eq!(s.check(&key, "CQZ: 5, GRIDSQUARE: FN42, ITUZ: 8"), Seen::Changed(here.into()));
+    }
+
+    #[test]
+    fn a_cut_short_line_does_not_swallow_the_next_entry() {
+        let path = std::env::temp_dir().join(format!("qso-lotw-signed-cut-{}.jsonl", std::process::id()));
+        std::fs::write(&path, "{\"key\":\"K1ABC20M").unwrap();
+        let mut s = Signed::open(&path);
+        assert_eq!(s.len(), 0);
+        s.commit(&[Entry { key: "N0CALLX".into(), station: "CQZ: 5".into() }]).unwrap();
+        assert_eq!(Signed::open(&path).len(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }
