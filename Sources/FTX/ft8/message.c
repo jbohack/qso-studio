@@ -1176,7 +1176,7 @@ static uint16_t packgrid(const char* grid4)
     // TODO: Check for "R " prefix before a 4 letter grid
 
     // Check for standard 4 letter grid
-    if (in_range(grid4[0], 'A', 'R') && in_range(grid4[1], 'A', 'R') && is_digit(grid4[2]) && is_digit(grid4[3]))
+    if (in_range(grid4[0], 'A', 'R') && in_range(grid4[1], 'A', 'R') && is_digit(grid4[2]) && is_digit(grid4[3]) && grid4[4] == '\0')
     {
         uint16_t igrid4 = (grid4[0] - 'A');
         igrid4 = igrid4 * 18 + (grid4[1] - 'A');
@@ -1190,10 +1190,12 @@ static uint16_t packgrid(const char* grid4)
     // above +49. Any other word (a contest exchange "579", "TNX") used to go out as a bogus
     // report or even a grid; it's refused now (sent as free text if it fits).
     const char* rpt = (grid4[0] == 'R') ? grid4 + 1 : grid4;
+    if (rpt[0] != '+' && rpt[0] != '-')
+        return PACKGRID_INVALID;
     int ndigits = 0;
     while (is_digit(rpt[1 + ndigits]))
         ++ndigits;
-    if ((rpt[0] != '+' && rpt[0] != '-') || ndigits < 1 || ndigits > 2 || rpt[1 + ndigits] != '\0')
+    if (ndigits < 1 || ndigits > 2 || rpt[1 + ndigits] != '\0')
         return PACKGRID_INVALID;
     int dd = dd_to_int(rpt, 3);
     if (dd < -50 || dd > 49)

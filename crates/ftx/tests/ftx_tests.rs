@@ -317,6 +317,8 @@ fn unsendable_messages_are_refused() {
         "K1ABC <KD0TST/ABCDE> -05",
         // 20 characters after the calls.
         "K1ABC KD0TST ABCDEFGHIJKLMNOPQRST",
+        "K1ABC KD0TST R",
+        "K1ABC KD0TST FN42X",
         // Neither grid, report nor sign-off, and too long for free text: these went out as a
         // bogus report or even a grid ("+00", "R AC46", "AA00").
         "K1ABC W9XYZ TNX",
