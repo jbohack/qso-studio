@@ -1406,7 +1406,10 @@ function politicalLayer(map, dark) {
   const group = L.layerGroup([shapes, labels]);
   group.getAttribution = () => "Made with Natural Earth";
   group.on("add", () => { map.on("zoomend moveend", showNames); showNames(); });
-  group.on("remove", () => map.off("zoomend moveend", showNames));
+  group.on("remove", () => {
+    map.off("zoomend moveend", showNames);
+    map.removeLayer(renderer);
+  });
   loadPolitical().then((geo) => {
     if (!map.hasLayer(group)) return;        // another style was chosen meanwhile
     // The map repeats east and west of the date line, so draw the land there too.
@@ -1450,7 +1453,7 @@ function tiles(map, style) {
   box.classList.toggle("political", style === "political");
 }
 function newMap(el) {
-  const map = L.map(el, { worldCopyJump: false, minZoom: 1, zoomSnap: 0.25, attributionControl: true });
+  const map = L.map(el, { worldCopyJump: false, minZoom: 1, maxZoom: 16, zoomSnap: 0.25, attributionControl: true });
   map.attributionControl.setPrefix(false);
   L.control.scale({ imperial: true, metric: false, position: "bottomright" }).addTo(map);   // as on the Mac map
   map.setView([39, -95], 2);
