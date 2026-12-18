@@ -62,7 +62,8 @@ function swap(el, kids) {
 function fill(el, sig, build) {
   if (el._sig === sig) return false;
   el._sig = sig;
-  el.replaceChildren(...[].concat(build()).filter(Boolean));
+  // swap() puts the keyboard back on a rebuilt control that carries a data-focus-key.
+  swap(el, [].concat(build()).filter(Boolean));
   return true;
 }
 
@@ -3949,7 +3950,7 @@ async function loadPaths() {
 }
 function pathSelect(label, value, choices, choose) {
   return h("label", { class: "prop-select" }, label,
-    h("select", { class: "select", onchange: (e) => choose(e.target.value) },
+    h("select", { class: "select", "data-focus-key": label, onchange: (e) => choose(e.target.value) },
       choices.map(([key, text]) => new Option(text, key, false, key === value))));
 }
 function selectDestination(value) {
@@ -4230,7 +4231,7 @@ function scoutSetup(d, locked) {
       h("legend", { text: "Bands to sample in selection order" }),
       h("div", { class: "prop-bandlist" }, d.bands.map((item) =>
         h("label", { class: "prop-bandcheck" },
-          h("input", { type: "checkbox", value: item.band, checked: selection.includes(item.band),
+          h("input", { type: "checkbox", value: item.band, checked: selection.includes(item.band), "data-focus-key": item.band,
             onchange: (e) => change(item.band, e.target.checked) }),
           h("span", null, h("b", { text: item.band }), h("small", { text: dialLabel(item.dialHz) }))))),
       d.bands.length ? propNote("Choose up to six bands supported by your radio and antenna.") : propNote("No bands available for this mode."),
