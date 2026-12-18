@@ -685,9 +685,12 @@ leaves the power setting alone and omits this imprecise value from the display a
   for QSO Studio; on Windows, the timer resolution is 1 ms). When the Tx delay exceeds FT4's
   waveform offset, ordinary FT4 transmissions key at the boundary and skip the start of the ramp.
 - **Late starts are cut short, not sent whole.** A transmission that starts late skips the part
-  of the message already due, so it still ends on time. QSO Studio cuts at most 2.5 s of FT8 or
-  1 s of FT4; any later, it waits for the next period of the same parity. WSJT-X starts until
-  three quarters of the period have passed, when too little may be left to decode.
+  of the message already due, so it still ends on time. QSO Studio cuts at most 4 s of FT8 or
+  1 s of FT4, so a station you pick up to about 4 s into the period (with the default Tx delay)
+  is answered in it; any later, it waits for the next period of the same parity, and says so.
+  Cutting 4 s of FT8 costs about 1 dB at the station you answer, which has just called CQ:
+  WSJT-X decodes replies to its own call with a-priori help. WSJT-X starts until three quarters
+  of the period have passed, when too little may be left to decode.
 
 ## Decoding
 
