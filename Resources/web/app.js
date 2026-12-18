@@ -911,6 +911,8 @@ function showCQ(r, working = false) {
 const snrCell = (n) => h("span", { class: "snr", title: n == null ? null : `Signal report ${signed(n)} dB` },
   n == null ? "" : signed(n), n == null ? null : h("span", { class: "unit", text: "dB" }));
 
+/** A call sign without the angle brackets of a hashed call, for comparing. */
+const bareCall = (call) => String(call || "").replace(/[<>]/g, "").toUpperCase();
 function renderCQs() {
   const s = S, can = s.canStart;
   const hw = hideWorkedOn();
@@ -924,11 +926,26 @@ function renderCQs() {
   qc.textContent = (filtered ? `${cqs.length} of ${s.cqs.length}` + (dxOn() && !callQ ? " · DX" : "") : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length))
     + (early.length ? ` · ${early.length} early` : "");
   qc.style.color = fresh ? "var(--new)" : "";
-  fill($("qList"), JSON.stringify([s.callers, early, cqs, can, callQ, s.privacy, hw]), () => {
-    if (!s.callers.length && !early.length && !cqs.length) return h("div", { class: "empty", text: callQ
+  // The station being called or worked: marked in the list, or pinned on top when it is not in it.
+  const c = s.contact || {};
+  const target = c.working && c.call ? bareCall(c.call) : "";
+  const isTarget = (r) => !!target && bareCall(r.call) === target;
+  const calling = c.step === "calling";
+  const stateLabel = () => h("span", { class: "working-label", title: calling
+    ? `Calling ${c.call}: ${c.tries || 0} ${c.tries === 1 ? "try" : "tries"} so far` : `In contact with ${c.call} (${c.step || "working"})` },
+    calling ? "Calling" : "Working");
+  const pinned = target && ![...s.callers, ...cqs].some(isTarget);
+  fill($("qList"), JSON.stringify([s.callers, early, cqs, can, callQ, s.privacy, hw, target, c.step, c.tries, pinned && [c.country, c.region]]), () => {
+    if (!pinned && !s.callers.length && !early.length && !cqs.length) return h("div", { class: "empty", text: callQ
       ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : hw && s.cqs.length ? "Every CQ in the latest period is a station you worked today. Turn off Hide worked today to see them." : dxOn() ? `No DX calling CQ in the latest period (DX only: outside ${s.myCountry || "your country"}).` : "Stations calling CQ appear here after each period." });
     const rows = [];
-    for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => !e.target.closest("button") && showCQ(r) },
+    if (pinned) rows.push(h("div", { class: "row working pinned", title: `Not in the latest CQs. ${calling ? "Still calling" : "Still working"} ${c.call}.` },
+      h("span", { class: "arrow-out", text: "↗" }),
+      h("div", { class: "mid" },
+        h("div", { class: "l1" }, h("span", { class: "call", text: c.call })),
+        h("div", { class: "l2", text: join(c.country, c.region, calling ? `${c.tries || 0} ${c.tries === 1 ? "try" : "tries"}` : c.step) })),
+      stateLabel()));
+    for (const r of s.callers) rows.push(h("div", { class: "row caller" + (isTarget(r) ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r) },
       h("span", { class: "arrow-in", text: "↙" }),
       h("div", { class: "mid" },
         h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r)), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
@@ -937,7 +954,7 @@ function renderCQs() {
         h("div", { class: "l2 mono", text: r.message }),
         !s.privacy && r.goalReason ? h("div", { class: "l2 goal-reason", text: r.goalReason }) : null),
       heardCell(r),
-      h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
+      isTarget(r) ? stateLabel() : h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
     // The period still being received: read-only until its final decode lists the station.
     for (const r of early) rows.push(h("div", { class: "row early", title: "Decoded before the end of the period. Call it once the final decode lists it." },
       snrCell(r.snr),
@@ -947,16 +964,16 @@ function renderCQs() {
           r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
         h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "") })),
       h("span", { class: "early-label", text: "Early" })));
-    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r, r.working) },
+    for (const r of cqs) rows.push(h("div", { class: "row" + (isTarget(r) ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r, isTarget(r)) },
       snrCell(r.snr),
       h("div", { class: "mid" },
-        h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r, r.working), r.workedBand),
+        h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r, isTarget(r)), r.workedBand),
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
           goalBadge(!s.privacy && r.goalReason), watchBadge(r),
           r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
         h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "", !s.privacy ? r.goalReason : "") })),
       heardCell(r),
-      r.working ? h("span", { class: "working-label", text: "Working" })
+      isTarget(r) ? stateLabel()
         : h("button", { class: "btn small", disabled: !can, onclick: () => act("call", r.id) }, "Call")));
     return rows;
   });
