@@ -318,6 +318,7 @@ pub fn is_qso_studio(port: u16) -> bool {
             return false;
         }
         match s.read(&mut response[received..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Ok(0) | Err(_) => return false,
             Ok(n) => received += n,
         }
@@ -481,6 +482,9 @@ impl WebServer {
                 return;
             }
             match s.read(&mut chunk) {
+                // Linux never restarts a socket read that has a timeout after a signal: try again,
+                // within the same deadline, rather than drop a healthy request.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Ok(0) | Err(_) => return,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
             }
