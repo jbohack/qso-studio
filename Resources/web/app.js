@@ -39,8 +39,9 @@ const signed = (n) => (n == null ? "" : (n >= 0 ? "+" : "") + n);
 const dB = (n) => (n == null ? "" : signed(n) + " dB");
 const join = (...a) => a.filter((x) => x != null && x !== "").join(" · ");
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-const pref = (k, d) => { const v = localStorage.getItem("qs." + k); return v == null ? d : JSON.parse(v); };
-const setPref = (k, v) => localStorage.setItem("qs." + k, JSON.stringify(v));
+// Storage can throw (blocked in some private/locked-down browsers) and a value can be corrupt.
+const pref = (k, d) => { try { const v = localStorage.getItem("qs." + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
+const setPref = (k, v) => { try { localStorage.setItem("qs." + k, JSON.stringify(v)); } catch { /* not saved */ } };
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 // Only controls with a stable identity can recover focus after their container is replaced.
 function swap(el, kids) {
@@ -1355,7 +1356,7 @@ function mapStyle() {
 }
 function setMapStyle(v) {
   setPref("mapStyle", v);
-  localStorage.removeItem("qs.mapClean");
+  try { localStorage.removeItem("qs.mapClean"); } catch { /* ignore */ }
 }
 
 // Political: Natural Earth's 1:50m countries, state and province lines and label points (public
@@ -5960,8 +5961,11 @@ if ("IntersectionObserver" in window) {
 buildNav();
 setPage(page);
 refreshState().then(() => loadWaterfall());
+let pollTick = 0;
 setInterval(() => {
   if (document.hidden) return;
+  // The server isn't answering: ask every 5 s, not every second.
+  if (!$("offline").hidden && !inflight && ++pollTick % 5) return;
   checkStalled();
   refreshState();
   loadWaterfall();
