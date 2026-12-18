@@ -1038,7 +1038,9 @@ mod tests {
         let took = t0.elapsed();
         stop.store(true, Ordering::SeqCst);
         client.join().unwrap();
-        assert!(took >= Duration::from_millis(350) && took < Duration::from_secs(3), "{took:?}");
+        // Without the deadline the trickle would keep it forever; the upper bound only allows for
+        // a heavily loaded (or emulated) test machine.
+        assert!(took >= Duration::from_millis(350) && took < Duration::from_secs(10), "{took:?}");
     }
 
     /// Sends `request` to a server on its own listener and returns the response.
