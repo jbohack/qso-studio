@@ -396,8 +396,6 @@ pub struct Inner {
     preview: Option<(DecodeStamp, Vec<DecodeRow>, bool)>, // true for late, display-only results
     /// Operator actions can invalidate sequencing while leaving received messages valid.
     sequence_epoch: u64,
-    /// The "too late for this period" notice and the period its call goes out in.
-    late_notice: Option<(i64, String)>,
 
     /// The last time the radio was keyed for a transmission (not Tune).
     pub last_tx_at: Option<f64>,
@@ -438,6 +436,8 @@ pub struct Inner {
     pub(crate) superfox_rx: Option<crate::superfox::SuperFoxRx>,
     pub last_decode_ms: i64,
     pub notice: Option<String>,
+    /// The "too late for this period" notice and the period its call goes out in.
+    late_notice: Option<(i64, String)>,
     pub swr_alert: Option<SwrAlert>,
     /// High-SWR readings in a row in this transmission, and the last reading counted.
     swr_strikes: u32,
@@ -540,7 +540,6 @@ impl Inner {
             reception: Reception::default(),
             preview: None,
             sequence_epoch: 0,
-            late_notice: None,
             last_tx_at: None,
             settings_version: 0,
             tuner_started: None,
@@ -575,6 +574,7 @@ impl Inner {
             super_hound: None,
             last_decode_ms: 0,
             notice: None,
+            late_notice: None,
             swr_alert: None,
             swr_strikes: 0,
             swr_seen: 0,
@@ -1669,6 +1669,13 @@ impl Inner {
         let m = self.mode();
         let slot = m.slot(now);
         let into = now - m.start_of_slot(slot);
+        if self.late_notice.as_ref().is_some_and(|(planned, _)| slot >= *planned) {
+            if let Some((_, text)) = self.late_notice.take() {
+                if self.notice.as_deref() == Some(text.as_str()) {
+                    self.notice = None;
+                }
+            }
+        }
         // Rx follows the station being worked, as in WSJT-X: their reply shows up there.
         if let Some(f) = self.engine.target().map(|t| t.freq) {
             if Some(f) != self.followed_rx {
@@ -1723,13 +1730,6 @@ impl Inner {
             }
             if self.beacon.is_none() && !self.wspr_locked() {
                 self.finish_slot(slot, m);
-            }
-        }
-        if self.late_notice.as_ref().is_some_and(|(planned, _)| slot >= *planned) {
-            if let Some((_, text)) = self.late_notice.take() {
-                if self.notice.as_deref() == Some(text.as_str()) {
-                    self.notice = None;
-                }
             }
         }
         if now - self.last_follow > 3.0 {
