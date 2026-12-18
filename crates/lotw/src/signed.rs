@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,9 +33,10 @@ pub struct Signed {
 impl Signed {
     pub fn open(path: &Path) -> Signed {
         let mut map = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                if let Ok(e) = serde_json::from_str::<Entry>(line) {
+        // A partial UTF-8 character invalidates only its own record.
+        if let Ok(bytes) = std::fs::read(path) {
+            for line in bytes.split(|&b| b == b'\n') {
+                if let Ok(e) = serde_json::from_slice::<Entry>(line) {
                     map.insert(e.key, e.station);
                 }
             }
@@ -81,24 +82,29 @@ impl Signed {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut text = String::new();
-        // A write cut short leaves a last line without its newline: don't glue the first new
-        // entry onto it, where it would be unreadable (and sent again).
-        if std::fs::read(&self.path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
-            text.push('\n');
-        }
-        for e in entries {
-            text += &serde_json::to_string(e).unwrap_or_default();
-            text.push('\n');
-        }
         let mut opts = std::fs::OpenOptions::new();
-        opts.append(true).create(true);
+        opts.read(true).append(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        opts.open(&self.path)?.write_all(text.as_bytes())?;
+        let mut file = opts.open(&self.path)?;
+        let mut text = String::new();
+        // Separate a torn final record without rereading the whole upload history.
+        if file.metadata()?.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                text.push('\n');
+            }
+        }
+        for e in entries {
+            text += &serde_json::to_string(e).unwrap_or_default();
+            text.push('\n');
+        }
+        file.write_all(text.as_bytes())?;
         for e in entries {
             self.map.insert(e.key.clone(), e.station.clone());
         }
@@ -115,26 +121,30 @@ mod tests {
         let path = std::env::temp_dir().join(format!("qso-lotw-signed-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut s = Signed::open(&path);
-        let key = Signed::key("k1abc", "20MW9XYZ14.076740FT82026-12-1422:49:44Z");
-        assert_eq!(key, "K1ABC20MW9XYZ14.076740FT82026-12-1422:49:44Z");
-        let here = "CQZ: 5, GRIDSQUARE: FN31pr, ITUZ: 8";
+        let key = Signed::key("test", "details");
+        assert_eq!(key, "TESTdetails");
+        let here = "FIELD: one, OTHER: two";
         assert_eq!(s.check(&key, here), Seen::New);
         s.commit(&[Entry { key: key.clone(), station: here.into() }]).unwrap();
         let s = Signed::open(&path);
         assert_eq!(s.len(), 1);
-        assert_eq!(s.check(&key, "CQZ: 5, GRIDSQUARE: FN31PR, ITUZ: 8"), Seen::Duplicate);
-        assert_eq!(s.check(&key, "CQZ: 5, GRIDSQUARE: FN31pr, ITUZ: 8, US_STATE: CT"), Seen::New);
-        assert_eq!(s.check(&key, "CQZ: 5, GRIDSQUARE: FN42, ITUZ: 8"), Seen::Changed(here.into()));
+        assert_eq!(s.check(&key, "FIELD: ONE, OTHER: two"), Seen::Duplicate);
+        assert_eq!(s.check(&key, "FIELD: one, OTHER: two, EXTRA: three"), Seen::New);
+        assert_eq!(s.check(&key, "FIELD: changed, OTHER: two"), Seen::Changed(here.into()));
     }
 
     #[test]
     fn a_cut_short_line_does_not_swallow_the_next_entry() {
         let path = std::env::temp_dir().join(format!("qso-lotw-signed-cut-{}.jsonl", std::process::id()));
-        std::fs::write(&path, "{\"key\":\"K1ABC20M").unwrap();
+        // The last write can stop in the middle of a UTF-8 character in a station field.
+        std::fs::write(&path, b"{\"key\":\"before\",\"station\":\"one\"}\n{\"key\":\"cut\",\"station\":\"\xc3").unwrap();
         let mut s = Signed::open(&path);
-        assert_eq!(s.len(), 0);
-        s.commit(&[Entry { key: "N0CALLX".into(), station: "CQZ: 5".into() }]).unwrap();
-        assert_eq!(Signed::open(&path).len(), 1);
+        assert_eq!(s.check("before", "one"), Seen::Duplicate);
+        s.commit(&[Entry { key: "after".into(), station: "two".into() }]).unwrap();
+        let s = Signed::open(&path);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.check("before", "one"), Seen::Duplicate);
+        assert_eq!(s.check("after", "two"), Seen::Duplicate);
         let _ = std::fs::remove_file(&path);
     }
 }
