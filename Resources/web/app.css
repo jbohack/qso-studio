@@ -253,6 +253,7 @@ fieldset:disabled :is(.btn, .seg button, .stepper button, .select, .search, inpu
 .list .row { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 0.5px solid var(--line); min-height: 52px; }
 .list .row:last-child { border-bottom: 0; }
 .row .snr { width: 44px; white-space: nowrap; text-align: right; font-family: var(--mono); font-size: 13px; color: var(--muted); flex: none; }
+.row .snr .unit { font-family: system-ui, -apple-system, sans-serif; font-size: 0.72em; margin-left: 1.5px; letter-spacing: 0.02em; }
 .row .mid { flex: 1; min-width: 0; }
 .row .l1 { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .row .call { font-weight: 700; font-size: 15px; }

@@ -509,7 +509,7 @@ impl Inner {
         } else if !g.spec.in_scope(&self.band(), self.mode()) {
             format!("Watching {} {} · Listening on {} {}", g.spec.bands.join(", "), g.spec.modes.join("/"), self.band(), self.mode())
         } else if store.prefer {
-            "Prefer in Hunt".into()
+            "Answer first".into()
         } else {
             "Watching".into()
         };
@@ -734,11 +734,11 @@ fn change(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, action: &str, val
             return Err(STALE);
         }
         if on && !me.can_prefer() {
-            return Err("Select Automatic Hunt while idle and listen on a matching band and mode.");
+            return Err("Select Automatic and Answer while idle and listen on a matching band and mode.");
         }
         me.goals.prefer = on;
         me.goals.revision += 1;
-        return Ok(if on { "Preference enabled for Hunt. Press Start to operate." } else { "Watching only" }.into());
+        return Ok(if on { "Answer first is on. Press Start to operate." } else { "Watching only" }.into());
     }
     let preview = action == "goalPreview";
     let old = me.goals.current.clone();
@@ -769,7 +769,7 @@ fn change(inner: &Mutex<Inner>, mut me: MutexGuard<'_, Inner>, action: &str, val
         let n = me.goal_matches(g, p);
         let status = if g.complete(p) { "Already complete.".to_owned() } else { format!("{n} matching CQs heard recently.") };
         return Ok(format!(
-            "{status} Watch keeps normal order. Prefer in Hunt ranks new countries first, then goal matches, then the usual score."
+            "{status} Watch keeps normal order. Answer first ranks new countries first, then goal matches, then the usual score."
         ));
     }
 

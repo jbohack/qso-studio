@@ -542,7 +542,7 @@ impl Inner {
         } else {
             self.last_tx_report.clone()
         };
-        let mut split = vec![format!("{} run", self.run_qsos), format!("{} hunt", self.hunt_qsos)];
+        let mut split = vec![format!("{} CQ", self.run_qsos), format!("{} answered", self.hunt_qsos)];
         if self.manual_qsos > 0 {
             split.push(format!("{} manual", self.manual_qsos));
         }

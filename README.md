@@ -104,11 +104,12 @@ Pick a strategy and press **Start**. Stay with the station while it operates.
 
 | Strategy | What it does |
 |---|---|
-| **Hunt** | Answers CQs, best first |
-| **Run** | Calls CQ and works whoever answers |
-| **Adaptive** | Hunts first. When the band is quiet, calls CQ for a few cycles and then resumes hunting. |
+| **CQ** | Calls CQ and works whoever answers |
+| **Answer** | Answers other stations' CQs, best first |
+| **Adaptive** | Answers CQs first. When the band is quiet, calls CQ for a few cycles and then goes back to answering. |
 
-Adaptive was called Auto in earlier versions. Your saved strategy still works.
+CQ and Answer were called Run and Hunt, and Adaptive was called Auto, in earlier versions. Your
+saved strategy still works.
 
 ### How stations are chosen
 
@@ -121,7 +122,7 @@ Adaptive was called Auto in earlier versions. Your saved strategy still works.
 - **Skipped**: stations already worked on this band today (UTC), contest CQs, and CQs directed
   somewhere you're not (`CQ DX` from your own country, `CQ JA` and so on). DX means another
   country, here and for DX only.
-- **DX only** (the button on the Dashboard, Band Activity and Call Roster): Hunt and Adaptive answer
+- **DX only** (the button on the Dashboard, Band Activity and Call Roster): Answer and Adaptive answer
   only CQs from other countries than yours, CQs go out as `CQ DX` (unless Settings › Directed CQ
   has a word of its own), and the lists and maps show only DX. A station calling you is still
   shown and answered, whatever its country.
@@ -140,7 +141,7 @@ Adaptive was called Auto in earlier versions. Your saved strategy still works.
     spent waiting through its pileup don't count against the contact once it answers.
 - **Late answers are still taken.** Giving up only stops the calling: if the station answers a
   period or two later, the contact goes ahead.
-- **Logged** when RR73 is sent (Run), or when RR73, RRR or 73 is received (Hunt). A station that
+- **Logged** when RR73 is sent (CQ), or when RR73, RRR or 73 is received (Answer). A station that
   repeats its R-report within 3 minutes (it missed your RR73) gets RR73 again, never a second log
   entry. A log entry without a grid takes the one the station sent earlier, if heard.
 - **False decodes ignored.** A decode that needed the decoder's guess at your call ("a2" and up),
@@ -171,13 +172,13 @@ can be active. **Matches goal** filters the roster on this screen only.
 - To highlight several groups alongside the active goal, paste up to 64 exact calls per
   group, choose **Keep watching**, then **Save as watchlist**. Pinned lists add badges and a
   **Watchlists** filter to the roster. They follow their own bands, modes and expiry. Only
-  the active goal can notify or affect Hunt. **Watch** promotes a list to the active goal.
-- Watch leaves normal selection in place. To **Prefer in Hunt**, select Automatic and Hunt
+  the active goal can notify or affect Answer. **Watch** promotes a list to the active goal.
+- Watch leaves normal selection in place. To **Answer first**, select Automatic and Answer
   on the station computer while connected and idle on a matching band and mode. Press
-  **Start** separately. Callers still come first. Among eligible CQs, Hunt considers new
+  **Start** separately. Callers still come first. Among eligible CQs, Answer considers new
   countries first, then goal matches, then its usual priorities. A match never bypasses
-  exclusions or interrupts a contact. Manual, Adaptive and Run keep their usual behavior.
-- Completion or pausing returns Hunt to normal priority. Use **Stop** or **Halt Tx** to stop
+  exclusions or interrupts a contact. Manual, Adaptive and CQ keep their usual behavior.
+- Completion or pausing returns Answer to normal priority. Use **Stop** or **Halt Tx** to stop
   operating. Preference clears on stop, disconnect, sleep, restart, a band or mode change,
   a change of station or goal, or enabling privacy mode. A saved Watch survives restart.
   A phone on the trusted network can view, pause and activate saved goals in Watch.
@@ -468,7 +469,7 @@ Supervise the whole session. It will not resume after a restart.
 | **Dashboard** | Map, current contact, waterfall, CQs from the latest period and clock check |
 | **Band Activity** | Full decode lists (as in WSJT-X), Rx frequency, Tune |
 | **Call Roster** | Everyone heard recently, with new country, band and grid flags, distance and LoTW status |
-| **[Goals](#goals)** | Watch a call, country or grid, follow progress and optionally prefer matching CQs in Hunt |
+| **[Goals](#goals)** | Watch a call, country or grid, follow progress and optionally answer matching CQs first |
 | **Map** | Stations on the air and the grids you've worked |
 | **Propagation** | Space weather, personal paths, UTC listening history and receive-only Band Scout |
 | **[WSPR](#wspr)** | Monitor WSPR signals, review spots and manage beacon sessions |

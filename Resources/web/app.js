@@ -515,7 +515,7 @@ function renderShell() {
     b.disabled = !!s.scout?.locked || wsprLocked();
     b.classList.toggle("on", dx);
     b.setAttribute("aria-pressed", String(dx));
-    b.title = s.scout?.locked ? "Paused during Band Scout" : wsprLocked() ? "Paused during WSPR" : `Show and hunt only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
+    b.title = s.scout?.locked ? "Paused during Band Scout" : wsprLocked() ? "Paused during WSPR" : `Show and answer only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
   renderHideWorked();
   if (renderShell._dx !== dx) {
@@ -717,7 +717,7 @@ function renderDashGoal(goal) {
   button.hidden = !goal;
   setText(button, goal ? `Goal · ${goal.label}` : "");
   button.dataset.compact = goal ? `Goal${goal.matches ? " · " + goal.matches : ""}` : "";
-  button.title = goal ? join("Open Goals", goal.label, goal.status, goal.prefer ? "Prefer in Hunt" : "Watch") : "";
+  button.title = goal ? join("Open Goals", goal.label, goal.status, goal.prefer ? "Answer first" : "Watch") : "";
   button.setAttribute("aria-label", button.title);
 }
 $("dashGoal").addEventListener("click", () => setPage("goals"));
@@ -862,7 +862,7 @@ for (const b of document.querySelectorAll(".hw-toggle")) {
   });
 }
 
-// DX only (one setting, in the app: it also tells Hunt and Adaptive to answer only DX). The lists and
+// DX only (one setting, in the app: it also tells Answer and Adaptive to answer only DX). The lists and
 // maps then show only stations from other countries, but never hide a station calling you, the one
 // you're working, or your own lines.
 const dxOn = () => !!(S && S.dxOnly);
@@ -907,6 +907,10 @@ function showCQ(r, working = false) {
     fresh, listInfo: watchInfo(r), goalReason: S.privacy ? "" : r.goalReason, goalGrid: S.privacy ? "" : r.goalGrid });
 }
 
+/** A list row's signal report: the number with a small dB unit, sized to its column. */
+const snrCell = (n) => h("span", { class: "snr", title: n == null ? null : `Signal report ${signed(n)} dB` },
+  n == null ? "" : signed(n), n == null ? null : h("span", { class: "unit", text: "dB" }));
+
 function renderCQs() {
   const s = S, can = s.canStart;
   const hw = hideWorkedOn();
@@ -936,7 +940,7 @@ function renderCQs() {
       h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
     // The period still being received: read-only until its final decode lists the station.
     for (const r of early) rows.push(h("div", { class: "row early", title: "Decoded before the end of the period. Call it once the final decode lists it." },
-      h("span", { class: "snr", text: dB(r.snr) }),
+      snrCell(r.snr),
       h("div", { class: "mid" },
         h("div", { class: "l1" }, h("span", { class: "call" + (r.workedBand ? " worked" : ""), text: r.call }),
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
@@ -944,7 +948,7 @@ function renderCQs() {
         h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "") })),
       h("span", { class: "early-label", text: "Early" })));
     for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r, r.working) },
-      h("span", { class: "snr", text: dB(r.snr) }),
+      snrCell(r.snr),
       h("div", { class: "mid" },
         h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r, r.working), r.workedBand),
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
@@ -1980,7 +1984,7 @@ function renderGoals() {
       cards.push(h("div", { class: "panel goal-card goal-current" },
         goalsPart("Active goal"),
         h("div", { class: "goal-card-head" }, h("h3", { text: active.label }),
-          h("span", { class: "badge goal-badge", text: data.prefer ? "Prefer in Hunt" : "Watch" })),
+          h("span", { class: "badge goal-badge", text: data.prefer ? "Answer first" : "Watch" })),
         goalScope(active),
         h("div", { class: "goal-meta", text: join(live?.status || active.status, live?.progress || active.progress, matchingCQs(live?.matches ?? active.matches)) }),
         live?.notice ? h("div", { class: "goal-notice", text: live.notice }) : null,
@@ -1988,17 +1992,17 @@ function renderGoals() {
           goalButton("View path", () => openPropagation("station", active)),
           goalButton("Scout bands", () => openPropagation("scout", active)),
           goalButton("Pause", () => changeGoal("goalPause", active.id), busy),
-          data.local ? goalButton(data.prefer ? "Return to Watch" : "Prefer in Hunt",
+          data.local ? goalButton(data.prefer ? "Return to Watch" : "Answer first",
             () => changeGoal("goalPreference", active.id, { enabled: !data.prefer }), busy || (!data.prefer && !data.canPrefer)) : null,
           ...goalActions(active, busy),
           goalButton("New goal", () => openGoalEditor(), !data.stationReady || busy || !!goalDraft, "primary")),
         h("div", { class: "goal-meta", text: !data.local
-          ? "Use the station computer to enable Hunt preference."
+          ? "Use the station computer to turn on Answer first."
           : !data.prefer && !data.canPrefer
-            ? "To prefer a goal, connect the radio and select Automatic Hunt while idle on a matching band and mode. The goal must be available and incomplete."
-            : "Hunt ranks eligible CQs by new country, then goal match, then the usual score. Completion restores normal priority. Pause keeps the session running." })));
+            ? "To answer a goal's stations first, connect the radio and select Automatic and Answer while idle on a matching band and mode. The goal must be available and incomplete."
+            : "Answer ranks eligible CQs by new country, then goal match, then the usual score. Completion restores normal priority. Pause keeps the session running." })));
     }
-    if (data.local) cards.push(h("div", { class: "goal-meta", text: "To follow several groups, create an ongoing call goal and choose Save as watchlist. Pinned lists highlight calls independently. Only the active goal can notify or affect Hunt." }));
+    if (data.local) cards.push(h("div", { class: "goal-meta", text: "To follow several groups, create an ongoing call goal and choose Save as watchlist. Pinned lists highlight calls independently. Only the active goal can notify or affect Answer." }));
     return cards;
   });
   fill($("goalSaved"), JSON.stringify([data?.items, data?.selectedId, data?.local, busy, ready, !!goalDraft]), () => {
@@ -2276,7 +2280,7 @@ function renderRoster() {
     const hidden = ROSTER.entries.filter((e) => !!e.goalReason);
     const hiddenByDx = hidden.length && hidden.every((e) => !dxKeep(e));
     return h("div", { class: "empty goal-filter-empty" },
-      h("div", { text: hiddenByDx ? "DX only hides these matches and also applies to Hunt."
+      h("div", { text: hiddenByDx ? "DX only hides these matches and also applies to Answer."
         : hidden.length ? "Roster or search filters hide the matching stations."
         : "No matching stations in the current roster." }),
       hidden.length && (f !== "all" || callQ) ? goalButton("Clear screen filters", () => {
@@ -4934,7 +4938,7 @@ async function loadSettings() {
       ro("Decoder in use", o.decoder),
       h("div", { class: "set-note", text: "Native is the default and uses only the built-in decoder. Hybrid runs Native alongside WSJT-X when available. WSJT-X and JTDX CE fall back to Native if unavailable or late. FT2 always uses Native." }),
       o.decoderChoice === "jtdx" && d.local ? h("div", { class: "set-note", text: "Set QSO_STUDIO_JTDX to the full path of jtdxjt9 and restart QSO Studio." }) : null,
-    ], "Hunting answers new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
+    ], "Answer picks new countries first, then new countries on this band, new grids, and then the strongest signal. Contest CQs, and directed CQs that aren't for you, are never answered."),
     section("Power", [
       row("Field battery saver", d.local ? h("label", { class: "switch" },
         h("input", { type: "checkbox", "aria-label": "Field battery saver", checked: d.fieldBatterySaver === true, disabled: !can,

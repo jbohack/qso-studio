@@ -565,7 +565,7 @@ pub fn stats_json(st: &LogStats, session: &SessionInfo, now: f64) -> Value {
     let session_rows = json!([
         ["Started", util::short_time(session.session_start)],
         ["Running for", if up >= 60 { format!("{} hr {} min", up / 60, up % 60) } else { format!("{up} min") }],
-        ["QSOs logged", format!("{}  ({} calling CQ, {} hunting, {} by hand)", session.qsos.len(), session.run_qsos, session.hunt_qsos, session.manual_qsos)],
+        ["QSOs logged", format!("{}  ({} calling CQ, {} answering, {} by hand)", session.qsos.len(), session.run_qsos, session.hunt_qsos, session.manual_qsos)],
         ["Last hour", format!("{} QSOs", session.last_hour_qsos)],
         ["Stations answered", answered],
     ]);
@@ -684,7 +684,7 @@ mod tests {
         assert_eq!(s["total"], 5);
         assert_eq!(s["tiles"][4]["value"], "3 of 6");
         assert_eq!(s["session"][1][1], "5 hr 0 min");
-        assert_eq!(s["session"][2][1], "1  (0 calling CQ, 1 hunting, 0 by hand)");
+        assert_eq!(s["session"][2][1], "1  (0 calling CQ, 1 answering, 0 by hand)");
         assert_eq!(s["session"][4][1], "3, 33% logged");
         assert_eq!(s["perDay"][29]["day"], "2024-05-01");
         assert_eq!(s["byHour"][0]["label"], "00");
