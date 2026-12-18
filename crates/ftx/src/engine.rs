@@ -1049,8 +1049,13 @@ impl QSOEngine {
                             return None;
                         }
                         let cq = CqInfo::parse(&d.message)?;
+                        let call = Calls::clean(&cq.call);
+                        // Only a CQ pick_next would answer: never one the operator skipped, or an
+                        // AP CQ from a call not heard unaided lately (likely false).
                         if Calls::same(&cq.call, &t.call)
-                            || self.skip_until.contains_key(&Calls::clean(&cq.call))
+                            || self.skip_until.contains_key(&call)
+                            || self.ignore_until.contains_key(&call)
+                            || (d.ap != 0 && !self.heard_unaided(&call, now))
                             || d.snr < self.settings.min_snr
                             || (ctx.tier)(&Calls::clean(&cq.call), cq.grid.as_deref()) < 3
                         {
