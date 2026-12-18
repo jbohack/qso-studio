@@ -493,6 +493,27 @@ fn t09_new_country_preempts() {
     );
 }
 
+#[test]
+fn own_cq_does_not_preempt_a_call() {
+    let mut c = ctx();
+    c.tier = Arc::new(|call, _| if call == "KD0TST" { 3 } else { 0 });
+    let mut e = engine(OpMode::Hunt);
+    e.process(800, &[d(800, "CQ K1ABC FN42")], true, &c, at(800));
+    assert_eq!(msg(&e).as_deref(), Some("K1ABC KD0TST DM79"));
+    e.process(801, &[], false, &c, at(801));
+
+    let ev = e.process(
+        802,
+        &[d(802, "CQ K1ABC FN42"), d(802, "CQ KD0TST DM79")],
+        true,
+        &c,
+        at(802),
+    );
+
+    assert!(!gave_up(&ev, "K1ABC"));
+    assert_eq!(msg(&e).as_deref(), Some("K1ABC KD0TST DM79"));
+}
+
 // 10. No repeat QSOs the same day: in Run, a station already worked today that calls again isn't
 // answered, but one finishing its QSO still gets RR73.
 #[test]

@@ -1048,25 +1048,9 @@ impl QSOEngine {
                         if d.slot != slot {
                             return None;
                         }
-                        let cq = CqInfo::parse(&d.message)?;
-                        let call = Calls::clean(&cq.call);
-                        // Only a CQ pick_next would answer: never one the operator skipped, or an
-                        // AP CQ from a call not heard unaided lately (likely false).
-                        if Calls::same(&cq.call, &t.call)
-                            || self.skip_until.contains_key(&call)
-                            || self.ignore_until.contains_key(&call)
-                            || (d.ap != 0 && !self.heard_unaided(&call, now))
-                            || d.snr < self.settings.min_snr
-                            || (ctx.tier)(&Calls::clean(&cq.call), cq.grid.as_deref()) < 3
-                        {
+                        let (cq, call) = self.answerable_cq(d, ctx, now)?;
+                        if Calls::same(&call, &t.call) || (ctx.tier)(&call, cq.grid.as_deref()) < 3 {
                             return None;
-                        }
-                        if let Some(w) = &cq.directed {
-                            if CqInfo::is_contest_word(w)
-                                || !(ctx.directed_for_me)(w, &Calls::clean(&cq.call))
-                            {
-                                return None;
-                            }
                         }
                         Some((d, cq))
                     })
@@ -1321,6 +1305,20 @@ impl QSOEngine {
         me.is_empty() || FtxEncoder::is_standard_call(me)
     }
 
+    // Never leave an unanswered call for a CQ that pick_next would reject.
+    fn answerable_cq(&self, d: &Decode, ctx: &EngineContext, now: f64) -> Option<(CqInfo, String)> {
+        let cq = cq_rules(d, &self.settings, ctx)?;
+        let call = Calls::clean(&cq.call);
+        if self.skip_until.contains_key(&call) || self.ignore_until.contains_key(&call) {
+            return None;
+        }
+        // An AP CQ ("CQ" assumed) from a call not heard unaided lately: likely false.
+        if d.ap != 0 && !self.heard_unaided(&call, now) {
+            return None;
+        }
+        Some((cq, call))
+    }
+
     fn pick_next(
         &mut self,
         slot: i64,
@@ -1391,15 +1389,7 @@ impl QSOEngine {
                 if d.slot != slot {
                     return None;
                 }
-                let cq = cq_rules(d, &self.settings, ctx)?;
-                let call = Calls::clean(&cq.call);
-                if self.skip_until.contains_key(&call) || self.ignore_until.contains_key(&call) {
-                    return None;
-                }
-                // An AP CQ ("CQ" assumed) from a call not heard unaided lately: likely false.
-                if d.ap != 0 && !self.heard_unaided(&call, now) {
-                    return None;
-                }
+                let (cq, call) = self.answerable_cq(d, ctx, now)?;
                 let tier = (ctx.tier)(&call, cq.grid.as_deref());
                 let matched =
                     goal_match.is_some_and(|matches| matches(d, &call, cq.grid.as_deref()));
