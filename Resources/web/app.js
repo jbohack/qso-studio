@@ -517,6 +517,7 @@ function renderShell() {
     b.setAttribute("aria-pressed", String(dx));
     b.title = s.scout?.locked ? "Paused during Band Scout" : wsprLocked() ? "Paused during WSPR" : `Show and hunt only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
+  renderHideWorked();
   if (renderShell._dx !== dx) {
     const changed = renderShell._dx !== undefined;
     renderShell._dx = dx;
@@ -796,8 +797,7 @@ function renderContact(startWhy) {
       : s.manual ? "Choose Call next to a CQ to work that station." : "Press Start to begin. Your contact will appear here." });
     const kids = [h("div", { class: "c-call" }, h("b", null, qrzLink(c.call)), h("span", { class: "where", text: join(c.country, c.region) }))];
     if (c.working) {
-      kids.push(h("div", { class: "c-step", text: c.step }));
-      if (c.path) kids.push(h("div", { class: "c-path", text: c.path }));
+      kids.push(h("div", { class: "c-meta" }, h("span", { class: "c-step", text: c.step }), c.path ? h("span", { class: "c-path", text: c.path }) : null));
       kids.push(h("div", { class: "c-reports" },
         h("span", null, h("span", { class: "lab", text: "Sent " }), c.sent || "—"),
         h("span", null, h("span", { class: "lab", text: "Rcvd " }), c.rcvd || "—"),
@@ -813,9 +813,9 @@ function renderContact(startWhy) {
         h("span", { class: "msg", text: x.message }), h("span", { class: "snr", text: x.sent ? "sent" : dB(x.snr) }))))) {
     ex.scrollTop = ex.scrollHeight;
   }
-  fill($("cFeed"), JSON.stringify(s.events.slice(0, 6)), () => [
-    ...s.events.slice(0, 6).map((e) => h("div", { class: "fline" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))),
-    s.events.length > 6 ? h("button", { class: "more", onclick: () => setPage("activity") }, "All activity ›") : null,
+  fill($("cFeed"), JSON.stringify(s.events.slice(0, 3)), () => [
+    ...s.events.slice(0, 3).map((e) => h("div", { class: "fline" }, h("span", { class: "t", text: e.t }), h("span", { text: e.text }))),
+    s.events.length > 3 ? h("button", { class: "more", onclick: () => setPage("activity") }, "All activity ›") : null,
   ]);
 }
 
@@ -838,6 +838,29 @@ function updateCallFilter(value) {
   renderRoster();
 }
 for (const el of document.querySelectorAll(".callq")) el.addEventListener("input", () => updateCallFilter(el.value));
+
+// Hide worked today (one setting on this device, for CQs Now and the Call Roster). A station
+// already worked on this band today is dropped from those lists, but never the one you're working,
+// one calling you, or your own lines.
+const hideWorkedOn = () => pref("hideWorked", false);
+const workedKeep = (r) => !hideWorkedOn() || !r.workedBand || r.kind === "toMe" || r.kind === "mine" || r.working || r.isTarget
+  || !!(S?.qsoCall && r.call === S.qsoCall);
+function renderHideWorked() {
+  const on = hideWorkedOn();
+  for (const b of document.querySelectorAll(".hw-toggle")) {
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on));
+    b.title = "Hide stations you already worked today on this band. The station you're working and stations calling you stay.";
+  }
+}
+for (const b of document.querySelectorAll(".hw-toggle")) {
+  b.addEventListener("click", () => {
+    setPref("hideWorked", !hideWorkedOn());
+    renderHideWorked();
+    if (S) renderCQs();
+    renderRoster();
+  });
+}
 
 // DX only (one setting, in the app: it also tells Hunt and Adaptive to answer only DX). The lists and
 // maps then show only stations from other countries, but never hide a station calling you, the one
@@ -886,16 +909,17 @@ function showCQ(r, working = false) {
 
 function renderCQs() {
   const s = S, can = s.canStart;
-  const filtered = !!callQ || dxOn();
-  const cqs = filtered ? s.cqs.filter((r) => dxKeep(r) && callMatch(r.call, r.message)) : s.cqs;
+  const hw = hideWorkedOn();
+  const filtered = !!callQ || dxOn() || hw;
+  const cqs = filtered ? s.cqs.filter((r) => dxKeep(r) && workedKeep(r) && callMatch(r.call, r.message)) : s.cqs;
   const fresh = cqs.filter((r) => r.badge === "NEW" || r.badge === "BAND").length;
   $("qTitle").textContent = s.callers.length ? "Calling You · CQs Now" : "CQs Now";
   const qc = $("qCount");
   qc.textContent = filtered ? `${cqs.length} of ${s.cqs.length}` + (dxOn() && !callQ ? " · DX" : "") : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length);
   qc.style.color = fresh ? "var(--new)" : "";
-  fill($("qList"), JSON.stringify([s.callers, cqs, can, callQ, s.privacy]), () => {
+  fill($("qList"), JSON.stringify([s.callers, cqs, can, callQ, s.privacy, hw]), () => {
     if (!s.callers.length && !cqs.length) return h("div", { class: "empty", text: callQ
-      ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : dxOn() ? `No DX calling CQ in the latest period (DX only: outside ${s.myCountry || "your country"}).` : "Stations calling CQ appear here after each period." });
+      ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : hw && s.cqs.length ? "Every CQ in the latest period is a station you worked today. Turn off Hide worked today to see them." : dxOn() ? `No DX calling CQ in the latest period (DX only: outside ${s.myCountry || "your country"}).` : "Stations calling CQ appear here after each period." });
     const rows = [];
     for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => !e.target.closest("button") && showCQ(r) },
       h("span", { class: "arrow-in", text: "↙" }),
@@ -908,7 +932,7 @@ function renderCQs() {
       heardCell(r),
       h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
     for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r, r.working) },
-      h("span", { class: "snr", text: signed(r.snr) }),
+      h("span", { class: "snr", text: dB(r.snr) }),
       h("div", { class: "mid" },
         h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r, r.working), r.workedBand),
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
@@ -1296,18 +1320,71 @@ function arc(a, b, bow = 0.16, steps = 48) {
 }
 
 const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/";
-function tiles(map, clean) {
+/** The Dashboard map's look: Clean (dimmed imagery), Detailed (street map) or Political (coloured
+ *  countries). Older versions kept a true/false "mapClean"; that reads as Clean/Detailed once. */
+const MAP_STYLES = ["clean", "detailed", "political"];
+function mapStyle() {
+  const v = pref("mapStyle", null);
+  if (MAP_STYLES.includes(v)) return v;
+  const old = pref("mapClean", null);
+  return old === false ? "detailed" : "clean";
+}
+function setMapStyle(v) {
+  setPref("mapStyle", v);
+  localStorage.removeItem("qs.mapClean");
+}
+
+// Natural Earth countries (public domain, reduced: see vendor/LICENSE-naturalearth.txt), fetched the
+// first time Political is chosen. Soft fills by Natural Earth's own 7-colour scheme, so no two
+// neighbours match; the dark set is dimmed so dots and lines stay readable on top.
+const POLITICAL_FILL = {
+  light: ["#f4e3b2", "#cfe5bd", "#f5d0b6", "#cfdaef", "#ead0e0", "#c3e6df", "#e9dfb8"],
+  dark: ["#4b4a3a", "#3b4e3d", "#52413b", "#3b4559", "#4d3d4d", "#35514f", "#4a4737"],
+};
+let countriesLoad = null;
+function loadCountries() {
+  if (!countriesLoad) countriesLoad = fetch("vendor/countries.json").then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .catch((e) => { countriesLoad = null; throw e; });
+  return countriesLoad;
+}
+function politicalLayer(map, dark) {
+  for (const [name, z] of [["political", 250], ["politicalLabels", 350]]) if (!map.getPane(name)) map.createPane(name).style.zIndex = z;
+  const fill = POLITICAL_FILL[dark ? "dark" : "light"];
+  const group = L.layerGroup();
+  const countries = L.geoJSON(null, {
+    pane: "political", interactive: false,
+    style: (f) => ({ fillColor: fill[(f.properties.c || 1) - 1] || fill[0], fillOpacity: 1, color: dark ? "#8d97a8" : "#8a95a3", weight: 0.6, opacity: dark ? 0.7 : 0.9 }),
+    attribution: "Made with Natural Earth",
+  });
+  group.addLayer(countries);
+  // Esri's reference tiles carry the borders and place names (light text on dark, as in Detailed).
+  group.addLayer(L.tileLayer(ESRI + (dark ? "Canvas/World_Dark_Gray_Reference" : "Reference/World_Boundaries_and_Places") + "/MapServer/tile/{z}/{y}/{x}",
+    { maxZoom: 16, pane: "politicalLabels", attribution: "© Esri, HERE, Garmin, © OpenStreetMap contributors" }));
+  loadCountries().then((geo) => {
+    // The map repeats east and west of the date line, so draw the land there too.
+    const shift = (c, d) => typeof c[0] === "number" ? [c[0] + d, c[1]] : c.map((x) => shift(x, d));
+    for (const d of [-360, 0, 360]) countries.addData({ type: "FeatureCollection", features: geo.features.map((f) =>
+      ({ type: "Feature", properties: f.properties, geometry: { type: f.geometry.type, coordinates: shift(f.geometry.coordinates, d) } })) });
+  }).catch(() => {});                       // offline: the plain ocean and the place names still show
+  return group;
+}
+
+const ESRI_ATTR = "© Esri, HERE, Garmin, © OpenStreetMap contributors";
+function tiles(map, style) {
   if (map._tiles) map.removeLayer(map._tiles);
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
   const layer = (path, o) => L.tileLayer(ESRI + path + "/MapServer/tile/{z}/{y}/{x}", Object.assign({ maxZoom: 16 }, o));
-  map._tiles = clean
+  map._tiles = style === "clean"
     ? layer("World_Imagery", { attribution: "Imagery © Esri" })
+    : style === "political" ? politicalLayer(map, dark)
     : dark
-      ? L.layerGroup([layer("Canvas/World_Dark_Gray_Base", { attribution: "© Esri, HERE, Garmin, © OpenStreetMap contributors" }),
+      ? L.layerGroup([layer("Canvas/World_Dark_Gray_Base", { attribution: ESRI_ATTR }),
                       layer("Canvas/World_Dark_Gray_Reference")])
-      : layer("World_Street_Map", { attribution: "© Esri, HERE, Garmin, © OpenStreetMap contributors" });
+      : layer("World_Street_Map", { attribution: ESRI_ATTR });
   map._tiles.addTo(map);
-  map.getContainer().classList.toggle("clean", clean);
+  const box = map.getContainer();
+  box.classList.toggle("clean", style === "clean");
+  box.classList.toggle("political", style === "political");
 }
 function newMap(el) {
   const map = L.map(el, { worldCopyJump: false, minZoom: 1, zoomSnap: 0.25, attributionControl: true });
@@ -1315,6 +1392,8 @@ function newMap(el) {
   L.control.scale({ imperial: true, metric: false, position: "bottomright" }).addTo(map);   // as on the Mac map
   map.setView([39, -95], 2);
   map._layer = L.layerGroup().addTo(map);
+  // Finger-sized tap areas for small dots, under every visible marker so a dot always gets its own tap.
+  map.createPane("hits").style.zIndex = 390;
   return map;
 }
 const homeIcon = () => L.divIcon({ className: "", html: `<div class="m-home">${ICON.house}</div>`, iconSize: [22, 22], iconAnchor: [11, 11] });
@@ -1325,13 +1404,16 @@ function escapeHTML(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&a
  *  ones that matter, and on tap what it sent and Call. */
 function heardMarker(layer, s, at, big) {
   const color = s.isTarget ? HUE.mine : HUE[s.kind] || HUE.other;
-  const rad = s.isTarget ? 6.5 : big ? 6 : 4.8;
-  if (s.ringed) L.circleMarker(at, { radius: rad + 3, color: "#fff", weight: 1.2, opacity: 0.9, fill: false, interactive: false }).addTo(layer);
-  const dot = L.circleMarker(at, { radius: rad, color, weight: 2, fillColor: color, fillOpacity: s.workedBand ? 0 : 1 }).addTo(layer);
-  dot.on("click", () => stationSheet({ call: s.call, info: s.info, message: s.message,
+  // Small, so a busy band stays readable; an invisible larger circle in the "hits" pane, under all
+  // the dots, keeps the tap target finger-sized.
+  const rad = s.isTarget ? 5 : big ? 4.6 : 3.7;
+  const open = () => stationSheet({ call: s.call, info: s.info, message: s.message,
     listInfo: watchInfo(s), goalReason: S?.privacy ? "" : s.goalReason, goalGrid: S?.privacy ? "" : s.goalGrid,
     fresh: () => !!MAPDATA?.heard.some((row) => row.call === s.call && row.message === s.message &&
-      row.goalReason === s.goalReason && row.goalGrid === s.goalGrid) }));
+      row.goalReason === s.goalReason && row.goalGrid === s.goalGrid) });
+  L.circleMarker(at, { pane: "hits", radius: Math.max(rad + 4, 9), stroke: false, fillOpacity: 0 }).on("click", open).addTo(layer);
+  if (s.ringed) L.circleMarker(at, { radius: rad + 2.4, color: "#fff", weight: 1, opacity: 0.9, fill: false, interactive: false }).addTo(layer);
+  L.circleMarker(at, { radius: rad, color, weight: 1.6, fillColor: color, fillOpacity: s.workedBand ? 0 : 1 }).on("click", open).addTo(layer);
   if (s.labelled) L.marker(at, { icon: labelIcon(s.call, color, s.isTarget), interactive: false, keyboard: false }).addTo(layer);
 }
 
@@ -1346,7 +1428,7 @@ function renderAutoZoom() {
 function ensureDashMap() {
   if (dashMap) return;
   dashMap = newMap($("dMap"));
-  tiles(dashMap, pref("mapClean", true));
+  tiles(dashMap, mapStyle());
   const off = () => { if (!programmatic && pref("autoZoom", true)) { setPref("autoZoom", false); renderAutoZoom(); } };
   dashMap.on("dragstart", off);
   dashMap.on("zoomstart", off);
@@ -1367,9 +1449,9 @@ function mapSeg(items, current, onPick, label) {
   return el;
 }
 function renderDashLegend() {
-  const clean = pref("mapClean", true), qsos = pref("mapQSOs", true);
+  const style = mapStyle(), qsos = pref("mapQSOs", true);
   $("dLegend").replaceChildren(
-    mapSeg([[true, "Clean"], [false, "Detailed"]], clean, (v) => { setPref("mapClean", v); tiles(dashMap, v); renderDashLegend(); }, "Map style"),
+    mapSeg([["clean", "Clean"], ["detailed", "Detailed"], ["political", "Political"]], style, (v) => { setMapStyle(v); tiles(dashMap, v); renderDashLegend(); }, "Map style"),
     h("span", { class: "key" }, h("i", { class: "line", style: "display:inline-block;width:14px;height:3px;border-radius:2px;background:" + HUE.mine }), "Your QSO"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.toMe }), "Calling you"),
     h("span", { class: "key" }, h("i", { style: "background:" + HUE.cq }), "CQ"),
@@ -1398,7 +1480,7 @@ function drawDashMap() {
       const a = N(q.aAt), b = N(q.bAt);
       L.polyline(arc(a, b, 0.12, 40), { color: HUE.other, opacity: 0.55, weight: 1.3, interactive: false }).addTo(layer);
       if (!q.bHeard && !heardCalls.has(q.b) && (!target || target.call !== q.b))
-        L.circleMarker(b, { radius: 4, color: HUE.other, weight: 1.5, opacity: 0.9, fill: false, dashArray: q.bExact ? null : "2 2" })
+        L.circleMarker(b, { radius: 3.2, color: HUE.other, weight: 1.3, opacity: 0.9, fill: false, dashArray: q.bExact ? null : "2 2" })
           .on("click", () => stationSheet({ call: q.b, info: `${q.b} · working ${q.a}` + (q.bExact ? "" : " · placed by country (grid not heard)"), message: q.message }))
           .addTo(layer);
     }
@@ -1456,7 +1538,7 @@ let fullMap = null;
 function ensureFullMap() {
   if (fullMap) return;
   fullMap = newMap($("fMap"));
-  tiles(fullMap, false);
+  tiles(fullMap, "detailed");
   fullMap._grids = L.layerGroup().addTo(fullMap);
   fullMap._framed = false;
   renderFullLegend();
@@ -2163,7 +2245,7 @@ function renderRoster() {
   const f = S.privacy && pref("rFilter", "all") === "list" ? "all" : pref("rFilter", "all");
   segment($("rFilter"), [["all", "Everyone"], ["cq", "CQ only"], ["new", "Needed"], ...(!S.privacy ? [["list", "Watchlists"]] : [])], f, (v) => { setPref("rFilter", v); renderRoster(); }, false, "Roster filter");
   const list = ROSTER.entries.filter((e) => (f === "cq" ? e.kind === "cq" || e.kind === "toMe" : f === "new" ? !!e.tag : f === "list" ? !!e.watchlists?.length : true)
-    && (!matches || e.goalReason) && (!rosterPath || e.country === rosterPath.name) && dxKeep(e) && callMatch(e.call, e.message));
+    && (!matches || e.goalReason) && (!rosterPath || e.country === rosterPath.name) && dxKeep(e) && workedKeep(e) && callMatch(e.call, e.message));
   const caption = `Heard in the last ${ROSTER.minutes} min on ${ROSTER.band} ${ROSTER.mode} · ${list.length} station${list.length === 1 ? "" : "s"}`;
   $("rCaption").textContent = matches ? caption + " · Matches goal only on this screen" : caption;
   const show = (e) => stationSheet({ call: e.call, message: e.message, info: join(e.country, e.region, e.grid, e.dist),
@@ -2173,7 +2255,7 @@ function renderRoster() {
   const empty = () => {
     if (rosterPath) return h("div", { class: "empty", text: "No live stations from this destination match the current filters." });
     if (!matches) {
-      const active = [f === "cq" ? "CQ only" : f === "new" ? "Needed" : f === "list" ? "Watchlists" : "", callQ ? `“${callQ}”` : "", dxOn() ? "DX only" : ""].filter(Boolean);
+      const active = [f === "cq" ? "CQ only" : f === "new" ? "Needed" : f === "list" ? "Watchlists" : "", callQ ? `“${callQ}”` : "", dxOn() ? "DX only" : "", hideWorkedOn() ? "Hide worked today" : ""].filter(Boolean);
       if (active.length) return h("div", { class: "empty", text: `No stations match ${active.join(" · ")} right now. They show here when heard.` });
       return h("div", { class: "empty", text: "Stations appear here as they're decoded. New countries, new countries on this band and new grids are flagged." });
     }
@@ -2190,7 +2272,7 @@ function renderRoster() {
   };
   if (desk()) {
     // On a computer, a table with the Mac roster's columns.
-    fill($("rList"), JSON.stringify([list, f, "t", matches, !!goal, dxOn(), callQ, rosterPath, spotKey]), () => list.length ? table(
+    fill($("rList"), JSON.stringify([list, f, "t", matches, !!goal, dxOn(), hideWorkedOn(), callQ, rosterPath, spotKey]), () => list.length ? table(
       ["Call", "Needed", "Country", "Grid", "Distance", "Heading", ["dB", "num"], ["Hz", "num"], "LoTW", "Last message"],
       list.map((e) => ({ onclick: (event) => !event.target.closest("button") && show(e), cells: [
         h("span", { class: "tcall" + (e.workedBand ? " worked" : "") }, h("i", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }), stationLink(e.call, () => show(e), e.workedBand)),
@@ -2206,7 +2288,7 @@ function renderRoster() {
       : empty());
     return;
   }
-  fill($("rList"), JSON.stringify([list, f, matches, !!goal, dxOn(), callQ, rosterPath, spotKey]), () => list.length ? list.map((e) => h("div", {
+  fill($("rList"), JSON.stringify([list, f, matches, !!goal, dxOn(), hideWorkedOn(), callQ, rosterPath, spotKey]), () => list.length ? list.map((e) => h("div", {
     class: "r-item tappable", onclick: (event) => !event.target.closest("button") && show(e),
   },
     h("span", { class: "kbar", style: "background:" + (HUE[e.kind] || HUE.other) }),
@@ -3649,7 +3731,7 @@ async function loadPSK() {
     tilesEl(d.tiles));
 
   // The map: made once, its dots redrawn.
-  if (!pskMap) { pskMap = newMap($("pskMap")); pskMap.setMinZoom(0); tiles(pskMap, false); }      // 0: the whole world fits a phone
+  if (!pskMap) { pskMap = newMap($("pskMap")); pskMap.setMinZoom(0); tiles(pskMap, "detailed"); }      // 0: the whole world fits a phone
   const layer = pskMap._layer, homeLon = d.home ? d.home.at[1] : 0, pts = [];
   layer.clearLayers();
   for (const r of d.receivers.slice().reverse()) {          // newest drawn last, on top
@@ -5310,7 +5392,7 @@ function drawWsprMap(decoded, reports) {
     $("wsprMap").hidden = false;
     wsprMap = newMap($("wsprMap"));
     wsprMap.setView([15, 0], 1);
-    tiles(wsprMap, false);
+    tiles(wsprMap, "detailed");
   }
   $("wsprMap").hidden = S.privacy;
   if (S.privacy) setText($("wsprMapStatus"), "Station locations are hidden in Privacy mode.");
@@ -5835,9 +5917,9 @@ window.addEventListener("resize", () => {
 });
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   readTheme();
-  if (dashMap) tiles(dashMap, pref("mapClean", true));
-  if (fullMap) tiles(fullMap, false);
-  if (wsprMap && !S?.privacy) tiles(wsprMap, false);
+  if (dashMap) tiles(dashMap, mapStyle());
+  if (fullMap) tiles(fullMap, "detailed");
+  if (wsprMap && !S?.privacy) tiles(wsprMap, "detailed");
   for (const c of document.querySelectorAll(".page.on canvas.chart")) if (c._opts) drawChart(c);
 });
 

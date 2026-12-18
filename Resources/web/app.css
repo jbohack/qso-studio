@@ -227,15 +227,16 @@ fieldset:disabled :is(.btn, .seg button, .stepper button, .select, .search, inpu
 .dash-grid { display: flex; flex-direction: column; }
 .p-contact { order: 1; } .p-cqs { order: 2; } .p-wf { order: 3; } .p-map { order: 4; }
 
-#cBody { padding: 10px 12px; }
+#cBody { padding: 8px 12px; }
 .c-call { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-.c-call b { font-size: 24px; letter-spacing: -0.01em; }
+.c-call b { font-size: 22px; letter-spacing: -0.01em; }
 .c-call .where { color: var(--muted); font-size: 14px; }
-.c-step { color: var(--accent); font-weight: 600; font-size: 14px; margin-top: 2px; }
-.c-path { color: var(--muted); font-size: 13.5px; font-variant-numeric: tabular-nums; margin-top: 2px; }
-.c-reports { display: flex; gap: 16px; margin-top: 4px; font-size: 14px; font-variant-numeric: tabular-nums; align-items: center; }
+.c-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; margin-top: 1px; }
+.c-step { color: var(--accent); font-weight: 600; font-size: 14px; }
+.c-path { color: var(--muted); font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.c-reports { display: flex; gap: 16px; margin-top: 2px; font-size: 14px; font-variant-numeric: tabular-nums; align-items: center; }
 .c-reports .lab { color: var(--muted); font-size: 12px; }
-.exchange { border-top: 0.5px solid var(--line); padding: 8px 12px; max-height: 200px; overflow-y: auto; }
+.exchange { border-top: 0.5px solid var(--line); padding: 8px 12px; max-height: 360px; overflow-y: auto; }
 .exchange:empty { display: none; }
 .xline { display: flex; gap: 8px; align-items: baseline; font-family: var(--mono); font-size: 12.5px; padding: 1px 0; }
 .xline .arrow { width: 12px; font-weight: 700; flex: none; }
@@ -243,7 +244,7 @@ fieldset:disabled :is(.btn, .seg button, .stepper button, .select, .search, inpu
 .xline .utc { color: var(--muted); flex: none; }
 .xline .msg { font-weight: 700; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .xline .snr { color: var(--muted); flex: none; }
-.feed { border-top: 0.5px solid var(--line); padding: 8px 12px; }
+.feed { border-top: 0.5px solid var(--line); padding: 6px 12px; }
 .feed .more { display: block; margin-top: 4px; font-size: 12px; color: var(--accent); background: none; border: 0; padding: 2px 0; }
 .fline { display: flex; gap: 8px; font-size: 12px; color: var(--muted); padding: 1.5px 0; }
 .fline span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -251,7 +252,7 @@ fieldset:disabled :is(.btn, .seg button, .stepper button, .select, .search, inpu
 
 .list .row { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 0.5px solid var(--line); min-height: 52px; }
 .list .row:last-child { border-bottom: 0; }
-.row .snr { width: 34px; text-align: right; font-family: var(--mono); font-size: 13px; color: var(--muted); flex: none; }
+.row .snr { width: 44px; white-space: nowrap; text-align: right; font-family: var(--mono); font-size: 13px; color: var(--muted); flex: none; }
 .row .mid { flex: 1; min-width: 0; }
 .row .l1 { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .row .call { font-weight: 700; font-size: 15px; }
@@ -261,7 +262,7 @@ fieldset:disabled :is(.btn, .seg button, .stepper button, .select, .search, inpu
 .row.caller { background: color-mix(in srgb, var(--me) 15%, transparent); }
 .row.working { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .row .working-label { color: var(--accent); font-size: 12.5px; font-weight: 700; }
-.row .arrow-in { width: 34px; text-align: right; color: var(--me); font-weight: 800; flex: none; }
+.row .arrow-in { width: 44px; text-align: right; color: var(--me); font-weight: 800; flex: none; }
 
 .wf-wrap { position: relative; }
 #wfCanvas { display: block; width: 100%; height: 280px; touch-action: pan-y; background: #00001a; }
@@ -304,6 +305,8 @@ fieldset:disabled :is(.btn, .seg button, .stepper button, .select, .search, inpu
 .leaflet-popup-content { margin: 10px 12px; font-size: 13px; line-height: 1.35; }
 .leaflet-popup-content .btn { margin-top: 8px; width: 100%; min-height: 36px; }
 .map.clean .leaflet-tile-pane { filter: brightness(.6) saturate(.85); }
+.map.political { background: #bcd7ea; }              /* the ocean, under the country fills */
+@media (prefers-color-scheme: dark) { .map.political { background: #101b29; } }
 .leaflet-container .leaflet-control-attribution { font-size: 10px; line-height: 1.3; padding: 1px 5px;
   background: color-mix(in srgb, var(--card) 75%, transparent); color: var(--muted); }
 .leaflet-container .leaflet-control-attribution a { color: inherit; }
@@ -367,8 +370,9 @@ fieldset:disabled :is(.btn, .seg button, .stepper button, .select, .search, inpu
 .r-item.tappable:active { background: var(--chip); }
 .a-item { display: flex; gap: 10px; padding: 7px 12px; border-bottom: 0.5px solid var(--line); font-size: 13.5px; }
 .a-item .t { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; width: 64px; }
-.callq-wrap { padding: 8px 12px 4px; }
-.callq-wrap .search { margin-bottom: 0; }
+.callq-wrap { padding: 8px 12px 4px; display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.callq-wrap .search { margin-bottom: 0; flex: 1 1 120px; min-width: 0; }
+.callq-wrap .hw-toggle { flex: none; }
 .search.callq:not(:placeholder-shown) { box-shadow: inset 0 0 0 1.5px var(--accent); }
 .search { width: 100%; min-height: var(--control); border: 0; border-radius: var(--control-radius); background: var(--seg); padding: 9px 12px; font-size: 16px; margin-bottom: 4px; }
 
@@ -731,13 +735,14 @@ html.desk {
 .desk .p-wf .wf-wrap { flex: 1; min-height: 0; }
 .desk #wfCanvas { height: 100%; }
 .desk .p-contact { overflow: hidden; }
-.desk #cBody { padding: 8px 12px; flex: 1 1 auto; min-height: 0; overflow-y: auto; }
-.desk .c-call b { font-size: 20px; }
+/* The exchange gets the panel's height (the lines you came for); the card above it and the log below stay small. */
+.desk #cBody { padding: 6px 12px; flex: 0 1 auto; max-height: 45%; min-height: 0; overflow-y: auto; }
+.desk .c-call b { font-size: 18px; }
 .desk .c-call .where, .desk .c-step, .desk .c-reports { font-size: 12.5px; }
 .desk .c-path { font-size: 12px; }
-.desk .exchange { flex: none; max-height: 40%; }
-.desk .xline { font-size: 11.5px; }
-.desk .feed { flex: none; max-height: 112px; overflow-y: auto; padding: 6px 12px; }
+.desk .exchange { flex: 1 1 0; min-height: 72px; max-height: none; padding: 6px 12px; }
+.desk .xline { font-size: 12px; }
+.desk .feed { flex: none; max-height: 56px; overflow-y: auto; padding: 4px 12px; }
 .desk .fline { font-size: 11px; }
 .desk .p-cqs .list { flex: 1; min-height: 0; max-height: none; overflow-y: auto; }
 .desk .callq-wrap { padding: 6px 10px; }
@@ -745,7 +750,7 @@ html.desk {
 /* Lists */
 .desk .list .row { min-height: 0; padding: 5px 10px; gap: 8px; }
 .desk .row .call { font-size: 13px; }
-.desk .row .snr { font-size: 12px; width: 30px; }
+.desk .row .snr { font-size: 12px; width: 40px; }
 .desk .row .l2 { font-size: 11px; }
 .desk .row .l2.mono { font-size: 10.5px; }
 .desk .heard { font-size: 11px; }
@@ -816,7 +821,7 @@ html.desk {
 /* Call sign filter with DX only beside it */
 .filter-row { display: flex; gap: 8px; align-items: center; margin-bottom: 4px; }
 .filter-row .search { flex: 1; margin-bottom: 0; }
-.filter-row .dx-toggle { flex: none; }
+.filter-row .dx-toggle, .filter-row .hw-toggle { flex: none; }
 .desk #p-roster .filter-row { margin: 0; }
 .desk #p-roster .filter-row .search { flex: none; }
 .desk #p-band .filter-row { margin-bottom: 8px; }

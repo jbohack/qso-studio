@@ -75,7 +75,7 @@ device uses QSO Studio's synthesized chimes.
 | Feature | What you can do |
 |---|---|
 | **Dashboard** | Follow the current contact, map, waterfall, spectrum and ranked CQs in one window. |
-| **Live map** | See who's calling you, today's contacts and lines between stations working each other. Toggle the lines with **QSOs**. |
+| **Live map** | See who's calling you, today's contacts and lines between stations working each other. Toggle the lines with **QSOs**. Choose **Clean**, **Detailed** or **Political** (coloured countries) in the map legend. |
 | **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. |
 | **Decoding** | Select Native, WSJT-X, JTDX CE or Hybrid for FT8 and FT4. FT2 uses Native. |
 | **Experimental modes** | [FT2](#ft2-operating), [Super Hound](#super-hound) and [WSPR monitoring and beacon](#wspr) use native codecs. |
@@ -494,6 +494,10 @@ After a busy or rate-limit response, QSO Studio waits 15 minutes before trying a
 **Space Weather** updates NOAA feeds every 15 minutes and requests HamQSL data at most once
 per hour. Manual refresh follows the same HamQSL limit.
 
+**Hide worked today** (on CQs Now and the Call Roster) drops stations you already worked on this
+band today. The station you're working and stations calling you always stay. The choice is saved
+on each device.
+
 CQs Now, Band Activity and the Call Roster share a call sign filter. Type part of a call
 (`K1ABC`, `VK` or `/P`) to see matches, including stations being called. The filter resets
 on restart. Each phone has its own filter.
@@ -535,7 +539,8 @@ Disable sharing to restore local-only access. The desktop window keeps working.
   use a sidebar.
 - **On the station computer**, use the local page for station identity, connection, radio and
   audio devices, SWR limit, LoTW, file access, privacy, support reports and network sharing.
-- The maps load tiles from Esri. Everything else comes from the computer running QSO Studio.
+- The maps load tiles from Esri. Everything else comes from the computer running QSO Studio
+  (the Political map's country shapes are bundled).
 
 ## Radios
 
@@ -1236,3 +1241,6 @@ The parts below keep their own licenses.
   follows TQSL's file formats. A newer `config.xml` from an installed TQSL is used when present.
 - [Leaflet](https://leafletjs.com) 1.9.4 for the web page's maps: BSD-2-Clause
   (`Resources/web/vendor/LICENSE-leaflet.txt`). Map tiles and imagery © Esri and its partners.
+- [Natural Earth](https://www.naturalearthdata.com) 1:110m countries for the Political map style:
+  public domain, reduced to shapes and colour indexes (`Resources/web/vendor/LICENSE-naturalearth.txt`).
+  Made with Natural Earth.

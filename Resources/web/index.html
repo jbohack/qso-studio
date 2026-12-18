@@ -110,7 +110,8 @@
               <span class="panel-title" id="qTitle">CQs Now</span>
               <span class="panel-trail mono-digits" id="qCount"></span>
             </div>
-            <div class="callq-wrap"><input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign"></div>
+            <div class="callq-wrap"><input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
+              <button class="btn small toggle hw-toggle" aria-pressed="false">Hide worked today</button></div>
             <div class="list" id="qList"></div>
           </div>
 
@@ -193,6 +194,7 @@
         <div class="filter-row">
           <input type="search" class="search callq" placeholder="Filter by call sign" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Filter by call sign">
           <button class="btn small toggle dx-toggle">DX only</button>
+          <button class="btn small toggle hw-toggle" aria-pressed="false">Hide worked today</button>
           <button class="btn small toggle" id="rGoalFilter" aria-pressed="false" hidden>Matches goal</button>
         </div>
         <div class="caption" id="potaRosterNotice" hidden></div>
