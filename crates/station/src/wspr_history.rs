@@ -444,11 +444,14 @@ mod tests {
     impl TempDir {
         fn new() -> Self {
             static SERIAL: AtomicU64 = AtomicU64::new(0);
-            Self(std::env::temp_dir().join(format!(
+            let dir = std::env::temp_dir().join(format!(
                 "qso-wspr-history-{}-{}",
                 std::process::id(),
                 SERIAL.fetch_add(1, Ordering::Relaxed)
-            )))
+            ));
+            // A killed run with a recycled pid can leave shards behind.
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
         }
     }
 
