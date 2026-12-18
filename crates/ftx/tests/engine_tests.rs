@@ -450,6 +450,31 @@ fn t09_new_country_preempts() {
         "preempted: {:?}",
         e.plan()
     );
+    // ...nor for a CQ the hunt itself would never answer: an AP CQ from a call not heard
+    // unaided, or a station the operator skipped.
+    let mut ghost = ds(1002, "CQ HA7TM JN97", -18);
+    ghost.ap = 1;
+    let mut e3 = engine(OpMode::Hunt);
+    e3.process(1000, &[d(1000, "CQ W5RBD EL16")], true, &c2, at(1000));
+    e3.process(1001, &[], false, &c2, at(1001));
+    let ev = e3.process(1002, &[d(1002, "CQ W5RBD EL16"), ghost], true, &c2, at(1002));
+    assert!(
+        !gave_up(&ev, "W5RBD") && msg(&e3).as_deref() == Some("W5RBD KD0TST DM79"),
+        "AP ghost preempted: {:?}",
+        e3.plan()
+    );
+    let mut e4 = engine(OpMode::Hunt);
+    e4.process(1100, &[d(1100, "CQ HA7TM JN97")], true, &c2, at(1100));
+    assert_eq!(e4.skip(at(1100)), Some(Event::GaveUp("HA7TM".into())));
+    e4.process(1101, &[], true, &c2, at(1101));
+    e4.process(1102, &[d(1102, "CQ W5RBD EL16")], true, &c2, at(1102));
+    e4.process(1103, &[], false, &c2, at(1103));
+    let ev = e4.process(1104, &[d(1104, "CQ W5RBD EL16"), ds(1104, "CQ HA7TM JN97", -18)], true, &c2, at(1104));
+    assert!(
+        !gave_up(&ev, "W5RBD") && msg(&e4).as_deref() == Some("W5RBD KD0TST DM79"),
+        "skipped station preempted: {:?}",
+        e4.plan()
+    );
     // ...but not once the QSO is under way.
     let mut e2 = engine(OpMode::Hunt);
     e2.process(900, &[d(900, "CQ W5RBD EL16")], true, &c2, at(900));
@@ -466,6 +491,40 @@ fn t09_new_country_preempts() {
         Some("W5RBD KD0TST R-10"),
         "QSO in progress continues"
     );
+}
+
+#[test]
+fn weak_received_report_survives_logging() {
+    let c = ctx();
+    let mut e = engine(OpMode::Hunt);
+    e.process(100, &[d(100, "CQ K1ABC FN42")], true, &c, at(100));
+    e.process(101, &[], false, &c, at(101));
+    e.process(102, &[d(102, "KD0TST K1ABC -42")], true, &c, at(102));
+    assert_eq!(msg(&e).as_deref(), Some("K1ABC KD0TST R-10"));
+    e.process(103, &[], false, &c, at(103));
+    let ev = e.process(104, &[d(104, "KD0TST K1ABC RR73")], true, &c, at(104));
+    assert_eq!(logged(&ev)[0].rcvd, "-42");
+}
+
+#[test]
+fn own_cq_does_not_preempt_a_call() {
+    let mut c = ctx();
+    c.tier = Arc::new(|call, _| if call == "KD0TST" { 3 } else { 0 });
+    let mut e = engine(OpMode::Hunt);
+    e.process(800, &[d(800, "CQ K1ABC FN42")], true, &c, at(800));
+    assert_eq!(msg(&e).as_deref(), Some("K1ABC KD0TST DM79"));
+    e.process(801, &[], false, &c, at(801));
+
+    let ev = e.process(
+        802,
+        &[d(802, "CQ K1ABC FN42"), d(802, "CQ KD0TST DM79")],
+        true,
+        &c,
+        at(802),
+    );
+
+    assert!(!gave_up(&ev, "K1ABC"));
+    assert_eq!(msg(&e).as_deref(), Some("K1ABC KD0TST DM79"));
 }
 
 // 10. No repeat QSOs the same day: in Run, a station already worked today that calls again isn't

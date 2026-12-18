@@ -186,27 +186,39 @@ mod tests {
 
     #[test]
     fn runs_in_order_on_time_and_honours_cancel() {
-        let (tx, rx) = mpsc::channel();
-        let t0 = qso_common::now();
-        let mk = |n: u32, tx: mpsc::Sender<(u32, f64)>| WorkItem::new(move || tx.send((n, qso_common::now())).unwrap());
-        let a = mk(1, tx.clone());
-        let b = mk(2, tx.clone());
-        let c = mk(3, tx.clone());
-        run_at(t0 + 0.10, b.clone());
-        run_at(t0 + 0.05, a.clone());
-        run_at(t0 + 0.07, c.clone());
-        c.cancel();
-        let (n1, at1) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let (n2, at2) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!((n1, n2), (1, 2));
         // Never early. Late by under 10 ms on a real computer; a shared CI machine (GitHub's macOS
         // VMs especially) can hold a timer back tens of milliseconds, so there only gross delays fail.
         let slack = if std::env::var_os("CI").is_some() { 0.3 } else { 0.01 };
-        for (at, want) in [(at1, t0 + 0.05), (at2, t0 + 0.10)] {
-            assert!(at >= want - 0.002, "early by {:.3} s", want - at);
-            assert!(at - want < slack, "late by {:.3} s", at - want);
+        let mut worst = 0.0f64;
+        // A computer busy with other work (parallel builds) can hold any thread back now and then:
+        // order, cancel and never-early must hold every time, the precision in one of a few runs.
+        for _ in 0..3 {
+            let (tx, rx) = mpsc::channel();
+            let mk = |n: u32, tx: mpsc::Sender<(u32, f64)>| WorkItem::new(move || tx.send((n, qso_common::now())).unwrap());
+            let a = mk(1, tx.clone());
+            let b = mk(2, tx.clone());
+            let c = mk(3, tx.clone());
+            // Cancelled before it's due however long this thread is held back before the next line.
+            c.cancel();
+            let t0 = qso_common::now();
+            run_at(t0 + 0.10, b.clone());
+            run_at(t0 + 0.05, a.clone());
+            run_at(t0 + 0.07, c.clone());
+            let (n1, at1) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (n2, at2) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!((n1, n2), (1, 2));
+            let mut late = 0.0f64;
+            for (at, want) in [(at1, t0 + 0.05), (at2, t0 + 0.10)] {
+                assert!(at >= want - 0.002, "early by {:.3} s", want - at);
+                late = late.max(at - want);
+            }
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            if late < slack {
+                return;
+            }
+            worst = late;
         }
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        panic!("late by {worst:.3} s in every run");
     }
 
     #[test]

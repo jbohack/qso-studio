@@ -207,7 +207,7 @@ impl Contact {
                 }
             } else if self.reports.is_none() && self.sent_call.is_some_and(|s| s < slot) {
                 if let Some((rcvd, _)) = Report::parse(&msg.payload) {
-                    self.reports = Some((Report::format(row.snr), Report::format(rcvd)));
+                    self.reports = Some((Report::format(row.snr), Report::received(rcvd)));
                 }
             }
         }

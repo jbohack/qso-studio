@@ -793,7 +793,7 @@ impl QSOEngine {
             t.sent = Report::format(d.snr);
         }
         if let Some(r) = m.roger_report() {
-            t.rcvd = Report::format(r);
+            t.rcvd = Report::received(r);
             t.step = Step::Rr73;
         } else if m.payload == "RR73" || m.payload == "RRR" {
             t.step = Step::SeventyThree;
@@ -1048,20 +1048,9 @@ impl QSOEngine {
                         if d.slot != slot {
                             return None;
                         }
-                        let cq = CqInfo::parse(&d.message)?;
-                        if Calls::same(&cq.call, &t.call)
-                            || self.skip_until.contains_key(&Calls::clean(&cq.call))
-                            || d.snr < self.settings.min_snr
-                            || (ctx.tier)(&Calls::clean(&cq.call), cq.grid.as_deref()) < 3
-                        {
+                        let (cq, call) = self.answerable_cq(d, ctx, now)?;
+                        if Calls::same(&call, &t.call) || (ctx.tier)(&call, cq.grid.as_deref()) < 3 {
                             return None;
-                        }
-                        if let Some(w) = &cq.directed {
-                            if CqInfo::is_contest_word(w)
-                                || !(ctx.directed_for_me)(w, &Calls::clean(&cq.call))
-                            {
-                                return None;
-                            }
                         }
                         Some((d, cq))
                     })
@@ -1316,6 +1305,20 @@ impl QSOEngine {
         me.is_empty() || FtxEncoder::is_standard_call(me)
     }
 
+    // Never leave an unanswered call for a CQ that pick_next would reject.
+    fn answerable_cq(&self, d: &Decode, ctx: &EngineContext, now: f64) -> Option<(CqInfo, String)> {
+        let cq = cq_rules(d, &self.settings, ctx)?;
+        let call = Calls::clean(&cq.call);
+        if self.skip_until.contains_key(&call) || self.ignore_until.contains_key(&call) {
+            return None;
+        }
+        // An AP CQ ("CQ" assumed) from a call not heard unaided lately: likely false.
+        if d.ap != 0 && !self.heard_unaided(&call, now) {
+            return None;
+        }
+        Some((cq, call))
+    }
+
     fn pick_next(
         &mut self,
         slot: i64,
@@ -1386,15 +1389,7 @@ impl QSOEngine {
                 if d.slot != slot {
                     return None;
                 }
-                let cq = cq_rules(d, &self.settings, ctx)?;
-                let call = Calls::clean(&cq.call);
-                if self.skip_until.contains_key(&call) || self.ignore_until.contains_key(&call) {
-                    return None;
-                }
-                // An AP CQ ("CQ" assumed) from a call not heard unaided lately: likely false.
-                if d.ap != 0 && !self.heard_unaided(&call, now) {
-                    return None;
-                }
+                let (cq, call) = self.answerable_cq(d, ctx, now)?;
                 let tier = (ctx.tier)(&call, cq.grid.as_deref());
                 let matched =
                     goal_match.is_some_and(|matches| matches(d, &call, cq.grid.as_deref()));
@@ -1474,7 +1469,7 @@ impl QSOEngine {
         if m.grid().is_some() || m.payload.is_empty() {
             t.step = Step::Report; // they sent their grid: send a report (Tx2)
         } else if let Some(r) = m.report() {
-            t.rcvd = Report::format(r);
+            t.rcvd = Report::received(r);
             t.step = Step::RogerReport; // they sent a report: R + ours (Tx3)
         } else if let (Some(r), Some((at, record))) =
             (m.roger_report(), self.recent.get(&Calls::base(&m.from)))
@@ -1491,7 +1486,7 @@ impl QSOEngine {
                     false,
                 );
                 t.sent = record.sent.clone();
-                t.rcvd = Report::format(r);
+                t.rcvd = Report::received(r);
             } else {
                 return None;
             }
@@ -1529,12 +1524,12 @@ impl QSOEngine {
         match t.step {
             Step::Calling => {
                 if let Some(r) = m.report() {
-                    t.rcvd = Report::format(r);
+                    t.rcvd = Report::received(r);
                     t.sent = Report::format(t.snr);
                     t.step = Step::RogerReport;
                 } else if let Some(r) = m.roger_report() {
                     // They skipped ahead (they have a report from us from earlier).
-                    t.rcvd = Report::format(r);
+                    t.rcvd = Report::received(r);
                     if t.sent.is_empty() {
                         t.sent = Report::format(t.snr);
                     }
@@ -1548,10 +1543,10 @@ impl QSOEngine {
             }
             Step::Report => {
                 if let Some(r) = m.roger_report() {
-                    t.rcvd = Report::format(r);
+                    t.rcvd = Report::received(r);
                     t.step = Step::Rr73;
                 } else if let Some(r) = m.report() {
-                    t.rcvd = Report::format(r);
+                    t.rcvd = Report::received(r);
                     t.step = Step::RogerReport;
                 } else if m.is_signoff() && !t.rcvd.is_empty() {
                     t.step = Step::SeventyThree;
@@ -1561,7 +1556,7 @@ impl QSOEngine {
                 if m.payload == "RR73" || m.payload == "RRR" || m.payload == "73" {
                     t.step = Step::SeventyThree;
                 } else if let Some(r) = m.roger_report() {
-                    t.rcvd = Report::format(r);
+                    t.rcvd = Report::received(r);
                     t.step = Step::Rr73;
                 }
             }

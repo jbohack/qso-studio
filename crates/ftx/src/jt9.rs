@@ -326,7 +326,8 @@ impl JT9Decoder {
             return None;
         }
         let snr: i32 = f[1].parse().ok()?;
-        let dt: f64 = f[2].parse().ok()?;
+        // "NaN" and "inf" parse as numbers; neither is a time offset.
+        let dt: f64 = f[2].parse().ok().filter(|dt: &f64| dt.is_finite())?;
         let freq: i32 = f[3].parse().ok()?;
         if !["~", "+", ":", "#", "@", "&", "`"].contains(&f[4]) {
             return None;
@@ -638,6 +639,14 @@ fn process_gone(_pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_offset_that_is_not_a_number_is_refused() {
+        let line = |dt: &str| format!("000000 -12 {dt} 1234 ~  CQ K1ABC FN42");
+        assert!(JT9Decoder::parse(&line("0.1")).is_some());
+        assert!(JT9Decoder::parse(&line("NaN")).is_none());
+        assert!(JT9Decoder::parse(&line("inf")).is_none());
+    }
 
     #[test]
     fn live_period_cannot_enter_a_busy_work_folder() {

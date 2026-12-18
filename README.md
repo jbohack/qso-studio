@@ -25,13 +25,14 @@ package for your computer under **Assets**. To compile the app yourself, see [Bu
 | Platform | Package and installation |
 |---|---|
 | **Windows 10 or 11** (x86-64) | Run the `-setup.exe` installer for your account, or extract the portable ZIP and open `QSO Studio.exe`. Requires WebView2, included in Windows 11. [Windows setup notes](packaging/windows/README.txt) |
-| **macOS 11 or later** | Extract the macOS ZIP matching your Mac and move `QSO Studio.app` to Applications. Use `arm64` for Apple silicon or `x86_64` for Intel. If your architecture is missing, [build locally](#building-from-source). |
+| **macOS 11 or later** | Extract the macOS ZIP matching your Mac and move `QSO Studio.app` to Applications. Use `arm64` for Apple silicon or `x86_64` for Intel. If your architecture is missing, [build locally](#building-from-source). The first time you open a downloaded copy, macOS may block it: choose **Open Anyway** under System Settings › Privacy & Security. |
 | **Linux** (x86-64 or ARM64) | Extract the matching `.tar.gz` and run `./qso-studio` from that folder. Run `./install.sh` to add a menu entry and icon, or `./install.sh --remove` to remove them. [Linux setup notes](packaging/linux/INSTALL.txt) |
 
 ### Requirements
 
 - **For on-air operation**, use a [CAT-compatible radio](#radios) and a working audio connection.
-  On Linux, install `libwebkit2gtk-4.1`, `libgtk-3` and `libasound2` for the desktop app.
+  On Linux, install `libwebkit2gtk-4.1`, `libgtk-3` and `libasound2`. The program needs them to
+  start, even with `--headless`.
   Your account may need membership in `dialout` for serial port access.
 - **Optional software** includes WSJT-X for its [`jt9` decoder](#decoding). [LoTW uploads](#lotw)
   need your LoTW callsign certificate. QSO Studio signs with it itself, or through ARRL's TQSL

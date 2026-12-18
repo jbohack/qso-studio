@@ -1372,11 +1372,13 @@ impl Inner {
             .take(400)
             .filter(|r| r.slot == last && r.mode == m && r.decode.is_some())
             .filter_map(|r| r.dt)
+            // An external decoder's "NaN" parses as a number: it has no place in a median.
+            .filter(|dt| dt.is_finite())
             .collect();
         if v.len() < 3 {
             return None;
         }
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v.sort_by(f64::total_cmp);
         let mid = v.len() / 2;
         Some((if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 }, v.len()))
     }
@@ -3080,10 +3082,16 @@ impl Inner {
                 "Set Tx delay to 0.4 s or less for FT2.".into()
             } else if let Some(why) = self.tx_hold() {
                 format!("{why}.")
-            } else if self.radio_connected() {
-                "Set your callsign and grid in Settings first.".into()
-            } else {
+            } else if self.super_hound.is_some() {
+                "Choose a recent SuperFox decode in Band Activity to call the Fox.".into()
+            } else if self.on_wspr_dial() {
+                "Select a QSO frequency to leave the WSPR dial.".into()
+            } else if self.tuning {
+                "Wait for tuning to finish, then call.".into()
+            } else if !self.radio_connected() {
                 "Connect the radio (Settings › Radio) to call stations.".into()
+            } else {
+                "Set your callsign and grid in Settings first.".into()
             });
             return;
         }
@@ -3247,6 +3255,13 @@ impl Inner {
             return;
         }
         self.s.mode = m.name().into();
+        // Its period number belongs to the old mode: FT8 counts half as many periods as FT4, so
+        // "calling them at …" would stay up long after the call was halted here.
+        if let Some((_, text)) = self.late_notice.take() {
+            if self.notice.as_deref() == Some(text.as_str()) {
+                self.notice = None;
+            }
+        }
         self.decoder_in_use.clear();
         self.invalidate_receive();
         self.goals.reset_preference();
@@ -5925,6 +5940,11 @@ mod tests {
         if !in_simulated_child("core::tests::early_rows_are_read_only_and_replaced_by_the_final_batch") {
             return;
         }
+        // Everything below reads the clock: start well inside a period so it can't cross into the next.
+        let into = qso_common::now().rem_euclid(FtxMode::Ft8.period());
+        if !(0.5..=10.0).contains(&into) {
+            std::thread::sleep(Duration::from_secs_f64((FtxMode::Ft8.period() - into + 0.5) % FtxMode::Ft8.period()));
+        }
         use crate::web::Handler;
         let (jobs, _rx) = mpsc::channel();
         let (tx, _jobs) = mpsc::sync_channel(1);
@@ -6708,6 +6728,43 @@ mod tests {
             p.on.perform();
             p.off.perform();
         }
+    }
+
+    #[test]
+    fn clock_offset_ignores_a_dt_that_is_not_a_number() {
+        if !in_simulated_child("core::tests::clock_offset_ignores_a_dt_that_is_not_a_number") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|_| {});
+        let mut me = api.inner.lock().unwrap();
+        let m = me.mode();
+        let slot = m.slot(qso_common::now()) - 1;
+        let lines = [(0.3, "CQ N0CALL FN42"), (f64::NAN, "CQ W9XYZ EN61"), (0.1, "CQ KD0TST EN61"), (0.2, "N0CALL W9XYZ -10")];
+        for (i, (dt, text)) in lines.into_iter().enumerate() {
+            let d = Decode::new(slot, m, -10, dt, 1000 + 200 * i as i32, text, me.dial_hz());
+            let row = me.classify(&d, false);
+            me.rows.push_back(row);
+        }
+        assert_eq!(me.clock_dt(), Some((0.2, 3)));
+    }
+
+    #[test]
+    fn a_mode_change_clears_the_late_call_notice() {
+        if !in_simulated_child("core::tests::a_mode_change_clears_the_late_call_notice") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|s| s.mode = "FT4".into());
+        let mut me = api.inner.lock().unwrap();
+        let m = me.mode();
+        let current = m.slot(qso_common::now());
+        let d = Decode::new(current - 1, m, -10, 0.1, 1200, "CQ N0CALL FN42", me.dial_hz());
+        me.note_missed_period(&d, current + 2);
+        assert!(me.late_notice.is_some() && me.notice.as_deref().is_some_and(|n| n.starts_with("Too late")));
+        // FT8 period numbers are half FT4's: the tick would never reach the planned one.
+        me.set_mode(FtxMode::Ft8);
+        me.tick();
+        assert!(me.late_notice.is_none());
+        assert!(me.notice.as_deref().is_none_or(|n| !n.starts_with("Too late")), "{:?}", me.notice);
     }
 
     #[test]

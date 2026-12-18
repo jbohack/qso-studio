@@ -74,6 +74,10 @@ impl Calls {
         if x.is_empty() || y.is_empty() {
             return false;
         }
+        // An unresolved hashed call ("<...>") names no one: two of them are not the same station.
+        if !x.bytes().any(|b| b.is_ascii_alphanumeric()) || !y.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
         if x == y {
             return true;
         }
@@ -153,7 +157,12 @@ impl Report {
     }
 
     pub fn format(snr: i32) -> String {
-        let v = snr.clamp(-30, 49);
+        Self::received(snr.max(-30))
+    }
+
+    /// Keep the full on-air range in the log even when we limit our own reports to -30.
+    pub fn received(snr: i32) -> String {
+        let v = snr.clamp(-50, 49);
         format!("{}{:02}", if v < 0 { "-" } else { "+" }, v.abs())
     }
 }
@@ -209,6 +218,9 @@ mod tests {
         assert_eq!(Calls::base("VE3/K1ABC/P"), "K1ABC");
         assert!(Calls::same("K1ABC/P", "k1abc"));
         assert!(!Calls::same("K1ABC", "K1ABD"));
+        assert!(!Calls::same("<...>", "<...>"));
+        assert!(!Calls::same("<...>", "K1ABC"));
+        assert!(Calls::same("<K1ABC>", "K1ABC"));
         assert!(Calls::is_callsign("K1ABC"));
         assert!(!Calls::is_callsign("FN42"));
         assert!(!Calls::is_callsign("RR73"));
@@ -229,6 +241,8 @@ mod tests {
         assert_eq!(Report::format(-7), "-07");
         assert_eq!(Report::format(3), "+03");
         assert_eq!(Report::format(-40), "-30");
+        assert_eq!(Report::received(-50), "-50");
+        assert_eq!(Report::received(-31), "-31");
     }
 
     #[test]

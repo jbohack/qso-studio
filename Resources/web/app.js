@@ -39,8 +39,9 @@ const signed = (n) => (n == null ? "" : (n >= 0 ? "+" : "") + n);
 const dB = (n) => (n == null ? "" : signed(n) + " dB");
 const join = (...a) => a.filter((x) => x != null && x !== "").join(" · ");
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-const pref = (k, d) => { const v = localStorage.getItem("qs." + k); return v == null ? d : JSON.parse(v); };
-const setPref = (k, v) => localStorage.setItem("qs." + k, JSON.stringify(v));
+// Storage can throw (blocked in some private/locked-down browsers) and a value can be corrupt.
+const pref = (k, d) => { try { const v = localStorage.getItem("qs." + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
+const setPref = (k, v) => { try { localStorage.setItem("qs." + k, JSON.stringify(v)); } catch { /* not saved */ } };
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 // Only controls with a stable identity can recover focus after their container is replaced.
 function swap(el, kids) {
@@ -61,7 +62,8 @@ function swap(el, kids) {
 function fill(el, sig, build) {
   if (el._sig === sig) return false;
   el._sig = sig;
-  el.replaceChildren(...[].concat(build()).filter(Boolean));
+  // swap() puts the keyboard back on a rebuilt control that carries a data-focus-key.
+  swap(el, [].concat(build()).filter(Boolean));
   return true;
 }
 
@@ -1355,7 +1357,7 @@ function mapStyle() {
 }
 function setMapStyle(v) {
   setPref("mapStyle", v);
-  localStorage.removeItem("qs.mapClean");
+  try { localStorage.removeItem("qs.mapClean"); } catch { /* ignore */ }
 }
 
 // Political: Natural Earth's 1:50m countries, state and province lines and label points (public
@@ -1778,7 +1780,7 @@ function renderExternalDecodes() {
       const call = candidates.get(r.superHoundCandidate);
       out.push(h("div", { class: "dline" },
         h("span", { class: "n snr", text: signed(r.snr), title: "Signal-to-noise ratio (dB)" }),
-        h("span", { class: "n dt", text: r.dt.toFixed(1), title: "Time offset (s)" }),
+        h("span", { class: "n dt", text: r.dt == null ? "" : r.dt.toFixed(1), title: "Time offset (s)" }),
         h("span", { class: "n df", text: r.freq, title: "Audio offset (Hz)" }),
         h("span", { class: "bar" }),
         h("span", { class: "m", text: r.message }),
@@ -2291,6 +2293,7 @@ $("rGoalFilter").addEventListener("click", () => {
 });
 
 function renderRoster() {
+  if (!S) return;   // a filter typed before the first state: drawn when it arrives
   const spots = rosterSpots(), spotKey = [[...spots], S.pota?.revision];
   const goal = !S?.privacy && S?.goal;
   if (rosterGoalId !== goal?.id) rosterGoalId = null;
@@ -2320,6 +2323,8 @@ function renderRoster() {
     listInfo: watchInfo(e), goalReason: goal ? e.goalReason : "", goalGrid: S.privacy ? "" : e.goalGrid,
     fresh: () => !!ROSTER?.entries.some((row) => row.call === e.call && row.message === e.message &&
       row.freq === e.freq && row.goalGrid === e.goalGrid && row.goalReason === e.goalReason) });
+  // "heard" is the station computer's local clock; the title says UTC, so it comes from heardAt.
+  const lastHeard = (e) => Number.isFinite(e.heardAt) ? `Last heard ${new Date(e.heardAt * 1000).toISOString().slice(11, 19)} UTC` : "";
   const empty = () => {
     if (rosterPath) return h("div", { class: "empty", text: "No live stations from this destination match the current filters." });
     if (!matches) {
@@ -2349,7 +2354,7 @@ function renderRoster() {
         h("div", { class: "roster-country" }, join(e.country, e.region) || "—", goalBadge(goal && e.goalReason), watchBadge(e), huntBadge(spots, e.call),
           watchInfo(e) || (goal && e.goalReason) ? h("div", { class: "goal-reason", text: join(goal ? e.goalReason : "", watchInfo(e)) }) : null),
         e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
-        [h("span", { text: String(e.freq), title: e.heard ? `Last heard ${e.heard} UTC` : "" }), "num muted"],
+        [h("span", { text: String(e.freq), title: lastHeard(e) }), "num muted"],
         e.lotw ? h("span", { class: "seal", text: "✓", title: "Uses LoTW", "aria-label": "Uses LoTW" }) : "",
         [e.message, "mono"],
       ] })))
@@ -2368,7 +2373,7 @@ function renderRoster() {
       h("div", { class: "sub", text: join(e.country, e.region, goal ? e.goalReason : "", watchInfo(e)) }),
       h("div", { class: "sub", text: join(e.grid, e.dist, e.heading) }),
       h("div", { class: "msg", text: e.message })),
-    h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: e.heard ? `Last heard ${e.heard} UTC` : "" }),
+    h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: lastHeard(e) }),
       // As on the Mac: worked today on this band, or a call never worked anywhere.
       e.tag ? null : e.workedBand ? h("div", { text: "Worked today" }) : e.workedAny === false ? h("div", { class: "newcall", text: "New call" }) : null)))
     : empty());
@@ -3946,7 +3951,7 @@ async function loadPaths() {
 }
 function pathSelect(label, value, choices, choose) {
   return h("label", { class: "prop-select" }, label,
-    h("select", { class: "select", onchange: (e) => choose(e.target.value) },
+    h("select", { class: "select", "data-focus-key": label, onchange: (e) => choose(e.target.value) },
       choices.map(([key, text]) => new Option(text, key, false, key === value))));
 }
 function selectDestination(value) {
@@ -4227,7 +4232,7 @@ function scoutSetup(d, locked) {
       h("legend", { text: "Bands to sample in selection order" }),
       h("div", { class: "prop-bandlist" }, d.bands.map((item) =>
         h("label", { class: "prop-bandcheck" },
-          h("input", { type: "checkbox", value: item.band, checked: selection.includes(item.band),
+          h("input", { type: "checkbox", value: item.band, checked: selection.includes(item.band), "data-focus-key": item.band,
             onchange: (e) => change(item.band, e.target.checked) }),
           h("span", null, h("b", { text: item.band }), h("small", { text: dialLabel(item.dialHz) }))))),
       d.bands.length ? propNote("Choose up to six bands supported by your radio and antenna.") : propNote("No bands available for this mode."),
@@ -4471,7 +4476,7 @@ function lotwRefresh() {
   if (!last || !host || !host.isConnected) return;
   host.replaceWith(lotwSection(last.d, last.ctx));
   const key = lotwUi.focus; lotwUi.focus = null;
-  if (key) (document.querySelector(`[data-lotw-focus="${key}"]`) || null)?.focus({ preventScroll: false });
+  if (key) (document.querySelector(`[data-lotw-focus="${CSS.escape(key)}"]`) || null)?.focus({ preventScroll: false });
 }
 /** Runs a LoTW control. Failures stay next to the form that caused them. */
 async function lotwDo(action, value, { confirm = null, panelError = false } = {}) {
@@ -4640,7 +4645,7 @@ function lotwRenderEditor(focusKey) {
   if (!host) return;
   const key = focusKey || document.activeElement?.getAttribute?.("data-lotw-focus");
   host.replaceChildren(...lotwEditorBody());
-  if (key) host.querySelector(`[data-lotw-focus="${key}"]`)?.focus({ preventScroll: !focusKey });
+  if (key) host.querySelector(`[data-lotw-focus="${CSS.escape(key)}"]`)?.focus({ preventScroll: !focusKey });
 }
 function lotwFieldFor(message, L) {
   const m = message.toLowerCase();
@@ -5960,8 +5965,11 @@ if ("IntersectionObserver" in window) {
 buildNav();
 setPage(page);
 refreshState().then(() => loadWaterfall());
+let pollTick = 0;
 setInterval(() => {
   if (document.hidden) return;
+  // The server isn't answering: ask every 5 s, not every second.
+  if (!$("offline").hidden && !inflight && ++pollTick % 5) return;
   checkStalled();
   refreshState();
   loadWaterfall();
