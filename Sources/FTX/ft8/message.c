@@ -56,6 +56,7 @@ static bool pack58(const ftx_callsign_hash_interface_t* hash_if, const char* cal
 static bool unpack58(uint64_t n58, const ftx_callsign_hash_interface_t* hash_if, char* callsign);
 
 static uint16_t packgrid(const char* grid4);
+#define PACKGRID_INVALID ((uint16_t)0xFFFFu) // no grid, report or sign-off
 static int unpackgrid(uint16_t igrid4, uint8_t ir, char* extra, ftx_field_t* extra_field_type);
 
 /////////////////////////////////////////////////////////// Exported functions /////////////////////////////////////////////////////////////////
@@ -228,6 +229,8 @@ ftx_message_rc_t ftx_message_encode_std(ftx_message_t* msg, ftx_callsign_hash_in
 
     uint16_t igrid4 = packgrid(extra);
     LOG(LOG_DEBUG, "igrid4 = %d\n", igrid4);
+    if (igrid4 == PACKGRID_INVALID)
+        return FTX_MESSAGE_RC_ERROR_GRID;
 
     // Shift in ipa and ipb bits into n28a and n28b
     uint32_t n29a = ((uint32_t)n28a << 1) | ipa;
@@ -1183,21 +1186,22 @@ static uint16_t packgrid(const char* grid4)
     }
 
     // Parse report: +dd / -dd / R+dd / R-dd
-    // TODO: check the range of dd
-    if (grid4[0] == 'R')
-    {
-        int dd = dd_to_int(grid4 + 1, 3);
-        uint16_t irpt = 35 + dd;
-        return (MAXGRID4 + irpt) | 0x8000; // ir = 1
-    }
-    else
-    {
-        int dd = dd_to_int(grid4, 3);
-        uint16_t irpt = 35 + dd;
-        return (MAXGRID4 + irpt); // ir = 0
-    }
-
-    return MAXGRID4 + 1;
+    // QSO Studio: as WSJT-X's pack77_1, only a signed report of -50 to +49; -50 to -31 wrap
+    // above +49. Any other word (a contest exchange "579", "TNX") used to go out as a bogus
+    // report or even a grid; it's refused now (sent as free text if it fits).
+    const char* rpt = (grid4[0] == 'R') ? grid4 + 1 : grid4;
+    int ndigits = 0;
+    while (is_digit(rpt[1 + ndigits]))
+        ++ndigits;
+    if ((rpt[0] != '+' && rpt[0] != '-') || ndigits < 1 || ndigits > 2 || rpt[1 + ndigits] != '\0')
+        return PACKGRID_INVALID;
+    int dd = dd_to_int(rpt, 3);
+    if (dd < -50 || dd > 49)
+        return PACKGRID_INVALID;
+    if (dd <= -31)
+        dd += 101;
+    uint16_t irpt = (uint16_t)(35 + dd);
+    return (uint16_t)(MAXGRID4 + irpt) | ((grid4[0] == 'R') ? 0x8000 : 0); // ir
 }
 
 static int unpackgrid(uint16_t igrid4, uint8_t ir, char* extra, ftx_field_t* extra_field_type)
@@ -1254,7 +1258,11 @@ static int unpackgrid(uint16_t igrid4, uint8_t ir, char* extra, ftx_field_t* ext
             // Extract signal report as a two digit number with a + or - sign
             if (ir > 0)
                 *dst++ = 'R'; // Add "R" before report
-            int_to_dd(dst, irpt - 35, 2, true);
+            // QSO Studio: as WSJT-X's unpack77, reports of -50 to -31 are sent wrapped above +50.
+            int isnr = irpt - 35;
+            if (isnr > 50)
+                isnr -= 101;
+            int_to_dd(dst, isnr, 2, true);
             *extra_field_type = FTX_FIELD_RST;
             break;
         }

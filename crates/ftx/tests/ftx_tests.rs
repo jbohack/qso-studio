@@ -317,6 +317,13 @@ fn unsendable_messages_are_refused() {
         "K1ABC <KD0TST/ABCDE> -05",
         // 20 characters after the calls.
         "K1ABC KD0TST ABCDEFGHIJKLMNOPQRST",
+        // Neither grid, report nor sign-off, and too long for free text: these went out as a
+        // bogus report or even a grid ("+00", "R AC46", "AA00").
+        "K1ABC W9XYZ TNX",
+        "K1ABC W9XYZ 579",
+        "K1ABC W9XYZ -51",
+        "K1ABC W9XYZ R+5X",
+        "K1ABC W9XYZ -100",
     ] {
         assert!(FtxEncoder::tones(m, FtxMode::Ft8).is_none(), "{m} was sent");
     }
@@ -324,6 +331,11 @@ fn unsendable_messages_are_refused() {
     // calls (they used to go as two hashed "calls", <HELLO> <WORLD>).
     for m in ["KD0TST/ABCDE", "HELLO WORLD", "TNX 73 GL"] {
         let (_, norm) = FtxEncoder::tones(m, FtxMode::Ft8).unwrap();
+        assert_eq!(norm, m);
+    }
+    // Reports span WSJT-X's -50 to +49; -50 to -31 are carried wrapped and read back as sent.
+    for m in ["K1ABC W9XYZ -50", "K1ABC W9XYZ R-35", "K1ABC W9XYZ -30", "K1ABC W9XYZ R+49", "K1ABC W9XYZ +00"] {
+        let (_, norm) = FtxEncoder::tones(m, FtxMode::Ft8).unwrap_or_else(|| panic!("{m} can't be sent"));
         assert_eq!(norm, m);
     }
     assert!(FtxEncoder::is_standard_call("K1ABC"));
