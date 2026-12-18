@@ -66,6 +66,13 @@ fn tx_cut(m: FtxMode, slot: i64, now: f64, lead: f64, handoff: f64) -> f64 {
     (now + handoff).max(start) + lead - (start + m.tx_start())
 }
 
+/// A call made at `now` to a station heard in `heard_slot`, planned for `planned`: when the
+/// period it would answer in is under way but too far gone to start, how far into it.
+fn missed_reply_period(m: FtxMode, heard_slot: i64, planned: i64, now: f64) -> Option<f64> {
+    let current = m.slot(now);
+    ((current - heard_slot).rem_euclid(2) == 1 && planned > current).then(|| now - m.start_of_slot(current))
+}
+
 /// `slot`, or when its start would be cut by more than the late limit, the next period of the
 /// same parity that can start on time.
 fn on_time_slot(m: FtxMode, slot: i64, now: f64, lead: f64, handoff: f64) -> i64 {
@@ -451,6 +458,8 @@ pub struct Inner {
     pub(crate) superfox_rx: Option<crate::superfox::SuperFoxRx>,
     pub last_decode_ms: i64,
     pub notice: Option<String>,
+    /// The "too late for this period" notice and the period its call goes out in.
+    late_notice: Option<(i64, String)>,
     pub swr_alert: Option<SwrAlert>,
     /// High-SWR readings in a row in this transmission, and the last reading counted.
     swr_strikes: u32,
@@ -591,6 +600,7 @@ impl Inner {
             super_hound: None,
             last_decode_ms: 0,
             notice: None,
+            late_notice: None,
             swr_alert: None,
             swr_strikes: 0,
             swr_seen: 0,
@@ -1700,6 +1710,13 @@ impl Inner {
         let m = self.mode();
         let slot = m.slot(now);
         let into = now - m.start_of_slot(slot);
+        if self.late_notice.as_ref().is_some_and(|(planned, _)| slot >= *planned) {
+            if let Some((_, text)) = self.late_notice.take() {
+                if self.notice.as_deref() == Some(text.as_str()) {
+                    self.notice = None;
+                }
+            }
+        }
         // Rx follows the station being worked, as in WSJT-X: their reply shows up there.
         if let Some(f) = self.engine.target().map(|t| t.freq) {
             if Some(f) != self.followed_rx {
@@ -3136,18 +3153,43 @@ impl Inner {
         self.handle(events);
         self.phase = self.engine.phase().to_string();
         if let Some(p) = self.engine.plan().cloned() {
+            let planned = p.slot;
             self.schedule(p);
+            self.note_missed_period(&d, planned);
         }
     }
 
-    /// How much of a message's start may be cut when it starts late. The rest still decodes:
-    /// in synthetic tests with WSJT-X's jt9 and the built-in decoder, cutting 2.5 s of FT8
-    /// costs about 1 dB near the decoding threshold, and 1 s of FT4 about 2 dB. WSJT-X starts
-    /// until 75% of the period has gone (mainwindow.cpp guiUpdate: `fTR < 0.75`), which can
-    /// leave too little of the message to decode.
+    /// Says so when a call came too late to start in the period it answers in, so the wait for
+    /// the next one isn't mistaken for a skipped period. Cleared once that transmission starts.
+    fn note_missed_period(&mut self, d: &Decode, planned: i64) {
+        let m = self.mode();
+        let now = qso_common::now();
+        if m == FtxMode::Ft2 {
+            return;
+        }
+        let Some(late) = missed_reply_period(m, d.slot, planned, now) else { return };
+        let until = Self::late_limit(m) + m.tx_start() - PTT_LEAD.max(self.s.tx_delay) - self.tx_handoff();
+        let c = self.qso_call();
+        let text = format!(
+            "Too late to start this period ({late:.1} s in; a reply can start until {until:.1} s): calling {c} at {} UTC.",
+            fmt::utc(m.start_of_slot(planned), "%H:%M:%S"),
+        );
+        self.log(text.trim_end_matches('.').to_string());
+        self.notice = Some(text.clone());
+        self.late_notice = Some((planned, text));
+    }
+
+    /// How much of a message's start may be cut when it starts late, so a station picked a few
+    /// seconds into the period is still answered in it. The rest still decodes: the station we
+    /// answer has just called CQ, so WSJT-X decodes replies to its call with a-priori help, and
+    /// cutting 4 s of FT8 costs it about 1 dB at the 50% decoding threshold (1.5 dB at 4.5 s;
+    /// 3 dB for the built-in decoder at Normal, which has no such help). Measured with
+    /// tests/late_start_measure.rs. 1 s of FT4 costs about 2 dB. WSJT-X starts until 75% of the
+    /// period has gone (mainwindow.cpp guiUpdate: `fTR < 0.75`), which can leave too little of
+    /// the message to decode.
     pub fn late_limit(m: FtxMode) -> f64 {
         match m {
-            FtxMode::Ft8 => 2.5,
+            FtxMode::Ft8 => 4.0,
             FtxMode::Ft4 => 1.0,
             FtxMode::Ft2 => 0.0,
         }
@@ -6747,6 +6789,30 @@ mod tests {
                 assert_eq!(on_time_slot(m, slot, latest + 2.0 * m.period() + 0.001, lead, handoff), slot + 4);
             }
         }
+    }
+
+    #[test]
+    fn a_click_too_late_for_its_reply_period_is_explained() {
+        let m = FtxMode::Ft8;
+        let heard = 2_000_000; // their CQ; the reply goes out in heard + 1
+        let reply = m.start_of_slot(heard + 1);
+        let (lead, handoff) = (PTT_LEAD.max(0.2), HANDOFF);
+        // Picked 3.5 s into the reply period: still sent in it, about 3.5 s cut.
+        let at = reply + 3.5;
+        assert_eq!(on_time_slot(m, heard + 1, at, lead, handoff), heard + 1);
+        assert_eq!(missed_reply_period(m, heard, heard + 1, at), None);
+        // The window closes 4 s of the message in: sent in the next period of that parity, said so.
+        let until = Inner::late_limit(m) + m.tx_start() - lead - handoff;
+        assert!(until > 4.0 && until < 4.1, "{until}");
+        let at = reply + until + 0.1;
+        let planned = on_time_slot(m, heard + 1, at, lead, handoff);
+        assert_eq!(planned, heard + 3);
+        let late = missed_reply_period(m, heard, planned, at).unwrap();
+        assert!((late - (until + 0.1)).abs() < 1e-6);
+        // Picked before the reply period, or during their next transmission (an older line):
+        // the next period is the right one, nothing was missed.
+        assert_eq!(missed_reply_period(m, heard, heard + 1, m.start_of_slot(heard) + 14.5), None);
+        assert_eq!(missed_reply_period(m, heard, heard + 3, m.start_of_slot(heard + 2) + 5.0), None);
     }
 
     #[test]
