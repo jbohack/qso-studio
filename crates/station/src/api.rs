@@ -667,7 +667,6 @@ impl Inner {
             "myCountry": self.cty.entity(&self.s.my_call).map(|e| e.name.clone()).unwrap_or_default(),
             "callers": self.calling_me().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
             "cqs": self.new_cqs().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
-            "earlyCqs": self.early_cqs().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
         })
     }
 

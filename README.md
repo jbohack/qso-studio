@@ -821,9 +821,9 @@ finds strong signals: the last symbols haven't arrived yet. It uses the built-in
 depth with no a-priori hints, whatever the decoder selection, and takes a few
 milliseconds.
 
-Early rows appear in Band Activity under **Early · receiving**, and early CQs
-are listed first in CQs Now with **Early** in place of **Call**. They are
-read-only, like a Preview. They can't be called, advance a contact, trigger
+Early rows appear in Band Activity under **Early · receiving**. CQs Now
+waits for the final decode, so its list doesn't change twice in two seconds.
+Early rows are read-only, like a Preview. They can't be called, advance a contact, trigger
 alerts or enter the log, PSK Reporter, `ALL.TXT` or the history that guides
 Deep. The final decode at 13.9 s replaces them; call the station from there.
 Privacy mode hides them.
