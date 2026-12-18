@@ -286,6 +286,8 @@ impl Settings {
             if !w.network_port.is_empty() && kind.is_hamlib() {
                 self.rig_address = w.network_port.clone();
             }
+        } else if let Some(why) = qso_radio::rig::wsjtx_rig_unavailable(&w.rig, hamlib_state().as_ref().map(|v| v.as_deref())) {
+            kept.push(format!("Kept your radio type: {why}"));
         }
         if w.has("ptt_method") {
             if let Some(m) = PttMethod::from_name(&w.ptt_method) {
@@ -380,6 +382,11 @@ impl Settings {
 /// Saved, but changed while operating rather than on the Settings page: they don't make an open
 /// Settings page reload.
 pub const OPERATING_KEYS: [&str; 9] = ["txFreq", "rxFreq", "mode", "opMode", "manualControl", "manualBand", "mapClean", "mapShowQSOs", "dxOnly"];
+
+/// Whether Hamlib is installed (Some) and, if so, its version.
+pub(crate) fn hamlib_state() -> Option<Option<String>> {
+    qso_radio::rig::hamlib::find_rigctld().map(|_| qso_radio::rig::hamlib::version())
+}
 
 #[cfg(test)]
 mod tests {

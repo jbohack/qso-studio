@@ -353,6 +353,28 @@ fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+static VERSION: Mutex<Option<String>> = Mutex::new(None);
+
+/// The installed Hamlib's version ("4.5.5"), from `rigctld --version`; None without one. Kept
+/// once known (an install found later is still asked).
+pub fn version() -> Option<String> {
+    let mut cache = VERSION.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.is_none() {
+        let exe = find_rigctld()?;
+        let out = quiet(Command::new(exe).arg("--version")).stderr(Stdio::null()).output().ok()?;
+        *cache = parse_version(&String::from_utf8_lossy(&out.stdout));
+    }
+    cache.clone()
+}
+
+/// "rigctld Hamlib 4.7.2 2026-06-21T13:07:37Z SHA=40f6348 64-bit" -> "4.7.2".
+pub fn parse_version(text: &str) -> Option<String> {
+    let mut words = text.split_whitespace();
+    words.find(|w| w.eq_ignore_ascii_case("Hamlib"))?;
+    let v = words.next()?;
+    v.starts_with(|c: char| c.is_ascii_digit()).then(|| v.to_string())
+}
+
 static MODELS: Mutex<Vec<Model>> = Mutex::new(Vec::new());
 
 /// Hamlib's radio models (empty if Hamlib isn't installed), read once.
@@ -579,6 +601,15 @@ fn is_rigctld(pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hamlib_version() {
+        use super::parse_version;
+        assert_eq!(parse_version("rigctld Hamlib 4.7.2 2026-06-21T13:07:37Z SHA=40f6348 64-bit\n").as_deref(), Some("4.7.2"));
+        assert_eq!(parse_version("rigctld Hamlib 4.5.5\n").as_deref(), Some("4.5.5"));
+        assert_eq!(parse_version("rigctld, Hamlib 4.7.3~rc").as_deref(), Some("4.7.3~rc"));
+        assert_eq!(parse_version("command not found"), None);
+    }
+
     use super::super::testport::Scripted;
     use super::*;
 

@@ -690,6 +690,7 @@ fn open(shared: &Arc<Shared>, device: &str, right: bool, chunks: &mpsc::Sender<C
         return None;
     }
     let mut denied = false;
+    let mut busy = false;
     let mut name = String::new();
     for (dev, info) in candidates {
         name = info.name.clone();
@@ -711,11 +712,18 @@ fn open(shared: &Arc<Shared>, device: &str, right: bool, chunks: &mpsc::Sender<C
             }
             Err(e) => {
                 denied |= e.kind() == cpal::ErrorKind::PermissionDenied;
+                busy |= e.kind() == cpal::ErrorKind::DeviceBusy;
                 lock(&shared.data).last_error = Some(e.to_string());
             }
         }
     }
-    shared.set_state(if denied { RxState::Denied } else { RxState::Failed(format!("Couldn't open {name}")) });
+    shared.set_state(if denied {
+        RxState::Denied
+    } else if busy {
+        RxState::Failed(crate::devices::busy_message(&name, true))
+    } else {
+        RxState::Failed(format!("Couldn't open {name}"))
+    });
     None
 }
 
@@ -729,7 +737,8 @@ pub(crate) fn choose_config(
     let def = if input { dev.default_input_config()? } else { dev.default_output_config()? };
     let fmt = def.sample_format();
     let mut cfg = def.config();
-    let alsa = cpal::default_host().id().name().eq_ignore_ascii_case("alsa");
+    // The device's own host: a sound-server device converts rates itself.
+    let alsa = matches!(dev.id(), Ok(id) if id.host().name().eq_ignore_ascii_case("alsa"));
     if alsa && cfg.sample_rate != 48_000 {
         let ranges: Vec<cpal::SupportedStreamConfigRange> = if input {
             dev.supported_input_configs().map(|r| r.collect()).unwrap_or_default()
