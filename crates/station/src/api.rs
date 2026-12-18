@@ -608,7 +608,7 @@ impl Inner {
                 "scout": self.scout.version,
                 "wspr": if !self.s.privacy_mode { self.wspr_version.wrapping_add(self.wspr_history.version()).wrapping_add(self.wspr_reports.version()) } else { 0 },
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
-                "preview": self.preview_rows(now).iter().map(|r| r.id).max().map(|id| id.to_string()).unwrap_or_default(),
+                "preview": self.preview_rows(now).iter().chain(self.early_rows(now)).map(|r| r.id).max().map(|id| id.to_string()).unwrap_or_default(),
                 "externalDecodes": self.external_rx.as_ref().map_or(0, |rx| rx.version)
                     .wrapping_add(self.superfox_rx.as_ref().map_or(0, |rx| rx.version()))
                     .wrapping_add(self.sfrx.as_ref().map_or(0, |rx| rx.version)),
@@ -643,7 +643,7 @@ impl Inner {
                 "resultWarn": recent.and_then(|r| r.swr).unwrap_or(0.0) > 2.0,
             },
             "mode": {"name": m.name(), "period": m.period(), "txStart": m.tx_start(), "txDuration": m.tx_duration(),
-                     "decodeAt": m.decode_at(), "bandwidth": m.bandwidth()},
+                     "decodeAt": m.decode_at(), "earlyAt": qso_ftx::EarlyDecoder::at(m), "bandwidth": m.bandwidth()},
             "ft2DialReady": m == FtxMode::Ft2 && self.ft2_tx_dial_ready(),
             "modes": FtxMode::ALL.iter().map(|m| m.name()).collect::<Vec<_>>(),
             "slot": slot, "txSlots": (-1..=2).map(|d| self.is_tx_slot(slot + d)).collect::<Vec<_>>(),
@@ -667,6 +667,7 @@ impl Inner {
             "myCountry": self.cty.entity(&self.s.my_call).map(|e| e.name.clone()).unwrap_or_default(),
             "callers": self.calling_me().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
             "cqs": self.new_cqs().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
+            "earlyCqs": self.early_cqs().iter().map(|r| self.web_row(r)).collect::<Vec<_>>(),
         })
     }
 
@@ -701,15 +702,19 @@ impl Inner {
     fn web_decodes(&self) -> Value {
         let rx = self.s.rx_freq;
         let q = self.qso_call();
-        let preview = self.preview_rows(qso_common::now());
-        let n = self.rows.len() + preview.len();
+        let now = qso_common::now();
+        let preview = self.preview_rows(now);
+        // Early rows belong to the period being received, after any late rows of the last one.
+        let early = self.early_rows(now);
+        let n = self.rows.len() + preview.len() + early.len();
         let rows: Vec<Value> = self
             .rows
             .iter()
-            .map(|r| (r, false))
-            .chain(preview.iter().map(|r| (r, true)))
+            .map(|r| (r, false, false))
+            .chain(preview.iter().map(|r| (r, true, false)))
+            .chain(early.iter().map(|r| (r, true, true)))
             .skip(n.saturating_sub(400))
-            .map(|(r, pending)| {
+            .map(|(r, pending, early)| {
                 json!({
                     "id": r.id.to_string(), "slot": r.slot, "utc": r.utc, "band": r.band, "mode": r.mode.name(),
                     "snr": opt(r.snr), "dt": opt(r.dt), "freq": r.freq,
@@ -717,7 +722,7 @@ impl Inner {
                     "country": r.country, "newCountry": r.new_country, "newCountryBand": r.new_country_band, "workedBand": r.worked_band,
                     "dx": self.is_dx(&r.call),
                     "rx": (r.freq - rx).abs() <= 10 || r.kind == Kind::ToMe || r.kind == Kind::Mine || Calls::same(&r.call, &q),
-                    "canCall": r.decode.is_some(), "preview": pending, "late": pending && self.preview_is_late(),
+                    "canCall": r.decode.is_some(), "preview": pending, "late": pending && !early && self.preview_is_late(), "early": early,
                 })
             })
             .collect();

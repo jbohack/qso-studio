@@ -262,6 +262,8 @@ fieldset:disabled :is(.btn, .seg button, .stepper button, .select, .search, inpu
 .row.caller { background: color-mix(in srgb, var(--me) 15%, transparent); }
 .row.working { background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .row .working-label { color: var(--accent); font-size: 12.5px; font-weight: 700; }
+.row.early { opacity: 0.72; }
+.row .early-label { color: var(--muted); font-size: 12.5px; font-weight: 600; }
 .row .arrow-in { width: 44px; text-align: right; color: var(--me); font-weight: 800; flex: none; }
 
 .wf-wrap { position: relative; }

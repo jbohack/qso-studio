@@ -911,14 +911,17 @@ function renderCQs() {
   const s = S, can = s.canStart;
   const hw = hideWorkedOn();
   const filtered = !!callQ || dxOn() || hw;
-  const cqs = filtered ? s.cqs.filter((r) => dxKeep(r) && workedKeep(r) && callMatch(r.call, r.message)) : s.cqs;
+  const keep = (r) => dxKeep(r) && workedKeep(r) && callMatch(r.call, r.message);
+  const cqs = filtered ? s.cqs.filter(keep) : s.cqs;
+  const early = (s.earlyCqs || []).filter((r) => !filtered || keep(r));
   const fresh = cqs.filter((r) => r.badge === "NEW" || r.badge === "BAND").length;
   $("qTitle").textContent = s.callers.length ? "Calling You · CQs Now" : "CQs Now";
   const qc = $("qCount");
-  qc.textContent = filtered ? `${cqs.length} of ${s.cqs.length}` + (dxOn() && !callQ ? " · DX" : "") : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length);
+  qc.textContent = (filtered ? `${cqs.length} of ${s.cqs.length}` + (dxOn() && !callQ ? " · DX" : "") : fresh ? `${cqs.length} · ${fresh} new` : String(cqs.length))
+    + (early.length ? ` · ${early.length} early` : "");
   qc.style.color = fresh ? "var(--new)" : "";
-  fill($("qList"), JSON.stringify([s.callers, cqs, can, callQ, s.privacy, hw]), () => {
-    if (!s.callers.length && !cqs.length) return h("div", { class: "empty", text: callQ
+  fill($("qList"), JSON.stringify([s.callers, early, cqs, can, callQ, s.privacy, hw]), () => {
+    if (!s.callers.length && !early.length && !cqs.length) return h("div", { class: "empty", text: callQ
       ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : hw && s.cqs.length ? "Every CQ in the latest period is a station you worked today. Turn off Hide worked today to see them." : dxOn() ? `No DX calling CQ in the latest period (DX only: outside ${s.myCountry || "your country"}).` : "Stations calling CQ appear here after each period." });
     const rows = [];
     for (const r of s.callers) rows.push(h("div", { class: "row caller", onclick: (e) => !e.target.closest("button") && showCQ(r) },
@@ -931,6 +934,15 @@ function renderCQs() {
         !s.privacy && r.goalReason ? h("div", { class: "l2 goal-reason", text: r.goalReason }) : null),
       heardCell(r),
       h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
+    // The period still being received: read-only until its final decode lists the station.
+    for (const r of early) rows.push(h("div", { class: "row early", title: "Decoded before the end of the period. Call it once the final decode lists it." },
+      h("span", { class: "snr", text: dB(r.snr) }),
+      h("div", { class: "mid" },
+        h("div", { class: "l1" }, h("span", { class: "call" + (r.workedBand ? " worked" : ""), text: r.call }),
+          r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
+          r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
+        h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "") })),
+      h("span", { class: "early-label", text: "Early" })));
     for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r, r.working) },
       h("span", { class: "snr", text: dB(r.snr) }),
       h("div", { class: "mid" },
@@ -1594,7 +1606,9 @@ function scheduleBandRefresh() {
       document.hidden || fieldBatterySaver()) return;
   const now = Date.now();
   const phase = ((now + clockOffset) / 1000) % S.mode.period;
-  const until = S.mode.decodeAt + 0.16 - phase;
+  // Also refresh just after the early pass, which takes a few milliseconds.
+  const early = S.mode.earlyAt != null ? S.mode.earlyAt + 0.16 - phase : -1;
+  const until = early > 0 && early <= 1 ? early : S.mode.decodeAt + 0.16 - phase;
   if (until > 1 || (until < -0.25 && !S.versions.preview)) return;
   const delay = Math.max(1000 * until, reqStart + 200 - now, 50);
   if (phase + delay / 1000 >= S.mode.period) return;
@@ -1844,7 +1858,7 @@ function decodeList(el, rows, emptyText) {
     for (const r of rows) {
       if (r.slot !== lastSlot) {
         lastSlot = r.slot;
-        const status = r.preview && !r.late ? " · Preview · decoding" : "";
+        const status = r.early ? " · Early · receiving" : r.preview && !r.late ? " · Preview · decoding" : "";
         out.push(h("div", { class: "dsep", text: `${r.utc.slice(0, 2)}:${r.utc.slice(2, 4)}:${r.utc.slice(4, 6)} · ${r.band} ${r.mode}${status}` }));
       }
       const bold = r.kind === "toMe" || r.kind === "mine";

@@ -267,6 +267,40 @@ impl FtxDecoder {
     }
 }
 
+/// Decodes a period still being received, for display only, as WSJT-X's early FT8 decode does.
+///
+/// It runs the Fast search with no a-priori hints on a supplemental decoder, so it never adds
+/// to or ages the shared callsign cache and never feeds the main decoder's signal history.
+/// The final decode of the whole period stays the only result that can be acted on.
+pub struct EarlyDecoder {
+    decoder: FtxDecoder,
+}
+
+impl EarlyDecoder {
+    /// Seconds into the period: WSJT-X's first early FT8 decode, at half-symbol step 41 of
+    /// 0.288 s (mainwindow.h `m_earlyDecode`). WSJT-X has no early FT4 or FT2 decode.
+    pub fn at(mode: FtxMode) -> Option<f64> {
+        (mode == FtxMode::Ft8).then_some(41.0 * 0.288)
+    }
+
+    /// None for a mode without an early decode.
+    pub fn new(mode: FtxMode) -> Option<Self> {
+        Self::at(mode).map(|_| Self { decoder: FtxDecoder::supplemental(mode) })
+    }
+
+    /// `samples` start at the period boundary and end at the newest audio received; pass only
+    /// what arrived (not zero padding, which would lower the measured noise and SNR). Missing
+    /// symbols at the end act as erasures, so mostly strong signals decode.
+    pub fn decode(&mut self, samples: &[f32]) -> Vec<Raw> {
+        // The first spectrum frame overlaps the end of the previous call's audio: clear it so
+        // nothing from an earlier period is read.
+        self.decoder.clear_history();
+        let mut rows = self.decoder.decode(samples, 1);
+        rows.retain(|r| r.ap == 0);
+        rows
+    }
+}
+
 pub(crate) struct NativeDecoder {
     ptr: *mut ffi::qs_decoder_t,
     /// Added to the engine's DT, which counts from the start of the whole waveform. WSJT-X

@@ -697,6 +697,7 @@ leaves the power setting alone and omits this imprecise value from the display a
 ## Decoding
 
 QSO Studio starts decoding 13.9 s into an FT8 period or 6.6 s into an FT4 period.
+FT8 also gets a read-only early decode at 11.8 s (see **Early FT8 decodes** below).
 Stop operation and choose **Settings › Operating › FT8 / FT4 decoder** on the
 station computer. Changing decoders discards work still pending for the previous
 selection. **Decoder in use** shows the last source or a fallback.
@@ -808,6 +809,28 @@ These include unaided messages, native history-assisted messages and WSJT-X
 `a1` CQ messages, for which only the CQ prefix was assumed. Hints from the
 operator's current contact are excluded. Privacy mode hides both previews
 and read-only Deep messages. Selecting Normal skips the background search.
+
+**Early FT8 decodes.** As WSJT-X does, QSO Studio also decodes FT8 11.8 s
+into the period, from the audio received so far. Stations calling show up
+about two seconds sooner, so you have longer to choose. The early pass mostly
+finds strong signals: the last symbols haven't arrived yet. It uses the built-in decoder at Fast
+depth with no a-priori hints, whatever the decoder selection, and takes a few
+milliseconds.
+
+Early rows appear in Band Activity under **Early · receiving**, and early CQs
+are listed first in CQs Now with **Early** in place of **Call**. They are
+read-only, like a Preview. They can't be called, advance a contact, trigger
+alerts or enter the log, PSK Reporter, `ALL.TXT` or the history that guides
+Deep. The final decode at 13.9 s replaces them; call the station from there.
+Privacy mode hides them.
+
+The early pass runs on its own thread, and a busy pass skips a period rather
+than queueing, so it can't delay the final decode or a reply. It is skipped
+while transmitting or tuning, at Fast depth (WSJT-X skips it too), after a
+decode that used the whole reply wait or made operation reduce the depth,
+and for eight periods after an early pass that took more than 400 ms. FT4
+and FT2 have no early pass: WSJT-X has none for FT4, and both modes decode
+about a second or less after a transmission ends.
 
 Set `QSOSTUDIO_OWN_DECODER=1` before launch to use just the built-in decoder
 at the selected depth. Unset it to restore the saved selection.
