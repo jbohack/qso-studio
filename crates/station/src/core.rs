@@ -3082,10 +3082,16 @@ impl Inner {
                 "Set Tx delay to 0.4 s or less for FT2.".into()
             } else if let Some(why) = self.tx_hold() {
                 format!("{why}.")
-            } else if self.radio_connected() {
-                "Set your callsign and grid in Settings first.".into()
-            } else {
+            } else if self.super_hound.is_some() {
+                "Choose a recent SuperFox decode in Band Activity to call the Fox.".into()
+            } else if self.on_wspr_dial() {
+                "Select a QSO frequency to leave the WSPR dial.".into()
+            } else if self.tuning {
+                "Wait for tuning to finish, then call.".into()
+            } else if !self.radio_connected() {
                 "Connect the radio (Settings › Radio) to call stations.".into()
+            } else {
+                "Set your callsign and grid in Settings first.".into()
             });
             return;
         }
