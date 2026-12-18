@@ -215,10 +215,10 @@ function sheet({ title, text, msg, content, actions = [], list = null }) {
 const ask = (q) => sheet({ title: q.title || q, text: q.text, actions: [{ label: q.ok || "OK", cls: q.cls || "primary" }] });
 
 /** Tap on a station anywhere: what it sent, and Call. */
-async function stationSheet({ call, info, message, id, freq, goalReason, goalGrid, fresh, listInfo }) {
+async function stationSheet({ call, info, message, id, freq, goalReason, goalGrid, fresh, listInfo, allowCall = true }) {
   const can = S && S.canStart && !S.scout?.locked;
   const actions = [];
-  if (id || call) actions.push({ label: "Call " + call, cls: "primary", value: "call", disabled: !can });
+  if (allowCall && (id || call)) actions.push({ label: "Call " + call, cls: "primary", value: "call", disabled: !can });
   if (freq != null) actions.push({ label: `Set Rx to ${freq} Hz`, value: "rx", disabled: !S || !!S.scout?.locked });
   const band = S?.band, mode = S?.mode.name;
   const valid = () => !!S && $("offline").hidden && !S.swrAlert && S.band === band && S.mode.name === mode && (!fresh || fresh());
@@ -244,7 +244,7 @@ async function stationSheet({ call, info, message, id, freq, goalReason, goalGri
   const r = await response;
   if (!r || !valid()) return;
   if ((r === "call" || r === "rx") && S.scout?.locked) return;
-  if (r === "call") act(id ? "call" : "callStation", id || call);
+  if (r === "call" && allowCall) act(id ? "call" : "callStation", id || call);
   if (r === "rx") act("rxFreq", freq);
   if (r === "potaPark" && potaOnline()) openPotaPartner(call);
   if (canDraft && !S.privacy && (r === "watchCall" || r === "watchGrid")) {
@@ -899,10 +899,10 @@ const stationLink = (call, onclick, worked = false) => h("button", {
   type: "button", class: "call station-link" + (worked ? " worked" : ""), onclick,
   "aria-label": `Details for ${call}`,
 }, call);
-function showCQ(r, working = false) {
+function showCQ(r) {
   const fresh = () => [...S.cqs, ...S.callers].some((current) => current.id === r.id &&
-    current.call === r.call && current.goalReason === r.goalReason && current.goalGrid === r.goalGrid);
-  stationSheet({ call: r.call, id: working ? null : r.id, message: r.message,
+    current.call === r.call && current.working === r.working && current.goalReason === r.goalReason && current.goalGrid === r.goalGrid);
+  stationSheet({ call: r.call, id: r.id, allowCall: !r.working, message: r.message,
     info: join(dB(r.snr), r.country, r.region, r.workedBand ? "worked today" : ""),
     fresh, listInfo: watchInfo(r), goalReason: S.privacy ? "" : r.goalReason, goalGrid: S.privacy ? "" : r.goalGrid });
 }
@@ -911,8 +911,6 @@ function showCQ(r, working = false) {
 const snrCell = (n) => h("span", { class: "snr", title: n == null ? null : `Signal report ${signed(n)} dB` },
   n == null ? "" : signed(n), n == null ? null : h("span", { class: "unit", text: "dB" }));
 
-/** A call sign without the angle brackets of a hashed call, for comparing. */
-const bareCall = (call) => String(call || "").replace(/[<>]/g, "").toUpperCase();
 function renderCQs() {
   const s = S, can = s.canStart;
   const hw = hideWorkedOn();
@@ -927,16 +925,15 @@ function renderCQs() {
   qc.style.color = fresh ? "var(--new)" : "";
   // The station being called or worked: marked in the list, or pinned on top when it is not in it.
   const c = s.contact || {};
-  const target = c.working && c.call ? bareCall(c.call) : "";
-  const isTarget = (r) => !!target && bareCall(r.call) === target;
+  const target = c.working ? c.call : "";
   const calling = c.step === "calling";
   const tries = `${c.tries || 0} ${c.tries === 1 ? "try" : "tries"}`;
   const stateLabel = () => h("span", { class: "working-label", title: calling
     ? `Calling ${c.call}: ${tries} so far` : `In contact with ${c.call} (${c.step || "working"})` },
     calling ? "Calling" : "Working");
-  const pinned = target && ![...s.callers, ...cqs].some(isTarget);
+  const pinned = target && ![...s.callers, ...cqs].some((r) => r.working);
   const pinnedRow = () => h("div", { class: "row working pinned",
-    title: `Not in the latest CQs. ${calling ? "Still calling" : "Still working"} ${c.call}.` },
+    title: `${calling ? "Still calling" : "Still working"} ${c.call}.` },
     h("span", { class: "arrow-out", text: "↗" }),
     h("div", { class: "mid" },
       h("div", { class: "l1" }, h("span", { class: "call", text: c.call })),
@@ -947,7 +944,7 @@ function renderCQs() {
       ? `No CQ from “${callQ}” in the latest period. It shows here when heard.` : hw && s.cqs.length ? "Every CQ in the latest period is a station you worked today. Turn off Hide worked today to see them." : dxOn() ? `No DX calling CQ in the latest period (DX only: outside ${s.myCountry || "your country"}).` : "Stations calling CQ appear here after each period." });
     const rows = [];
     if (pinned) rows.push(pinnedRow());
-    for (const r of s.callers) rows.push(h("div", { class: "row caller" + (isTarget(r) ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r) },
+    for (const r of s.callers) rows.push(h("div", { class: "row caller" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r) },
       h("span", { class: "arrow-in", text: "↙" }),
       h("div", { class: "mid" },
         h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r)), r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
@@ -956,17 +953,17 @@ function renderCQs() {
         h("div", { class: "l2 mono", text: r.message }),
         !s.privacy && r.goalReason ? h("div", { class: "l2 goal-reason", text: r.goalReason }) : null),
       heardCell(r),
-      isTarget(r) ? stateLabel() : h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
-    for (const r of cqs) rows.push(h("div", { class: "row" + (isTarget(r) ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r, isTarget(r)) },
+      r.working ? stateLabel() : h("button", { class: "btn small answer", disabled: !can, onclick: () => act("call", r.id) }, "Answer")));
+    for (const r of cqs) rows.push(h("div", { class: "row" + (r.working ? " working" : ""), onclick: (e) => !e.target.closest("button") && showCQ(r) },
       snrCell(r.snr),
       h("div", { class: "mid" },
-        h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r, isTarget(r)), r.workedBand),
+        h("div", { class: "l1" }, stationLink(r.call, () => showCQ(r), r.workedBand),
           r.badge ? h("span", { class: "badge " + r.badge, text: r.badge }) : null,
           goalBadge(!s.privacy && r.goalReason), watchBadge(r),
           r.directed ? h("span", { class: "dtag", text: r.directed }) : null),
         h("div", { class: "l2", text: join(r.country, r.region, r.workedBand ? "worked today" : "", !s.privacy ? r.goalReason : "") })),
       heardCell(r),
-      isTarget(r) ? stateLabel()
+      r.working ? stateLabel()
         : h("button", { class: "btn small", disabled: !can, onclick: () => act("call", r.id) }, "Call")));
     if (!cqs.length) rows.push(empty());
     return rows;
