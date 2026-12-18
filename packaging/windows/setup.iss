@@ -24,6 +24,7 @@ Source: "{#PackageDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\LICENSE-ft8_lib.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\LICENSE-leaflet.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PackageDir}\LICENSE-tqsl.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\QSO Studio"; Filename: "{app}\QSO Studio.exe"
