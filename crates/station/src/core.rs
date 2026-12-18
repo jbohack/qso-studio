@@ -5940,6 +5940,11 @@ mod tests {
         if !in_simulated_child("core::tests::early_rows_are_read_only_and_replaced_by_the_final_batch") {
             return;
         }
+        // Everything below reads the clock: start well inside a period so it can't cross into the next.
+        let into = qso_common::now().rem_euclid(FtxMode::Ft8.period());
+        if !(0.5..=10.0).contains(&into) {
+            std::thread::sleep(Duration::from_secs_f64((FtxMode::Ft8.period() - into + 0.5) % FtxMode::Ft8.period()));
+        }
         use crate::web::Handler;
         let (jobs, _rx) = mpsc::channel();
         let (tx, _jobs) = mpsc::sync_channel(1);
