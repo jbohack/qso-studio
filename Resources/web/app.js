@@ -2321,6 +2321,8 @@ function renderRoster() {
     listInfo: watchInfo(e), goalReason: goal ? e.goalReason : "", goalGrid: S.privacy ? "" : e.goalGrid,
     fresh: () => !!ROSTER?.entries.some((row) => row.call === e.call && row.message === e.message &&
       row.freq === e.freq && row.goalGrid === e.goalGrid && row.goalReason === e.goalReason) });
+  // "heard" is the station computer's local clock; the title says UTC, so it comes from heardAt.
+  const lastHeard = (e) => Number.isFinite(e.heardAt) ? `Last heard ${new Date(e.heardAt * 1000).toISOString().slice(11, 19)} UTC` : "";
   const empty = () => {
     if (rosterPath) return h("div", { class: "empty", text: "No live stations from this destination match the current filters." });
     if (!matches) {
@@ -2350,7 +2352,7 @@ function renderRoster() {
         h("div", { class: "roster-country" }, join(e.country, e.region) || "—", goalBadge(goal && e.goalReason), watchBadge(e), huntBadge(spots, e.call),
           watchInfo(e) || (goal && e.goalReason) ? h("div", { class: "goal-reason", text: join(goal ? e.goalReason : "", watchInfo(e)) }) : null),
         e.grid, e.dist || "—", e.heading || "—", [dB(e.snr), "num"],
-        [h("span", { text: String(e.freq), title: e.heard ? `Last heard ${e.heard} UTC` : "" }), "num muted"],
+        [h("span", { text: String(e.freq), title: lastHeard(e) }), "num muted"],
         e.lotw ? h("span", { class: "seal", text: "✓", title: "Uses LoTW", "aria-label": "Uses LoTW" }) : "",
         [e.message, "mono"],
       ] })))
@@ -2369,7 +2371,7 @@ function renderRoster() {
       h("div", { class: "sub", text: join(e.country, e.region, goal ? e.goalReason : "", watchInfo(e)) }),
       h("div", { class: "sub", text: join(e.grid, e.dist, e.heading) }),
       h("div", { class: "msg", text: e.message })),
-    h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: e.heard ? `Last heard ${e.heard} UTC` : "" }),
+    h("div", { class: "right" }, h("b", { text: dB(e.snr) }), h("div", { text: e.freq + " Hz", title: lastHeard(e) }),
       // As on the Mac: worked today on this band, or a call never worked anywhere.
       e.tag ? null : e.workedBand ? h("div", { text: "Worked today" }) : e.workedAny === false ? h("div", { class: "newcall", text: "New call" }) : null)))
     : empty());
