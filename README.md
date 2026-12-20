@@ -785,10 +785,12 @@ search at Normal to leave time for a reply.
 
   Deep keeps the full first FT8 search. On later FT8 passes and all FT4
   passes, it skips poorly synchronized candidates beyond the top 300 to
-  limit CPU use. Deep FT8 also retries overlapping candidates
-  with a shorter subtraction window and a second fit to the original audio.
-  For strong, unassisted signals, a shorter subtraction window follows
-  changes in amplitude more closely. Recent transmitter calls, frequencies
+  limit CPU use. Deep FT8 checks marginal CRC-valid ordered-statistics
+  results against two sync blocks and the data tones in both halves of
+  the transmission. Before subtracting a strong, unassisted signal, it
+  aligns the decoded waveform and tracks amplitude over half a symbol.
+  It also retries overlapping candidates with a shorter subtraction
+  window and a second fit to the original audio. Recent transmitter calls, frequencies
   and timings guide up to 32 unaided searches over the next four periods.
 
   Deep FT8 and FT4 also look for weak stations after subtracting stronger

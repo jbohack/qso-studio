@@ -998,11 +998,15 @@ static void history_remember(qs_decoder_t* d, const cand_res_t* sig)
 enum { DEEP_OSD_MIN_SCORE = 8 };
 static float osd_thr = -1, osd_herr = -1;
 static int osd_order2 = -1;
+static bool osd_custom_limits;
 static qs_once_t g_osd_once = QS_ONCE_INIT;
 static void osd_settings(void)
 {
-    osd_thr = getenv("QS_OSD_THR") ? (float)atof(getenv("QS_OSD_THR")) : 42.0f;
-    osd_herr = getenv("QS_OSD_HERR") ? (float)atof(getenv("QS_OSD_HERR")) : 29.0f;
+    const char* threshold = getenv("QS_OSD_THR");
+    const char* errors = getenv("QS_OSD_HERR");
+    osd_custom_limits = threshold || errors;
+    osd_thr = threshold ? (float)atof(threshold) : 42.0f;
+    osd_herr = errors ? (float)atof(errors) : 29.0f;
     osd_order2 = getenv("QS_OSD_ORDER2") ? atoi(getenv("QS_OSD_ORDER2")) : 8;
 }
 
@@ -1095,7 +1099,12 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
         int herr = 0;
         float dmin = 0;
         if (dm_try_osd(ft4, dm, deep ? osd_order2 : 0, NULL, NULL, &r->msg, &herr, &dmin)) {
-            if (herr <= osd_herr && herr + dmin < osd_thr && valid_standard_message(&r->msg)) {
+            // Deep FT8 can verify a close CRC-valid winner against the actual tones.
+            // Explicit diagnostic limits still take precedence.
+            bool accepted = herr <= osd_herr && herr + dmin < osd_thr;
+            if (!accepted && !ft4 && deep && !osd_custom_limits)
+                accepted = qs_ft8demod_confirm_osd(dm, &r->msg, herr, dmin);
+            if (accepted && valid_standard_message(&r->msg)) {
                 decoded(r, QS_METHOD_OSD);
                 r->osd = 1; r->osd_herr = herr; r->osd_dmin = dmin;
                 return;
@@ -1747,15 +1756,16 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
                 if (unaided_ft8 && sig->cancellation_snr >= -12 && pass == 0 && ntracks < MAX_OVERLAP_TRACKS)
                     tracks[ntracks++] = *sig;
                 int window = ft4 ? 700 : 2000;
-                // Use a short amplitude fit only for the strongest signals.
-                // On weaker tracks it can also remove a nearby station.
-                if (unaided_ft8 && sig->cancellation_snr >= -6)
-                    window = 3 * nsym / 4;
+                // Align strong FT8 signals to their decoded waveform before fitting
+                // the amplitude over half a symbol. Keep the longer, fixed-start
+                // fit on weak tracks so it follows less of a nearby station.
+                bool align = unaided_ft8 && sig->cancellation_snr >= -6;
+                if (align) window = nsym / 2;
                 // FT2 has half the samples per symbol. Average over two symbols
                 // for weaker tracks so the fit follows less of a neighbor's energy.
                 if (d->protocol == QS_FT2)
                     window = sig->output && sig->output->snr >= 2 ? 350 : 2 * nsym;
-                subtract(work, n, sig->start, sig->freq, sig->tones, ntones, nsym, window, sample_rate, d->steps, scratch, false);
+                subtract(work, n, sig->start, sig->freq, sig->tones, ntones, nsym, window, sample_rate, d->steps, scratch, align);
                 ++nsub;
             }
             if (!nsub) {

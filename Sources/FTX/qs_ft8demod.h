@@ -42,6 +42,9 @@ int qs_ft8demod_try_drift(qs_ft8demod_t* d, int iters, ftx_message_t* msg, doubl
 int qs_ft8demod_try_osd(qs_ft8demod_t* d, int order2, const uint8_t* ap_bits, const uint8_t* ap_mask,
                     ftx_message_t* msg, int* hard_errors, float* dmin);
 
+/// Check a marginal FT8 OSD winner against the last prepared signal.
+int qs_ft8demod_confirm_osd(const qs_ft8demod_t* d, const ftx_message_t* msg, int hard_errors, float distance);
+
 /// Retry with LDPC-assisted ordered statistics. Requires successful preparation.
 int qs_ft8demod_recover(const qs_ft8demod_t* d, ftx_message_t* msg);
 
