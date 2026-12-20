@@ -766,20 +766,26 @@ search at Normal to leave time for a reply.
   synchronization frequency when a strong neighbor pulls the estimate away
   from the signal. Both depths also try coherent windows of seven and nine
   symbols. If the four FT4 sync blocks agree on a stable carrier phase, they
-  use that phase for one more attempt at reading the data tones. Deep also
-  refines the frequency against the decoded waveform and retries up to 60
-  remaining FT4 candidates by aligning the four
-  sync blocks together while allowing a different phase on each block.
+  use that phase for one more attempt at reading the data tones. A final
+  retry aligns the four sync blocks while allowing a different phase on
+  each block. Normal retries up to 16 remaining FT4 candidates this way
+  and Deep up to 60. Deep also refines the frequency against the decoded waveform.
 
   Normal and Deep FT8 combine neighboring symbols over a range of carrier phases
-  and check timing and frequency across the sync blocks. Additional phase windows
+  and check timing and frequency across the sync blocks. If the recording
+  cuts off the start of a signal, the seven-symbol phase window requires
+  support from at least two sync blocks. Additional phase windows
   require corroboration in two sync blocks and both halves of the data. Both
   depths can estimate the carrier phase between consecutive sync blocks.
+  For signals that still haven't decoded, Normal tries correcting linear
+  frequency drift among the top 32 candidates per pass and Deep the top 128.
   When subtraction still reveals signals in a period with at least ten decodes,
   Normal can rescan the remaining audio once and Deep up to twice, with at most
   120 candidates per scan.
 
-  Deep FT8 also tries correcting linear drift and retries overlapping candidates
+  Deep keeps the full first FT8 search. On later FT8 passes and all FT4
+  passes, it skips poorly synchronized candidates beyond the top 300 to
+  limit CPU use. Deep FT8 also retries overlapping candidates
   with a shorter subtraction window and a second fit to the original audio.
   For strong, unassisted signals, a shorter subtraction window follows
   changes in amplitude more closely. Recent transmitter calls, frequencies

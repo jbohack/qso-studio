@@ -268,7 +268,7 @@ static int symbol_metrics(const qs_ft8demod_t* d, const kiss_fft_cpx* samples, i
     // 3. Soft bits.
     float *bmeta = bmet[0], *bmetb = bmet[1], *bmetc = bmet[2], *bmetd = bmet[3];
     memset(bmet, 0, 4 * FTX_LDPC_N * sizeof(float));
-    static QS_TLS float s2[512];
+    static QS_TLS double power[512];
     for (int nsym = 1; nsym <= 3; ++nsym) {
         int nt = 1 << (3 * nsym);
         for (int ihalf = 0; ihalf < 2; ++ihalf) {
@@ -285,11 +285,12 @@ static int symbol_metrics(const qs_ft8demod_t* d, const kiss_fft_cpx* samples, i
                         r = cs[ks][kGray[i1]].r + cs[ks + 1][kGray[i2b]].r + cs[ks + 2][kGray[i3]].r;
                         im = cs[ks][kGray[i1]].i + cs[ks + 1][kGray[i2b]].i + cs[ks + 2][kGray[i3]].i;
                     }
-                    s2[i] = (float)sqrt(r * r + im * im);
+                    power[i] = r * r + im * im;
                 }
                 int i32 = k * 3 + ihalf * 87;
                 float bits[9];
-                float peak = qs_bit_metrics(s2, 3 * nsym, bits);
+                double peak_power = qs_power_bit_metrics(power, 3 * nsym, bits);
+                float peak = nsym == 1 ? (float)sqrt(peak_power) : 0;
                 // A final partial group includes a sync symbol. Keep only data bits.
                 for (int ib = 0; ib < 3 * nsym && i32 + ib < (ihalf + 1) * 87; ++ib) {
                     bmet[nsym - 1][i32 + ib] = bits[ib];
@@ -571,7 +572,11 @@ int qs_ft8demod_try_coherent(qs_ft8demod_t* d, int iters, int recover, ftx_messa
     if (!recover) return 0;
     window_t window;
     int have_window = prepare_window(d, aligned, &window);
-    if (have_window && try_window(&window, iters, 3, 0, 0, msg)) return 2;
+    // This window can accept a codeword without a separate data-tone check.
+    // If the first sync block is clipped, require support from two blocks
+    // so that one noise peak cannot supply all the synchronization evidence.
+    if (have_window && (aligned >= 0 || window.sync_blocks >= 2) &&
+        try_window(&window, iters, 3, 0, 0, msg)) return 2;
     if (synced)
         for (int j = 0; j < 4; ++j)
             if (qs_osd_recover(metrics[j], 0, msg)) return 2;
