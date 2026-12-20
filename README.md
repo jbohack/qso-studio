@@ -1117,6 +1117,11 @@ cargo test --locked --release -p qso-ftx --test wspr_tests benchmark_native_rece
   Messages must agree within 5 Hz for FT8 or 8 Hz for FT4. A result unique to one
   decoder needs independent verification. Use `QSO_STUDIO_REPLAY_LOCAL=1` to skip
   the external comparison. Unset `QSO_STUDIO_REPLAY_DIR` to return to the nine fixtures.
+- **Generic CQ a-priori decoding** uses the native station's generic CQ template
+  in directory replay, fresh native runs of the three-way comparison, and
+  miss attribution, with no local or DX callsign context. Set
+  `QSOSTUDIO_NATIVE_CQ_AP=0` to reproduce the previous replay configuration.
+  Use the same setting for comparison and attribution.
 - **Three-way comparison** runs QSO Studio, WSJT-X and JTDX Contest Edition
   against the same recordings at the live audio cutoff. With Python 3.11 or
   newer, unpack the on-air suites under one directory (`ft8_onair_1h`,

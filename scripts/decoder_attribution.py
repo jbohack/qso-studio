@@ -141,6 +141,8 @@ def parse_raw(text):
         f = line.split("\t")
         if f[0] == "I":
             info = {"mode": f[1], "cutoff": int(f[2]), "depth": int(f[3])}
+            if len(f) > 4:
+                info["native_cq_ap"] = f[4] == "1"
         elif f[0] == "T":
             slots[f[1]] = Replay(float(f[2]), [], [], {}, {})
         elif f[0] == "N":
