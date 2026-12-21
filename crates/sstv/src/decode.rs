@@ -1138,7 +1138,7 @@ impl Decoder {
                         let other = [k + 1, k.wrapping_sub(1)]
                             .into_iter()
                             .find(|&j| j < drawn.len() && drawn[j].red != red)
-                            .map_or(127.5, |j| drawn[j].planes[1][x]);
+                            .map_or(128.0, |j| drawn[j].planes[1][x]);
                         let (u, v) = if red { (other, own) } else { (own, other) };
                         put(k, x, yuv_to_rgb(pl[0][x], u, v));
                     }

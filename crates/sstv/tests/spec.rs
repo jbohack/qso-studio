@@ -187,16 +187,16 @@ fn picture(image: Image, w: usize, h: usize) -> Vec<u8> {
     rgb
 }
 
-/// The value (0-255) a plane carries, with the full-range YUV of QSSTV and slowrx.
+/// The value (0-255) a plane carries, with the studio-range BT.601 YUV of MMSSTV and the Robot36 app.
 fn value(image: Image, plane: Plane, row: usize, k: usize) -> f64 {
     let rgb = match image {
         Image::Colour => COLOUR,
         Image::Rows => [grey(row); 3],
     };
     let [r, g, b] = rgb.map(f64::from);
-    let y = 0.299 * r + 0.587 * g + 0.114 * b;
-    let v = (r - y) / 1.40 + 127.5;
-    let u = (b - y) / 1.78 + 127.5;
+    let y = 16.0 + 0.256773 * r + 0.504097 * g + 0.097900 * b;
+    let v = 128.0 + 0.439187 * r - 0.367766 * g - 0.071421 * b;
+    let u = 128.0 - 0.148213 * r - 0.290974 * g + 0.439187 * b;
     match plane {
         Plane::R => r,
         Plane::G => g,
@@ -207,7 +207,7 @@ fn value(image: Image, plane: Plane, row: usize, k: usize) -> f64 {
                 Image::Colour => COLOUR,
                 Image::Rows => [grey(row + 1); 3],
             };
-            0.299 * f64::from(rgb[0]) + 0.587 * f64::from(rgb[1]) + 0.114 * f64::from(rgb[2])
+            16.0 + 0.256773 * f64::from(rgb[0]) + 0.504097 * f64::from(rgb[1]) + 0.097900 * f64::from(rgb[2])
         }
         Plane::U => u,
         Plane::V => v,

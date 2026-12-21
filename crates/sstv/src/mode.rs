@@ -313,22 +313,20 @@ impl Mode {
     }
 }
 
-/// YUV (as Robot and PD send it, 0-255) to RGB, as slowrx converts it.
+/// YUV (as Robot and PD send it, 0-255) to RGB: the studio-range ITU-R BT.601 of the Robot
+/// specification, as MMSSTV and the Robot36 app read and send it (Y 16-235, chroma about 128).
 pub(crate) fn yuv_to_rgb(y: f64, u: f64, v: f64) -> [u8; 3] {
     let clip = |x: f64| x.round().clamp(0.0, 255.0) as u8;
-    [
-        clip(y + 1.40 * v - 178.50),
-        clip(y - 0.71 * v - 0.33 * u + 132.60),
-        clip(y + 1.78 * u - 226.95),
-    ]
+    let (y, ry, by) = (1.164457 * (y - 16.0), v - 128.0, u - 128.0);
+    [clip(y + 1.596128 * ry), clip(y - 0.813022 * ry - 0.391786 * by), clip(y + 2.017364 * by)]
 }
 
 /// RGB to the YUV that `yuv_to_rgb` inverts.
 pub(crate) fn rgb_to_yuv(rgb: [u8; 3]) -> [f64; 3] {
     let [r, g, b] = rgb.map(f64::from);
-    let y = 0.299 * r + 0.587 * g + 0.114 * b;
-    let v = ((r - y) / 1.40 + 127.5).clamp(0.0, 255.0);
-    let u = ((b - y) / 1.78 + 127.5).clamp(0.0, 255.0);
+    let y = 16.0 + 0.256773 * r + 0.504097 * g + 0.097900 * b;
+    let v = 128.0 + 0.439187 * r - 0.367766 * g - 0.071421 * b;
+    let u = 128.0 - 0.148213 * r - 0.290974 * g + 0.439187 * b;
     [y, u, v]
 }
 

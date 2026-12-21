@@ -469,6 +469,9 @@ listening** on the station computer to receive pictures, or send one from **Send
 - **Modes:** the VIS code at the start of each picture selects the mode. Supported modes are
   Martin M1 and M2, Scottie S1, S2 and DX, Robot 36 and 72, PD50, PD90, PD120, PD160, PD180,
   PD240 and PD290, and Wraase SC2-180.
+- **Colour:** Robot and PD pictures are sent and read with the studio-range colour of the
+  Robot specification, as MMSSTV and the Robot36 app use. Pictures from QSSTV or slowrx in
+  those modes come out with slightly stronger contrast.
 - **Drawn as it arrives:** **Receiving** shows the picture line by line, with its mode, as soon
   as it starts. If the VIS code was missed (noise, a fade, or tuning in partway), the picture is
   still recognised by its sync pulses: once a few have come at one mode's line rate, it's drawn
