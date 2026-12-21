@@ -87,6 +87,14 @@ impl Handler for Api {
         self.diagnostics.export()
     }
 
+    fn sstv_picture(&self, q: &HashMap<String, String>, png: &[u8]) -> ActionResult {
+        let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if me.shutting_down {
+            return ActionResult::fail("QSO Studio is shutting down");
+        }
+        me.sstv_picture(q.get("mode").map(String::as_str), png)
+    }
+
     fn sstv_image(&self, q: &HashMap<String, String>, local: bool) -> Option<(Vec<u8>, bool)> {
         let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !local && !me.s.web_enabled {
@@ -269,7 +277,7 @@ impl Handler for Api {
             return ActionResult::fail("Stop WSPR before changing station controls.");
         }
         if me.sstv_blocks(action, value) {
-            return ActionResult::fail("Stop the SSTV monitor before changing station controls.");
+            return ActionResult::fail(me.sstv_block_reason());
         }
         match action {
             "beaconStart" if local => return me.beacon_start(value),
@@ -291,6 +299,7 @@ impl Handler for Api {
             }
             "sstvDelete" if local => return me.sstv_delete(value),
             "sstvReveal" if local => return me.sstv_reveal(value),
+            "sstvSend" if local => return me.sstv_send(value),
             "verifyFox" => return match me.verify_fox(value.and_then(|v| v.parse().ok())) {
                 Ok(()) => ActionResult::ok(),
                 Err(reason) => ActionResult::fail(reason),
@@ -409,7 +418,7 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
     assert!(!remote_control("set", Some("decoderChoice=jtdx")));
     assert!(remote_control("refreshPSK", None));
     assert!(remote_control("sstvStop", None));
-    for action in ["sstvStart", "sstvDelete", "sstvReveal"] {
+    for action in ["sstvStart", "sstvDelete", "sstvReveal", "sstvSend"] {
         assert!(!remote_control(action, Some("20m")), "{action}");
     }
     assert!(!remote_control("refreshPSK", Some("K1ABC")));
@@ -1062,7 +1071,7 @@ impl Inner {
             return ActionResult::fail("Stop WSPR before changing station controls.");
         }
         if self.sstv_blocks(action, value) {
-            return ActionResult::fail("Stop the SSTV monitor before changing station controls.");
+            return ActionResult::fail(self.sstv_block_reason());
         }
         if self.super_hound.is_some() && matches!(action, "start" | "callCQ" | "call" | "callStation"
             | "tune" | "autotune" | "connect" | "mode" | "band" | "txFreq" | "clearSpot" | "strategy"

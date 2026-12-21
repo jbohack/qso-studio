@@ -25,11 +25,11 @@ const MAX_KEY_LATE: f64 = 0.08;
 const RELEASE_MARGIN: f64 = 0.35;
 const CLOCK_TOLERANCE: f64 = 0.25;
 const TICK_TIMEOUT: u64 = 400;
-const ARMED: u8 = 0;
-const KEYED: u8 = 1;
-const RELEASING: u8 = 2;
-const FINISHED: u8 = 3;
-const FAILED: u8 = 4;
+pub(crate) const ARMED: u8 = 0;
+pub(crate) const KEYED: u8 = 1;
+pub(crate) const RELEASING: u8 = 2;
+pub(crate) const FINISHED: u8 = 3;
+pub(crate) const FAILED: u8 = 4;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -57,7 +57,7 @@ impl Request {
     }
 }
 
-type Samples = Arc<Vec<f32>>;
+pub(crate) type Samples = Arc<Vec<f32>>;
 
 struct EncodeJob {
     request: Request,
@@ -130,14 +130,16 @@ impl Waveform {
     }
 }
 
+/// The station's clock when a session started: a UTC jump or a station that stopped ticking
+/// (its heartbeat) cancels a transmission.
 #[derive(Clone, Copy)]
-struct Clock {
-    utc: f64,
-    time: Instant,
+pub(crate) struct Clock {
+    pub(crate) utc: f64,
+    pub(crate) time: Instant,
 }
 
 impl Clock {
-    fn elapsed_ms(self, time: Instant) -> u64 {
+    pub(crate) fn elapsed_ms(self, time: Instant) -> u64 {
         time.saturating_duration_since(self.time).as_millis() as u64
     }
 
@@ -145,25 +147,27 @@ impl Clock {
         ((utc - self.utc) - time.saturating_duration_since(self.time).as_secs_f64()).abs() <= CLOCK_TOLERANCE
     }
 
-    fn current(self, heartbeat: &AtomicU64, utc: f64, time: Instant) -> bool {
+    pub(crate) fn current(self, heartbeat: &AtomicU64, utc: f64, time: Instant) -> bool {
         self.valid(utc, time)
             && self.elapsed_ms(time).saturating_sub(heartbeat.load(Ordering::Acquire)) <= TICK_TIMEOUT
     }
 }
 
-struct Frame {
+/// One supervised transmission: key-up and key-down on the timing thread, the audio played only
+/// while permitted.
+pub(crate) struct Frame {
     ticket: u64,
     on: Arc<WorkItem>,
     off: Arc<WorkItem>,
     permit: Arc<AtomicBool>,
-    state: Arc<AtomicU8>,
-    play_at: f64,
-    audio_end: f64,
-    started: bool,
+    pub(crate) state: Arc<AtomicU8>,
+    pub(crate) play_at: f64,
+    pub(crate) audio_end: f64,
+    pub(crate) started: bool,
 }
 
 impl Frame {
-    fn cancel(self, radio: &Arc<Radio>, tx: &TxAudio) {
+    pub(crate) fn cancel(self, radio: &Arc<Radio>, tx: &TxAudio) {
         self.on.cancel();
         self.off.cancel();
         self.permit.store(false, Ordering::Release);
@@ -183,11 +187,19 @@ impl Frame {
     }
 }
 
-struct Hardware {
-    generation: u64,
-    radio_lease: u64,
-    output_version: u64,
-    sample_rate: f64,
+/// The radio connection, lease and audio output a transmission was confirmed for.
+pub(crate) struct Hardware {
+    pub(crate) generation: u64,
+    pub(crate) radio_lease: u64,
+    pub(crate) output_version: u64,
+    pub(crate) sample_rate: f64,
+}
+
+/// What a frame is: how long the radio may stay keyed, and how errors read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Wspr,
+    Sstv,
 }
 
 pub(crate) struct Beacon {
@@ -318,82 +330,97 @@ impl Beacon {
     }
 
     fn arm(&self, radio: &Arc<Radio>, tx: &Arc<TxAudio>, delay: f64, samples: Samples) -> Result<Frame, &'static str> {
-        let dial = self.request.dial_hz;
-        let dry = simulate();
-        let lead = PTT_LEAD.max(delay).max(tx.latency() + 0.2);
         let play_at = (self.next + START_OFFSET) as f64;
-        let key_at = play_at - lead;
-        let audio_end = play_at + samples.len() as f64 / self.hardware.sample_rate;
-        let off_at = audio_end + RELEASE_MARGIN;
-        if lead > 1.0 || key_at - qso_common::now() < 0.9 {
-            return Err("The audio output or clock cannot meet the WSPR start time.");
-        }
-        let permit = Arc::new(AtomicBool::new(false));
-        if !dry && !tx.play_complete(samples, play_at, permit.clone()) {
-            return Err("The audio output refused the WSPR frame.");
-        }
-        let until_key = key_at - qso_common::now();
-        let ticket = match radio.plan_beacon_key(dial, Duration::from_secs_f64(until_key.max(0.0))) {
-            Some(ticket) => ticket,
-            None => {
-                tx.stop();
-                return Err("WSPR could not verify the radio for simplex transmission.");
-            }
-        };
-        let state = Arc::new(AtomicU8::new(ARMED));
-        let on = {
-            let clock = self.clock;
-            let heartbeat = self.heartbeat.clone();
-            let state = state.clone();
-            let permit = permit.clone();
-            let radio = radio.clone();
-            let tx = tx.clone();
-            let output_version = self.hardware.output_version;
-            let connection = self.hardware.generation;
-            let radio_lease = self.hardware.radio_lease;
-            let key = radio.scheduled_beacon_key(dial, off_at - key_at + 0.5, ticket);
-            WorkItem::new(move || {
-                let audio_ready = dry || (tx.is_open() && tx.version() == output_version && !Radio::wsjtx_running());
-                let radio_ready = radio.connection_generation() == connection && radio.tx_generation() == radio_lease;
-                let utc = qso_common::now();
-                if !audio_ready || !radio_ready || utc < key_at || utc >= key_at + MAX_KEY_LATE
-                    || !clock.current(&heartbeat, utc, Instant::now())
-                    || (!dry && utc + tx.latency() + 0.08 >= play_at) || !key()
-                {
-                    radio.cancel_check(Some(ticket));
-                    tx.stop();
-                    state.store(FAILED, Ordering::Release);
-                    return;
-                }
-                if !dry && qso_common::now() + tx.latency() + 0.05 >= play_at {
-                    radio.key_line(false, 0.0, 0);
-                    tx.stop();
-                    state.store(FAILED, Ordering::Release);
-                    return;
-                }
-                permit.store(true, Ordering::Release);
-                state.store(KEYED, Ordering::Release);
-            })
-        };
-        let off = {
-            let radio = radio.clone();
-            let state = state.clone();
-            let permit = permit.clone();
-            WorkItem::new(move || {
-                if state.compare_exchange(KEYED, RELEASING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    permit.store(false, Ordering::Release);
-                    let completed = radio.transmitting();
-                    radio.key_line(false, 0.0, 0);
-                    state.store(if completed { FINISHED } else { FAILED }, Ordering::Release);
-                }
-            })
-        };
-        radio.poll_faster(off_at - qso_common::now());
-        timer::run_at(key_at, on.clone());
-        timer::run_at(off_at, off.clone());
-        Ok(Frame { ticket, on, off, permit, state, play_at, audio_end, started: dry })
+        arm(Kind::Wspr, radio, tx, self.clock, &self.heartbeat, &self.hardware, self.request.dial_hz, play_at, delay, samples)
     }
 }
+
+/// Arms one transmission of `samples` on `dial`, its audio starting at `play_at` (UTC): PTT is
+/// planned after a fresh readback of the dial and keyed on the timing thread, and released after
+/// the audio. Only keys while the station's clock and heartbeat stay current.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn arm(
+    kind: Kind, radio: &Arc<Radio>, tx: &Arc<TxAudio>, clock: Clock, heartbeat: &Arc<AtomicU64>, hardware: &Hardware,
+    dial: u64, play_at: f64, delay: f64, samples: Samples,
+) -> Result<Frame, &'static str> {
+    let wspr = kind == Kind::Wspr;
+    let dry = simulate();
+    let lead = PTT_LEAD.max(delay).max(tx.latency() + 0.2);
+    let key_at = play_at - lead;
+    let audio_end = play_at + samples.len() as f64 / hardware.sample_rate;
+    let off_at = audio_end + RELEASE_MARGIN;
+    if lead > 1.0 || key_at - qso_common::now() < 0.9 {
+        return Err(if wspr { "The audio output or clock cannot meet the WSPR start time." } else { "The audio output can't start the picture in time." });
+    }
+    let permit = Arc::new(AtomicBool::new(false));
+    if !dry && !tx.play_complete(samples, play_at, permit.clone()) {
+        return Err(if wspr { "The audio output refused the WSPR frame." } else { "The audio output refused the picture." });
+    }
+    let until_key = key_at - qso_common::now();
+    let ticket = match radio.plan_beacon_key(dial, Duration::from_secs_f64(until_key.max(0.0))) {
+        Some(ticket) => ticket,
+        None => {
+            tx.stop();
+            return Err(if wspr { "WSPR could not verify the radio for simplex transmission." } else { "Couldn't verify the radio's dial and transmit state before keying." });
+        }
+    };
+    let state = Arc::new(AtomicU8::new(ARMED));
+    let on = {
+        let heartbeat = heartbeat.clone();
+        let state = state.clone();
+        let permit = permit.clone();
+        let radio = radio.clone();
+        let tx = tx.clone();
+        let output_version = hardware.output_version;
+        let connection = hardware.generation;
+        let radio_lease = hardware.radio_lease;
+        let seconds = off_at - key_at + 0.5;
+        let key: Box<dyn FnOnce() -> bool + Send> = if wspr {
+            Box::new(radio.scheduled_beacon_key(dial, seconds, ticket))
+        } else {
+            Box::new(radio.scheduled_image_key(dial, seconds, ticket))
+        };
+        WorkItem::new(move || {
+            let audio_ready = dry || (tx.is_open() && tx.version() == output_version && !Radio::wsjtx_running());
+            let radio_ready = radio.connection_generation() == connection && radio.tx_generation() == radio_lease;
+            let utc = qso_common::now();
+            if !audio_ready || !radio_ready || utc < key_at || utc >= key_at + MAX_KEY_LATE
+                || !clock.current(&heartbeat, utc, Instant::now())
+                || (!dry && utc + tx.latency() + 0.08 >= play_at) || !key()
+            {
+                radio.cancel_check(Some(ticket));
+                tx.stop();
+                state.store(FAILED, Ordering::Release);
+                return;
+            }
+            if !dry && qso_common::now() + tx.latency() + 0.05 >= play_at {
+                radio.key_line(false, 0.0, 0);
+                tx.stop();
+                state.store(FAILED, Ordering::Release);
+                return;
+            }
+            permit.store(true, Ordering::Release);
+            state.store(KEYED, Ordering::Release);
+        })
+    };
+    let off = {
+        let radio = radio.clone();
+        let state = state.clone();
+        let permit = permit.clone();
+        WorkItem::new(move || {
+            if state.compare_exchange(KEYED, RELEASING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                permit.store(false, Ordering::Release);
+                let completed = radio.transmitting();
+                radio.key_line(false, 0.0, 0);
+                state.store(if completed { FINISHED } else { FAILED }, Ordering::Release);
+            }
+        })
+    };
+    radio.poll_faster(off_at - qso_common::now());
+    timer::run_at(key_at, on.clone());
+    timer::run_at(off_at, off.clone());
+    Ok(Frame { ticket, on, off, permit, state, play_at, audio_end, started: dry })
+    }
 
 impl Inner {
     pub(crate) fn beacon_state(&self) -> Value {

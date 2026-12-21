@@ -537,10 +537,11 @@ function renderShell() {
   let cls = "off", text = "Listening";
   if (s.tuner.busy) { cls = "atu"; text = s.tuner.atu ? "Tuner tuning" : "Radio transmitting"; }
   else if (s.tuner.starting) { cls = "atu"; text = "Tuner starting"; }
-  else if (s.transmitting) { cls = "tx"; text = s.tuning ? "Tuning" : "Transmitting"; }
+  else if (s.transmitting) { cls = "tx"; text = s.tuning ? "Tuning" : s.sstv?.sending ? "SSTV TX" : "Transmitting"; }
   else if (s.running) { cls = "on"; text = "Tx Enabled"; }
   else if (s.beacon) { cls = "on"; text = "Beacon enabled"; }
   else if (s.wspr) text = "WSPR RX";
+  else if (s.sstv?.sending) { cls = "on"; text = "SSTV TX starting"; }
   else if (s.sstv) text = "SSTV RX";
   else if (s.superHound?.enabled) text = "Super Hound RX";
   else if (s.scout?.locked) text = s.scout.phase === "checkDial" ? "Check dial" : "Receive only";
@@ -5098,7 +5099,7 @@ const wsprSlotSeconds = 120;
 function wsprLocked() { return !!(S?.wspr || S?.beacon); }
 /** A receive-only session has the radio: QSO controls are paused. */
 function rxLocked() { return wsprLocked() || !!S?.sstv; }
-const rxLockName = () => S?.sstv ? "the SSTV monitor" : "WSPR";
+const rxLockName = () => S?.sstv?.sending ? "the SSTV transmission" : S?.sstv ? "the SSTV monitor" : "WSPR";
 function wsprPhase() {
   if (S.beacon) return S.beacon.phase === "transmitting" ? "Transmitting" : "Waiting for beacon slot";
   if (!S.wspr) return "Idle";
@@ -5585,6 +5586,7 @@ function sstvPhase(session) {
 function renderSstv() {
   if (!S) return;
   const d = sstvData, session = d?.session, privacy = S.privacy || d?.privacy;
+  const sending = S.sstv?.sending || null;
   const canChange = propagationOnline() && !sstvPending && !sstvError && S.local && !privacy && !!d?.local;
   const preset = $("sstvPreset");
   const old = preset.value;
@@ -5597,16 +5599,16 @@ function renderSstv() {
       || (d?.presets || []).find((p) => p.band === S.band) || (d?.presets || []).find((p) => p.id === "20m");
     if (here) preset.value = here.id;
   }
-  preset.disabled = !canChange || (!session && !d?.ready);
+  preset.disabled = !canChange || !!sending || (!session && !d?.ready && !d?.send?.ready);
 
   const status = $("sstvPhase");
-  setText(status, privacy ? "Private" : !d ? sstvError ? "Status unavailable" : "Loading…" : sstvPhase(session));
+  setText(status, privacy ? "Private" : !d ? sstvError ? "Status unavailable" : "Loading…" : sending && !session ? "Paused" : sstvPhase(session));
   status.classList.toggle("wspr-rx", !!session);
   const chosen = (d?.presets || []).find((p) => p.id === preset.value);
   setText($("sstvDialStatus"), join(
     session ? `Radio dial ${sstvMHz(session.dialHz)} USB` : S.receiveDialHz ? "Current dial " + dialLabel(S.receiveDialHz) : "",
     d?.simulated ? "Simulated radio" : ""));
-  $("sstvListen").hidden = !!session;
+  $("sstvListen").hidden = !!session || !!sending;
   $("sstvListen").disabled = !canChange || !d?.ready || !chosen;
   $("sstvStop").hidden = !session;
   $("sstvStop").disabled = sstvPending || !propagationOnline();
@@ -5620,6 +5622,7 @@ function renderSstv() {
     `Listening on ${session.label}`, session.sideband === "LSB" ? `heard on a USB dial at ${sstvMHz(session.dialHz)}` : "",
     session.heard ? `${session.heard} received` : "", "QSO controls are paused");
   else if (!d.local) guidance = "Start the SSTV monitor on the station computer.";
+  else if (sending) guidance = "Listening is paused while a picture is sent.";
   else if (!d.ready) guidance = d.reason;
   else if (chosen) guidance = chosen.sideband === "LSB"
     ? `${chosen.band} SSTV uses lower sideband. The radio stays in data USB at ${sstvMHz(chosen.dialHz)} and the picture is decoded from the mirrored audio. Transmitting is locked while listening.`
@@ -5654,11 +5657,12 @@ function renderSstv() {
   setText($("sstvCount"), d && !privacy ? d.total > pictures.length ? `Newest ${pictures.length} of ${d.total}` : plural(d.total, "picture") : "");
   fill($("sstvGallery"), JSON.stringify([privacy, pictures.map((p) => p.name), !!d]), () => pictures.length
     ? pictures.map((p) => h("button", { class: "sstv-thumb", type: "button", "data-focus-key": p.name, onclick: () => showSstvPicture(p) },
-      h("img", { src: sstvImage(p.name), alt: `${p.mode} picture received ${sstvTime(p.utc)}`, loading: "lazy" }),
-      h("span", {}, h("b", { text: p.mode }), " · " + join(p.band, p.complete ? "" : "partial")),
+      h("img", { src: sstvImage(p.name), alt: `${p.mode} picture ${p.sent ? "sent" : "received"} ${sstvTime(p.utc)}`, loading: "lazy" }),
+      h("span", {}, h("b", { text: p.mode }), " · " + join(p.band, p.sent ? "sent" : p.complete ? "" : "partial")),
       h("span", { class: "mono-digits", text: sstvTime(p.utc) })))
-    : [h("div", { class: "hint", text: privacy ? "Hidden in Privacy mode." : !d ? "" : "Pictures you receive are saved here." })]);
+    : [h("div", { class: "hint", text: privacy ? "Hidden in Privacy mode." : !d ? "" : "Pictures you receive and send are saved here." })]);
   setText($("sstvFolder"), d?.folder && pictures.length ? "Saved in " + d.folder : "");
+  renderSstvSend(d, sending, canChange, chosen);
   $("sstvOpenFolder").hidden = !d?.folder;
 }
 
@@ -5669,8 +5673,10 @@ async function showSstvPicture(p) {
   const actions = S?.local
     ? [{ label: "Show in folder", value: "reveal", cls: "primary" }, { label: "Delete", value: "delete", cls: "danger" }]
     : [{ label: "Download", value: "save", cls: "primary" }];
-  const r = await sheet({ title: sstvTime(p.utc), content, actions });
+  if (sstvData?.send && !p.sent) actions.splice(1, 0, { label: "Reply with this picture", value: "reply" });
+  const r = await sheet({ title: join(p.sent ? "Sent" : "", sstvTime(p.utc)), content, actions });
   if (r === "reveal") await act("sstvReveal", p.name);
+  else if (r === "reply") useSstvPicture(sstvImage(p.name), "received");
   else if (r === "save") {
     const link = h("a", { href: sstvImage(p.name), download: p.name });
     document.body.append(link);
@@ -5682,6 +5688,182 @@ async function showSstvPicture(p) {
   }
 }
 
+// Sending: the page composes the picture at the mode's exact size, so what's shown is what's sent.
+let sstvTxSource = null, sstvTxComposed = "";
+
+function sstvTxMode() {
+  return sstvData?.send?.modes.find((m) => m.id === $("sstvTxMode").value) || null;
+}
+
+let sstvTxSources = 0;
+function setSstvSource(image, kind) {
+  sstvTxSource = { image, kind, id: ++sstvTxSources };
+  composeSstv();
+  $("sstvSendCard").scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+/** A picture to send from this page's server: one received, to reply with. */
+function useSstvPicture(url, kind) {
+  const image = new Image();
+  image.onload = () => setSstvSource(image, kind);
+  image.onerror = () => toast("That picture couldn't be opened.", false);
+  image.src = url;
+}
+
+/** A picture file: decoded here (the page's policy allows no blob: images), turned upright. */
+async function useSstvFile(file) {
+  try {
+    setSstvSource(await createImageBitmap(file, { imageOrientation: "from-image" }), "file");
+    return;
+  } catch { /* an older engine: read it as a data: URL */ }
+  const reader = new FileReader();
+  reader.onload = () => useSstvPicture(String(reader.result), "file");
+  reader.onerror = () => toast("That picture couldn't be opened.", false);
+  reader.readAsDataURL(file);
+}
+
+function sstvFitText(g, text, size, max, weight = 700) {
+  let px = size;
+  do {
+    g.font = `${weight} ${px}px -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif`;
+    if (g.measureText(text).width <= max) break;
+    px -= 1;
+  } while (px > 6);
+  return px;
+}
+
+function sstvOutlined(g, text, x, y, px) {
+  g.lineJoin = "round";
+  g.lineWidth = Math.max(2, px / 7);
+  g.strokeStyle = "rgba(0,0,0,0.85)";
+  g.strokeText(text, x, y);
+  g.fillStyle = "#fff";
+  g.fillText(text, x, y);
+}
+
+/** The call sign card: the station's call and grid on a plain background. */
+function sstvCard(g, w, h, send) {
+  const sky = g.createLinearGradient(0, 0, w, h);
+  sky.addColorStop(0, "#123a6b");
+  sky.addColorStop(1, "#1d8a8a");
+  g.fillStyle = sky;
+  g.fillRect(0, 0, w, h);
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  const call = send.call || "";
+  const px = sstvFitText(g, call, Math.round(h * 0.26), w * 0.86, 800);
+  sstvOutlined(g, call, w / 2, h * 0.4, px);
+  const line = join(send.grid, "SSTV");
+  const small = sstvFitText(g, line, Math.round(h * 0.09), w * 0.8, 600);
+  sstvOutlined(g, line, w / 2, h * 0.4 + px * 0.75, small);
+}
+
+function composeSstv() {
+  const send = sstvData?.send, m = sstvTxMode(), c = $("sstvTxCanvas");
+  if (!send || !m) return;
+  const { width: w, height: h } = m;
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  const g = c.getContext("2d");
+  g.save();
+  g.fillStyle = "#000";
+  g.fillRect(0, 0, w, h);
+  const image = sstvTxSource?.image;
+  if (image) {
+    // Fill the frame, cropping the longer side.
+    const nw = image.naturalWidth || image.width, nh = image.naturalHeight || image.height;
+    const scale = Math.max(w / nw, h / nh);
+    const iw = nw * scale, ih = nh * scale;
+    g.imageSmoothingQuality = "high";
+    g.drawImage(image, (w - iw) / 2, (h - ih) / 2, iw, ih);
+  } else {
+    sstvCard(g, w, h, send);
+  }
+  const caption = join($("sstvTxCall").checked && image ? send.call : "", $("sstvTxText").value.trim());
+  if (caption) {
+    const bar = Math.round(h * 0.14);
+    g.fillStyle = "rgba(0,0,0,0.55)";
+    g.fillRect(0, h - bar, w, bar);
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    const px = sstvFitText(g, caption, Math.round(bar * 0.62), w * 0.94);
+    sstvOutlined(g, caption, w / 2, h - bar / 2, px);
+  }
+  g.restore();
+  sstvTxComposed = JSON.stringify([m.id, send.call, send.grid, $("sstvTxCall").checked, $("sstvTxText").value, sstvTxSource?.id || 0]);
+  c.setAttribute("aria-label", join("Picture to send", m.name, sstvTxSource ? (sstvTxSource.kind === "received" ? "reply" : "your picture") : "call sign card", caption));
+}
+
+function sstvDuration(seconds) {
+  const s = Math.round(seconds);
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+}
+
+function renderSstvSend(d, sending, canChange, chosen) {
+  const send = d?.send, card = $("sstvSendCard");
+  card.hidden = !send || !!S.privacy;
+  if (card.hidden) return;
+  const select = $("sstvTxMode");
+  fill(select, JSON.stringify(send.modes.map((m) => m.id)), () =>
+    send.modes.map((m) => new Option(`${m.name} · ${sstvDuration(m.seconds)}`, m.id)));
+  if (!select.value || !send.modes.some((m) => m.id === select.value)) select.value = pref("sstvTxMode", "MartinM1");
+  if (!send.modes.some((m) => m.id === select.value)) select.value = send.modes[0]?.id || "";
+  const key = JSON.stringify([select.value, send.call, send.grid, $("sstvTxCall").checked, $("sstvTxText").value, sstvTxSource?.id || 0]);
+  if (key !== sstvTxComposed) composeSstv();
+
+  const phase = $("sstvSendPhase");
+  const on = sending?.phase === "transmitting";
+  setText(phase, !sending ? "Ready" : on ? "Transmitting" : sending.phase === "starting" ? "Keying" : "Preparing");
+  phase.classList.toggle("sstv-state-tx", !!sending);
+  for (const id of ["sstvTxMode", "sstvTxText", "sstvTxChoose", "sstvTxCard", "sstvTxCall"]) $(id).disabled = !!sending || !canChange;
+  $("sstvTxSend").hidden = !!sending;
+  $("sstvTxSend").disabled = !canChange || !send.ready || !chosen || !sstvTxMode();
+  $("sstvTxStop").hidden = !sending;
+  $("sstvTxStop").disabled = sstvPending || !propagationOnline();
+  const progress = $("sstvTxProgress");
+  progress.hidden = !sending?.ends;
+  let guidance;
+  if (sending) {
+    const left = sending.ends ? Math.max(0, sending.ends - S.now) : sending.seconds;
+    if (sending.ends) {
+      progress.max = sending.seconds;
+      progress.value = clamp(sending.seconds - left, 0, sending.seconds);
+    }
+    guidance = join(`Sending ${sending.mode} on ${sending.label}`, on ? `${sstvDuration(left)} left` : "tuning and checking the radio",
+      "Stop sending or Halt Tx unkeys at once");
+  } else if (!send.ready) guidance = send.reason;
+  else if (!chosen) guidance = "Choose a frequency above.";
+  else {
+    const m = sstvTxMode();
+    guidance = join(m ? `${m.name} keeps the transmitter on for ${sstvDuration(m.seconds)}` : "",
+      chosen.sideband === "LSB" ? `sent as LSB from the USB dial at ${sstvMHz(chosen.dialHz)}` : "",
+      d.session ? "listening pauses while sending" : "");
+  }
+  setText($("sstvTxGuidance"), guidance);
+}
+
+async function sendSstv() {
+  const d = sstvData, m = sstvTxMode(), p = (d?.presets || []).find((x) => x.id === $("sstvPreset").value);
+  if (!d?.send?.ready || !m || !p || sstvPending) return;
+  composeSstv();
+  const preview = h("img", { class: "sstv-sheet-preview", src: $("sstvTxCanvas").toDataURL("image/png"), alt: "Picture to send" });
+  const content = h("div", {}, preview,
+    h("div", { class: "s-text", text: `The radio transmits continuously for ${sstvDuration(m.seconds)} at its current power. SSTV keeps the transmitter on the whole time: turn the power down if the radio or amplifier isn't rated for that.` }),
+    h("div", { class: "s-text", text: "Listen first and make sure the frequency is clear. Identify with your call sign, on the picture or as your licence requires." }));
+  const ok = await sheet({ title: `Send ${m.name} on ${p.label}?`, content, actions: [{ label: "Send", value: "send", cls: "primary" }] });
+  if (ok !== "send" || !sstvData?.send?.ready) return;
+  const blob = await new Promise((resolve) => $("sstvTxCanvas").toBlob(resolve, "image/png"));
+  if (!blob) { toast("The picture couldn't be prepared.", false); return; }
+  let res;
+  try {
+    const r = await fetch("/api/sstv-picture?mode=" + encodeURIComponent(m.id), { method: "POST", headers: { "Content-Type": "image/png" }, body: blob });
+    res = await r.json();
+  } catch {
+    res = { ok: false, message: "The picture couldn't be sent to QSO Studio." };
+  }
+  if (!res.ok) { toast(res.message, false); return; }
+  await changeSstv("sstvSend", JSON.stringify({ preset: p.id, mode: m.id, picture: Number(res.message) }));
+}
+
 $("sstvListen").addEventListener("click", () => changeSstv("sstvStart", $("sstvPreset").value));
 $("sstvPreset").addEventListener("change", () => {
   if (sstvData?.session) changeSstv("sstvStart", $("sstvPreset").value);
@@ -5689,6 +5871,19 @@ $("sstvPreset").addEventListener("change", () => {
 });
 $("sstvStop").addEventListener("click", () => changeSstv("sstvStop"));
 $("sstvOpenFolder").addEventListener("click", () => act("sstvReveal"));
+$("sstvTxChoose").addEventListener("click", () => $("sstvTxFile").click());
+$("sstvTxFile").addEventListener("change", () => {
+  const file = $("sstvTxFile").files?.[0];
+  $("sstvTxFile").value = "";
+  if (file) useSstvFile(file);
+});
+$("sstvTxCard").addEventListener("click", () => { sstvTxSource = null; composeSstv(); });
+$("sstvTxMode").addEventListener("change", () => { setPref("sstvTxMode", $("sstvTxMode").value); composeSstv(); renderSstv(); });
+$("sstvTxText").addEventListener("input", () => { setPref("sstvTxText", $("sstvTxText").value); composeSstv(); });
+$("sstvTxCall").addEventListener("change", composeSstv);
+$("sstvTxSend").addEventListener("click", sendSstv);
+$("sstvTxStop").addEventListener("click", () => changeSstv("sstvStop"));
+$("sstvTxText").value = pref("sstvTxText", "");
 
 // ---------------------------------------------------------------- offline reference atlas
 

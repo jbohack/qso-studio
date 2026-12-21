@@ -385,6 +385,10 @@ pub struct Inner {
     pub(crate) sstv: Option<crate::sstv::Session>,
     pub(crate) sstv_monitor: Arc<Mutex<crate::sstv::Monitor>>,
     pub(crate) sstv_version: u64,
+    pub(crate) sstv_tx: Option<crate::sstv_tx::Sending>,
+    pub(crate) sstv_outgoing: Option<crate::sstv_tx::Outgoing>,
+    pub(crate) sstv_picture_id: u64,
+    pub(crate) sstv_resume: Option<(&'static crate::sstv::Preset, u64, Instant)>,
     pub(crate) external_rx: Option<crate::external_rx::ExternalRx>,
     diagnostics: Diagnostics,
     pub s: Settings,
@@ -544,6 +548,10 @@ impl Inner {
             sstv: None,
             sstv_monitor: crate::sstv::Monitor::new(&data),
             sstv_version: 0,
+            sstv_tx: None,
+            sstv_outgoing: None,
+            sstv_picture_id: 0,
+            sstv_resume: None,
             external_rx: None,
             diagnostics,
             radio: Arc::new(radio),
@@ -1160,6 +1168,7 @@ impl Inner {
             self.save_station_settings();
         }
         self.wspr_decoder = None;
+        self.sstv_send_cancel("SSTV transmission stopped: QSO Studio is shutting down.");
         self.sstv_finish("SSTV monitor stopped: QSO Studio is shutting down.");
         self.scout_stop("Station shut down before the return was verified.", false);
         let closed = self.radio.disconnect_with_completion();
@@ -1178,7 +1187,7 @@ impl Inner {
     }
 
     pub(crate) fn receiver_busy(&self) -> bool {
-        self.beacon.is_some() || self.super_hound.is_some() || self.running || self.engine.running() || self.engine.target().is_some() || self.engine.plan().is_some()
+        self.beacon.is_some() || self.sstv_tx.is_some() || self.super_hound.is_some() || self.running || self.engine.running() || self.engine.target().is_some() || self.engine.plan().is_some()
             || self.tx_queued() || self.tx.is_playing() || self.radio.transmitting() || self.tuning || self.tuner_busy()
             || self.tuner_requested_at.is_some() || self.swr_alert.is_some() || self.wsjtx_running
     }
@@ -1672,6 +1681,7 @@ impl Inner {
         if self.woke_from_sleep {
             self.beacon_stop();
             self.wspr_stop();
+            self.sstv_send_cancel("SSTV transmission stopped: the computer was asleep.");
             self.sstv_finish("SSTV monitor stopped: the computer was asleep.");
             self.invalidate_receive();
         }
@@ -1700,6 +1710,7 @@ impl Inner {
         self.scout_tick(now);
         self.wspr_tick(now);
         self.sstv_tick();
+        self.sstv_send_tick(now);
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;
@@ -4538,6 +4549,7 @@ impl Station {
                         return;
                     }
                     me.wspr_stop();
+                    me.sstv_send_cancel("SSTV transmission stopped: the computer is going to sleep.");
                     me.sstv_finish("SSTV monitor stopped: the computer is going to sleep.");
                     if me.beacon.is_some() || me.running || me.tuning || me.radio.transmitting() || me.tx_queued() {
                         me.halt_tx();
@@ -4981,6 +4993,7 @@ mod tests {
         exercise_scout(&api);
         exercise_retired_ft2_controls(&api);
         exercise_sstv(&api);
+        exercise_sstv_send(&api);
         exercise_goals(&api, &jobs_rx);
         exercise_awards(&api, &jobs_rx);
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
@@ -5283,6 +5296,108 @@ mod tests {
         if station.radio.dial_hz() != dial {
             station.radio.set_dial(dial);
         }
+    }
+
+    fn exercise_sstv_send(api: &crate::api::Api) {
+        use crate::web::Handler;
+        use qso_sstv::{test_card, Mode, Picture};
+        let (dial, call) = {
+            let station = api.inner.lock().unwrap();
+            (station.radio.dial_hz(), station.s.my_call.clone())
+        };
+        assert!(api.perform("set", Some("myCall=K1ABC"), true).ok);
+        let mode = Mode::Robot36;
+        let card = Picture { mode, width: 320, height: 240, rgb: test_card(mode), rows: 240, complete: true, offset_hz: 0.0, slant_ppm: 0.0 };
+        let png = card.png();
+        let query = |mode: &str| HashMap::from([("mode".to_string(), mode.to_string())]);
+        assert!(!api.sstv_picture(&query("MartinM1"), &png).ok, "the picture must be the mode's size");
+        assert!(!api.sstv_picture(&query("Robot36"), b"not a png").ok);
+        let uploaded = api.sstv_picture(&query("Robot36"), &png);
+        assert!(uploaded.ok, "{}", uploaded.message);
+        let request = |preset: &str, picture: &str| serde_json::json!({"preset": preset, "mode": "Robot36", "picture": picture.parse::<u64>().unwrap()}).to_string();
+        let send = request("20m", &uploaded.message);
+        assert!(!api.perform("sstvSend", Some(&send), false).ok, "only from the station computer");
+        assert!(!api.perform("sstvSend", Some(&request("20m", "999")), true).ok, "a picture not confirmed");
+        assert!(!api.perform("sstvSend", Some(&request("nope", &uploaded.message)), true).ok);
+        // Lower sideband mirrors the VIS code's 1100 Hz to 2400 Hz.
+        assert!(api.perform("set", Some("txMaxHz=2350"), true).ok);
+        assert!(!api.perform("sstvSend", Some(&request("40m", &uploaded.message)), true).ok);
+        assert!(api.perform("set", Some("txMaxHz=2600"), true).ok);
+        let tick = |shorten: bool| {
+            let mut station = api.inner.lock().unwrap();
+            if shorten {
+                station.sstv_send_shorten();
+            }
+            station.tick();
+            (station.sstv_sending(), station.radio.transmitting(), station.radio.dial_hz())
+        };
+        let wait = |what: &str, until: &dyn Fn((bool, bool, u64)) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let state = tick(false);
+                if until(state) {
+                    return state;
+                }
+                assert!(Instant::now() < deadline, "{what}: {state:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+
+        // Listening first: the monitor pauses for the transmission, which keys on the dial.
+        assert!(api.perform("sstvStart", Some("20m"), true).ok);
+        tick(false);
+        let sent = api.perform("sstvSend", Some(&send), true);
+        assert!(sent.ok, "{}", sent.message);
+        {
+            let station = api.inner.lock().unwrap();
+            assert!(station.sstv.is_none() && station.sstv_sending() && station.rx_locked() && !station.can_start());
+        }
+        for cmd in ["start", "callCQ", "tune", "band", "sstvStart", "wsprStart", "beaconStart"] {
+            assert!(!api.perform(cmd, Some("20m"), true).ok, "{cmd}");
+        }
+        assert!(!api.perform("sstvSend", Some(&send), true).ok, "one at a time");
+        let (_, _, keyed_on) = wait("keyed", &|(_, transmitting, _)| transmitting);
+        assert_eq!(keyed_on, 14_230_000);
+        let state: serde_json::Value = serde_json::from_slice(&api.api("state", &HashMap::new(), true).unwrap()).unwrap();
+        assert_eq!(state["sstv"]["sending"]["phase"], "transmitting");
+        // Halt Tx unkeys at once and returns the radio to where the monitor started.
+        assert!(api.perform("halt", None, false).ok);
+        let (sending, transmitting, back) = tick(false);
+        assert!(!sending);
+        wait("unkeyed", &|(_, transmitting, _)| !transmitting);
+        assert!(!transmitting || back == dial || back == 14_230_000);
+        assert_eq!(api.inner.lock().unwrap().radio.dial_hz(), dial);
+
+        // Privacy mode stops a transmission too.
+        assert!(api.perform("sstvSend", Some(&send), true).ok);
+        wait("keyed", &|(_, transmitting, _)| transmitting);
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(!tick(false).0);
+        let (_, _, left_on) = wait("unkeyed", &|(_, transmitting, _)| !transmitting);
+        assert_eq!(left_on, 14_230_000, "a send without the monitor leaves the radio on the SSTV frequency");
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        api.inner.lock().unwrap().radio.set_dial(dial);
+
+        // A whole transmission: saved as sent, then listening again.
+        let sent_before = sent_pictures(api);
+        assert!(api.perform("sstvStart", Some("20m"), true).ok);
+        tick(false);
+        assert!(api.perform("sstvSend", Some(&send), true).ok);
+        tick(true);
+        wait("sent", &|(sending, transmitting, _)| !sending && !transmitting);
+        wait("listening again", &|_| api.inner.lock().unwrap().sstv.is_some());
+        assert_eq!(sent_pictures(api), sent_before + 1);
+        assert!(api.perform("sstvStop", None, false).ok);
+        assert_eq!(tick(false).2, dial, "back where the monitor first started");
+        let mut station = api.inner.lock().unwrap();
+        station.s.my_call = call;
+        station.settings_dirty = true;
+    }
+
+    fn sent_pictures(api: &crate::api::Api) -> usize {
+        use crate::web::Handler;
+        let sstv: serde_json::Value = serde_json::from_slice(&api.api("sstv", &HashMap::new(), true).unwrap()).unwrap();
+        sstv["pictures"].as_array().unwrap().iter().filter(|p| p["sent"] == true).count()
     }
 
     fn exercise_retired_ft2_controls(api: &crate::api::Api) {

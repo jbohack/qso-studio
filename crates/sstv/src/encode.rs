@@ -1,4 +1,4 @@
-//! A phase-continuous SSTV transmitter, for tests and for the simulated station.
+//! A phase-continuous SSTV encoder: the transmitter's audio, and the tests' and simulated station's signals.
 
 use crate::mode::{rgb_to_yuv, Mode, Plane, What, BLACK_HZ, SYNC_HZ, WHITE_HZ};
 

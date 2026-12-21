@@ -204,6 +204,9 @@ pub type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// The default for `max_seconds`, the longest the transmitter stays keyed.
 pub const DEFAULT_MAX_SECONDS: f64 = 16.0;
+/// The longest an SSTV picture may keep the transmitter keyed: PD290, the longest mode, takes
+/// 290.2 s with its VIS code, plus the relay lead and the tail.
+pub const MAX_IMAGE_SECONDS: f64 = 300.0;
 
 pub struct Radio {
     inner: Arc<Inner>,
@@ -1088,12 +1091,29 @@ impl Radio {
     pub fn scheduled_beacon_key(
         self: &Arc<Self>, dial: u64, max_seconds: f64, ticket: u64,
     ) -> impl FnOnce() -> bool + Send + 'static {
-        let radio = self.clone();
-        let expected = (self.connection_generation(), self.tx_generation());
         // WSPR-2 occupies 110.6 seconds, plus the relay lead and the tail.
         // This independent ceiling also covers a lost station or timing task.
-        let bounded_seconds = max_seconds.min(113.0);
+        self.supervised_key(dial, max_seconds.min(113.0), ticket)
+    }
+
+    /// An SSTV picture: keyed like a WSPR frame (a fresh simplex readback first, the dial confirmed
+    /// throughout and the station's heartbeat every 2 s), for as long as the picture lasts.
+    pub fn scheduled_image_key(
+        self: &Arc<Self>, dial: u64, max_seconds: f64, ticket: u64,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        self.supervised_key(dial, max_seconds.min(MAX_IMAGE_SECONDS), ticket)
+    }
+
+    fn supervised_key(self: &Arc<Self>, dial: u64, bounded_seconds: f64, ticket: u64) -> impl FnOnce() -> bool + Send + 'static {
+        let radio = self.clone();
+        let expected = (self.connection_generation(), self.tx_generation());
         move || radio.key_line_checked(true, bounded_seconds, 0, Some(expected), Some(ticket), Some(KeyGuard::Beacon(dial)))
+    }
+
+    /// When the transmitter's hard keying limit runs out.
+    #[cfg(test)]
+    pub(crate) fn key_deadline(&self) -> Option<Instant> {
+        self.inner.io().line_deadline
     }
 
     /// A live station must confirm the same dial throughout a WSPR frame.

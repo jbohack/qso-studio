@@ -42,6 +42,11 @@ pub trait Handler: Send + Sync + 'static {
         None
     }
 
+    /// POST /api/sstv-picture from this computer's page: a PNG to send by SSTV.
+    fn sstv_picture(&self, _query: &HashMap<String, String>, _png: &[u8]) -> ActionResult {
+        ActionResult::fail("Not available")
+    }
+
     /// JSON for GET /api/<name>; None: not found.
     fn api(&self, name: &str, query: &HashMap<String, String>, local: bool) -> Option<Vec<u8>>;
     /// Runs a control action.
@@ -458,6 +463,7 @@ impl WebServer {
     }
 
     fn connection_by(&self, mut s: TcpStream, deadline: Instant) {
+        let local = s.peer_addr().is_ok_and(|peer| peer.ip().is_loopback());
         // Never hold a connection open: each read waits 10 s at most, and the whole request must
         // be in by the deadline (a byte every few seconds would otherwise keep it forever).
         let _ = s.set_nodelay(true);
@@ -471,7 +477,11 @@ impl WebServer {
             if head.is_none() {
                 let from = scanned.saturating_sub(3);
                 if let Some(end) = find(&buf[from..], b"\r\n\r\n").map(|i| from + i) {
-                    let (r, length) = read_head(&buf[..end]);
+                    let (mut r, length) = read_head(&buf[..end]);
+                    // Only this computer may send a picture larger than other requests.
+                    if !local && length > BODY_LIMIT {
+                        r.too_large = true;
+                    }
                     head = Some((r, end + 4, length));
                 }
                 scanned = buf.len();
@@ -483,7 +493,8 @@ impl WebServer {
                 head = Some((r, start, length));
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            if buf.len() > 32_768 || left.is_zero() || s.set_read_timeout(Some(left.min(Duration::from_secs(10)))).is_err() {
+            let most = head.as_ref().map_or(0, |(_, start, length)| start + length).max(32_768);
+            if buf.len() > most || left.is_zero() || s.set_read_timeout(Some(left.min(Duration::from_secs(10)))).is_err() {
                 return;
             }
             match s.read(&mut chunk) {
@@ -541,6 +552,16 @@ impl WebServer {
             } else {
                 self.send(s, "503 Service Unavailable", "text/plain", b"Support report unavailable\n", false, "no-store", None);
             }
+        } else if m == "POST" && r.path == PICTURE_PATH {
+            let res = if !local {
+                ActionResult::fail("Send pictures from the station computer.")
+            } else if !from_own_upload(r) {
+                ActionResult::fail("Not from this page")
+            } else {
+                self.handler.sstv_picture(&r.query, &r.body)
+            };
+            let out = serde_json::json!({"ok": res.ok, "message": res.message}).to_string();
+            self.send(s, if res.ok { "200 OK" } else { "403 Forbidden" }, "application/json", out.as_bytes(), false, "no-store", None);
         } else if m == "GET" && r.path == "/api/sstv-image" {
             match self.handler.sstv_image(&r.query, local) {
                 Some((png, true)) => self.send(s, "200 OK", "image/png", &png, false, "no-store", None),
@@ -617,7 +638,7 @@ fn write_by(s: &mut TcpStream, mut data: &[u8], deadline: Instant) -> std::io::R
     s.flush()
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Request {
     pub method: String,
     pub path: String,
@@ -635,6 +656,13 @@ fn unescape(s: &str) -> String {
     let plus = s.replace('+', " ");
     percent_encoding::percent_decode_str(&plus).decode_utf8_lossy().into_owned()
 }
+
+/// The most a request body may hold, but a picture to send.
+const BODY_LIMIT: usize = 16_384;
+/// Where the page sends a picture for SSTV, and the most it may hold (a PNG of the largest mode,
+/// 800 × 616, is well under this).
+const PICTURE_PATH: &str = "/api/sstv-picture";
+const PICTURE_LIMIT: usize = 4 << 20;
 
 /// The answer to a body over 16 kB. Actions answer in JSON like every other action reply, so
 /// the page can show the message (a large certificate file, for instance).
@@ -691,7 +719,8 @@ fn read_head(head: &[u8]) -> (Request, usize) {
     }
     r.method = method;
     r.path = path;
-    if length > 16_384 {
+    let limit = if r.method == "POST" && r.path == PICTURE_PATH { PICTURE_LIMIT } else { BODY_LIMIT };
+    if length as u64 > limit as u64 {
         r.too_large = true;
         return (r, 0);
     }
@@ -718,6 +747,10 @@ fn from_own_page(r: &Request) -> bool {
     if ct.split(';').next().map(str::trim) != Some("application/json") {
         return false;
     }
+    same_origin(r)
+}
+
+fn same_origin(r: &Request) -> bool {
     if let Some(site) = r.headers.get("sec-fetch-site").map(|s| s.to_ascii_lowercase()) {
         if site != "same-origin" && site != "none" {
             return false;
@@ -726,6 +759,13 @@ fn from_own_page(r: &Request) -> bool {
     let Some(origin) = r.headers.get("origin").filter(|o| !o.is_empty()) else { return true };
     let host = r.headers.get("host").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     origin.to_ascii_lowercase() == format!("http://{host}")
+}
+
+/// A picture from this page: PNG (another site's page would need CORS to send that type), and
+/// if the browser names the page it came from, it's this server's own.
+fn from_own_upload(r: &Request) -> bool {
+    let ct = r.headers.get("content-type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    ct.split(';').next().map(str::trim) == Some("image/png") && same_origin(r)
 }
 
 fn support_report_allowed(r: &Request, peer: Option<SocketAddr>) -> bool {
@@ -818,6 +858,29 @@ pub fn addresses() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_picture_to_send_may_be_larger_than_16_kb() {
+        let head = |method: &str, path: &str, len: usize| format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: image/png\r\nContent-Length: {len}\r\n\r\n");
+        // A picture's body is awaited; anything else that large is refused at once.
+        assert!(parse(head("POST", PICTURE_PATH, 1 << 20).as_bytes()).is_none());
+        for (method, path, len) in [("POST", "/api/action", 1 << 20), ("GET", PICTURE_PATH, 1 << 20), ("POST", PICTURE_PATH, PICTURE_LIMIT + 1)] {
+            assert!(parse(head(method, path, len).as_bytes()).unwrap().too_large, "{method} {path} {len}");
+        }
+        let body = vec![7u8; 100_000];
+        let mut raw = head("POST", PICTURE_PATH, body.len()).into_bytes();
+        raw.extend(&body);
+        let req = parse(&raw).unwrap();
+        assert!(!req.too_large && req.body == body);
+        assert!(from_own_upload(&req));
+        let mut json = req.clone();
+        json.headers.insert("content-type".into(), "application/json".into());
+        assert!(!from_own_upload(&json), "only PNG, which a cross-site form can't send without CORS");
+        let mut cross = req;
+        cross.headers.insert("origin".into(), "http://example.com".into());
+        assert!(!from_own_upload(&cross));
+    }
 
     #[test]
     fn oversized_actions_get_a_json_answer() {

@@ -30,14 +30,16 @@ const PREVIEW_EVERY: Duration = Duration::from_millis(1500);
 const MOVE_LIMIT: Duration = Duration::from_secs(12);
 /// How long the operator has to set the dial by hand when CAT can't.
 const MANUAL_LIMIT: Duration = Duration::from_secs(90);
+/// How long to keep trying to listen again after sending.
+const RESUME_LIMIT: Duration = Duration::from_secs(10);
 /// How long the dial may read wrong before listening stops.
 const DIAL_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) struct Preset {
-    id: &'static str,
-    band: &'static str,
-    hz: u64,
-    lsb: bool,
+    pub(crate) id: &'static str,
+    pub(crate) band: &'static str,
+    pub(crate) hz: u64,
+    pub(crate) lsb: bool,
     note: &'static str,
 }
 
@@ -54,12 +56,12 @@ const PRESETS: &[Preset] = &[
 ];
 
 impl Preset {
-    fn find(id: &str) -> Option<&'static Preset> {
+    pub(crate) fn find(id: &str) -> Option<&'static Preset> {
         PRESETS.iter().find(|p| p.id == id)
     }
 
     /// The radio's (USB) dial.
-    fn dial(&self) -> u64 {
+    pub(crate) fn dial(&self) -> u64 {
         if self.lsb {
             self.hz - MIRROR_HZ as u64
         } else {
@@ -67,7 +69,7 @@ impl Preset {
         }
     }
 
-    fn sideband(&self) -> &'static str {
+    pub(crate) fn sideband(&self) -> &'static str {
         if self.lsb {
             "LSB"
         } else {
@@ -75,7 +77,7 @@ impl Preset {
         }
     }
 
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         format!("{} · {:.3} MHz {}", self.band, self.hz as f64 / 1e6, self.sideband())
     }
 
@@ -95,12 +97,15 @@ pub(crate) struct Saved {
     hz: u64,
     mode: Mode,
     complete: bool,
+    /// A picture QSO Studio sent, kept as a record.
+    sent: bool,
 }
 
 impl Saved {
-    fn file_name(utc: i64, hz: u64, mode: Mode, complete: bool) -> String {
+    fn file_name(utc: i64, hz: u64, mode: Mode, complete: bool, sent: bool) -> String {
         let stamp = chrono::DateTime::from_timestamp(utc, 0).unwrap_or_default().format("%Y%m%d-%H%M%SZ");
-        format!("{stamp}_{hz}_{}{}.png", mode.slug(), if complete { "" } else { "_partial" })
+        let tag = if sent { "_sent" } else if complete { "" } else { "_partial" };
+        format!("{stamp}_{hz}_{}{tag}.png", mode.slug())
     }
 
     /// Only names QSO Studio writes: anything else in the folder is left alone.
@@ -110,17 +115,18 @@ impl Saved {
         let stamp = parts.next()?;
         let hz = parts.next()?.parse::<u64>().ok().filter(|hz| (1_000_000..=500_000_000).contains(hz))?;
         let mode = Mode::from_slug(parts.next()?)?;
-        let complete = match parts.next() {
-            None => true,
-            Some("partial") => false,
+        let (complete, sent) = match parts.next() {
+            None => (true, false),
+            Some("partial") => (false, false),
+            Some("sent") => (true, true),
             Some(_) => return None,
         };
         if parts.next().is_some() {
             return None;
         }
         let utc = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%SZ").ok()?.and_utc().timestamp();
-        let saved = Saved { name: name.to_owned(), utc, hz, mode, complete };
-        (Saved::file_name(utc, hz, mode, complete) == name).then_some(saved)
+        let saved = Saved { name: name.to_owned(), utc, hz, mode, complete, sent };
+        (Saved::file_name(utc, hz, mode, complete, sent) == name).then_some(saved)
     }
 
     fn json(&self) -> Value {
@@ -129,7 +135,7 @@ impl Saved {
             "name": self.name, "utc": self.utc, "hz": self.hz, "band": band,
             "sideband": if self.hz < 10_000_000 { "LSB" } else { "USB" },
             "mode": self.mode.name(), "width": self.mode.width(), "height": self.mode.height(),
-            "complete": self.complete,
+            "complete": self.complete, "sent": self.sent,
         })
     }
 }
@@ -200,8 +206,17 @@ impl Monitor {
     }
 
     fn save(&mut self, picture: &Picture, png: &[u8], utc: i64, hz: u64) {
+        self.store(Saved::file_name(utc, hz, picture.mode, picture.complete, false), png, true);
+    }
+
+    /// Keeps a record of a picture sent.
+    pub(crate) fn save_sent(&mut self, mode: Mode, rgb: &[u8], utc: i64, hz: u64) {
+        let picture = Picture { mode, width: mode.width(), height: mode.height(), rgb: rgb.to_vec(), rows: mode.height(), complete: true, offset_hz: 0.0, slant_ppm: 0.0 };
+        self.store(Saved::file_name(utc, hz, mode, true, true), &picture.png(), false);
+    }
+
+    fn store(&mut self, name: String, png: &[u8], heard: bool) {
         self.load();
-        let name = Saved::file_name(utc, hz, picture.mode, picture.complete);
         let written = std::fs::create_dir_all(&self.dir).and_then(|()| write_new(&self.dir.join(&name), png));
         match written {
             Ok(()) => {
@@ -210,7 +225,7 @@ impl Monitor {
                     self.pictures.insert(0, saved);
                 }
                 self.prune();
-                self.heard += 1;
+                self.heard += heard as usize;
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("Couldn't save the picture: {e}")),
@@ -247,7 +262,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
-fn lock(m: &Mutex<Monitor>) -> MutexGuard<'_, Monitor> {
+pub(crate) fn lock(m: &Mutex<Monitor>) -> MutexGuard<'_, Monitor> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -294,17 +309,25 @@ impl Drop for Session {
 impl Inner {
     /// A receive-only session (WSPR or SSTV) has the radio: QSO controls are paused.
     pub(crate) fn rx_locked(&self) -> bool {
-        self.wspr_locked() || self.sstv.is_some()
+        self.wspr_locked() || self.sstv.is_some() || self.sstv_sending()
     }
 
     pub(crate) fn sstv_blocks(&self, action: &str, value: Option<&str>) -> bool {
-        self.sstv.is_some()
+        (self.sstv.is_some() || self.sstv_sending())
             && !matches!(
                 action,
                 "halt" | "stop" | "disconnect" | "dismissNotice" | "dismissSwr" | "sstvStart" | "sstvStop" | "sstvDelete"
-                    | "sstvReveal"
+                    | "sstvReveal" | "sstvSend"
             )
             && !(action == "set" && value == Some("privacyMode=1"))
+    }
+
+    pub(crate) fn sstv_block_reason(&self) -> &'static str {
+        if self.sstv_sending() {
+            "Stop sending the SSTV picture before changing station controls."
+        } else {
+            "Stop the SSTV monitor before changing station controls."
+        }
     }
 
     /// Why SSTV can't start now, or the dial reading it would start from.
@@ -401,23 +424,62 @@ impl Inner {
         ActionResult::ok()
     }
 
+    /// Stops listening and sending.
     pub(crate) fn sstv_stop(&mut self) {
+        self.sstv_resume = None;
+        self.sstv_send_cancel("SSTV transmission stopped.");
         self.sstv_finish("SSTV monitor stopped.");
     }
 
     pub(crate) fn sstv_finish(&mut self, reason: &str) {
-        let Some(mut session) = self.sstv.take() else { return };
-        session.stop_worker();
-        let target = session.preset.dial();
-        self.radio.end_receive_only();
+        let Some((preset, from_hz)) = self.sstv_release() else { return };
+        let target = preset.dial();
         // Back to where the radio was, if it's still where SSTV put it.
-        if session.from_hz != target && self.radio_connected() && self.radio.dial_hz() == target {
-            self.radio.set_dial(session.from_hz);
+        if from_hz != target && self.radio_connected() && self.radio.dial_hz() == target {
+            self.radio.set_dial(from_hz);
         }
+        self.log(reason);
+    }
+
+    /// Ends listening and gives the radio back, leaving the dial where it is. Returns where the
+    /// monitor was listening and the dial it started from.
+    pub(crate) fn sstv_release(&mut self) -> Option<(&'static Preset, u64)> {
+        let mut session = self.sstv.take()?;
+        session.stop_worker();
+        self.radio.end_receive_only();
         lock(&self.sstv_monitor).arriving = None;
         self.sstv_version = self.sstv_version.wrapping_add(1);
         self.reset_listening();
-        self.log(reason);
+        Some((session.preset, session.from_hz))
+    }
+
+    /// Listening again after sending, returning in the end to the dial before either. The radio
+    /// may need a moment after key-up to report its dial: tried again for a few seconds.
+    pub(crate) fn sstv_resume(&mut self, preset: &'static Preset, from_hz: u64) {
+        self.sstv_resume = Some((preset, from_hz, Instant::now() + RESUME_LIMIT));
+        self.sstv_try_resume();
+    }
+
+    fn sstv_try_resume(&mut self) {
+        let Some((preset, from_hz, until)) = self.sstv_resume else { return };
+        if self.sstv.is_some() || self.sstv_sending() {
+            self.sstv_resume = None;
+            return;
+        }
+        if self.sstv_issue().is_err() && Instant::now() < until && self.radio_connected() && !self.s.privacy_mode {
+            return;
+        }
+        self.sstv_resume = None;
+        let started = self.sstv_start(Some(preset.id));
+        match self.sstv.as_mut() {
+            Some(session) if started.ok => session.from_hz = from_hz,
+            _ => {
+                self.log(format!("SSTV monitor didn't resume after sending: {}", started.message));
+                if self.radio_connected() && self.radio.dial_hz() == preset.dial() && from_hz != preset.dial() {
+                    self.radio.set_dial(from_hz);
+                }
+            }
+        }
     }
 
     pub(crate) fn sstv_delete(&mut self, value: Option<&str>) -> ActionResult {
@@ -457,6 +519,7 @@ impl Inner {
     }
 
     pub(crate) fn sstv_tick(&mut self) {
+        self.sstv_try_resume();
         let Some(session) = self.sstv.as_ref() else { return };
         let reason = if self.shutting_down {
             Some("SSTV monitor stopped: QSO Studio is shutting down.")
@@ -520,13 +583,17 @@ impl Inner {
         }
     }
 
+    /// For the page's state: listening or sending (QSO controls are paused for either).
     pub(crate) fn sstv_state(&self) -> Value {
-        let Some(session) = self.sstv.as_ref() else { return Value::Null };
+        let sending = self.sstv_send_state();
+        let Some(session) = self.sstv.as_ref() else {
+            return if sending.is_null() { Value::Null } else { json!({"phase": "sending", "sending": sending}) };
+        };
         let receiving = lock(&self.sstv_monitor).arriving.as_ref().map(|a| a.mode.name());
         json!({
             "phase": match session.phase { Phase::Moving => "moving", Phase::TuneByHand => "tuneByHand", Phase::Listening => "listening" },
             "preset": session.preset.id, "label": session.preset.label(), "dialHz": session.preset.dial(),
-            "receiving": receiving,
+            "receiving": receiving, "sending": sending,
         })
     }
 
@@ -558,6 +625,17 @@ impl Inner {
             })),
             "arriving": arriving,
             "pictures": m.pictures.iter().take(LIST).map(Saved::json).collect::<Vec<_>>(),
+            "send": local.then(|| {
+                // Listening is no obstacle: the monitor pauses for the transmission.
+                let reason = if self.sstv_sending() { None } else { self.sstv_send_issue() };
+                json!({
+                    "ready": reason.is_none(), "reason": reason.unwrap_or_default(), "sending": self.sstv_send_state(),
+                    "call": self.s.my_call, "grid": self.s.operating_grid(), "txMaxHz": self.s.tx_max_hz,
+                    "modes": Mode::all().iter().map(|m| json!({
+                        "id": m.slug(), "name": m.name(), "width": m.width(), "height": m.height(), "seconds": qso_sstv::seconds(*m),
+                    })).collect::<Vec<_>>(),
+                })
+            }),
             "total": m.pictures.len(),
             "folder": local.then(|| m.dir.display().to_string()),
             "error": m.error,
@@ -780,12 +858,15 @@ mod tests {
 
     #[test]
     fn only_our_own_file_names_are_listed() {
-        let name = Saved::file_name(1_766_000_000, 14_230_000, Mode::MartinM1, true);
+        let name = Saved::file_name(1_766_000_000, 14_230_000, Mode::MartinM1, true, false);
         assert_eq!(name, "20251217-193320Z_14230000_MartinM1.png");
         let saved = Saved::parse(&name).unwrap();
         assert_eq!((saved.utc, saved.hz, saved.mode, saved.complete), (1_766_000_000, 14_230_000, Mode::MartinM1, true));
-        let partial = Saved::file_name(1_766_000_000, 7_171_000, Mode::Pd120, false);
+        let partial = Saved::file_name(1_766_000_000, 7_171_000, Mode::Pd120, false, false);
         assert!(!Saved::parse(&partial).unwrap().complete);
+        let sent = Saved::file_name(1_766_000_000, 7_171_000, Mode::Pd120, true, true);
+        assert!(sent.ends_with("_PD120_sent.png"));
+        assert!(Saved::parse(&sent).unwrap().sent);
         for bad in ["../x.png", "20251217-193320Z_14230000_MartinM1.jpg", "20251217-193320Z_14230000_Nope.png",
             "20251217-193320Z_14230000_MartinM1_extra.png", "2025-12-17_14230000_MartinM1.png", "x/20251217-193320Z_14230000_MartinM1.png"] {
             assert!(Saved::parse(bad).is_none(), "{bad}");

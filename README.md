@@ -80,7 +80,7 @@ device uses QSO Studio's synthesized chimes.
 | **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. |
 | **Decoding** | Select Native, WSJT-X, JTDX CE or Hybrid for FT8 and FT4. FT2 uses Native. |
 | **Experimental modes** | [FT2](#ft2-operating), [Super Hound](#super-hound) and [WSPR monitoring and beacon](#wspr) use native codecs. |
-| **SSTV monitor** | [Receive slow-scan TV pictures](#sstv-monitor) on the SSTV calling frequencies and keep a gallery of them. |
+| **SSTV** | [Receive and send slow-scan TV pictures](#sstv) on the SSTV calling frequencies, with a gallery of both. |
 | **Radio control** | Use native CAT drivers or Hamlib, with transmit watchdogs and high-SWR protection on radios that report SWR. |
 | **Logging** | Save contacts in ADIF, play an optional sound when logged and queue LoTW uploads while offline. |
 | **PSK Reporter** | See where you're heard and compare signal reports in both directions. |
@@ -453,10 +453,10 @@ selected percentage transmitting. The app listens between transmissions and stor
 those spots locally. **Stop beacon** or **Halt Tx** cancels pending and active frames.
 Supervise the whole session. It will not resume after a restart.
 
-### SSTV monitor
+### SSTV
 
-Open **SSTV** from the sidebar or **More** on a phone. The monitor receives pictures. It
-never transmits. Choose a frequency and **Start listening** on the station computer.
+Open **SSTV** from the sidebar or **More** on a phone. Choose a frequency and **Start
+listening** on the station computer to receive pictures, or send one from **Send a picture**.
 
 | Band | Frequency | Sideband |
 |---|---|---|
@@ -483,7 +483,33 @@ never transmits. Choose a frequency and **Start listening** on the station compu
 - **If the radio can't be tuned over CAT:** set the dial shown on the page by hand.
 
 Pictures are saved as PNG files in the `sstv` folder. The newest 500 are kept. Select a
-picture to see it full size, show it in its folder, or delete it.
+picture to see it full size, show it in its folder, reply with it, or delete it.
+
+#### Sending a picture
+
+1. Choose the frequency at the top of the page, a mode, and a picture: **Choose picture…**
+   (any picture file), **Call sign card** (your call and grid), or **Reply with this picture**
+   on one you received. The picture is cropped to fill the mode's frame.
+2. **Show my call sign on the picture** and **Message** put a caption along the bottom. What
+   the preview shows is exactly what's sent.
+3. **Send picture** asks you to confirm first. The radio is set to the frequency's dial in
+   data USB; for 80m and 40m the audio is mirrored so the signal goes out as LSB.
+
+SSTV keeps the transmitter on for the whole picture: from 37 s (Robot 36) to 4 min 50 s
+(PD290). **Turn the power down if the radio or amplifier isn't rated for that duty cycle.**
+Listen first, use only frequencies your licence allows, and identify as your licence
+requires; the caption is a convenient way to do it.
+
+Sending is supervised like a WSPR beacon frame. Before keying, the radio's dial is read
+back. While the picture is sent, the dial must keep reading back the same, and the station
+must keep confirming the transmission every 2 s, or the radio unkeys itself. The radio
+never stays keyed longer than 300 s. It needs CAT, RTS or DTR PTT (not VOX), and a radio
+QSO Studio can read the transmit state of. **Stop sending**, **Stop SSTV** and **Halt Tx**
+unkey at once, and so do high SWR, Privacy mode, a disconnect, a dial change or the
+computer sleeping. If the monitor was listening, it pauses for the transmission and then
+resumes. Sent pictures are kept in the gallery, marked **sent**. Sending is only possible
+from the station computer, and **Highest Tx audio** must be at least 2300 Hz (2400 Hz on
+80m and 40m).
 
 ### Keyboard shortcuts
 
@@ -507,7 +533,7 @@ picture to see it full size, show it in its folder, or delete it.
 | **Map** | Stations on the air and the grids you've worked |
 | **Propagation** | Space weather, personal paths, UTC listening history and receive-only Band Scout |
 | **[WSPR](#wspr)** | Monitor WSPR signals, review spots and manage beacon sessions |
-| **[SSTV](#sstv-monitor)** | Receive slow-scan TV pictures and browse those received |
+| **[SSTV](#sstv)** | Receive and send slow-scan TV pictures, and browse both |
 | **PSK Reporter** | Reception map, signal reports, distances and receivers by band and continent |
 | **Log** | Your log |
 | **Statistics** | Contact counts and other figures |
@@ -1016,7 +1042,7 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `confirmations-v1.json` | Applied LoTW receipts and per-station update information. Back up before restoring older data. |
 | `qrz-import-v1.json` | Last QRZ import date, hourly check preference and the latest counts |
 | `wspr-history-v1/` | Local WSPR spots by UTC hour, retained up to seven days. Close the app before removing these files. |
-| `sstv/` | Received SSTV pictures, named by UTC time, frequency and mode. The newest 500 are kept. |
+| `sstv/` | SSTV pictures received and sent, named by UTC time, frequency and mode. The newest 500 are kept. |
 | `history-v1/` | Optional daily listening aggregates. Manage retention and clearing in Settings. |
 | `scout-recovery-v1.json` | Original receiver settings for an interrupted survey. Resolve the recovery prompt before removing this file. |
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
