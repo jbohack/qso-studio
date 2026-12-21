@@ -3689,6 +3689,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "qso-sstv"
+version = "0.3.0"
+dependencies = [
+ "png",
+]
+
+[[package]]
 name = "qso-station"
 version = "0.3.0"
 dependencies = [
@@ -3704,6 +3711,7 @@ dependencies = [
  "qso-ftx",
  "qso-lotw",
  "qso-radio",
+ "qso-sstv",
  "serde",
  "serde_json",
  "socket2",

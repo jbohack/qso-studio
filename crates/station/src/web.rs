@@ -37,6 +37,11 @@ pub trait Handler: Send + Sync + 'static {
         None
     }
 
+    /// A PNG for GET /api/sstv-image, and whether it changes (a preview) or never does.
+    fn sstv_image(&self, _query: &HashMap<String, String>, _local: bool) -> Option<(Vec<u8>, bool)> {
+        None
+    }
+
     /// JSON for GET /api/<name>; None: not found.
     fn api(&self, name: &str, query: &HashMap<String, String>, local: bool) -> Option<Vec<u8>>;
     /// Runs a control action.
@@ -535,6 +540,12 @@ impl WebServer {
                 self.send(s, "200 OK", "application/json", &report, false, "no-store", None);
             } else {
                 self.send(s, "503 Service Unavailable", "text/plain", b"Support report unavailable\n", false, "no-store", None);
+            }
+        } else if m == "GET" && r.path == "/api/sstv-image" {
+            match self.handler.sstv_image(&r.query, local) {
+                Some((png, true)) => self.send(s, "200 OK", "image/png", &png, false, "no-store", None),
+                Some((png, false)) => self.send(s, "200 OK", "image/png", &png, false, "private, max-age=604800, immutable", None),
+                None => self.send(s, "404 Not Found", "text/plain", b"Not found\n", false, "no-store", None),
             }
         } else if m == "GET" && r.path.starts_with("/api/") && r.path != "/api/action" {
             let name = &r.path[5..];

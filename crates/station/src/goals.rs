@@ -400,6 +400,7 @@ impl Inner {
             .active()
             .is_some_and(|(g, p)| available(g, p, now) && !g.complete(p) && g.spec.in_scope(&self.band(), self.mode()))
             && !self.scout.locked()
+            && self.sstv.is_none()
             && !self.goals.saving_contact
             && !self.goals.busy
             && !self.s.privacy_mode

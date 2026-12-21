@@ -1,0 +1,239 @@
+use qso_sstv::{encode, encode_mapped, test_card, Decoder, Event, Mode, Picture, MIRROR_HZ, RATE};
+
+/// A repeatable noise source (xorshift, Box-Muller).
+struct Noise(u64);
+impl Noise {
+    fn uniform(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+    fn gauss(&mut self) -> f32 {
+        let (a, b) = (self.uniform().max(1e-12), self.uniform());
+        ((-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
+    }
+}
+
+/// Runs `audio`, with a second of quiet noise either side, through a decoder in 100 ms chunks.
+fn run(audio: &[f32], mirror: bool, noise_rms: f32) -> Vec<Event> {
+    let mut noise = Noise(0x5eed);
+    let pad = vec![0f32; RATE as usize];
+    let mut all: Vec<f32> = pad.iter().chain(audio).chain(&pad).copied().collect();
+    for x in &mut all {
+        *x += noise_rms.max(1e-4) * noise.gauss();
+    }
+    let mut d = Decoder::new(mirror);
+    let mut events = Vec::new();
+    for chunk in all.chunks(1200) {
+        events.extend(d.push(chunk));
+    }
+    events
+}
+
+fn finished(events: &[Event]) -> Vec<&Picture> {
+    events.iter().filter_map(|e| if let Event::Finished(p) = e { Some(p) } else { None }).collect()
+}
+
+/// Mean absolute difference per byte over rows that should have arrived, ignoring a margin at
+/// the left and right edges (filter settling), and the share of bytes more than 48 off.
+fn error(p: &Picture, want: &[u8], rows: usize) -> (f64, f64) {
+    let w = p.width;
+    let margin = w / 40;
+    let (mut sum, mut bad, mut n) = (0.0, 0.0, 0.0);
+    for y in 0..rows {
+        for x in margin..w - margin {
+            for c in 0..3 {
+                let i = (y * w + x) * 3 + c;
+                let d = (p.rgb[i] as f64 - want[i] as f64).abs();
+                sum += d;
+                bad += (d > 48.0) as u32 as f64;
+                n += 1.0;
+            }
+        }
+    }
+    (sum / n, bad / n)
+}
+
+fn check(mode: Mode, events: &[Event], max_mean: f64) -> Picture {
+    assert!(matches!(events.first(), Some(Event::Started(m)) if *m == mode), "{}: {events:?}", mode.name());
+    let pics = finished(events);
+    assert_eq!(pics.len(), 1, "{}: {} pictures", mode.name(), pics.len());
+    let p = pics[0].clone();
+    assert!(p.complete, "{} incomplete: {} rows", mode.name(), p.rows);
+    assert_eq!((p.width, p.height, p.rows), (mode.width(), mode.height(), mode.height()));
+    let (mean, bad) = error(&p, &test_card(mode), p.rows);
+    assert!(mean < max_mean && bad < 0.05, "{}: mean error {mean:.1}, {:.1}% bad", mode.name(), bad * 100.0);
+    p
+}
+
+#[test]
+fn every_mode_round_trips() {
+    for &mode in Mode::all() {
+        let audio = encode(mode, &test_card(mode), RATE);
+        let p = check(mode, &run(&audio, false, 0.0), 8.0);
+        assert!(p.offset_hz.abs() < 5.0, "{}: offset {}", mode.name(), p.offset_hz);
+        assert!(p.slant_ppm.abs() < 100.0, "{}: slant {}", mode.name(), p.slant_ppm);
+    }
+}
+
+#[test]
+fn a_lower_sideband_signal_decodes_on_a_usb_dial() {
+    for mode in [Mode::MartinM1, Mode::ScottieS1, Mode::Pd120] {
+        let audio = encode_mapped(mode, &test_card(mode), RATE, |f| MIRROR_HZ - f);
+        check(mode, &run(&audio, true, 0.0), 8.0);
+        // The same audio, taken as upper sideband, is no picture at all.
+        assert!(finished(&run(&audio, false, 0.0)).is_empty(), "{}", mode.name());
+    }
+}
+
+#[test]
+fn a_mistuned_signal_is_corrected() {
+    for shift in [-150.0, 90.0, 200.0] {
+        let mode = Mode::MartinM1;
+        let audio = encode_mapped(mode, &test_card(mode), RATE, |f| f + shift);
+        let p = check(mode, &run(&audio, false, 0.0), 8.0);
+        assert!((p.offset_hz - shift).abs() < 8.0, "shift {shift}: found {}", p.offset_hz);
+    }
+}
+
+#[test]
+fn a_transmitter_clock_error_is_straightened() {
+    // 300 ppm fast or slow skews a Martin M1 picture by about 35 ms (75 pixels) by its last line.
+    for ppm in [-300.0, 300.0] {
+        for mode in [Mode::MartinM1, Mode::ScottieS1, Mode::Robot36, Mode::Pd90] {
+            let audio = encode(mode, &test_card(mode), RATE * (1.0 + ppm * 1e-6));
+            let p = check(mode, &run(&audio, false, 0.0), 10.0);
+            // A transmitter whose clock runs slow (fewer samples a second) sends longer lines.
+            assert!((p.slant_ppm - ppm).abs() < 40.0, "{} at {ppm} ppm: corrected {}", mode.name(), p.slant_ppm);
+        }
+    }
+}
+
+/// Mean absolute difference of 8x8 block averages (colour right on average; grain ignored),
+/// away from the frame and the bar edges' blur.
+fn block_error(p: &Picture, want: &[u8]) -> f64 {
+    let (w, h) = (p.width, p.height);
+    let (mut sum, mut n) = (0.0, 0.0);
+    for by in (8..h - 16).step_by(8) {
+        for bx in (16..w - 24).step_by(8) {
+            for c in 0..3 {
+                let (mut a, mut b) = (0.0, 0.0);
+                for y in by..by + 8 {
+                    for x in bx..bx + 8 {
+                        let i = (y * w + x) * 3 + c;
+                        a += p.rgb[i] as f64;
+                        b += want[i] as f64;
+                    }
+                }
+                sum += (a - b).abs() / 64.0;
+                n += 1.0;
+            }
+        }
+    }
+    sum / n
+}
+
+#[test]
+fn a_noisy_signal_still_decodes() {
+    // The signal's amplitude is 0.5 (rms 0.35). Noise rms 0.35 over 6 kHz is about 4 dB SNR in
+    // a 2.5 kHz receiver, 0.2 about 9 dB: grainy but plainly readable HF pictures. The fast
+    // YUV modes have under 3 samples a pixel, and colour conversion doubles their noise.
+    for (mode, noise, limit) in [(Mode::MartinM1, 0.35, 25.0), (Mode::ScottieS2, 0.35, 30.0), (Mode::Pd120, 0.2, 28.0), (Mode::Robot36, 0.2, 28.0)] {
+        let audio = encode(mode, &test_card(mode), RATE * (1.0 + 120e-6));
+        let events = run(&audio, false, noise);
+        let pics = finished(&events);
+        assert_eq!(pics.len(), 1, "{}: {events:?}", mode.name());
+        let p = pics[0];
+        assert!(p.complete && p.rows == mode.height(), "{}: {} rows", mode.name(), p.rows);
+        assert!((p.slant_ppm - 120.0).abs() < 40.0 && p.offset_hz.abs() < 10.0, "{}: {} ppm {} Hz", mode.name(), p.slant_ppm, p.offset_hz);
+        let e = block_error(p, &test_card(mode));
+        assert!(e < limit, "{}: block error {e:.1}", mode.name());
+    }
+}
+
+#[test]
+fn a_signal_that_fades_keeps_what_arrived() {
+    let mode = Mode::MartinM1;
+    let mut audio = encode(mode, &test_card(mode), RATE);
+    // Gone after about 60% of the image (0.6 s of leader and VIS, then 0.446 s a line).
+    let cut = ((0.61 + 150.0 * 0.446446) * RATE) as usize;
+    audio.truncate(cut);
+    audio.extend(vec![0.0; 12 * RATE as usize]);
+    let events = run(&audio, false, 0.02);
+    let pics = finished(&events);
+    assert_eq!(pics.len(), 1, "{events:?}");
+    let p = pics[0];
+    assert!(!p.complete);
+    assert!((145..=151).contains(&p.rows), "rows {}", p.rows);
+    let (mean, _) = error(p, &test_card(mode), 140);
+    assert!(mean < 8.0, "mean {mean}");
+}
+
+#[test]
+fn two_pictures_in_a_row_both_decode() {
+    let mode = Mode::Robot36;
+    let one = encode(mode, &test_card(mode), RATE);
+    let audio: Vec<f32> = one.iter().chain(&vec![0.0; RATE as usize / 2]).chain(&one).copied().collect();
+    let events = run(&audio, false, 0.01);
+    assert_eq!(finished(&events).len(), 2, "{events:?}");
+}
+
+#[test]
+fn noise_and_other_signals_make_no_picture() {
+    let mut events = run(&vec![0.0; 120 * RATE as usize], false, 0.3);
+    // A steady 1900 Hz carrier looks like a VIS leader that never ends.
+    let tone: Vec<f32> = (0..30 * RATE as usize).map(|n| (0.5 * (std::f64::consts::TAU * 1900.0 * n as f64 / RATE).sin()) as f32).collect();
+    events.extend(run(&tone, false, 0.05));
+    assert!(events.is_empty(), "{events:?}");
+}
+
+#[test]
+fn a_gap_in_the_audio_ends_the_picture() {
+    let mode = Mode::ScottieS1;
+    let audio = encode(mode, &test_card(mode), RATE);
+    let mut d = Decoder::new(false);
+    let mut events = d.push(&audio[..audio.len() / 2]);
+    assert!(d.receiving() == Some(mode));
+    events.extend(d.gap());
+    assert!(d.receiving().is_none());
+    let pics = finished(&events);
+    assert_eq!(pics.len(), 1);
+    assert!(!pics[0].complete && pics[0].rows > 100);
+    // The live view shows rows as they arrive.
+    let mut d = Decoder::new(false);
+    d.push(&audio[..audio.len() / 3]);
+    let live = d.picture().expect("an image is arriving");
+    assert!(live.rows > 60 && live.rows < 100, "rows {}", live.rows);
+}
+
+#[test]
+fn png_is_written() {
+    let mode = Mode::Robot36;
+    let p = Picture { mode, width: 320, height: 240, rgb: test_card(mode), rows: 240, complete: true, offset_hz: 0.0, slant_ppm: 0.0 };
+    let png = p.png();
+    assert_eq!(&png[1..4], b"PNG");
+    assert!(png.len() > 100);
+}
+
+#[test]
+fn the_edge_columns_keep_their_colour() {
+    // Beside the pixels are the porch, separators and the next sync: the filter blurs them into
+    // the first and last columns, which would tint the picture's edges (most in the Robot modes,
+    // whose chroma pixels last under 2 samples).
+    for &mode in Mode::all() {
+        let (w, h) = (mode.width(), mode.height());
+        let image: Vec<u8> = (0..w * h).flat_map(|i| [90 + (i / w * 100 / h) as u8, 140, 220]).collect();
+        let events = run(&encode(mode, &image, RATE), false, 0.0);
+        let pics = finished(&events);
+        assert_eq!(pics.len(), 1, "{}", mode.name());
+        let p = &pics[0];
+        for x in [0, 1, 2, w - 3, w - 2, w - 1] {
+            for c in 0..3 {
+                let bias = (4..h - 4).map(|y| p.rgb[(y * w + x) * 3 + c] as f64 - image[(y * w + x) * 3 + c] as f64).sum::<f64>()
+                    / (h - 8) as f64;
+                assert!(bias.abs() < 16.0, "{}: column {x} channel {c} off by {bias:.1}", mode.name());
+            }
+        }
+    }
+}

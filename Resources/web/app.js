@@ -89,6 +89,7 @@ const ICON = {
   settings: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
   more: svg('<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>'),
   ear: svg('<path d="M6 8.5a6 6 0 0 1 12 0c0 3.5-3 4.5-3 7.5a3 3 0 0 1-6 0"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.5-1.5 2-1.5 3"/>'),
+  picture: svg('<rect x="3" y="4.5" width="18" height="15" rx="2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M3.5 17.5l5-5 4 4 2.5-2.5 5.5 5"/>'),
   antenna: svg('<path d="M5 12.5a7 7 0 0 1 14 0"/><path d="M8.5 12.5a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="13" r="1.2"/><path d="M12 14v6"/>'),
   tx: svg('<circle cx="8" cy="12" r="1.6"/><path d="M12 8.5a5 5 0 0 1 0 7M15.5 6a8.5 8.5 0 0 1 0 12M19 4a12 12 0 0 1 0 16"/>'),
   fork: svg('<path d="M9 3v8a3 3 0 0 0 6 0V3M12 14v7"/>'),
@@ -142,8 +143,8 @@ async function act(action, value = null, confirm = null, report = toast) {
     report("Finish Band Scout and verify the return dial to use this control.", false);
     return false;
   }
-  if (wsprLocked() && scoutBlockedActions.has(action) && !(action === "set" && value === "privacyMode=1")) {
-    report("Stop WSPR to use this control.", false);
+  if (rxLocked() && scoutBlockedActions.has(action) && !(action === "set" && value === "privacyMode=1")) {
+    report(`Stop ${rxLockName()} to use this control.`, false);
     return false;
   }
   const ctl = new AbortController();
@@ -267,6 +268,7 @@ const PAGES = [
   { id: "pota", title: "POTA / SOTA", icon: "peaks" },
   { id: "prop", title: "Propagation", icon: "prop" },
   { id: "wspr", title: "WSPR", icon: "antenna" },
+  { id: "sstv", title: "SSTV", icon: "picture" },
   { id: "psk", title: "PSK Reporter", icon: "psk" },
   { id: "log", title: "Log", icon: "log", tab: "Log" },
   { id: "stats", title: "Statistics", icon: "stats" },
@@ -298,6 +300,7 @@ function setPage(id) {
   if (page !== id) invalidateAwardView();
   if (page === "prop" && id !== page) leavePropagation();
   if (page === "wspr" && id !== page) leaveWspr();
+  if (page === "sstv" && id !== page) leaveSstv();
   page = id; setPref("page", id);
   for (const p of PAGES) $("p-" + p.id).classList.toggle("on", p.id === id);
   const inMore = !PAGES.find((p) => p.id === id).tab;
@@ -385,7 +388,8 @@ function setOffline(off) {
   if (page === "prop" && propView === "station") renderPaths();
   if (page === "wspr") renderWspr();
   $("topScoutStop").disabled = off;
-  $("topWsprStop").disabled = off || wsprPending;
+  $("topWsprStop").disabled = off || wsprPending || sstvPending;
+  if (page === "sstv") renderSstv();
   renderPota();
 }
 
@@ -447,6 +451,7 @@ function render() {
   if (page === "dash") renderDash();
   if (page === "band") renderBand();
   if (page === "wspr") renderWspr();
+  if (page === "sstv") renderSstv();
   if (isPropView("station")) renderPaths();
   if (isPropView("scout")) renderScout();
   fetchForPage();
@@ -478,6 +483,7 @@ function fetchForPage(force = false) {
   }
   if (page === "activity" && changed("events", v.events + "|" + S.privacy)) loadEvents();
   if (page === "wspr" && changed("wspr", wsprStateKey())) loadWspr();
+  if (page === "sstv" && changed("sstv", sstvStateKey())) loadSstv();
   if (page === "prop") {
     if (propView === "weather" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
     if (propView === "station" && changed("paths", pathKey())) loadPaths();
@@ -488,7 +494,7 @@ function fetchForPage(force = false) {
   // Also every 3 s while open (as on the Mac): a radio or sound device plugged in shows up, and
   // the radio and LoTW lines stay current. Not while a control here is in use.
   const idle = !$("setBody").contains(document.activeElement);
-  const settingsKey = JSON.stringify([v.settings, S.scout?.locked, S.scout?.phase === "checkDial", wsprLocked()]);
+  const settingsKey = JSON.stringify([v.settings, S.scout?.locked, S.scout?.phase === "checkDial", rxLocked()]);
   if (page === "settings" && (changed("settings", settingsKey) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
   if (page === "settings" && changed("awards", awardKey())) loadAwards();
   if (page === "settings") renderAwardSettings();
@@ -500,6 +506,7 @@ function onPageShown() {
   if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
   if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
   if (page === "prop") renderPropagation();
+  if (page === "sstv") delete seen.sstv;
   if (page === "wspr") {
     delete seen.wspr;
     if (wsprMap) requestAnimationFrame(() => { if (page === "wspr") wsprMap.invalidateSize(); });
@@ -514,10 +521,10 @@ function renderShell() {
   // DX only: the buttons, and the lists again when it changed (here or on another device).
   const dx = dxOn();
   for (const b of document.querySelectorAll(".dx-toggle")) {
-    b.disabled = !!s.scout?.locked || wsprLocked();
+    b.disabled = !!s.scout?.locked || rxLocked();
     b.classList.toggle("on", dx);
     b.setAttribute("aria-pressed", String(dx));
-    b.title = s.scout?.locked ? "Paused during Band Scout" : wsprLocked() ? "Paused during WSPR" : `Show and answer only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
+    b.title = s.scout?.locked ? "Paused during Band Scout" : rxLocked() ? `Paused during ${rxLockName()}` : `Show and answer only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
   renderHideWorked();
   if (renderShell._dx !== dx) {
@@ -534,6 +541,7 @@ function renderShell() {
   else if (s.running) { cls = "on"; text = "Tx Enabled"; }
   else if (s.beacon) { cls = "on"; text = "Beacon enabled"; }
   else if (s.wspr) text = "WSPR RX";
+  else if (s.sstv) text = "SSTV RX";
   else if (s.superHound?.enabled) text = "Super Hound RX";
   else if (s.scout?.locked) text = s.scout.phase === "checkDial" ? "Check dial" : "Receive only";
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
@@ -543,15 +551,15 @@ function renderShell() {
   // ones); on a computer, Auto zoom there too.
   const onDash = page === "dash" && !desk();
   $("top").classList.toggle("scout-active", !!s.scout?.locked);
-  $("top").classList.toggle("wspr-active", wsprLocked());
+  $("top").classList.toggle("wspr-active", rxLocked());
   $("topScoutStop").hidden = !canStopScout(s.scout?.phase);
   $("topScoutStop").disabled = scoutPending || !propagationOnline();
-  $("topWsprStop").hidden = !wsprLocked();
-  $("topWsprStop").disabled = wsprPending || !propagationOnline();
-  setText($("topWsprStop"), s.beacon ? "Stop beacon" : "Stop WSPR");
-  $("topWsprStop").title = s.beacon ? "Stop the WSPR beacon session" : "Stop listening for WSPR signals";
-  $("topHalt").hidden = onDash && !s.scout?.locked && !wsprLocked();
-  $("topZoom").hidden = !(desk() && page === "dash") || !!s.scout?.locked || wsprLocked();
+  $("topWsprStop").hidden = !rxLocked();
+  $("topWsprStop").disabled = wsprPending || sstvPending || !propagationOnline();
+  setText($("topWsprStop"), s.beacon ? "Stop beacon" : s.sstv ? "Stop SSTV" : "Stop WSPR");
+  $("topWsprStop").title = s.beacon ? "Stop the WSPR beacon session" : s.sstv ? "Stop the SSTV monitor" : "Stop listening for WSPR signals";
+  $("topHalt").hidden = onDash && !s.scout?.locked && !rxLocked();
+  $("topZoom").hidden = !(desk() && page === "dash") || !!s.scout?.locked || rxLocked();
   renderAutoZoom();
   $("topHalt").disabled = !s.connected;
   const sk = $("topSkip"), skip = s.running && s.contact.working && s.qsoCall;
@@ -560,7 +568,7 @@ function renderShell() {
   // As in the Mac sidebar: the radio and the audio, each with a dot, and Connect when it isn't.
   const r = s.radio, au = s.audio;
   const radioLine = r.state === "connected" ? join("CAT", r.port) : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
-  const canConnect = s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial");
+  const canConnect = s.local && !rxLocked() && (!s.scout?.locked || s.scout.phase === "checkDial");
   fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
       h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
@@ -603,7 +611,7 @@ function renderNotices(el) {
     h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss")));
   if (!s.audio.ok && (s.audio.title === "Microphone access is off" || s.audio.title === "No sound from the radio")) out.push(notice("red", ICON.micOff, s.audio.title, s.audio.detail));
   if (s.radio.state === "failed") out.push(notice("red", ICON.cable, "Radio", s.radio.text,
-    s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial") ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
+    s.local && !rxLocked() && (!s.scout?.locked || s.scout.phase === "checkDial") ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
   fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio, s.scout?.phase]), () => out);
 }
 
@@ -626,7 +634,7 @@ function segment(el, items, current, onPick, disabled, label) {
 }
 
 function renderDash() {
-  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !wspr;
+  const s = S, wspr = rxLocked(), can = !s.scout?.locked && !wspr;
   const superHound = !!s.superHound?.enabled;
   const canConfigure = can && !superHound;
   renderNotices($("dNotices"));
@@ -784,7 +792,7 @@ function renderContact(startWhy) {
     h("button", { class: "btn small", title: $("topSkip").title, onclick: () => act("skip", who) }, "Skip"),
   ] : []);
   const locked = !!s.scout?.locked;
-  const wspr = wsprLocked();
+  const wspr = rxLocked();
   const goal = !s.privacy && !locked && !wspr && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
   fill($("cBody"), JSON.stringify([c, s.manual, s.running, startWhy, goal, locked, wspr]), () => {
     if (goal) return h("div", { class: "contact-goal" },
@@ -878,7 +886,7 @@ function rerenderDx() {
 }
 for (const b of document.querySelectorAll(".dx-toggle")) {
   b.addEventListener("click", () => {
-    if (!S || S.scout?.locked || wsprLocked()) return;
+    if (!S || S.scout?.locked || rxLocked()) return;
     const on = !S.dxOnly;
     S.dxOnly = on;                                    // at once; the app confirms on the next refresh
     rerenderDx();
@@ -985,7 +993,7 @@ function syncPeriodAnimation() {
   if (periodAnimation !== null) cancelAnimationFrame(periodAnimation);
   if (periodTimer !== null) clearTimeout(periodTimer);
   periodAnimation = periodTimer = null;
-  if (!S || page !== "dash" || document.hidden || wsprLocked()) return;
+  if (!S || page !== "dash" || document.hidden || rxLocked()) return;
   if (fieldBatterySaver()) {
     periodTimer = setTimeout(() => {
       periodTimer = null;
@@ -1004,7 +1012,7 @@ function syncPeriodAnimation() {
   }
 }
 function drawPeriod() {
-  if (!S || page !== "dash" || document.hidden || wsprLocked()) return;
+  if (!S || page !== "dash" || document.hidden || rxLocked()) return;
   const m = S.mode;
   const now = (Date.now() + clockOffset) / 1000;
   const slot = Math.floor(now / m.period);
@@ -1658,7 +1666,7 @@ let DECODES = null, decodeRequest = 0, bandRefresh;
 // after the expected cutoff and while a preview is waiting for the merge.
 function scheduleBandRefresh() {
   clearTimeout(bandRefresh);
-  if (S.privacy || S.mode.name === "FT2" || S.scout?.locked || wsprLocked() ||
+  if (S.privacy || S.mode.name === "FT2" || S.scout?.locked || rxLocked() ||
       document.hidden || fieldBatterySaver()) return;
   const now = Date.now();
   const phase = ((now + clockOffset) / 1000) % S.mode.period;
@@ -1798,7 +1806,7 @@ function renderExternalDecodes() {
 }
 
 function renderBand() {
-  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !wspr && !s.superHound?.enabled;
+  const s = S, wspr = rxLocked(), can = !s.scout?.locked && !wspr && !s.superHound?.enabled;
   renderNotices($("bNotices"));
   const lock = !can || s.followingWSJTX;
   modeControls($("bMode"), lock);
@@ -1862,7 +1870,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   let done = true;
   if (k === "." && !e.shiftKey) act("halt");
-  else if (sheetDone || S.swrAlert || S.scout?.locked || wsprLocked() || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
+  else if (sheetDone || S.swrAlert || S.scout?.locked || rxLocked() || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
   else if (k === "enter" && !e.shiftKey) {
     if (S.running) act("stop"); else if (S.canStart) act(S.manual ? "callCQ" : "start"); else toast(S.startWhy || "Can't start yet");
   } else if (e.shiftKey && k === "m") act("manual", S.manual ? "0" : "1");
@@ -4174,7 +4182,7 @@ function scoutSelection() {
 function scoutCanStart() {
   return scout?.local && !scout.readiness && !!scout.dialHz && !scoutPending && !scoutError && !S?.scout?.locked
     && !canStopScout(scout.survey?.phase) && !["returning", "checkDial"].includes(scout.survey?.phase)
-    && !S?.swrAlert && !S?.notice && !wsprLocked() && propagationOnline() && scoutSelection().length > 0;
+    && !S?.swrAlert && !S?.notice && !rxLocked() && propagationOnline() && scoutSelection().length > 0;
 }
 const scoutListenSeconds = () => scoutPreset === "quick" ? 30 : 60;
 async function changeScout(action, value = null) {
@@ -4826,9 +4834,9 @@ async function loadSettings() {
     && (typing.type === "text" || (typing.type === "date" && typing.value !== typing.defaultValue))) { delete seen.settings; return; }
   // Same for a LoTW password or station location field.
   if (typing && typing.closest?.(".lotw-form") && /^(INPUT|SELECT)$/.test(typing.tagName) && typing.type !== "file") { delete seen.settings; return; }
-  const can = !S?.scout?.locked && !wsprLocked();
+  const can = !S?.scout?.locked && !rxLocked();
   $("settingsHint").hidden = can;
-  setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${wsprLocked() ? "WSPR" : "Band Scout"}.`);
+  setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${rxLocked() ? "WSPR" : "Band Scout"}.`);
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
@@ -4850,7 +4858,7 @@ async function loadSettings() {
   };
   const ro = (label, value) => row(label, h("span", { class: "val", text: value || "—" }));
   const toggle = (label, k, v, small) => row(label, h("label", { class: "switch" },
-    h("input", { type: "checkbox", checked: v, disabled: !can && !(wsprLocked() && k === "privacyMode" && !v),
+    h("input", { type: "checkbox", checked: v, disabled: !can && !(rxLocked() && k === "privacyMode" && !v),
       onchange: (e) => set(k, e.target.checked ? 1 : 0) }), h("span")), small);
   const step = (label, k, v, min, max, by, fmt) => row(label, h("div", { class: "stepper" },
     h("button", { disabled: !can || v <= min, title: `Lower ${label}`, "aria-label": `Lower ${label}`, onclick: () => set(k, Math.round(Math.max(min, v - by) * 100) / 100) }, "−"),
@@ -5088,6 +5096,9 @@ let wsprMap = null, wsprPoints = [], wsprMapKey = "";
 const wsprSlotSeconds = 120;
 
 function wsprLocked() { return !!(S?.wspr || S?.beacon); }
+/** A receive-only session has the radio: QSO controls are paused. */
+function rxLocked() { return wsprLocked() || !!S?.sstv; }
+const rxLockName = () => S?.sstv ? "the SSTV monitor" : "WSPR";
 function wsprPhase() {
   if (S.beacon) return S.beacon.phase === "transmitting" ? "Transmitting" : "Waiting for beacon slot";
   if (!S.wspr) return "Idle";
@@ -5514,11 +5525,170 @@ for (const id of ["wsprStartAt", "wsprStopAt"]) $(id).addEventListener("input", 
 $("wsprListen").addEventListener("click", startWspr);
 $("wsprSetDial").addEventListener("click", setWsprDial);
 $("wsprStop").addEventListener("click", () => changeWspr("wsprStop"));
-$("topWsprStop").addEventListener("click", () => changeWspr(S?.beacon ? "beaconStop" : "wsprStop"));
+$("topWsprStop").addEventListener("click", () => S?.sstv ? changeSstv("sstvStop") : changeWspr(S?.beacon ? "beaconStop" : "wsprStop"));
 $("wsprBeaconStop").addEventListener("click", () => changeWspr("beaconStop"));
 $("wsprBeaconForm").addEventListener("submit", startWsprBeacon);
 $("wsprReportLookup").addEventListener("click", lookupWsprReports);
 $("wsprFit").addEventListener("click", fitWsprMap);
+
+// ---------------------------------------------------------------- SSTV
+
+let sstvData = null, sstvError = false, sstvPending = false, sstvSeq = 0;
+const sstvStateKey = () => JSON.stringify([
+  S.versions.sstv, S.privacy, S.receiveDialHz, S.connected, S.running, S.tuning, S.transmitting,
+  rxLocked(), !!S.scout?.locked, S.radio.state, Math.floor(S.now / 5),
+]);
+const sstvTime = (utc) => new Date(utc * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+const sstvMHz = (hz) => (hz / 1e6).toFixed(3) + " MHz";
+const sstvImage = (name) => "/api/sstv-image?name=" + encodeURIComponent(name);
+
+async function loadSstv() {
+  const seq = ++sstvSeq, privacy = S.privacy;
+  try {
+    const data = await getJSON("/api/sstv");
+    if (page !== "sstv" || seq !== sstvSeq || privacy !== S.privacy) return;
+    sstvData = data;
+    sstvError = false;
+  } catch {
+    if (page !== "sstv" || seq !== sstvSeq) return;
+    sstvError = true;
+  }
+  renderSstv();
+}
+
+function leaveSstv() {
+  sstvSeq++;
+}
+
+async function changeSstv(action, value = null) {
+  if (sstvPending || !S || !propagationOnline()) return false;
+  sstvPending = true;
+  renderShell();
+  if (page === "sstv") renderSstv();
+  try {
+    return await act(action, value);
+  } finally {
+    sstvPending = false;
+    delete seen.sstv;
+    if (page === "sstv") await loadSstv();
+    renderShell();
+  }
+}
+
+function sstvPhase(session) {
+  if (!session) return "Idle";
+  if (session.phase === "moving") return "Tuning";
+  if (session.phase === "tuneByHand") return "Set the dial";
+  return sstvData?.arriving ? "Receiving " + sstvData.arriving.mode : "Listening";
+}
+
+function renderSstv() {
+  if (!S) return;
+  const d = sstvData, session = d?.session, privacy = S.privacy || d?.privacy;
+  const canChange = propagationOnline() && !sstvPending && !sstvError && S.local && !privacy && !!d?.local;
+  const preset = $("sstvPreset");
+  const old = preset.value;
+  fill(preset, JSON.stringify(d?.presets || []), () => (d?.presets || []).map((p) =>
+    new Option(join(p.label, p.note), p.id)));
+  if (session) preset.value = session.preset;
+  else if (old && [...preset.options].some((o) => o.value === old)) preset.value = old;
+  else {
+    const here = (d?.presets || []).find((p) => p.dialHz === S.receiveDialHz)
+      || (d?.presets || []).find((p) => p.band === S.band) || (d?.presets || []).find((p) => p.id === "20m");
+    if (here) preset.value = here.id;
+  }
+  preset.disabled = !canChange || (!session && !d?.ready);
+
+  const status = $("sstvPhase");
+  setText(status, privacy ? "Private" : !d ? sstvError ? "Status unavailable" : "Loading…" : sstvPhase(session));
+  status.classList.toggle("wspr-rx", !!session);
+  const chosen = (d?.presets || []).find((p) => p.id === preset.value);
+  setText($("sstvDialStatus"), join(
+    session ? `Radio dial ${sstvMHz(session.dialHz)} USB` : S.receiveDialHz ? "Current dial " + dialLabel(S.receiveDialHz) : "",
+    d?.simulated ? "Simulated radio" : ""));
+  $("sstvListen").hidden = !!session;
+  $("sstvListen").disabled = !canChange || !d?.ready || !chosen;
+  $("sstvStop").hidden = !session;
+  $("sstvStop").disabled = sstvPending || !propagationOnline();
+
+  let guidance = "";
+  if (privacy) guidance = "Turn off Privacy mode to monitor SSTV.";
+  else if (!d) guidance = sstvError ? "Couldn't load SSTV status. Retrying…" : "Reading station status…";
+  else if (session?.phase === "tuneByHand") guidance = `The radio can't be tuned from here. Set it to ${sstvMHz(session.dialHz)} in its data USB mode.`;
+  else if (session?.phase === "moving") guidance = `Tuning the radio to ${sstvMHz(session.dialHz)}…`;
+  else if (session) guidance = join(
+    `Listening on ${session.label}`, session.sideband === "LSB" ? `heard on a USB dial at ${sstvMHz(session.dialHz)}` : "",
+    session.heard ? `${session.heard} received` : "", "QSO controls are paused");
+  else if (!d.local) guidance = "Start the SSTV monitor on the station computer.";
+  else if (!d.ready) guidance = d.reason;
+  else if (chosen) guidance = chosen.sideband === "LSB"
+    ? `${chosen.band} SSTV uses lower sideband. The radio stays in data USB at ${sstvMHz(chosen.dialHz)} and the picture is decoded from the mirrored audio. Transmitting is locked while listening.`
+    : `The radio is tuned to ${sstvMHz(chosen.dialHz)} in data USB. Transmitting is locked while listening.`;
+  setText($("sstvGuidance"), guidance);
+  if (d?.error) setText($("sstvGuidance"), join(guidance, d.error));
+
+  // The picture arriving: a preview, redrawn as lines come in.
+  const a = !privacy && d?.arriving, live = $("sstvLive");
+  if (a?.preview != null) {
+    const src = "/api/sstv-image?preview=" + a.preview;
+    if (live.dataset.src !== src) { live.dataset.src = src; live.src = src; }
+    live.hidden = false;
+  } else if (!a && live.dataset.src) {
+    delete live.dataset.src;
+    live.removeAttribute("src");
+    live.hidden = true;
+  }
+  $("sstvLiveEmpty").hidden = !live.hidden;
+  setText($("sstvLiveEmpty"), a ? `Receiving ${a.mode}…` : session?.phase === "listening" ? "Waiting for a picture" : "No picture being received");
+  const progress = $("sstvProgress");
+  progress.hidden = !a;
+  if (a) {
+    progress.max = a.height;
+    progress.value = a.rows;
+  }
+  const elapsed = a ? Math.max(0, S.now - a.since) : 0;
+  setText($("sstvLiveInfo"), a ? join(a.mode, `${a.width}×${a.height}`, `${Math.min(100, Math.round(100 * a.rows / a.height))}%`,
+    `${Math.max(0, Math.round(a.seconds - elapsed))} s left`) : "");
+
+  const pictures = privacy ? [] : d?.pictures || [];
+  setText($("sstvCount"), d && !privacy ? d.total > pictures.length ? `Newest ${pictures.length} of ${d.total}` : plural(d.total, "picture") : "");
+  fill($("sstvGallery"), JSON.stringify([privacy, pictures.map((p) => p.name), !!d]), () => pictures.length
+    ? pictures.map((p) => h("button", { class: "sstv-thumb", type: "button", "data-focus-key": p.name, onclick: () => showSstvPicture(p) },
+      h("img", { src: sstvImage(p.name), alt: `${p.mode} picture received ${sstvTime(p.utc)}`, loading: "lazy" }),
+      h("span", {}, h("b", { text: p.mode }), " · " + join(p.band, p.complete ? "" : "partial")),
+      h("span", { class: "mono-digits", text: sstvTime(p.utc) })))
+    : [h("div", { class: "hint", text: privacy ? "Hidden in Privacy mode." : !d ? "" : "Pictures you receive are saved here." })]);
+  setText($("sstvFolder"), d?.folder && pictures.length ? "Saved in " + d.folder : "");
+  $("sstvOpenFolder").hidden = !d?.folder;
+}
+
+async function showSstvPicture(p) {
+  const content = h("div", { class: "sstv-view" },
+    h("img", { src: sstvImage(p.name), alt: `${p.mode} picture` }),
+    h("div", { class: "hint", text: join(p.mode, `${p.width}×${p.height}`, sstvMHz(p.hz) + " " + p.sideband, p.complete ? "" : "Partial picture") }));
+  const actions = S?.local
+    ? [{ label: "Show in folder", value: "reveal", cls: "primary" }, { label: "Delete", value: "delete", cls: "danger" }]
+    : [{ label: "Download", value: "save", cls: "primary" }];
+  const r = await sheet({ title: sstvTime(p.utc), content, actions });
+  if (r === "reveal") await act("sstvReveal", p.name);
+  else if (r === "save") {
+    const link = h("a", { href: sstvImage(p.name), download: p.name });
+    document.body.append(link);
+    link.click();
+    link.remove();
+  } else if (r === "delete") {
+    const ok = await ask({ title: "Delete this picture?", text: "It's removed from the SSTV folder.", ok: "Delete", cls: "danger" });
+    if (ok) await changeSstv("sstvDelete", p.name);
+  }
+}
+
+$("sstvListen").addEventListener("click", () => changeSstv("sstvStart", $("sstvPreset").value));
+$("sstvPreset").addEventListener("change", () => {
+  if (sstvData?.session) changeSstv("sstvStart", $("sstvPreset").value);
+  else renderSstv();
+});
+$("sstvStop").addEventListener("click", () => changeSstv("sstvStop"));
+$("sstvOpenFolder").addEventListener("click", () => act("sstvReveal"));
 
 // ---------------------------------------------------------------- offline reference atlas
 
@@ -5981,7 +6151,7 @@ document.addEventListener("visibilitychange", () => {
   // Back from the background (or the lock screen): what's shown is old until the Mac answers.
   markStale();
   if (Date.now() - reqStart > 4000) inflight = false;      // frozen while suspended: its answer is old anyway
-  for (const k of ["settings", "stats", "awards", "log", "events", "prop", "paths", "scout", "wspr"]) delete seen[k];
+  for (const k of ["settings", "stats", "awards", "log", "events", "prop", "paths", "scout", "wspr", "sstv"]) delete seen[k];
   refreshState();
   loadWaterfall(true);
 });

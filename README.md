@@ -80,6 +80,7 @@ device uses QSO Studio's synthesized chimes.
 | **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. |
 | **Decoding** | Select Native, WSJT-X, JTDX CE or Hybrid for FT8 and FT4. FT2 uses Native. |
 | **Experimental modes** | [FT2](#ft2-operating), [Super Hound](#super-hound) and [WSPR monitoring and beacon](#wspr) use native codecs. |
+| **SSTV monitor** | [Receive slow-scan TV pictures](#sstv-monitor) on the SSTV calling frequencies and keep a gallery of them. |
 | **Radio control** | Use native CAT drivers or Hamlib, with transmit watchdogs and high-SWR protection on radios that report SWR. |
 | **Logging** | Save contacts in ADIF, play an optional sound when logged and queue LoTW uploads while offline. |
 | **PSK Reporter** | See where you're heard and compare signal reports in both directions. |
@@ -452,6 +453,38 @@ selected percentage transmitting. The app listens between transmissions and stor
 those spots locally. **Stop beacon** or **Halt Tx** cancels pending and active frames.
 Supervise the whole session. It will not resume after a restart.
 
+### SSTV monitor
+
+Open **SSTV** from the sidebar or **More** on a phone. The monitor receives pictures. It
+never transmits. Choose a frequency and **Start listening** on the station computer.
+
+| Band | Frequency | Sideband |
+|---|---|---|
+| 80m | 3.845 MHz (Americas), 3.735 MHz (Europe) | LSB |
+| 40m | 7.171 MHz (Americas), 7.165 MHz (Europe) | LSB |
+| 20m | 14.230 MHz (calling), 14.233 MHz | USB |
+| 15m | 21.340 MHz | USB |
+| 10m | 28.680 MHz | USB |
+
+- **Modes:** the VIS code at the start of each picture selects the mode. Supported modes are
+  Martin M1 and M2, Scottie S1, S2 and DX, Robot 36 and 72, PD50, PD90, PD120, PD160, PD180,
+  PD240 and PD290, and Wraase SC2-180.
+- **Tuning:** the radio stays in its data USB mode. For the LSB frequencies the dial is set
+  3.5 kHz lower, and the decoder reads the mirrored audio. Signals up to 250 Hz off
+  frequency are corrected.
+- **Slant and fading:** the timing of each picture is fitted to its sync pulses, so a
+  sender's clock error doesn't slant the picture. A picture that fades out partway keeps
+  the lines that arrived, if there are enough of them.
+- **While listening:** transmitting and QSO controls are locked, and FT decoding pauses.
+  Changing the frequency keeps the session running.
+- **Stopping:** **Stop SSTV** (in the page or the toolbar) and **Halt Tx** return the radio
+  to its previous dial. Privacy mode, a disconnect, the computer sleeping, or a dial changed
+  by hand also stop the monitor.
+- **If the radio can't be tuned over CAT:** set the dial shown on the page by hand.
+
+Pictures are saved as PNG files in the `sstv` folder. The newest 500 are kept. Select a
+picture to see it full size, show it in its folder, or delete it.
+
 ### Keyboard shortcuts
 
 | Action | Windows and Linux | macOS |
@@ -474,6 +507,7 @@ Supervise the whole session. It will not resume after a restart.
 | **Map** | Stations on the air and the grids you've worked |
 | **Propagation** | Space weather, personal paths, UTC listening history and receive-only Band Scout |
 | **[WSPR](#wspr)** | Monitor WSPR signals, review spots and manage beacon sessions |
+| **[SSTV](#sstv-monitor)** | Receive slow-scan TV pictures and browse those received |
 | **PSK Reporter** | Reception map, signal reports, distances and receivers by band and continent |
 | **Log** | Your log |
 | **Statistics** | Contact counts and other figures |
@@ -982,6 +1016,7 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `confirmations-v1.json` | Applied LoTW receipts and per-station update information. Back up before restoring older data. |
 | `qrz-import-v1.json` | Last QRZ import date, hourly check preference and the latest counts |
 | `wspr-history-v1/` | Local WSPR spots by UTC hour, retained up to seven days. Close the app before removing these files. |
+| `sstv/` | Received SSTV pictures, named by UTC time, frequency and mode. The newest 500 are kept. |
 | `history-v1/` | Optional daily listening aggregates. Manage retention and clearing in Settings. |
 | `scout-recovery-v1.json` | Original receiver settings for an interrupted survey. Resolve the recovery prompt before removing this file. |
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |

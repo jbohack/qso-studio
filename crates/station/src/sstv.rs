@@ -1,0 +1,827 @@
+//! SSTV monitor: listens on an SSTV calling frequency and decodes the pictures sent there.
+//!
+//! Like WSPR it takes the receiver. It holds the radio's receive-only lease, so nothing can
+//! transmit or move the dial, and QSO controls are paused. The radio stays in its data USB
+//! mode: a lower-sideband frequency is heard on a USB dial 3.5 kHz below it, and the decoder
+//! takes the mirrored audio. A worker thread reads the audio and decodes it without the
+//! station lock. It saves each picture as a PNG in the data folder's `sstv` folder and keeps
+//! a preview of the one arriving. Stopping returns the radio to the dial it was on.
+
+use crate::core::Inner;
+use crate::files::simulate;
+use crate::web::ActionResult;
+use qso_audio::RxState;
+use qso_radio::{Radio, ReceiveReading};
+use qso_sstv::{Decoder, Event, Mode, Picture, MIRROR_HZ, RATE};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Pictures kept in the folder; the oldest beyond this are deleted.
+const KEEP: usize = 500;
+/// Pictures listed on the page.
+const LIST: usize = 120;
+/// How often the preview of a picture arriving is redrawn.
+const PREVIEW_EVERY: Duration = Duration::from_millis(1500);
+/// How long the radio may take to reach the dial over CAT.
+const MOVE_LIMIT: Duration = Duration::from_secs(12);
+/// How long the operator has to set the dial by hand when CAT can't.
+const MANUAL_LIMIT: Duration = Duration::from_secs(90);
+/// How long the dial may read wrong before listening stops.
+const DIAL_GRACE: Duration = Duration::from_secs(3);
+
+pub(crate) struct Preset {
+    id: &'static str,
+    band: &'static str,
+    hz: u64,
+    lsb: bool,
+    note: &'static str,
+}
+
+/// Where SSTV is heard: lower sideband below 10 MHz, upper above.
+const PRESETS: &[Preset] = &[
+    Preset { id: "80m", band: "80m", hz: 3_845_000, lsb: true, note: "Americas" },
+    Preset { id: "80m-eu", band: "80m", hz: 3_735_000, lsb: true, note: "Europe" },
+    Preset { id: "40m", band: "40m", hz: 7_171_000, lsb: true, note: "Americas" },
+    Preset { id: "40m-eu", band: "40m", hz: 7_165_000, lsb: true, note: "Europe" },
+    Preset { id: "20m", band: "20m", hz: 14_230_000, lsb: false, note: "Calling frequency" },
+    Preset { id: "20m-alt", band: "20m", hz: 14_233_000, lsb: false, note: "" },
+    Preset { id: "15m", band: "15m", hz: 21_340_000, lsb: false, note: "" },
+    Preset { id: "10m", band: "10m", hz: 28_680_000, lsb: false, note: "" },
+];
+
+impl Preset {
+    fn find(id: &str) -> Option<&'static Preset> {
+        PRESETS.iter().find(|p| p.id == id)
+    }
+
+    /// The radio's (USB) dial.
+    fn dial(&self) -> u64 {
+        if self.lsb {
+            self.hz - MIRROR_HZ as u64
+        } else {
+            self.hz
+        }
+    }
+
+    fn sideband(&self) -> &'static str {
+        if self.lsb {
+            "LSB"
+        } else {
+            "USB"
+        }
+    }
+
+    fn label(&self) -> String {
+        format!("{} · {:.3} MHz {}", self.band, self.hz as f64 / 1e6, self.sideband())
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id, "band": self.band, "hz": self.hz, "sideband": self.sideband(),
+            "dialHz": self.dial(), "label": self.label(), "note": self.note,
+        })
+    }
+}
+
+/// A picture saved in the folder.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Saved {
+    name: String,
+    utc: i64,
+    hz: u64,
+    mode: Mode,
+    complete: bool,
+}
+
+impl Saved {
+    fn file_name(utc: i64, hz: u64, mode: Mode, complete: bool) -> String {
+        let stamp = chrono::DateTime::from_timestamp(utc, 0).unwrap_or_default().format("%Y%m%d-%H%M%SZ");
+        format!("{stamp}_{hz}_{}{}.png", mode.slug(), if complete { "" } else { "_partial" })
+    }
+
+    /// Only names QSO Studio writes: anything else in the folder is left alone.
+    fn parse(name: &str) -> Option<Saved> {
+        let stem = name.strip_suffix(".png")?;
+        let mut parts = stem.split('_');
+        let stamp = parts.next()?;
+        let hz = parts.next()?.parse::<u64>().ok().filter(|hz| (1_000_000..=500_000_000).contains(hz))?;
+        let mode = Mode::from_slug(parts.next()?)?;
+        let complete = match parts.next() {
+            None => true,
+            Some("partial") => false,
+            Some(_) => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        let utc = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%SZ").ok()?.and_utc().timestamp();
+        let saved = Saved { name: name.to_owned(), utc, hz, mode, complete };
+        (Saved::file_name(utc, hz, mode, complete) == name).then_some(saved)
+    }
+
+    fn json(&self) -> Value {
+        let band = band_name(self.hz);
+        json!({
+            "name": self.name, "utc": self.utc, "hz": self.hz, "band": band,
+            "sideband": if self.hz < 10_000_000 { "LSB" } else { "USB" },
+            "mode": self.mode.name(), "width": self.mode.width(), "height": self.mode.height(),
+            "complete": self.complete,
+        })
+    }
+}
+
+/// The picture arriving.
+struct Arriving {
+    mode: Mode,
+    since: f64,
+    rows: usize,
+    png: Option<Arc<Vec<u8>>>,
+    /// Bumped with each new preview, so the page fetches it again.
+    preview: u64,
+}
+
+/// What the worker shares with the station and the web server.
+pub(crate) struct Monitor {
+    dir: PathBuf,
+    loaded: bool,
+    /// Newest first.
+    pictures: Vec<Saved>,
+    arriving: Option<Arriving>,
+    /// Pictures received since listening started.
+    heard: usize,
+    previews: u64,
+    pub(crate) version: u64,
+    error: Option<String>,
+}
+
+impl Monitor {
+    pub(crate) fn new(data: &Path) -> Arc<Mutex<Monitor>> {
+        Arc::new(Mutex::new(Monitor {
+            dir: data.join("sstv"),
+            loaded: false,
+            pictures: Vec::new(),
+            arriving: None,
+            heard: 0,
+            previews: 0,
+            version: 0,
+            error: None,
+        }))
+    }
+
+    fn load(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let mut pictures: Vec<Saved> = std::fs::read_dir(&self.dir)
+            .map(|entries| {
+                entries.flatten().filter_map(|e| e.file_name().to_str().and_then(Saved::parse)).collect()
+            })
+            .unwrap_or_default();
+        pictures.sort_by(|a, b| b.utc.cmp(&a.utc).then_with(|| b.name.cmp(&a.name)));
+        self.pictures = pictures;
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        while self.pictures.len() > KEEP {
+            if let Some(old) = self.pictures.pop() {
+                let _ = std::fs::remove_file(self.dir.join(&old.name));
+            }
+        }
+    }
+
+    fn changed(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn save(&mut self, picture: &Picture, png: &[u8], utc: i64, hz: u64) {
+        self.load();
+        let name = Saved::file_name(utc, hz, picture.mode, picture.complete);
+        let written = std::fs::create_dir_all(&self.dir).and_then(|()| write_new(&self.dir.join(&name), png));
+        match written {
+            Ok(()) => {
+                if let Some(saved) = Saved::parse(&name) {
+                    self.pictures.retain(|p| p.name != name);
+                    self.pictures.insert(0, saved);
+                }
+                self.prune();
+                self.heard += 1;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("Couldn't save the picture: {e}")),
+        }
+        self.changed();
+    }
+
+    fn delete(&mut self, name: &str) -> Result<(), &'static str> {
+        self.load();
+        let Some(i) = self.pictures.iter().position(|p| p.name == name) else {
+            return Err("That picture isn't in the SSTV folder.");
+        };
+        match std::fs::remove_file(self.dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("Couldn't delete the picture."),
+        }
+        self.pictures.remove(i);
+        self.changed();
+        Ok(())
+    }
+}
+
+fn band_name(hz: u64) -> Option<String> {
+    Some(qso_common::Bands::name(hz)).filter(|name| !name.ends_with(" MHz"))
+}
+
+/// Writes the whole file or nothing under its name.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("png.part");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn lock(m: &Mutex<Monitor>) -> MutexGuard<'_, Monitor> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for the radio to report the dial after a CAT move.
+    Moving,
+    /// CAT can't move it: waiting for the operator to set the dial.
+    TuneByHand,
+    Listening,
+}
+
+struct Worker {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+pub(crate) struct Session {
+    preset: &'static Preset,
+    /// The dial before listening started, to return to.
+    from_hz: u64,
+    generation: u64,
+    phase: Phase,
+    since: Instant,
+    started: f64,
+    off_dial: Option<Instant>,
+    worker: Option<Worker>,
+}
+
+impl Session {
+    fn stop_worker(&mut self) {
+        if let Some(w) = self.worker.take() {
+            w.stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
+}
+
+impl Inner {
+    /// A receive-only session (WSPR or SSTV) has the radio: QSO controls are paused.
+    pub(crate) fn rx_locked(&self) -> bool {
+        self.wspr_locked() || self.sstv.is_some()
+    }
+
+    pub(crate) fn sstv_blocks(&self, action: &str, value: Option<&str>) -> bool {
+        self.sstv.is_some()
+            && !matches!(
+                action,
+                "halt" | "stop" | "disconnect" | "dismissNotice" | "dismissSwr" | "sstvStart" | "sstvStop" | "sstvDelete"
+                    | "sstvReveal"
+            )
+            && !(action == "set" && value == Some("privacyMode=1"))
+    }
+
+    /// Why SSTV can't start now, or the dial reading it would start from.
+    fn sstv_issue(&self) -> Result<ReceiveReading, &'static str> {
+        if self.shutting_down {
+            return Err("QSO Studio is shutting down.");
+        }
+        if self.s.privacy_mode {
+            return Err("Turn off Privacy mode before monitoring SSTV.");
+        }
+        if self.wspr_locked() || self.beacon.is_some() || self.scout.locked() {
+            return Err("Stop WSPR or Band Scout before monitoring SSTV.");
+        }
+        if !self.radio_connected() {
+            return Err("Connect the radio before monitoring SSTV.");
+        }
+        if self.receiver_busy() {
+            return Err("Stop operating and let any transmission or tuning finish first.");
+        }
+        if !simulate() && (!matches!(self.rx.state(), RxState::Running(_)) || self.rx.status().all_zero) {
+            return Err("Start receiving radio audio (Settings › Audio) before monitoring SSTV.");
+        }
+        if !simulate() && Radio::wsjtx_running() {
+            return Err("Close WSJT-X first: both would control the radio.");
+        }
+        self.radio.receive_reading().ok_or("Wait for the radio to report its dial, then try again.")
+    }
+
+    pub(crate) fn sstv_start(&mut self, value: Option<&str>) -> ActionResult {
+        let Some(preset) = value.and_then(Preset::find) else {
+            return ActionResult::fail("Choose an SSTV frequency.");
+        };
+        // Already listening: move to the new frequency under the same lease.
+        if let Some(session) = self.sstv.as_mut() {
+            if std::ptr::eq(session.preset, preset) {
+                return ActionResult::ok();
+            }
+            session.stop_worker();
+            let generation = session.generation;
+            session.preset = preset;
+            session.since = Instant::now();
+            session.off_dial = None;
+            session.phase = if self.radio.dial_hz() == preset.dial() || self.radio.scout_set_dial(generation, preset.dial()) {
+                Phase::Moving
+            } else {
+                Phase::TuneByHand
+            };
+            lock(&self.sstv_monitor).arriving = None;
+            self.sstv_version = self.sstv_version.wrapping_add(1);
+            self.log(format!("SSTV monitor: moving to {}.", preset.label()));
+            return ActionResult::ok();
+        }
+        let read = match self.sstv_issue() {
+            Ok(read) => read,
+            Err(reason) => return ActionResult::fail(reason),
+        };
+        if !self.radio.begin_receive_only() {
+            return ActionResult::fail("Wait for the radio to finish what it's doing, then try again.");
+        }
+        // A reading taken before the lease must still be the current one.
+        if !self.radio.receive_reading().is_some_and(|now| now.hz == read.hz && now.generation == read.generation) {
+            self.radio.end_receive_only();
+            return ActionResult::fail("Wait for the radio to report its dial, then try again.");
+        }
+        let phase = if read.hz == preset.dial() || self.radio.scout_set_dial(read.generation, preset.dial()) {
+            Phase::Moving
+        } else {
+            Phase::TuneByHand
+        };
+        {
+            let mut m = lock(&self.sstv_monitor);
+            m.load();
+            m.heard = 0;
+            m.arriving = None;
+            m.error = None;
+            m.changed();
+        }
+        self.sstv = Some(Session {
+            preset,
+            from_hz: read.hz,
+            generation: read.generation,
+            phase,
+            since: Instant::now(),
+            started: qso_common::now(),
+            off_dial: None,
+            worker: None,
+        });
+        self.sstv_version = self.sstv_version.wrapping_add(1);
+        self.reset_listening();
+        self.log(match phase {
+            Phase::TuneByHand => format!("SSTV monitor: set the radio to {:.3} MHz USB to listen on {}.", preset.dial() as f64 / 1e6, preset.label()),
+            _ => format!("SSTV monitor: tuning to {}. Transmit controls locked.", preset.label()),
+        });
+        ActionResult::ok()
+    }
+
+    pub(crate) fn sstv_stop(&mut self) {
+        self.sstv_finish("SSTV monitor stopped.");
+    }
+
+    pub(crate) fn sstv_finish(&mut self, reason: &str) {
+        let Some(mut session) = self.sstv.take() else { return };
+        session.stop_worker();
+        let target = session.preset.dial();
+        self.radio.end_receive_only();
+        // Back to where the radio was, if it's still where SSTV put it.
+        if session.from_hz != target && self.radio_connected() && self.radio.dial_hz() == target {
+            self.radio.set_dial(session.from_hz);
+        }
+        lock(&self.sstv_monitor).arriving = None;
+        self.sstv_version = self.sstv_version.wrapping_add(1);
+        self.reset_listening();
+        self.log(reason);
+    }
+
+    pub(crate) fn sstv_delete(&mut self, value: Option<&str>) -> ActionResult {
+        if self.s.privacy_mode {
+            return ActionResult::fail("Turn off Privacy mode to change SSTV pictures.");
+        }
+        let Some(name) = value else { return ActionResult::fail("Choose a picture.") };
+        match lock(&self.sstv_monitor).delete(name) {
+            Ok(()) => ActionResult::ok(),
+            Err(reason) => ActionResult::fail(reason),
+        }
+    }
+
+    /// Shows a saved picture (or the folder) in the system's file manager.
+    pub(crate) fn sstv_reveal(&mut self, value: Option<&str>) -> ActionResult {
+        if self.s.privacy_mode {
+            return ActionResult::fail("Turn off Privacy mode to see SSTV pictures.");
+        }
+        let mut m = lock(&self.sstv_monitor);
+        m.load();
+        let path = match value {
+            Some(name) => match m.pictures.iter().find(|p| p.name == name) {
+                Some(saved) => m.dir.join(&saved.name),
+                None => return ActionResult::fail("That picture isn't in the SSTV folder."),
+            },
+            None => {
+                let _ = std::fs::create_dir_all(&m.dir);
+                m.dir.join(".")
+            }
+        };
+        drop(m);
+        if crate::api::open_folder(&path) {
+            ActionResult::ok()
+        } else {
+            ActionResult::fail("Couldn't open the folder.")
+        }
+    }
+
+    pub(crate) fn sstv_tick(&mut self) {
+        let Some(session) = self.sstv.as_ref() else { return };
+        let reason = if self.shutting_down {
+            Some("SSTV monitor stopped: QSO Studio is shutting down.")
+        } else if self.s.privacy_mode {
+            Some("SSTV monitor stopped for Privacy mode.")
+        } else if !self.radio_connected() {
+            Some("SSTV monitor stopped: the radio disconnected.")
+        } else if self.receiver_busy() {
+            Some("SSTV monitor stopped: the station started operating or tuning.")
+        } else if !simulate() && !matches!(self.rx.state(), RxState::Running(_)) {
+            Some("SSTV monitor stopped: the radio audio input stopped.")
+        } else if session.worker.as_ref().is_some_and(|w| w.handle.is_finished()) {
+            Some("SSTV monitor stopped: the decoder stopped responding.")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.sstv_finish(reason);
+            return;
+        }
+        let dial = session.preset.dial();
+        let generation = session.generation;
+        let on_dial = self.radio.receive_reading().is_some_and(|r| r.hz == dial && r.generation == generation);
+        let session = self.sstv.as_mut().expect("checked above");
+        match session.phase {
+            Phase::Moving | Phase::TuneByHand if on_dial => {
+                let worker = match start_worker(self.rx.as_ref(), &self.sstv_monitor, session.preset) {
+                    Ok(worker) => worker,
+                    Err(_) => {
+                        self.sstv_finish("SSTV monitor stopped: couldn't start the decoder.");
+                        return;
+                    }
+                };
+                session.worker = Some(worker);
+                session.phase = Phase::Listening;
+                session.since = Instant::now();
+                let label = session.preset.label();
+                self.sstv_version = self.sstv_version.wrapping_add(1);
+                self.log(format!("SSTV monitor: listening on {label}."));
+            }
+            Phase::Moving if session.since.elapsed() > MOVE_LIMIT => {
+                if self.radio.dial_hz() != dial {
+                    session.phase = Phase::TuneByHand;
+                    session.since = Instant::now();
+                    self.sstv_version = self.sstv_version.wrapping_add(1);
+                } else {
+                    self.sstv_finish("SSTV monitor stopped: the radio didn't confirm the dial.");
+                }
+            }
+            Phase::TuneByHand if session.since.elapsed() > MANUAL_LIMIT => {
+                self.sstv_finish("SSTV monitor stopped: the radio wasn't set to the SSTV dial.");
+            }
+            Phase::Listening if !on_dial => {
+                let since = *session.off_dial.get_or_insert_with(Instant::now);
+                if since.elapsed() > DIAL_GRACE {
+                    self.sstv_finish("SSTV monitor stopped: the radio's dial changed.");
+                }
+            }
+            Phase::Listening => session.off_dial = None,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn sstv_state(&self) -> Value {
+        let Some(session) = self.sstv.as_ref() else { return Value::Null };
+        let receiving = lock(&self.sstv_monitor).arriving.as_ref().map(|a| a.mode.name());
+        json!({
+            "phase": match session.phase { Phase::Moving => "moving", Phase::TuneByHand => "tuneByHand", Phase::Listening => "listening" },
+            "preset": session.preset.id, "label": session.preset.label(), "dialHz": session.preset.dial(),
+            "receiving": receiving,
+        })
+    }
+
+    pub(crate) fn sstv_versions(&self) -> u64 {
+        self.sstv_version.wrapping_add(lock(&self.sstv_monitor).version)
+    }
+
+    pub(crate) fn web_sstv(&self, local: bool) -> Value {
+        if self.s.privacy_mode {
+            return json!({"privacy": true, "local": local});
+        }
+        let reason = if self.sstv.is_some() { "" } else { self.sstv_issue().err().unwrap_or_default() };
+        let mut m = lock(&self.sstv_monitor);
+        m.load();
+        let arriving = m.arriving.as_ref().map(|a| json!({
+            "mode": a.mode.name(), "since": a.since, "rows": a.rows, "height": a.mode.height(),
+            "width": a.mode.width(), "seconds": a.mode.duration(), "preview": a.png.as_ref().map(|_| a.preview),
+        }));
+        json!({
+            "local": local, "simulated": simulate(), "privacy": false,
+            "ready": reason.is_empty(), "reason": reason,
+            "presets": PRESETS.iter().map(Preset::json).collect::<Vec<_>>(),
+            "dialHz": self.radio.dial_hz(),
+            "session": self.sstv.as_ref().map(|s| json!({
+                "preset": s.preset.id, "label": s.preset.label(), "dialHz": s.preset.dial(), "hz": s.preset.hz,
+                "sideband": s.preset.sideband(), "started": s.started,
+                "phase": match s.phase { Phase::Moving => "moving", Phase::TuneByHand => "tuneByHand", Phase::Listening => "listening" },
+                "heard": m.heard,
+            })),
+            "arriving": arriving,
+            "pictures": m.pictures.iter().take(LIST).map(Saved::json).collect::<Vec<_>>(),
+            "total": m.pictures.len(),
+            "folder": local.then(|| m.dir.display().to_string()),
+            "error": m.error,
+        })
+    }
+
+}
+
+/// The PNG for `/api/sstv-image`: a saved picture by name, or the preview of the one arriving.
+/// Says whether it's a preview (never cached) or a saved picture (never changes). Only names in
+/// the list are read, so a request can't reach another file.
+pub(crate) fn image(monitor: &Mutex<Monitor>, name: Option<&str>) -> Option<(Vec<u8>, bool)> {
+    let mut m = lock(monitor);
+    match name {
+        None => m.arriving.as_ref().and_then(|a| a.png.as_ref()).map(|png| (png.as_ref().clone(), true)),
+        Some(name) => {
+            m.load();
+            let saved = m.pictures.iter().find(|p| p.name == name)?;
+            let path = m.dir.join(&saved.name);
+            drop(m);
+            std::fs::read(path).ok().map(|bytes| (bytes, false))
+        }
+    }
+}
+
+/// The audio the worker decodes.
+enum Source {
+    Radio {
+        read: Box<dyn Fn(f64, usize) -> (Vec<f32>, bool) + Send>,
+        newest: Box<dyn Fn() -> f64 + Send>,
+    },
+    /// A dry run: pictures sent in turn, in real time.
+    Simulated,
+}
+
+fn start_worker(rx: &qso_audio::RxAudio, monitor: &Arc<Mutex<Monitor>>, preset: &'static Preset) -> std::io::Result<Worker> {
+    let source = if simulate() {
+        Source::Simulated
+    } else {
+        Source::Radio { read: Box::new(rx.period_reader()), newest: Box::new(rx.newest_reader()) }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let (stop, monitor) = (Arc::clone(&stop), Arc::clone(monitor));
+        std::thread::Builder::new().name("sstv-rx".into()).spawn(move || run(source, stop, monitor, preset))?
+    };
+    Ok(Worker { stop, handle })
+}
+
+fn run(source: Source, stop: Arc<AtomicBool>, monitor: Arc<Mutex<Monitor>>, preset: &'static Preset) {
+    let mut decoder = Decoder::new(preset.lsb);
+    let mut last_preview = Instant::now();
+    let mut handle = |decoder: &mut Decoder, events: Vec<Event>| {
+        for event in events {
+            match event {
+                Event::Started(mode) => {
+                    let mut m = lock(&monitor);
+                    m.arriving = Some(Arriving { mode, since: qso_common::now(), rows: 0, png: None, preview: 0 });
+                    m.changed();
+                }
+                Event::Finished(picture) => {
+                    let since = lock(&monitor).arriving.as_ref().map_or(qso_common::now(), |a| a.since);
+                    let png = picture.png();
+                    let mut m = lock(&monitor);
+                    m.arriving = None;
+                    m.save(&picture, &png, since as i64, preset.hz);
+                }
+                Event::Discarded(_) => {
+                    let mut m = lock(&monitor);
+                    m.arriving = None;
+                    m.changed();
+                }
+            }
+        }
+        if decoder.receiving().is_some() && last_preview.elapsed() >= PREVIEW_EVERY {
+            last_preview = Instant::now();
+            if let Some(picture) = decoder.picture() {
+                let changed = lock(&monitor).arriving.as_ref().is_some_and(|a| a.rows != picture.rows || a.png.is_none());
+                if changed {
+                    let png = Arc::new(picture.png());
+                    let mut m = lock(&monitor);
+                    let preview = m.previews.wrapping_add(1);
+                    m.previews = preview;
+                    if let Some(a) = m.arriving.as_mut() {
+                        a.rows = picture.rows;
+                        a.png = Some(png);
+                        a.preview = preview;
+                    }
+                    m.changed();
+                }
+            }
+        }
+    };
+    match source {
+        Source::Radio { read, newest } => {
+            let chunk = (0.25 * RATE) as i64;
+            let mut next: Option<i64> = None;
+            while !stop.load(Ordering::SeqCst) {
+                let end = (newest() * RATE).floor() as i64;
+                if end <= 0 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let at = *next.get_or_insert(end - chunk);
+                if end - at > (20.0 * RATE) as i64 || end < at {
+                    // Fell far behind, or the clock went back: start again from now.
+                    let events = decoder.gap();
+                    handle(&mut decoder, events);
+                    next = Some(end - chunk);
+                    continue;
+                }
+                if end - at < chunk {
+                    std::thread::sleep(Duration::from_millis(60));
+                    continue;
+                }
+                let n = ((end - at) as usize).min(RATE as usize);
+                let (samples, whole) = read(at as f64 / RATE, n);
+                next = Some(at + n as i64);
+                let events = if whole && samples.iter().all(|x| x.is_finite()) {
+                    decoder.push(&samples)
+                } else {
+                    decoder.gap()
+                };
+                handle(&mut decoder, events);
+            }
+        }
+        Source::Simulated => {
+            let mut turn = 0usize;
+            let mut audio: Vec<f32> = Vec::new();
+            let mut at = 0usize;
+            let mut noise = 0x9e37_79b9_7f4a_7c15u64;
+            let mut clock = Instant::now();
+            while !stop.load(Ordering::SeqCst) {
+                if at >= audio.len() {
+                    audio = simulated_transmission(turn, preset.lsb);
+                    turn += 1;
+                    at = 0;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                let due = (clock.elapsed().as_secs_f64() * RATE) as usize;
+                clock = Instant::now();
+                let n = due.min(audio.len() - at).max(1);
+                let mut samples = audio[at..at + n].to_vec();
+                at += n;
+                for x in &mut samples {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 7;
+                    noise ^= noise << 17;
+                    *x += ((noise >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.08;
+                }
+                let events = decoder.push(&samples);
+                handle(&mut decoder, events);
+            }
+        }
+    }
+    // Stopped: keep what arrived of a picture, if there's enough of it.
+    let events = decoder.gap();
+    handle(&mut decoder, events);
+    let mut m = lock(&monitor);
+    m.arriving = None;
+    m.changed();
+}
+
+/// A dry run's next transmission: 8 s of quiet, then a picture.
+fn simulated_transmission(turn: usize, lsb: bool) -> Vec<f32> {
+    const MODES: [Mode; 4] = [Mode::Robot36, Mode::MartinM2, Mode::ScottieS2, Mode::Pd50];
+    let mode = MODES[turn % MODES.len()];
+    let image = if turn.is_multiple_of(2) { landscape(mode) } else { qso_sstv::test_card(mode) };
+    let picture = if lsb {
+        qso_sstv::encode_mapped(mode, &image, RATE, |f| MIRROR_HZ - f)
+    } else {
+        qso_sstv::encode(mode, &image, RATE)
+    };
+    let mut audio = vec![0.0; (8.0 * RATE) as usize];
+    audio.extend(picture);
+    audio
+}
+
+/// A simple synthetic scene for dry runs: sky, sun, hills and water.
+fn landscape(mode: Mode) -> Vec<u8> {
+    let (w, h) = (mode.width(), mode.height());
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f64 / w as f64, y as f64 / h as f64);
+            let hill = 0.62 + 0.06 * (fx * 9.0).sin() + 0.03 * (fx * 23.0 + 1.0).sin();
+            let sun = ((fx - 0.72).powi(2) + ((fy - 0.32) * h as f64 / w as f64).powi(2)).sqrt();
+            let px = if fy > 0.82 {
+                let shimmer = 0.5 + 0.5 * (fx * 60.0 + fy * 40.0).sin();
+                [20 + (30.0 * shimmer) as u8, 60 + (40.0 * shimmer) as u8, 120 + (60.0 * shimmer) as u8]
+            } else if fy > hill {
+                let shade = (1.0 - (fy - hill) * 2.0).clamp(0.4, 1.0);
+                [(40.0 * shade) as u8, (130.0 * shade) as u8, (50.0 * shade) as u8]
+            } else if sun < 0.07 {
+                [255, 214, 90]
+            } else {
+                let t = fy / hill;
+                [(90.0 + 150.0 * t) as u8, (140.0 + 60.0 * t) as u8, (230.0 - 70.0 * t) as u8]
+            };
+            rgb.extend_from_slice(&px);
+        }
+    }
+    rgb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_are_valid_and_lower_sideband_dials_sit_below() {
+        for p in PRESETS {
+            assert_eq!(band_name(p.hz).as_deref(), Some(p.band), "{}", p.id);
+            assert_eq!(band_name(p.dial()).as_deref(), Some(p.band), "{}", p.id);
+            assert_eq!(p.lsb, p.hz < 10_000_000, "{}", p.id);
+        }
+        assert_eq!(Preset::find("40m").unwrap().dial(), 7_167_500);
+        assert!(Preset::find("nope").is_none());
+    }
+
+    #[test]
+    fn only_our_own_file_names_are_listed() {
+        let name = Saved::file_name(1_766_000_000, 14_230_000, Mode::MartinM1, true);
+        assert_eq!(name, "20251217-193320Z_14230000_MartinM1.png");
+        let saved = Saved::parse(&name).unwrap();
+        assert_eq!((saved.utc, saved.hz, saved.mode, saved.complete), (1_766_000_000, 14_230_000, Mode::MartinM1, true));
+        let partial = Saved::file_name(1_766_000_000, 7_171_000, Mode::Pd120, false);
+        assert!(!Saved::parse(&partial).unwrap().complete);
+        for bad in ["../x.png", "20251217-193320Z_14230000_MartinM1.jpg", "20251217-193320Z_14230000_Nope.png",
+            "20251217-193320Z_14230000_MartinM1_extra.png", "2025-12-17_14230000_MartinM1.png", "x/20251217-193320Z_14230000_MartinM1.png"] {
+            assert!(Saved::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn saving_listing_and_deleting() {
+        let dir = std::env::temp_dir().join(format!("qso-sstv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sstv")).unwrap();
+        std::fs::write(dir.join("sstv").join("notes.txt"), "kept").unwrap();
+        let monitor = Monitor::new(&dir);
+        let mode = Mode::Robot36;
+        let picture = Picture { mode, width: 320, height: 240, rgb: qso_sstv::test_card(mode), rows: 240, complete: true, offset_hz: 0.0, slant_ppm: 0.0 };
+        let png = picture.png();
+        {
+            let mut m = lock(&monitor);
+            m.save(&picture, &png, 1_766_000_000, 14_230_000);
+            m.save(&picture, &png, 1_766_000_100, 14_230_000);
+            assert_eq!(m.pictures.len(), 2);
+            assert_eq!(m.pictures[0].utc, 1_766_000_100, "newest first");
+            assert_eq!(m.heard, 2);
+        }
+        // A fresh monitor finds them, and ignores other files.
+        let again = Monitor::new(&dir);
+        let mut m = lock(&again);
+        m.load();
+        assert_eq!(m.pictures.len(), 2);
+        let name = m.pictures[1].name.clone();
+        assert!(m.delete("notes.txt").is_err());
+        m.delete(&name).unwrap();
+        assert_eq!(m.pictures.len(), 1);
+        assert!(!dir.join("sstv").join(&name).exists());
+        assert!(dir.join("sstv").join("notes.txt").exists());
+        drop(m);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
