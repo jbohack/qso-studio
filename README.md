@@ -469,6 +469,11 @@ listening** on the station computer to receive pictures, or send one from **Send
 - **Modes:** the VIS code at the start of each picture selects the mode. Supported modes are
   Martin M1 and M2, Scottie S1, S2 and DX, Robot 36 and 72, PD50, PD90, PD120, PD160, PD180,
   PD240 and PD290, and Wraase SC2-180.
+- **Drawn as it arrives:** **Receiving** shows the picture line by line, with its mode, as soon
+  as it starts. If the VIS code was missed (noise, a fade, or tuning in partway), the picture is
+  still recognised by its sync pulses: once a few have come at one mode's line rate, it's drawn
+  from the earliest line still in memory, marked *joined partway*. Signals within 100 Hz of the
+  frequency are recognised this way.
 - **Tuning:** the radio stays in its data USB mode. For the LSB frequencies the dial is set
   3.5 kHz lower, and the decoder reads the mirrored audio. Signals up to 250 Hz off
   frequency are corrected.

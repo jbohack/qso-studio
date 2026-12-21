@@ -5643,15 +5643,19 @@ function renderSstv() {
   }
   $("sstvLiveEmpty").hidden = !live.hidden;
   setText($("sstvLiveEmpty"), a ? `Receiving ${a.mode}…` : session?.phase === "listening" ? "Waiting for a picture" : "No picture being received");
+  setText($("sstvLiveTitle"), a ? `Receiving ${a.mode}` : "Receiving");
+  // Recognised partway through (its start code missed): drawn from the first line heard, so how
+  // far it has to go isn't known.
   const progress = $("sstvProgress");
-  progress.hidden = !a;
-  if (a) {
+  progress.hidden = !a || a.joined;
+  if (a && !a.joined) {
     progress.max = a.height;
     progress.value = a.rows;
   }
   const elapsed = a ? Math.max(0, S.now - a.since) : 0;
-  setText($("sstvLiveInfo"), a ? join(a.mode, `${a.width}×${a.height}`, `${Math.min(100, Math.round(100 * a.rows / a.height))}%`,
-    `${Math.max(0, Math.round(a.seconds - elapsed))} s left`) : "");
+  setText($("sstvLiveInfo"), !a ? "" : a.joined
+    ? join(`${a.width}×${a.height}`, "joined partway", plural(a.rows, "line"))
+    : join(`${a.width}×${a.height}`, `${Math.min(100, Math.round(100 * a.rows / a.height))}%`, `${Math.max(0, Math.round(a.seconds - elapsed))} s left`));
 
   const pictures = privacy ? [] : d?.pictures || [];
   setText($("sstvCount"), d && !privacy ? d.total > pictures.length ? `Newest ${pictures.length} of ${d.total}` : plural(d.total, "picture") : "");

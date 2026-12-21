@@ -7,7 +7,9 @@
 //! the sync pulses are found by matching tones instead (the energy at a frequency over a
 //! span, against all the energy there), which noise doesn't bias.
 //!
-//! A VIS code starts an image. Its leader gives the tuning error. Each line's sync pulse is
+//! A VIS code starts an image. Its leader gives the tuning error. A picture whose VIS code was
+//! missed (noise, a fade, or tuning in partway) starts too, once its sync pulses have come at
+//! one mode's line rate a few times in a row: it's drawn from the first of them. Each line's sync pulse is
 //! then searched for near where it should be, and a robust straight-line fit through the
 //! pulses found gives the true line rate: that removes the slant a transmitter's sound card
 //! clock causes, and places lines whose pulse was lost to noise.
@@ -34,6 +36,14 @@ const MAX_OFFSET_HZ: f64 = 250.0;
 const LOST_AFTER: f64 = 4.0;
 /// A picture with less than this share of its rows isn't kept.
 const MIN_SHARE: f64 = 0.15;
+/// Audio kept while no image is open: enough for a picture's rhythm to be recognised by its
+/// last few sync pulses (five Scottie DX lines) and the line before the first of them.
+const SEARCH_KEEP: f64 = 6.5;
+/// Sync pulses in a row at a mode's line rate that recognise a picture without its VIS code
+/// (one of them may be lost to noise).
+const RHYTHM: usize = 5;
+/// The tuning errors tried for a sync pulse when there's no VIS leader to measure it.
+const PULSE_OFFSETS: [f64; 9] = [-100.0, -75.0, -50.0, -25.0, 0.0, 25.0, 50.0, 75.0, 100.0];
 
 /// A received (or still arriving) picture.
 #[derive(Clone, Debug)]
@@ -69,7 +79,8 @@ impl Picture {
 
 #[derive(Debug)]
 pub enum Event {
-    /// A VIS code was received: an image in this mode is starting.
+    /// An image in this mode is starting: its VIS code was received, or its line rhythm
+    /// recognised (`Decoder::joined`).
     Started(Mode),
     /// The image ended, complete or (signal lost, or a new image began) with enough rows to keep.
     Finished(Picture),
@@ -83,12 +94,17 @@ struct Image {
     offset: f64,
     /// Nominal sample position of period 0's start.
     start: f64,
-    /// Where its VIS code's start bit was found.
+    /// Where its VIS code's start bit was found (or, recognised by its line rhythm, its first
+    /// sync pulse).
     vis: f64,
+    /// Recognised by its line rhythm, partway through (its VIS code wasn't heard).
+    joined: bool,
     /// Sync pulse start found in each period searched (sample position).
     syncs: Vec<Option<f64>>,
     /// Periods since the last pulse on the fitted line.
     misses: usize,
+    /// Pulses on the line in a row.
+    streak: usize,
     /// The last period whose pulse was on the line: the picture is good up to there.
     last_good: Option<usize>,
     fit: Option<(f64, f64)>,
@@ -131,40 +147,36 @@ impl Image {
     }
 }
 
-/// A robust straight line through (period, sync position): least squares, dropping points
-/// far off it, within 1% of the nominal rate.
+/// A robust straight line through (period, sync position), the periods in order. Until pulses
+/// over enough lines measure the line rate, it's the nominal one through their median: a sound
+/// card's clock error moves a line by a fraction of a millisecond over a few lines, while a pulse
+/// misplaced in noise (or the VIS stop bit, the same tone, running into the first pulse) can be
+/// 10 ms off and would tilt a fitted line enough to lose every pulse after it. Then: least squares
+/// through the pulses on the line (re-chosen each round), within 1% of the nominal rate.
 fn fit(points: &[(f64, f64)], period: f64) -> Option<(f64, f64)> {
-    if points.is_empty() {
-        return None;
-    }
+    let (first, last) = (points.first()?, points.last()?);
     let through = |pts: &[(f64, f64)], b: f64| {
         let mut a: Vec<f64> = pts.iter().map(|&(k, x)| x - b * k).collect();
         (median(&mut a), b)
     };
-    if points.len() < 4 {
-        return Some(through(points, period));
+    let (mut a, mut b) = through(points, period);
+    if points.len() < 6 || last.0 - first.0 < 8.0 {
+        return Some((a, b));
     }
-    let mut kept: Vec<(f64, f64)> = points.to_vec();
-    let (mut a, mut b) = through(&kept, period);
+    let mut used = 0;
     for _ in 0..4 {
+        let mut res: Vec<f64> = points.iter().map(|&(k, x)| (x - a - b * k).abs()).collect();
+        let limit = (3.0 * 1.4826 * median(&mut res)).max(0.0015 * RATE);
+        let kept: Vec<(f64, f64)> = points.iter().copied().filter(|&(k, x)| (x - a - b * k).abs() <= limit).collect();
+        if kept.len() < 4 || kept.len() == used {
+            break;
+        }
+        used = kept.len();
         let n = kept.len() as f64;
         let (sk, sx) = kept.iter().fold((0.0, 0.0), |s, p| (s.0 + p.0, s.1 + p.1));
         let (mk, mx) = (sk / n, sx / n);
         let (num, den) = kept.iter().fold((0.0, 0.0), |s, p| (s.0 + (p.0 - mk) * (p.1 - mx), s.1 + (p.0 - mk).powi(2)));
-        if den > 0.0 {
-            b = num / den;
-            a = mx - b * mk;
-        }
-        if (b / period - 1.0).abs() > 0.01 {
-            (a, b) = through(&kept, period);
-        }
-        let mut res: Vec<f64> = points.iter().map(|&(k, x)| (x - a - b * k).abs()).collect();
-        let limit = (3.0 * 1.4826 * median(&mut res)).max(0.0015 * RATE);
-        let next: Vec<(f64, f64)> = points.iter().copied().filter(|&(k, x)| (x - a - b * k).abs() <= limit).collect();
-        if next.len() < 4 || next.len() == kept.len() {
-            break;
-        }
-        kept = next;
+        (a, b) = if den > 0.0 && (num / den / period - 1.0).abs() <= 0.01 { (mx - num / den * mk, num / den) } else { through(&kept, period) };
     }
     Some((a, b))
 }
@@ -195,6 +207,30 @@ pub struct Decoder {
     /// The next VIS start-bit position to test.
     scanned: f64,
     image: Option<Image>,
+    /// While no image is open: where the next sync-pulse window starts, the pulse being heard
+    /// (start, windows, sum of their offsets), and the pulses heard lately.
+    beat: f64,
+    run: Option<(f64, usize, f64)>,
+    pulses: Vec<Pulse>,
+    /// Each mode's line period and sync pulse, shortest period first.
+    rhythms: Vec<Rhythm>,
+}
+
+/// A sync-like pulse heard while no image was open.
+#[derive(Clone, Copy, Debug)]
+struct Pulse {
+    at: f64,
+    /// Milliseconds.
+    len: f64,
+    offset: f64,
+}
+
+struct Rhythm {
+    mode: Mode,
+    /// Samples.
+    period: f64,
+    /// Milliseconds.
+    sync_len: f64,
 }
 
 impl Decoder {
@@ -227,6 +263,20 @@ impl Decoder {
             base: 0,
             scanned: 0.0,
             image: None,
+            beat: 0.0,
+            run: None,
+            pulses: Vec::new(),
+            rhythms: {
+                let mut r: Vec<Rhythm> = Mode::all()
+                    .iter()
+                    .map(|&mode| {
+                        let l = mode.layout();
+                        Rhythm { mode, period: l.period * RATE, sync_len: l.sync().len * 1e3 }
+                    })
+                    .collect();
+                r.sort_by(|a, b| a.period.total_cmp(&b.period));
+                r
+            },
         }
     }
 
@@ -237,6 +287,12 @@ impl Decoder {
     /// The mode being received, if an image is arriving.
     pub fn receiving(&self) -> Option<Mode> {
         self.image.as_ref().map(|i| i.mode)
+    }
+
+    /// The image arriving was recognised by its line rhythm, its VIS code not heard: drawn from
+    /// the first line heard, which may not be the picture's first.
+    pub fn joined(&self) -> bool {
+        self.image.as_ref().is_some_and(|i| i.joined)
     }
 
     fn end(&self) -> f64 {
@@ -252,8 +308,15 @@ impl Decoder {
         self.base += self.z.len() as u64;
         self.z.clear();
         self.scanned = self.end();
+        self.forget_pulses();
         self.hist = [(0.0, 0.0); TAPS];
         events
+    }
+
+    fn forget_pulses(&mut self) {
+        self.beat = self.end();
+        self.run = None;
+        self.pulses.clear();
     }
 
     pub fn push(&mut self, samples: &[f32]) -> Vec<Event> {
@@ -365,7 +428,8 @@ impl Decoder {
             let progressed = if self.image.is_some() { self.track(events) } else { false };
             let searching = self.image.as_ref().is_none_or(|i| i.misses as f64 * i.layout.period >= 2.0);
             let found = searching && self.scan(events);
-            if !progressed && !found {
+            let heard = !found && self.image.is_none() && self.listen(events);
+            if !progressed && !found && !heard {
                 break;
             }
         }
@@ -391,18 +455,195 @@ impl Decoder {
                 mode,
                 start,
                 vis: t0,
+                joined: false,
                 offset,
                 syncs: Vec::with_capacity(layout.periods),
                 misses: 0,
+                streak: 0,
                 last_good: None,
                 fit: None,
                 layout,
             });
             self.scanned = start;
+            self.forget_pulses();
             events.push(Event::Started(mode));
             return true;
         }
         false
+    }
+
+    /// Listens for sync pulses while no image is open. True when a run of them at one mode's line
+    /// rate started an image.
+    fn listen(&mut self, events: &mut Vec<Event>) -> bool {
+        let ms = RATE / 1000.0;
+        let win = 3.0 * ms;
+        let end = self.end();
+        self.beat = self.beat.max(self.base as f64 + 1.0);
+        while self.beat + win <= end {
+            let t = self.beat;
+            self.beat += ms;
+            // The sync tone's share of the energy over 3 ms, at the likeliest tuning error.
+            let (share, offset) = PULSE_OFFSETS
+                .iter()
+                .map(|&o| (self.tone(SYNC_HZ + o, t, t + win), o))
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .expect("offsets to try");
+            match self.run.as_mut() {
+                // Into a pulse at a clear majority, out of it below a third: noise in the middle of
+                // a long pulse doesn't split it.
+                Some(run) if share > 0.33 => {
+                    run.1 += 1;
+                    run.2 += offset;
+                }
+                None if share > 0.5 => self.run = Some((t, 1, offset)),
+                Some(_) => {
+                    let (at, n, sum) = self.run.take().expect("a pulse");
+                    // A window counts while most of it is in the pulse: about one per ms of it.
+                    self.pulses.push(Pulse { at: at + 0.9 * ms, len: n as f64, offset: sum / n as f64 });
+                    if let Some((rhythm, first, offset)) = self.rhythm() {
+                        let mode = self.rhythms[rhythm].mode;
+                        let layout = mode.layout();
+                        let start = first - layout.sync().start * RATE;
+                        if start >= self.base as f64 + 1.0 {
+                            self.image = Some(Image {
+                                mode,
+                                start,
+                                vis: first,
+                                joined: true,
+                                offset,
+                                syncs: Vec::with_capacity(layout.periods),
+                                misses: 0,
+                                streak: 0,
+                                last_good: None,
+                                fit: None,
+                                layout,
+                            });
+                            self.forget_pulses();
+                            events.push(Event::Started(mode));
+                            return true;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        let keep = end - SEARCH_KEEP * RATE;
+        self.pulses.retain(|p| p.at >= keep);
+        false
+    }
+
+    /// The mode (shortest line period first) whose line rate the latest pulses keep, the first of
+    /// them, and the tuning error measured on them.
+    fn rhythm(&self) -> Option<(usize, f64, f64)> {
+        let ms = RATE / 1000.0;
+        let last = *self.pulses.last()?;
+        for (i, r) in self.rhythms.iter().enumerate() {
+            let fits = |p: &Pulse| (p.len - r.sync_len).abs() <= (0.35 * r.sync_len).max(2.5);
+            if !fits(&last) {
+                continue;
+            }
+            let mut hits = vec![last];
+            for j in 1..RHYTHM {
+                // Each line to a millisecond and a half, more for a sender's clock error.
+                let want = last.at - j as f64 * r.period;
+                let within = 1.5 * ms + j as f64 * r.period * 5e-4;
+                if let Some(p) = self.pulses.iter().find(|p| (p.at - want).abs() <= within && fits(p)) {
+                    hits.push(*p);
+                }
+            }
+            if hits.len() + 1 < RHYTHM {
+                continue;
+            }
+            // The tuning error: the strongest sync tone over the pulses, to a hertz.
+            let rough = hits.iter().map(|p| p.offset).sum::<f64>() / hits.len() as f64;
+            let len = r.sync_len * ms;
+            let energy = |o: f64| hits.iter().map(|p| self.tone(SYNC_HZ + o, p.at + 0.15 * len, p.at + 0.85 * len)).sum::<f64>();
+            let offset = (-15..=15)
+                .map(|d| rough + d as f64)
+                .max_by(|a, b| energy(*a).total_cmp(&energy(*b)))
+                .unwrap_or(rough);
+            if let Some((first, offset)) = self.confirm(r, last.at, offset) {
+                return Some((i, first, offset));
+            }
+        }
+        None
+    }
+
+    /// Noise makes short pulses now and then, and by chance a few at a line's spacing: a rhythm
+    /// is a picture only if the whole pulse (and the porch after it) is found where each of the
+    /// last `RHYTHM` lines puts it, all on one line to a fraction of a millisecond, and the audio
+    /// between them is one steady tone, as SSTV is, not noise. The first pulse's position and the
+    /// tuning error, if so.
+    fn confirm(&self, r: &Rhythm, last: f64, offset: f64) -> Option<(f64, f64)> {
+        let ms = RATE / 1000.0;
+        let layout = r.mode.layout();
+        let (len, porch) = (layout.sync().len * RATE, layout.porch() * RATE);
+        let found: Vec<(f64, f64)> = (0..RHYTHM)
+            .filter_map(|j| {
+                let want = last - j as f64 * r.period;
+                self.find_sync(want - 2.0 * ms, want + 2.0 * ms, len, porch, offset).map(|x| (-(j as f64), x))
+            })
+            .collect();
+        if found.len() + 1 < RHYTHM {
+            return None;
+        }
+        let mut a: Vec<f64> = found.iter().map(|&(k, x)| x - k * r.period).collect();
+        let a = median(&mut a);
+        let on_line: Vec<f64> = found.iter().filter(|&&(k, x)| (x - a - k * r.period).abs() <= 0.6 * ms).map(|&(k, _)| k).collect();
+        if on_line.len() + 1 < RHYTHM {
+            return None;
+        }
+        // The tuning error, to a hertz or two: the sync tone's frequency over the middle of each
+        // pulse (where the tones beside it don't reach), less noise's pull.
+        let mut tuned: Vec<f64> = on_line
+            .iter()
+            .filter_map(|&k| {
+                let x = a + k * r.period;
+                let (from, to) = (x + 0.2 * len, x + 0.8 * len);
+                self.pixel_hz(from, to, self.noise(from, to).0).map(|f| f - SYNC_HZ)
+            })
+            .collect();
+        let offset = if tuned.is_empty() { offset } else { median(&mut tuned) };
+        if offset.abs() > PULSE_OFFSETS[PULSE_OFFSETS.len() - 1] + 25.0 {
+            return None;
+        }
+        // From the earliest pulse found: the one before may be the line the audio began in.
+        let earliest = on_line.iter().copied().fold(0.0, f64::min);
+        let mut first = a + earliest * r.period;
+        let (_, noise) = self.noise(first, a + len);
+        if noise >= 0.5 {
+            return None;
+        }
+        // A sync pulse is the lowest tone in its line: picture never goes below black. Content
+        // that does (bright parts of a picture on the wrong sideband, say) only looks like sync.
+        let span = len.max(3.0 * ms);
+        let mut t = a - r.period + len + porch + ms;
+        while t + span <= a - ms {
+            if self.tone(SYNC_HZ + offset, t, t + span) > 0.5 {
+                return None;
+            }
+            t += span / 2.0;
+        }
+        // The lines before, still in the buffer: back to the picture's first line, or as far as
+        // the audio kept goes (one line lost to noise is passed over).
+        let (sync_at, lines) = (layout.sync().start * RATE, layout.periods);
+        let mut k = 1 + (-earliest) as usize;
+        let mut missed = 0;
+        while k < lines && missed < 2 {
+            let want = a - k as f64 * r.period;
+            if want - sync_at - 2.0 * ms < self.base as f64 + 1.0 {
+                break;
+            }
+            match self.find_sync(want - ms, want + ms, len, porch, offset) {
+                Some(x) if (x - want).abs() <= 0.6 * ms => {
+                    first = want;
+                    missed = 0;
+                }
+                _ => missed += 1,
+            }
+            k += 1;
+        }
+        Some((first, offset))
     }
 
     /// The mode and tuning error if a VIS code's start bit begins at `t0`.
@@ -527,11 +768,18 @@ impl Decoder {
             if found.is_some() {
                 image.refit();
             }
-            if good {
+            if good && image.misses >= 3 && image.streak == 0 {
+                // After a run of misses, one pulse on the line may be noise: it counts once the
+                // next is on the line too (the signal back after a fade), and keeps it from ending.
+                image.streak = 1;
+                image.misses += 1;
+            } else if good {
                 image.misses = 0;
+                image.streak += 1;
                 image.last_good = Some(k);
             } else {
                 image.misses += 1;
+                image.streak = 0;
             }
             let lost = image.misses as f64 * image.layout.period >= LOST_AFTER.max(6.0 * image.layout.period);
             let never = image.found() == 0 && image.syncs.len() as f64 * image.layout.period >= 3.0;
@@ -613,6 +861,7 @@ impl Decoder {
         let picture = self.render(!complete);
         let image = self.image.take().expect("an image is open");
         self.scanned = self.scanned.max(self.end() - 0.7 * RATE);
+        self.forget_pulses();
         match picture {
             Some(mut p) if complete || p.rows as f64 >= MIN_SHARE * p.height as f64 => {
                 p.complete = complete;
@@ -737,7 +986,7 @@ impl Decoder {
     fn trim(&mut self) {
         let keep_from = match &self.image {
             Some(image) => image.start - RATE,
-            None => self.end() - RATE,
+            None => self.end() - SEARCH_KEEP * RATE - RATE,
         };
         let drop = (keep_from - self.base as f64).floor();
         // Drop in large steps: moving the buffer is the cost.

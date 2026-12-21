@@ -25,7 +25,7 @@ const KEEP: usize = 500;
 /// Pictures listed on the page.
 const LIST: usize = 120;
 /// How often the preview of a picture arriving is redrawn.
-const PREVIEW_EVERY: Duration = Duration::from_millis(1500);
+const PREVIEW_EVERY: Duration = Duration::from_millis(1000);
 /// How long the radio may take to reach the dial over CAT.
 const MOVE_LIMIT: Duration = Duration::from_secs(12);
 /// How long the operator has to set the dial by hand when CAT can't.
@@ -148,6 +148,9 @@ struct Arriving {
     png: Option<Arc<Vec<u8>>>,
     /// Bumped with each new preview, so the page fetches it again.
     preview: u64,
+    /// Recognised partway through by its line rhythm (its VIS code missed): drawn from the first
+    /// line heard, so how far it has to go isn't known.
+    joined: bool,
 }
 
 /// What the worker shares with the station and the web server.
@@ -611,6 +614,7 @@ impl Inner {
         let arriving = m.arriving.as_ref().map(|a| json!({
             "mode": a.mode.name(), "since": a.since, "rows": a.rows, "height": a.mode.height(),
             "width": a.mode.width(), "seconds": a.mode.duration(), "preview": a.png.as_ref().map(|_| a.preview),
+            "joined": a.joined,
         }));
         json!({
             "local": local, "simulated": simulate(), "privacy": false,
@@ -693,9 +697,12 @@ fn run(source: Source, stop: Arc<AtomicBool>, monitor: Arc<Mutex<Monitor>>, pres
         for event in events {
             match event {
                 Event::Started(mode) => {
+                    let joined = decoder.joined();
                     let mut m = lock(&monitor);
-                    m.arriving = Some(Arriving { mode, since: qso_common::now(), rows: 0, png: None, preview: 0 });
+                    m.arriving = Some(Arriving { mode, since: qso_common::now(), rows: 0, png: None, preview: 0, joined });
                     m.changed();
+                    // Drawn at once: a picture recognised partway has lines to show already.
+                    last_preview = Instant::now().checked_sub(PREVIEW_EVERY).unwrap_or(last_preview);
                 }
                 Event::Finished(picture) => {
                     let since = lock(&monitor).arriving.as_ref().map_or(qso_common::now(), |a| a.since);
@@ -811,7 +818,9 @@ fn simulated_transmission(turn: usize, lsb: bool) -> Vec<f32> {
         qso_sstv::encode(mode, &image, RATE)
     };
     let mut audio = vec![0.0; (8.0 * RATE) as usize];
-    audio.extend(picture);
+    // Every fifth, tuned in to a third of the way through: no VIS code, recognised by its lines.
+    let from = if turn % 5 == 4 { picture.len() / 3 } else { 0 };
+    audio.extend(&picture[from..]);
     audio
 }
 
@@ -855,6 +864,37 @@ mod tests {
         }
         assert_eq!(Preset::find("40m").unwrap().dial(), 7_167_500);
         assert!(Preset::find("nope").is_none());
+    }
+
+    #[test]
+    fn the_dry_run_pictures_decode_on_both_sidebands_one_joined_partway() {
+        for lsb in [false, true] {
+            for turn in 0..5 {
+                let mut decoder = Decoder::new(lsb);
+                let mut audio = simulated_transmission(turn, lsb);
+                audio.extend(vec![0.0; (8.0 * RATE) as usize]);
+                let (mut joined, mut pictures) = (None, Vec::new());
+                for chunk in audio.chunks(3000) {
+                    for event in decoder.push(chunk) {
+                        match event {
+                            Event::Started(_) => joined = Some(decoder.joined()),
+                            Event::Finished(p) => pictures.push(p),
+                            Event::Discarded(m) => panic!("turn {turn}: {} discarded", m.name()),
+                        }
+                    }
+                }
+                pictures.extend(decoder.gap().into_iter().filter_map(|e| if let Event::Finished(p) = e { Some(p) } else { None }));
+                assert_eq!(pictures.len(), 1, "turn {turn}, lsb {lsb}");
+                let p = &pictures[0];
+                if turn == 4 {
+                    assert_eq!(joined, Some(true), "lsb {lsb}");
+                    assert!(!p.complete && p.rows.abs_diff(p.height * 2 / 3) <= 4, "lsb {lsb}: {} rows", p.rows);
+                } else {
+                    assert_eq!(joined, Some(false), "turn {turn}, lsb {lsb}");
+                    assert!(p.complete, "turn {turn}, lsb {lsb}: {} rows", p.rows);
+                }
+            }
+        }
     }
 
     #[test]

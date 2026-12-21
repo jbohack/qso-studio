@@ -17,7 +17,11 @@ impl Noise {
 
 /// Runs `audio`, with a second of quiet noise either side, through a decoder in 100 ms chunks.
 fn run(audio: &[f32], mirror: bool, noise_rms: f32) -> Vec<Event> {
-    let mut noise = Noise(0x5eed);
+    run_seeded(audio, mirror, noise_rms, 0x5eed)
+}
+
+fn run_seeded(audio: &[f32], mirror: bool, noise_rms: f32, seed: u64) -> Vec<Event> {
+    let mut noise = Noise(seed);
     let pad = vec![0f32; RATE as usize];
     let mut all: Vec<f32> = pad.iter().chain(audio).chain(&pad).copied().collect();
     for x in &mut all {
@@ -153,6 +157,89 @@ fn a_noisy_signal_still_decodes() {
 }
 
 #[test]
+fn a_noisy_martin_picture_keeps_every_line() {
+    // Martin's short sync pulse runs straight on from the VIS stop bit (the same tone), so in
+    // noise the first is easily placed 10 ms early: that must not tilt the line timing and lose
+    // the pulses after it. Noise rms 0.2: about 9 dB SNR in a 2.5 kHz receiver.
+    let mode = Mode::MartinM1;
+    let audio = encode(mode, &test_card(mode), RATE);
+    for seed in 1..=8u64 {
+        let events = run_seeded(&audio, false, 0.2, seed * 7919);
+        let pics = finished(&events);
+        assert_eq!(pics.len(), 1, "seed {seed}: {events:?}");
+        assert!(pics[0].complete && pics[0].rows == mode.height(), "seed {seed}: {} rows", pics[0].rows);
+    }
+}
+
+/// Mean error of `p`'s rows (but its first and last) against `want`'s from `shift` on: the best
+/// of shifts within a row of `near`.
+fn aligned_error(p: &Picture, want: &[u8], near: usize) -> (usize, f64) {
+    let w = p.width;
+    let margin = w / 40;
+    (near.saturating_sub(1)..=near + 1)
+        .filter(|s| s + p.rows <= p.height)
+        .map(|s| {
+            let (mut sum, mut n) = (0.0, 0.0);
+            for y in 1..p.rows.saturating_sub(1) {
+                for x in margin..w - margin {
+                    for c in 0..3 {
+                        sum += (p.rgb[(y * w + x) * 3 + c] as f64 - want[((y + s) * w + x) * 3 + c] as f64).abs();
+                        n += 1.0;
+                    }
+                }
+            }
+            (s, sum / n)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("a shift to try")
+}
+
+/// The test card sent whole with its VIS code, through the noise the tests below use.
+fn with_vis(mode: Mode) -> Picture {
+    finished(&run(&encode(mode, &test_card(mode), RATE), false, 0.05))[0].clone()
+}
+
+#[test]
+fn a_picture_whose_vis_code_is_lost_still_decodes_whole() {
+    // Interference over the leader and VIS code (the first 0.91 s): the line rhythm recognises
+    // the mode, and the lines already heard are drawn from the picture's first.
+    for mode in [Mode::MartinM1, Mode::ScottieS1, Mode::Robot36, Mode::Pd120, Mode::Wraase180] {
+        let mut audio = encode(mode, &test_card(mode), RATE);
+        audio[..(0.91 * RATE) as usize].fill(0.0);
+        let events = run(&audio, false, 0.05);
+        assert!(matches!(events.first(), Some(Event::Started(m)) if *m == mode), "{}: {events:?}", mode.name());
+        let pics = finished(&events);
+        assert_eq!(pics.len(), 1, "{}: {events:?}", mode.name());
+        let p = pics[0];
+        assert!(p.complete && p.rows == mode.height(), "{}: {} rows", mode.name(), p.rows);
+        // As good as the same picture decoded from its VIS code, in the same noise.
+        let (shift, mean) = aligned_error(p, &test_card(mode), 0);
+        let (_, usual) = aligned_error(&with_vis(mode), &test_card(mode), 0);
+        assert!(shift == 0 && mean < usual + 1.5, "{}: shift {shift}, mean error {mean:.1} ({usual:.1} with VIS)", mode.name());
+        assert!(p.offset_hz.abs() < 6.0, "{}: offset {:.1}", mode.name(), p.offset_hz);
+    }
+}
+
+#[test]
+fn a_picture_joined_partway_is_drawn_from_its_rhythm() {
+    // Tuned in 40% of the way through: drawn from the next whole line, each line in its place.
+    for mode in Mode::all().iter().copied() {
+        let audio = encode(mode, &test_card(mode), RATE);
+        let joined: Vec<f32> = audio[audio.len() * 2 / 5..].iter().copied().chain(vec![0.0; 8 * RATE as usize]).collect();
+        let events = run(&joined, false, 0.05);
+        assert!(matches!(events.first(), Some(Event::Started(m)) if *m == mode), "{}: {events:?}", mode.name());
+        let pics = finished(&events);
+        assert_eq!(pics.len(), 1, "{}: {events:?}", mode.name());
+        let p = pics[0];
+        let left = mode.height() * 3 / 5;
+        assert!(!p.complete && p.rows.abs_diff(left) <= 6, "{}: {} rows, {left} left", mode.name(), p.rows);
+        let (_, mean) = aligned_error(p, &test_card(mode), mode.height() - p.rows);
+        let (_, usual) = aligned_error(&with_vis(mode), &test_card(mode), 0);
+        assert!(mean < usual + 2.0, "{}: mean error {mean:.1} ({usual:.1} with VIS)", mode.name());
+    }
+}
+
+#[test]
 fn a_signal_that_fades_keeps_what_arrived() {
     let mode = Mode::MartinM1;
     let mut audio = encode(mode, &test_card(mode), RATE);
@@ -237,3 +324,4 @@ fn the_edge_columns_keep_their_colour() {
         }
     }
 }
+
