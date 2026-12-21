@@ -5846,7 +5846,13 @@ async function sendSstv() {
   if (!d?.send?.ready || !m || !p || sstvPending) return;
   composeSstv();
   const preview = h("img", { class: "sstv-sheet-preview", src: $("sstvTxCanvas").toDataURL("image/png"), alt: "Picture to send" });
-  const content = h("div", {}, preview,
+  // Highest Tx audio (without split) is set below SSTV's top tone: perhaps because the radio
+  // loses power on high audio. SSTV's tones can't move, so say so rather than refuse.
+  const top = d.send.highestTone?.[p.sideband === "LSB" ? "lsb" : "usb"] || 2300;
+  const audio = !d.send.split && d.send.txMaxHz < top
+    ? h("div", { class: "s-text", text: `SSTV uses audio up to ${top} Hz, above your Highest Tx audio (${d.send.txMaxHz} Hz). If you set that lower because the radio loses power on high audio, the picture's bright parts may go out weaker.` })
+    : null;
+  const content = h("div", {}, preview, audio,
     h("div", { class: "s-text", text: `The radio transmits continuously for ${sstvDuration(m.seconds)} at its current power. SSTV keeps the transmitter on the whole time: turn the power down if the radio or amplifier isn't rated for that.` }),
     h("div", { class: "s-text", text: "Listen first and make sure the frequency is clear. Identify with your call sign, on the picture or as your licence requires." }));
   const ok = await sheet({ title: `Send ${m.name} on ${p.label}?`, content, actions: [{ label: "Send", value: "send", cls: "primary" }] });

@@ -130,12 +130,8 @@ impl Inner {
         if let Some(reason) = self.sstv_send_issue() {
             return ActionResult::fail(reason);
         }
-        let highest = qso_sstv::highest_tone(preset.lsb);
-        if f64::from(self.s.tx_max_hz) < highest {
-            return ActionResult::fail(format!(
-                "SSTV here uses audio up to {highest:.0} Hz. Raise Highest Tx audio to {highest:.0} Hz or more in Settings › Radio."
-            ));
-        }
+        // SSTV's tones are fixed by the standard: Highest Tx audio (where FT8 may move its audio)
+        // doesn't apply. The page mentions it when it's set below them.
         if self.fx4cr_profile() && !qso_radio::rig::fx4cr::supports_tx(preset.dial()) {
             return ActionResult::fail("The FX-4CR can't transmit on that frequency.");
         }

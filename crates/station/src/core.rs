@@ -5319,9 +5319,19 @@ mod tests {
         assert!(!api.perform("sstvSend", Some(&send), false).ok, "only from the station computer");
         assert!(!api.perform("sstvSend", Some(&request("20m", "999")), true).ok, "a picture not confirmed");
         assert!(!api.perform("sstvSend", Some(&request("nope", &uploaded.message)), true).ok);
-        // Lower sideband mirrors the VIS code's 1100 Hz to 2400 Hz.
-        assert!(api.perform("set", Some("txMaxHz=2350"), true).ok);
-        assert!(!api.perform("sstvSend", Some(&request("40m", &uploaded.message)), true).ok);
+        // Highest Tx audio limits only where FT8 moves its audio: SSTV's tones are fixed (up to
+        // 2400 Hz on lower sideband, where the VIS code's 1100 Hz is mirrored).
+        for split in ["splitFakeIt=1", "splitFakeIt=0"] {
+            assert!(api.perform("set", Some(split), true).ok);
+            assert!(api.perform("set", Some("txMaxHz=1800"), true).ok);
+            let sent = api.perform("sstvSend", Some(&request("40m", &uploaded.message)), true);
+            assert!(sent.ok, "{split}: {}", sent.message);
+            assert!(api.perform("sstvStop", None, true).ok);
+            let station = api.inner.lock().unwrap();
+            assert!(!station.sstv_sending() && !station.radio.transmitting());
+            station.radio.set_dial(dial);
+        }
+        assert!(api.perform("set", Some("splitFakeIt=1"), true).ok);
         assert!(api.perform("set", Some("txMaxHz=2600"), true).ok);
         let tick = |shorten: bool| {
             let mut station = api.inner.lock().unwrap();

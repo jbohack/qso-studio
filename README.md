@@ -508,8 +508,9 @@ QSO Studio can read the transmit state of. **Stop sending**, **Stop SSTV** and *
 unkey at once, and so do high SWR, Privacy mode, a disconnect, a dial change or the
 computer sleeping. If the monitor was listening, it pauses for the transmission and then
 resumes. Sent pictures are kept in the gallery, marked **sent**. Sending is only possible
-from the station computer, and **Highest Tx audio** must be at least 2300 Hz (2400 Hz on
-80m and 40m).
+from the station computer. SSTV's audio runs from 1100 to 2300 Hz (to 2400 Hz on 80m and
+40m, mirrored). **Highest Tx audio** doesn't limit it, but if the radio loses power on high
+audio, the picture's bright parts go out weaker.
 
 ### Keyboard shortcuts
 

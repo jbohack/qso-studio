@@ -630,7 +630,8 @@ impl Inner {
                 let reason = if self.sstv_sending() { None } else { self.sstv_send_issue() };
                 json!({
                     "ready": reason.is_none(), "reason": reason.unwrap_or_default(), "sending": self.sstv_send_state(),
-                    "call": self.s.my_call, "grid": self.s.operating_grid(), "txMaxHz": self.s.tx_max_hz,
+                    "call": self.s.my_call, "grid": self.s.operating_grid(), "txMaxHz": self.s.tx_max_hz, "split": self.s.split_fake_it,
+                    "highestTone": { "usb": qso_sstv::highest_tone(false), "lsb": qso_sstv::highest_tone(true) },
                     "modes": Mode::all().iter().map(|m| json!({
                         "id": m.slug(), "name": m.name(), "width": m.width(), "height": m.height(), "seconds": qso_sstv::seconds(*m),
                     })).collect::<Vec<_>>(),
