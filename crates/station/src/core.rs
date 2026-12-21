@@ -5396,6 +5396,11 @@ mod tests {
         tick(true);
         wait("sent", &|(sending, transmitting, _)| !sending && !transmitting);
         wait("listening again", &|_| api.inner.lock().unwrap().sstv.is_some());
+        // The record is written in the background.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sent_pictures(api) == sent_before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(sent_pictures(api), sent_before + 1);
         assert!(api.perform("sstvStop", None, false).ok);
         assert_eq!(tick(false).2, dial, "back where the monitor first started");

@@ -208,19 +208,8 @@ impl Monitor {
         self.version = self.version.wrapping_add(1);
     }
 
-    fn save(&mut self, picture: &Picture, png: &[u8], utc: i64, hz: u64) {
-        self.store(Saved::file_name(utc, hz, picture.mode, picture.complete, false), png, true);
-    }
-
-    /// Keeps a record of a picture sent.
-    pub(crate) fn save_sent(&mut self, mode: Mode, rgb: &[u8], utc: i64, hz: u64) {
-        let picture = Picture { mode, width: mode.width(), height: mode.height(), rgb: rgb.to_vec(), rows: mode.height(), complete: true, offset_hz: 0.0, slant_ppm: 0.0 };
-        self.store(Saved::file_name(utc, hz, mode, true, true), &picture.png(), false);
-    }
-
-    fn store(&mut self, name: String, png: &[u8], heard: bool) {
-        self.load();
-        let written = std::fs::create_dir_all(&self.dir).and_then(|()| write_new(&self.dir.join(&name), png));
+    /// Notes the outcome of writing a picture's file, which is done without the lock held.
+    fn stored(&mut self, name: String, written: std::io::Result<()>, heard: bool) {
         match written {
             Ok(()) => {
                 if let Some(saved) = Saved::parse(&name) {
@@ -250,6 +239,32 @@ impl Monitor {
         self.changed();
         Ok(())
     }
+}
+
+/// Saves a picture's PNG in the folder. The file is written with the monitor unlocked, so a slow
+/// disk never holds up the station.
+fn store(monitor: &Mutex<Monitor>, name: String, png: &[u8], heard: bool) {
+    let dir = {
+        let mut m = lock(monitor);
+        m.load();
+        m.dir.clone()
+    };
+    let written = std::fs::create_dir_all(&dir).and_then(|()| write_new(&dir.join(&name), png));
+    lock(monitor).stored(name, written, heard);
+}
+
+fn save(monitor: &Mutex<Monitor>, picture: &Picture, png: &[u8], utc: i64, hz: u64) {
+    store(monitor, Saved::file_name(utc, hz, picture.mode, picture.complete, false), png, true);
+}
+
+/// Keeps a record of a picture sent, encoded and written in the background.
+pub(crate) fn save_sent(monitor: &Arc<Mutex<Monitor>>, mode: Mode, rgb: Arc<Vec<u8>>, utc: i64, hz: u64) {
+    let monitor = Arc::clone(monitor);
+    let job = move || {
+        let picture = Picture { mode, width: mode.width(), height: mode.height(), rgb: rgb.to_vec(), rows: mode.height(), complete: true, offset_hz: 0.0, slant_ppm: 0.0 };
+        store(&monitor, Saved::file_name(utc, hz, mode, true, true), &picture.png(), false);
+    };
+    let _ = std::thread::Builder::new().name("sstv-save".into()).spawn(job);
 }
 
 fn band_name(hz: u64) -> Option<String> {
@@ -299,6 +314,9 @@ impl Session {
     fn stop_worker(&mut self) {
         if let Some(w) = self.worker.take() {
             w.stop.store(true, Ordering::SeqCst);
+            // Waited for (it checks every 100 ms), so a stale worker can't touch the monitor
+            // once the next session has started.
+            let _ = w.handle.join();
         }
     }
 }
@@ -705,11 +723,8 @@ fn run(source: Source, stop: Arc<AtomicBool>, monitor: Arc<Mutex<Monitor>>, pres
                     last_preview = Instant::now().checked_sub(PREVIEW_EVERY).unwrap_or(last_preview);
                 }
                 Event::Finished(picture) => {
-                    let since = lock(&monitor).arriving.as_ref().map_or(qso_common::now(), |a| a.since);
-                    let png = picture.png();
-                    let mut m = lock(&monitor);
-                    m.arriving = None;
-                    m.save(&picture, &png, since as i64, preset.hz);
+                    let since = lock(&monitor).arriving.take().map_or(qso_common::now(), |a| a.since);
+                    save(&monitor, &picture, &picture.png(), since as i64, preset.hz);
                 }
                 Event::Discarded(_) => {
                     let mut m = lock(&monitor);
@@ -925,9 +940,9 @@ mod tests {
         let picture = Picture { mode, width: 320, height: 240, rgb: qso_sstv::test_card(mode), rows: 240, complete: true, offset_hz: 0.0, slant_ppm: 0.0 };
         let png = picture.png();
         {
-            let mut m = lock(&monitor);
-            m.save(&picture, &png, 1_766_000_000, 14_230_000);
-            m.save(&picture, &png, 1_766_000_100, 14_230_000);
+            save(&monitor, &picture, &png, 1_766_000_000, 14_230_000);
+            save(&monitor, &picture, &png, 1_766_000_100, 14_230_000);
+            let m = lock(&monitor);
             assert_eq!(m.pictures.len(), 2);
             assert_eq!(m.pictures[0].utc, 1_766_000_100, "newest first");
             assert_eq!(m.heard, 2);

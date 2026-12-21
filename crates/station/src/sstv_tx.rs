@@ -10,7 +10,7 @@
 use crate::beacon::{self, Clock, Frame, Hardware, Kind, Samples, FAILED, FINISHED, KEYED, RELEASING};
 use crate::core::Inner;
 use crate::files::simulate;
-use crate::sstv::{lock, Preset};
+use crate::sstv::Preset;
 use crate::web::ActionResult;
 use qso_audio::TxAudio;
 use qso_radio::{PttMethod, Radio};
@@ -252,7 +252,7 @@ impl Inner {
     fn sstv_sent(&mut self) {
         let Some(sending) = self.sstv_tx.take() else { return };
         self.sstv_version = self.sstv_version.wrapping_add(1);
-        lock(&self.sstv_monitor).save_sent(sending.mode, &sending.rgb, sending.started as i64, sending.preset.hz);
+        crate::sstv::save_sent(&self.sstv_monitor, sending.mode, sending.rgb.clone(), sending.started as i64, sending.preset.hz);
         self.log(format!("SSTV: sent {} on {}.", sending.mode.name(), sending.preset.label()));
         if let Some(from_hz) = sending.resume {
             self.sstv_resume(sending.preset, from_hz);
