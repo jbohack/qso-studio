@@ -328,9 +328,9 @@ impl Drop for Session {
 }
 
 impl Inner {
-    /// A receive-only session (WSPR or SSTV) has the radio: QSO controls are paused.
+    /// A session of its own (WSPR, SSTV or JS8) has the radio: QSO controls are paused.
     pub(crate) fn rx_locked(&self) -> bool {
-        self.wspr_locked() || self.sstv.is_some() || self.sstv_sending()
+        self.wspr_locked() || self.sstv.is_some() || self.sstv_sending() || self.js8.is_some()
     }
 
     pub(crate) fn sstv_blocks(&self, action: &str, value: Option<&str>) -> bool {
@@ -359,8 +359,8 @@ impl Inner {
         if self.s.privacy_mode {
             return Err("Turn off Privacy mode before monitoring SSTV.");
         }
-        if self.wspr_locked() || self.beacon.is_some() || self.scout.locked() {
-            return Err("Stop WSPR or Band Scout before monitoring SSTV.");
+        if self.wspr_locked() || self.beacon.is_some() || self.scout.locked() || self.js8.is_some() {
+            return Err("Stop WSPR, JS8 or Band Scout before monitoring SSTV.");
         }
         if !self.radio_connected() {
             return Err("Connect the radio before monitoring SSTV.");

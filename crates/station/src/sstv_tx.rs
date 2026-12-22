@@ -94,8 +94,8 @@ impl Inner {
             Some("Turn off Privacy mode to send SSTV pictures.")
         } else if self.sstv_tx.is_some() {
             Some("A picture is already being sent.")
-        } else if self.wspr_locked() || self.beacon.is_some() || self.scout.locked() || self.super_hound.is_some() {
-            Some("Stop WSPR, Band Scout or Super Hound before sending a picture.")
+        } else if self.wspr_locked() || self.beacon.is_some() || self.scout.locked() || self.super_hound.is_some() || self.js8.is_some() {
+            Some("Stop WSPR, JS8, Band Scout or Super Hound before sending a picture.")
         } else if !self.radio_connected() {
             Some("Connect the radio to send pictures.")
         } else if self.receiver_busy() {
@@ -294,7 +294,7 @@ impl Sending {
                     sample_rate: self.sample_rate,
                 };
                 let play_at = now + START_DELAY;
-                let frame = beacon::arm(Kind::Sstv, radio, tx, self.clock, &self.heartbeat, &hardware, dial, play_at, delay, samples)?;
+                let frame = beacon::arm(Kind::Long, radio, tx, self.clock, &self.heartbeat, &hardware, dial, play_at, delay, samples)?;
                 self.stage = Stage::Armed(frame);
                 self.hardware = Some(hardware);
                 Ok(false)
@@ -309,8 +309,9 @@ impl Sending {
     }
 }
 
-/// One tick of a keyed or armed picture, checked as a beacon frame is: Some(()) once it's done.
-fn supervise(
+/// One tick of a keyed or armed picture or JS8 message, checked as a beacon frame is: true once
+/// it's done.
+pub(crate) fn supervise(
     frame: &mut Frame, hardware: Option<&Hardware>, dial: u64, now: f64, radio: &Arc<Radio>, tx: &Arc<TxAudio>,
 ) -> Result<bool, &'static str> {
     let Some(hardware) = hardware else { return Err("The transmission lost its radio.") };
@@ -328,19 +329,19 @@ fn supervise(
     match frame.state.load(Ordering::Acquire) {
         FAILED => Err("PTT or the transmit audio couldn't start on time. Check the radio and its dial."),
         FINISHED if frame.started || simulate() => Ok(true),
-        FINISHED => Err("The audio output didn't confirm the picture's start."),
+        FINISHED => Err("The audio output didn't confirm the transmission's start."),
         KEYED => {
             if !radio.refresh_beacon_watchdog(dial) && !matches!(frame.state.load(Ordering::Acquire), RELEASING | FINISHED) {
-                return Err("The transmitter stopped before the picture ended.");
+                return Err("The transmitter stopped before the transmission ended.");
             }
             if !simulate() && !frame.started && now > frame.play_at {
                 frame.started = tx.last_play().is_some_and(|play| play.requested == frame.play_at && play.skipped_samples == 0);
                 if !frame.started && now > frame.play_at + 0.2 {
-                    return Err("The transmit audio missed the picture's start.");
+                    return Err("The transmit audio missed the transmission's start.");
                 }
             }
             if !simulate() && frame.started && now + tx.latency() + 0.25 < frame.audio_end && !tx.is_playing() {
-                return Err("The transmit audio stopped during the picture.");
+                return Err("The transmit audio stopped during the transmission.");
             }
             Ok(false)
         }

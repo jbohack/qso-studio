@@ -81,6 +81,7 @@ device uses QSO Studio's synthesized chimes.
 | **Decoding** | Select Native, WSJT-X, JTDX CE or Hybrid for FT8 and FT4. FT2 uses Native. |
 | **Experimental modes** | [FT2](#ft2-operating), [Super Hound](#super-hound) and [WSPR monitoring and beacon](#wspr) use native codecs. |
 | **SSTV** | [Receive and send slow-scan TV pictures](#sstv) on the SSTV calling frequencies, with a gallery of both. |
+| **JS8** | [Typed messages](#js8) with stations using JS8Call, at every speed at once, with its own decoder. |
 | **Radio control** | Use native CAT drivers or Hamlib, with transmit watchdogs and high-SWR protection on radios that report SWR. |
 | **Logging** | Save contacts in ADIF, play an optional sound when logged and queue LoTW uploads while offline. |
 | **PSK Reporter** | See where you're heard and compare signal reports in both directions. |
@@ -520,6 +521,64 @@ from the station computer. SSTV's audio runs from 1100 to 2300 Hz (to 2400 Hz on
 40m, mirrored). **Highest Tx audio** doesn't limit it, but if the radio loses power on high
 audio, the picture's bright parts go out weaker.
 
+### JS8
+
+JS8 is for typed messages under weak-signal conditions, compatible with
+[JS8Call](https://github.com/js8call/js8call). Open **JS8** from the sidebar or **More** on a phone, choose a
+band and **Start listening** on the station computer. The radio is set to the band's JS8 dial in
+data USB: 1.842, 3.578, 7.078, 10.130, 14.078, 18.104, 21.078, 24.922, 28.078, 50.318 or
+144.178 MHz.
+
+| Speed | Period | Width |
+|---|---|---|
+| Slow | 30 s | 25 Hz |
+| Normal | 15 s | 50 Hz |
+| Fast | 10 s | 80 Hz |
+| Turbo | 6 s | 160 Hz |
+
+- **Messages:** all four speeds are decoded together, from 200 to 4000 Hz. A long message shows
+  as it arrives. Messages to you are highlighted. *Incomplete* means a part wasn't copied, and
+  *may be wrong* that a checksum failed or a decode is doubtful.
+- **Stations heard:** everyone heard in the last hour, how strong they are, and how well they
+  said they hear you.
+- **While JS8 is on:** FT8 and FT4 are paused and their controls locked. **Stop JS8** returns the
+  radio to its previous dial. So do Privacy mode, the computer sleeping and a dial changed by
+  hand.
+- Messages are kept in `js8/messages.txt` in the data folder. JS8 isn't reported to PSK Reporter.
+
+#### Sending a message
+
+1. Select a station or a message to fill in **To**, or type a call sign or a group such as
+   `@ALLCALL`. Leave it empty to write to everyone listening.
+2. Choose the speed and an offset nobody is using, and type the message. The common ones (**CQ**,
+   **SNR?**, **73** and so on) have buttons. The page shows exactly what will be sent and for how
+   long. JS8 has no lower case, and characters it can't send are left out.
+3. **Send**, or Enter. It goes out at the start of the next period.
+
+A message of several frames is one transmission of up to 285 s, with the radio keyed throughout
+(JS8Call's *Hold PTT between frames*). It's supervised as an [SSTV picture](#sending-a-picture)
+is, with the same requirements. **Stop sending** and **Halt Tx** unkey at once, switch off
+everything automatic and leave JS8 listening. The offset is limited by **Highest Tx audio**.
+
+**Log contact…** logs a contact as MFSK with submode JS8, the way ADIF and LoTW
+expect it.
+
+#### Automatic answers
+
+All of these are off each time JS8 starts. They go off again with **Stop sending**, **Halt Tx**,
+a change of frequency, any fault, and after an hour without anyone at the page. **The radio
+transmits by itself while they're on, so stay with it.**
+
+- **Answer questions sent to me:** `SNR?`, `GRID?`, `HEARING?` and `AGN?`, and `INFO?` and
+  `STATUS?` if you've filled in an answer. `MSG` is acknowledged. Only whole messages to your own
+  call sign are answered, never those to a group.
+- **Answer heartbeats with a report:** at most once every 4 minutes to each station.
+- **Send a heartbeat** every 10, 15, 30 or 60 minutes. Heartbeats and their answers go to a clear
+  place between 500 and 1000 Hz.
+
+Relaying (`>`), messages stored for other stations (`MSG TO:`, `QUERY`), the 4-second Ultra speed
+and JS8Call's API aren't supported.
+
 ### Keyboard shortcuts
 
 | Action | Windows and Linux | macOS |
@@ -543,6 +602,7 @@ audio, the picture's bright parts go out weaker.
 | **Propagation** | Space weather, personal paths, UTC listening history and receive-only Band Scout |
 | **[WSPR](#wspr)** | Monitor WSPR signals, review spots and manage beacon sessions |
 | **[SSTV](#sstv)** | Receive and send slow-scan TV pictures, and browse both |
+| **[JS8](#js8)** | Read and send JS8Call messages |
 | **PSK Reporter** | Reception map, signal reports, distances and receivers by band and continent |
 | **Log** | Your log |
 | **Statistics** | Contact counts and other figures |
@@ -1052,6 +1112,7 @@ QSO Studio keeps everything in one folder (`QSO_STUDIO_DATA` sets another):
 | `qrz-import-v1.json` | Last QRZ import date, hourly check preference and the latest counts |
 | `wspr-history-v1/` | Local WSPR spots by UTC hour, retained up to seven days. Close the app before removing these files. |
 | `sstv/` | SSTV pictures received and sent, named by UTC time, frequency and mode. The newest 500 are kept. |
+| `js8/` | `messages.txt`, the JS8 messages received and sent. At 4 MB it becomes `messages-old.txt` and a new one begins. |
 | `history-v1/` | Optional daily listening aggregates. Manage retention and clearing in Settings. |
 | `scout-recovery-v1.json` | Original receiver settings for an interrupted survey. Resolve the recovery prompt before removing this file. |
 | `qsostudio_log.adi` | Your log. Seeded once from WSJT-X's log; optionally also written to `wsjtx_log.adi` |
@@ -1307,6 +1368,8 @@ crates/
   common/    shared types: modes, bands, calls, grids, paths
   ftx/       FT8/FT4, FT2, WSPR, SuperFox reception, optional jt9 and QSO sequencing
   radio/     CAT (Yaesu, Kenwood, FX-4CR, Icom, FT-817, Hamlib's rigctld), PTT, serial ports, unkey-on-crash
+  js8/       JS8 modem, message coding and assembly
+  sstv/      SSTV decoder and encoder
   audio/     radio audio in and out, resampling, the waterfall
   data/      the log and statistics, LoTW queue, PSK Reporter, propagation, regions
   lotw/      LoTW signing: certificates, station locations, TQSL's upload format
@@ -1330,6 +1393,9 @@ with no warranty. Copyright © 2026 jbohack.
 The parts below keep their own licenses.
 
 - [ft8_lib](https://github.com/kgoba/ft8_lib) by Kārlis Goba: MIT (`Sources/FTX/LICENSE-ft8_lib.txt`)
+- [JS8Call](https://github.com/js8call/js8call) © 2018 Jordan Sherer (KN4CRD) and contributors:
+  GPL version 3. The JS8 modem and message coding (`crates/js8`) are written from its source, and
+  use its word list and tables.
 - `jt9` from [WSJT-X](https://wsjt.sourceforge.io) by Joe Taylor K1JT and the WSJT Development
   Group, and FFTW: GPLv3, optionally bundled by `build.sh` on macOS and run as a separate program
   (`Resources/JT9-NOTICE.txt`)

@@ -199,7 +199,8 @@ pub(crate) struct Hardware {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Wspr,
-    Sstv,
+    /// A picture or a message: minutes at most, however long its audio is.
+    Long,
 }
 
 pub(crate) struct Beacon {
@@ -335,6 +336,11 @@ impl Beacon {
     }
 }
 
+/// How long before its audio a transmission keys the radio.
+pub(crate) fn lead(tx: &TxAudio, delay: f64) -> f64 {
+    PTT_LEAD.max(delay).max(tx.latency() + 0.2)
+}
+
 /// Arms one transmission of `samples` on `dial`, its audio starting at `play_at` (UTC): PTT is
 /// planned after a fresh readback of the dial and keyed on the timing thread, and released after
 /// the audio. Only keys while the station's clock and heartbeat stay current.
@@ -345,16 +351,16 @@ pub(crate) fn arm(
 ) -> Result<Frame, &'static str> {
     let wspr = kind == Kind::Wspr;
     let dry = simulate();
-    let lead = PTT_LEAD.max(delay).max(tx.latency() + 0.2);
+    let lead = lead(tx, delay);
     let key_at = play_at - lead;
     let audio_end = play_at + samples.len() as f64 / hardware.sample_rate;
     let off_at = audio_end + RELEASE_MARGIN;
     if lead > 1.0 || key_at - qso_common::now() < 0.9 {
-        return Err(if wspr { "The audio output or clock cannot meet the WSPR start time." } else { "The audio output can't start the picture in time." });
+        return Err(if wspr { "The audio output or clock cannot meet the WSPR start time." } else { "The audio output can't start the transmission in time." });
     }
     let permit = Arc::new(AtomicBool::new(false));
     if !dry && !tx.play_complete(samples, play_at, permit.clone()) {
-        return Err(if wspr { "The audio output refused the WSPR frame." } else { "The audio output refused the picture." });
+        return Err(if wspr { "The audio output refused the WSPR frame." } else { "The audio output refused the transmission." });
     }
     let until_key = key_at - qso_common::now();
     let ticket = match radio.plan_beacon_key(dial, Duration::from_secs_f64(until_key.max(0.0))) {

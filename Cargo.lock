@@ -3718,6 +3718,7 @@ dependencies = [
  "qso-common",
  "qso-data",
  "qso-ftx",
+ "qso-js8",
  "qso-lotw",
  "qso-radio",
  "qso-sstv",
