@@ -1757,10 +1757,11 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
                     tracks[ntracks++] = *sig;
                 int window = ft4 ? 700 : 2000;
                 // Align strong FT8 signals to their decoded waveform before fitting
-                // the amplitude over half a symbol. Keep the longer, fixed-start
-                // fit on weak tracks so it follows less of a nearby station.
+                // the amplitude over three quarters of a symbol. A shorter window
+                // also removes weaker stations underneath. Keep the longer,
+                // fixed-start fit on weak tracks for the same reason.
                 bool align = unaided_ft8 && sig->cancellation_snr >= -6;
-                if (align) window = nsym / 2;
+                if (align) window = 3 * nsym / 4;
                 // FT2 has half the samples per symbol. Average over two symbols
                 // for weaker tracks so the fit follows less of a neighbor's energy.
                 if (d->protocol == QS_FT2)

@@ -788,8 +788,8 @@ search at Normal to leave time for a reply.
   limit CPU use. Deep FT8 checks marginal CRC-valid ordered-statistics
   results against two sync blocks and the data tones in both halves of
   the transmission. Before subtracting a strong, unassisted signal, it
-  aligns the decoded waveform and tracks amplitude over half a symbol.
-  It also retries overlapping candidates with a shorter subtraction
+  aligns the decoded waveform and tracks amplitude over three quarters of
+  a symbol. It also retries overlapping candidates with a shorter subtraction
   window and a second fit to the original audio. Recent transmitter calls, frequencies
   and timings guide up to 32 unaided searches over the next four periods.
 

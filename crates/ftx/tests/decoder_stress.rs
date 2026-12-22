@@ -920,3 +920,48 @@ fn deep_ft8_checks_a_marginal_fading_signal_against_the_received_tones() {
         assert!(FtxDecoder::new(mode).decode(&partial, 3).is_empty());
     }
 }
+
+#[test]
+fn deep_ft8_subtraction_keeps_a_weak_station_under_a_strong_one() {
+    // A window much shorter than a symbol follows the weaker station's
+    // energy as well as the strong one's, and subtracts both.
+    let signal = |message, snr, hz, dt| Signal {
+        message,
+        snr,
+        hz,
+        dt,
+        fade_phase: None,
+        drift: 0.0,
+    };
+    for (seed, weak, strong) in [
+        (
+            34,
+            signal("KD0TST K1ABC -06", -20, 974.0, -0.1),
+            signal("K1ABC KD0TST -07", -3, 964.0, 0.0),
+        ),
+        (
+            74,
+            signal("KD0TST K1ABC R-08", -21, 871.0, 0.2),
+            signal("KD0TST K1ABC -06", 0, 879.0, 0.2),
+        ),
+        (
+            5241,
+            signal("KD0TST K1ABC R-05", -21, 718.0, 0.1),
+            signal("K1ABC KD0TST -01", -5, 737.0, 0.4),
+        ),
+    ] {
+        let samples = synthesize(FtxMode::Ft8, &[strong, weak], &mut Rng(seed));
+        let rows = FtxDecoder::new(FtxMode::Ft8).decode(&samples, 3);
+        assert_eq!(rows.len(), 2, "seed {seed}: {rows:?}");
+        for sent in [weak, strong] {
+            assert!(
+                rows.iter().any(|row| row.text == sent.message
+                    && row.ap == 0
+                    && (f64::from(row.freq) - sent.hz).abs() <= 5.0),
+                "seed {seed}: missed {} at {} dB",
+                sent.message,
+                sent.snr
+            );
+        }
+    }
+}
