@@ -515,6 +515,17 @@ impl QSOEngine {
             self.cq_left += 1;
         }
     }
+
+    /// The first call to a station picked by hand starts so late that it may not decode: don't
+    /// count it as a try. Only an opening call: a 73, say, is sent once, however late.
+    pub fn late_call_is_extra(&mut self, ctx: &EngineContext) -> bool {
+        let Some(t) = self.target.as_mut().filter(|t| t.manual && t.step == Step::Calling) else {
+            return false;
+        };
+        t.tries = 0;
+        self.phase = self.describe(ctx, &[]);
+        true
+    }
     pub fn phase(&self) -> &str {
         &self.phase
     }

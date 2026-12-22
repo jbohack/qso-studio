@@ -92,9 +92,11 @@ device uses QSO Studio's synthesized chimes.
 Choose how to start a contact.
 
 - **Call** next to a CQ, **Answer** next to a station calling you, or double-click any decode.
-  QSO Studio works one contact, then stops. If you select a station too late for the next
-  transmit period, it waits for the next period of the same parity. Retry counting starts
-  after the first transmission.
+  QSO Studio works one contact, then stops. If you select a station late, what's left
+  of the message still goes out in the current period, up to about 8 s into it for FT8 or 2.5 s
+  for FT4. Any later, or in FT2, it waits for the next period of the same parity. Retry counting
+  starts after the first transmission, and a call cut by more than 4 s of FT8 or 1 s of FT4
+  isn't counted.
 - **Call CQ** calls until someone answers, works them, then stops.
 
 Switching to Manual while the automation is running lets the current contact finish first.
@@ -692,12 +694,14 @@ leaves the power setting alone and omits this imprecise value from the display a
   for QSO Studio; on Windows, the timer resolution is 1 ms). When the Tx delay exceeds FT4's
   waveform offset, ordinary FT4 transmissions key at the boundary and skip the start of the ramp.
 - **Late starts are cut short, not sent whole.** A transmission that starts late skips the part
-  of the message already due, so it still ends on time. QSO Studio cuts at most 4 s of FT8 or
-  1 s of FT4, so a station you pick up to about 4 s into the period (with the default Tx delay)
-  is answered in it; any later, it waits for the next period of the same parity, and says so.
-  Cutting 4 s of FT8 costs about 1 dB at the station you answer, which has just called CQ:
-  WSJT-X decodes replies to its own call with a-priori help. WSJT-X starts until three quarters
-  of the period have passed, when too little may be left to decode.
+  of the message already due, so it still ends on time. The automation cuts at most 4 s of
+  FT8 or 1 s of FT4. A station you pick yourself is answered in the current period with up to 8 s
+  of FT8 or 2.5 s of FT4 cut; any later, it waits for the next period of the same parity, and
+  says so. Cutting 4 s of FT8 costs about 1 dB at the station you answer, which has just called
+  CQ: WSJT-X decodes replies to its own call with a-priori help. In simulations it decoded all
+  replies at -16 dB and up with 6 s cut, about half at -14 dB and up with 8 s cut, and none with
+  9 s cut. Other decoders may need more of the message. WSJT-X itself starts until three quarters
+  of the period have passed, when too little is left to decode.
 
 ## Decoding
 

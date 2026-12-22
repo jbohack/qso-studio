@@ -361,6 +361,36 @@ fn t8_late_manual_calls_counted() {
     assert_eq!(sent, 4, "calls sent");
 }
 
+/// A call so late that much of it is cut comes on top of the full-length calls. A reply that
+/// isn't an opening call still counts, so a late 73 isn't sent twice.
+#[test]
+fn t8_very_late_manual_call_is_extra() {
+    let calls = |extra: bool| {
+        let mut e = manual_engine(OpMode::Hunt);
+        let d = d(300, "CQ K1ABC FN42", -10);
+        e.call_manually(&d, &ctx(), at(301) + 7.0, Some(301));
+        assert_eq!(e.plan().map(|p| p.slot), Some(301));
+        if extra {
+            assert!(e.late_call_is_extra(&ctx()));
+            assert!(e.phase().contains("(0/"), "{}", e.phase());
+        }
+        let mut sent = 1;
+        for s in (301..325).step_by(2) {
+            ph(&mut e, s, &[], false);
+            p(&mut e, s + 1, &["CQ K1ABC FN42"]);
+            sent += usize::from(e.plan().is_some());
+        }
+        assert!(!e.running());
+        sent
+    };
+    assert_eq!(calls(true), calls(false) + 1);
+
+    let mut e = manual_engine(OpMode::Hunt);
+    e.call_manually(&d(400, "KD0TST K1ABC RR73", -10), &ctx(), at(401) + 7.0, Some(401));
+    assert!(!e.late_call_is_extra(&ctx()));
+    assert_eq!(e.target().map(|t| t.tries), Some(1));
+}
+
 #[test]
 fn t8_manual_in_time() {
     let mut e = manual_engine(OpMode::Hunt);
