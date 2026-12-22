@@ -3652,6 +3652,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qso-js8"
+version = "0.3.0"
+dependencies = [
+ "flate2",
+ "realfft",
+ "rustfft",
+]
+
+[[package]]
 name = "qso-lotw"
 version = "0.3.0"
 dependencies = [
