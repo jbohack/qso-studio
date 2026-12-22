@@ -113,6 +113,20 @@ fn normal_ft8_limits_rescans_to_busy_periods() {
 }
 
 #[test]
+fn deep_ft8_keeps_the_full_first_pass_on_a_busy_band() {
+    let mode = FtxMode::Ft8;
+    let samples = load_wav(&fixtures()[5].0);
+    let cutoff = (mode.decode_at() * 12_000.0) as usize;
+    let (_, trace) = FtxDecoder::new(mode).decode_traced(&samples[..cutoff], 3);
+    assert_eq!(trace.iter().filter(|c| c.pass == 0).count(), 700);
+    // After subtraction keep the AP search and any stronger candidates beyond it.
+    assert!(trace.iter().any(|c| c.pass == 1 && c.rank == 299));
+    for c in trace.iter().filter(|c| c.kind == 0 && c.pass > 0) {
+        assert!(c.rank < 300 || c.score >= 8);
+    }
+}
+
+#[test]
 fn weak_ft8_at_live_cutoff() {
     let mode = FtxMode::Ft8;
     let mut dec = FtxDecoder::new(mode);

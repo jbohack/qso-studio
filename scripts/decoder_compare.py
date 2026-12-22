@@ -200,6 +200,8 @@ def run_replay(args, decoder, prepared):
     metadata = {"depth": args.depth, "timing": "per-slot wall time"}
     if decoder == "wsjtx":
         metadata.update(executable=str(args.wsjtx), executable_sha256=file_hash(args.wsjtx))
+    else:
+        metadata["native_cq_ap"] = "Q\t1" in output.splitlines()
     return {names[name]: slot for name, slot in slots.items()}, metadata, output
 
 

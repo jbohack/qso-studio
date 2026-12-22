@@ -7,7 +7,7 @@
 mod recordings;
 
 use qso_ftx::diag::Prober;
-use qso_ftx::{FtxDecoder, FtxMode};
+use qso_ftx::FtxMode;
 use recordings::recording_slot;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -65,10 +65,11 @@ fn attribution() {
     let radius = if mode == FtxMode::Ft8 { 5.0 } else { 8.0 };
 
     let cutoff = (mode.decode_at() * 12_000.0) as usize;
-    let mut decoder = FtxDecoder::new(mode);
+    let cq_ap = recordings::native_cq_ap_enabled();
+    let mut decoder = recordings::native_replay_decoder(mode, cq_ap);
     let mut prober = Prober::new(mode).unwrap();
     let mut out = String::new();
-    writeln!(out, "I\t{mode}\t{cutoff}\t{depth}").unwrap();
+    writeln!(out, "I\t{mode}\t{cutoff}\t{depth}\t{}", u8::from(cq_ap)).unwrap();
     let mut previous = None;
     let (mut slots, mut probes, mut candidates) = (0, 0, 0);
     for file in files.iter().take(limit) {

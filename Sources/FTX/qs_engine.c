@@ -995,13 +995,18 @@ static void history_remember(qs_decoder_t* d, const cand_res_t* sig)
     remember_track(d->guided, d->history_slot, call, sig);
 }
 
+enum { DEEP_OSD_MIN_SCORE = 8 };
 static float osd_thr = -1, osd_herr = -1;
 static int osd_order2 = -1;
+static bool osd_custom_limits;
 static qs_once_t g_osd_once = QS_ONCE_INIT;
 static void osd_settings(void)
 {
-    osd_thr = getenv("QS_OSD_THR") ? (float)atof(getenv("QS_OSD_THR")) : 42.0f;
-    osd_herr = getenv("QS_OSD_HERR") ? (float)atof(getenv("QS_OSD_HERR")) : 29.0f;
+    const char* threshold = getenv("QS_OSD_THR");
+    const char* errors = getenv("QS_OSD_HERR");
+    osd_custom_limits = threshold || errors;
+    osd_thr = threshold ? (float)atof(threshold) : 42.0f;
+    osd_herr = errors ? (float)atof(errors) : 29.0f;
     osd_order2 = getenv("QS_OSD_ORDER2") ? atoi(getenv("QS_OSD_ORDER2")) : 8;
 }
 
@@ -1090,11 +1095,16 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
     // Try single flips on well synchronized FT8 candidates at normal depth.
     // Deep also tries pairs among a small set of least reliable positions.
     qs_once(&g_osd_once, osd_settings);     // read once (candidates run on several threads)
-    if (dm && osd_order2 >= 0 && (deep ? c->score >= 8 : !ft4 && c->score >= 10)) {
+    if (dm && osd_order2 >= 0 && (deep ? c->score >= DEEP_OSD_MIN_SCORE : !ft4 && c->score >= 10)) {
         int herr = 0;
         float dmin = 0;
         if (dm_try_osd(ft4, dm, deep ? osd_order2 : 0, NULL, NULL, &r->msg, &herr, &dmin)) {
-            if (herr <= osd_herr && herr + dmin < osd_thr && valid_standard_message(&r->msg)) {
+            // Deep FT8 can verify a close CRC-valid winner against the actual tones.
+            // Explicit diagnostic limits still take precedence.
+            bool accepted = herr <= osd_herr && herr + dmin < osd_thr;
+            if (!accepted && !ft4 && deep && !osd_custom_limits)
+                accepted = qs_ft8demod_confirm_osd(dm, &r->msg, herr, dmin);
+            if (accepted && valid_standard_message(&r->msg)) {
                 decoded(r, QS_METHOD_OSD);
                 r->osd = 1; r->osd_herr = herr; r->osd_dmin = dmin;
                 return;
@@ -1165,7 +1175,8 @@ refine:
         decoded(r, QS_METHOD_COHERENT);
         r->osd = coherent == 2;
         r->ldpc_errors = 0;
-    } else if (deep && i < 64 && qs_ft8demod_try_drift(dm, ctx->ldpc_iterations, &r->msg, &r->drift_midpoint)) {
+    } else if (i < (deep ? 128 : 32) &&
+               qs_ft8demod_try_drift(dm, ctx->ldpc_iterations, &r->msg, &r->drift_midpoint)) {
         decoded(r, QS_METHOD_DRIFT);
         r->ldpc_errors = 0;
     }
@@ -1585,7 +1596,7 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
     int ntracks = 0, ncand = 0;
     const int rescan_ft8 = !ft4 && depth >= 2 && d->demod;
     const int retry = rescan_ft8 && depth >= 3;
-    const int retry_sync = d->protocol == QS_FT4 && depth >= 3 && d->demod;
+    const int retry_sync = d->protocol == QS_FT4 && depth >= 2 && d->demod;
     int naligned = 0;
     float* residual = NULL;
     bool tracks_to_cancel[MAX_OVERLAP_TRACKS] = { false };
@@ -1599,8 +1610,9 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
             // Retry the strongest misses using the four sync blocks alone.
             qs_once(&g_osd_once, osd_settings);
             if (osd_order2 < 0) break;
+            const int sync_limit = depth >= 3 ? 60 : 16;
             int count = 0;
-            for (int i = 0; i < ncand && count < 60; ++i)
+            for (int i = 0; i < ncand && count < sync_limit; ++i)
                 if (!res[i].ok) cands[count++] = cands[i];
             if (!count) break;
             ncand = count;
@@ -1635,6 +1647,12 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
             int limit = pass >= initial_passes ? FT8_RESCAN_CANDIDATES : max_candidates;
             ncand = ftx_find_candidates(&mon->wf, limit, cands, min_score,
                                         d->protocol == QS_FT2 ? 4 : 0, depth < 3 ? d->high_guard : 0);
+            // Trim only after sorting to preserve tie order and every AP retry.
+            // Crowded FT8 often buries a real signal deep in the first pass.
+            // Keep that pass intact, along with Normal, FT2 and waterfall-only decoding.
+            if (depth >= 3 && d->demod && d->protocol != QS_FT2 && (ft4 || pass > 0)) {
+                while (ncand > ap_limit && cands[ncand - 1].score < DEEP_OSD_MIN_SCORE) --ncand;
+            }
         }
         // Demodulate and decode every candidate, in parallel; then take the results in order.
         cand_ctx_t ctx = { d, mon, cands, res, ldpc_iterations, depth, ap_limit, ap_max_hard_errors,
@@ -1738,15 +1756,17 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
                 if (unaided_ft8 && sig->cancellation_snr >= -12 && pass == 0 && ntracks < MAX_OVERLAP_TRACKS)
                     tracks[ntracks++] = *sig;
                 int window = ft4 ? 700 : 2000;
-                // Use a short amplitude fit only for the strongest signals.
-                // On weaker tracks it can also remove a nearby station.
-                if (unaided_ft8 && sig->cancellation_snr >= -6)
-                    window = 3 * nsym / 4;
+                // Align strong FT8 signals to their decoded waveform before fitting
+                // the amplitude over three quarters of a symbol. A shorter window
+                // also removes weaker stations underneath. Keep the longer,
+                // fixed-start fit on weak tracks for the same reason.
+                bool align = unaided_ft8 && sig->cancellation_snr >= -6;
+                if (align) window = 3 * nsym / 4;
                 // FT2 has half the samples per symbol. Average over two symbols
                 // for weaker tracks so the fit follows less of a neighbor's energy.
                 if (d->protocol == QS_FT2)
                     window = sig->output && sig->output->snr >= 2 ? 350 : 2 * nsym;
-                subtract(work, n, sig->start, sig->freq, sig->tones, ntones, nsym, window, sample_rate, d->steps, scratch, false);
+                subtract(work, n, sig->start, sig->freq, sig->tones, ntones, nsym, window, sample_rate, d->steps, scratch, align);
                 ++nsub;
             }
             if (!nsub) {

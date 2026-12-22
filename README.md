@@ -766,23 +766,31 @@ search at Normal to leave time for a reply.
   synchronization frequency when a strong neighbor pulls the estimate away
   from the signal. Both depths also try coherent windows of seven and nine
   symbols. If the four FT4 sync blocks agree on a stable carrier phase, they
-  use that phase for one more attempt at reading the data tones. Deep also
-  refines the frequency against the decoded waveform and retries up to 60
-  remaining FT4 candidates by aligning the four
-  sync blocks together while allowing a different phase on each block.
+  use that phase for one more attempt at reading the data tones. A final
+  retry aligns the four sync blocks while allowing a different phase on
+  each block. Normal retries up to 16 remaining FT4 candidates this way
+  and Deep up to 60. Deep also refines the frequency against the decoded waveform.
 
   Normal and Deep FT8 combine neighboring symbols over a range of carrier phases
-  and check timing and frequency across the sync blocks. Additional phase windows
+  and check timing and frequency across the sync blocks. If the recording
+  cuts off the start of a signal, the seven-symbol phase window requires
+  support from at least two sync blocks. Additional phase windows
   require corroboration in two sync blocks and both halves of the data. Both
   depths can estimate the carrier phase between consecutive sync blocks.
+  For signals that still haven't decoded, Normal tries correcting linear
+  frequency drift among the top 32 candidates per pass and Deep the top 128.
   When subtraction still reveals signals in a period with at least ten decodes,
   Normal can rescan the remaining audio once and Deep up to twice, with at most
   120 candidates per scan.
 
-  Deep FT8 also tries correcting linear drift and retries overlapping candidates
-  with a shorter subtraction window and a second fit to the original audio.
-  For strong, unassisted signals, a shorter subtraction window follows
-  changes in amplitude more closely. Recent transmitter calls, frequencies
+  Deep keeps the full first FT8 search. On later FT8 passes and all FT4
+  passes, it skips poorly synchronized candidates beyond the top 300 to
+  limit CPU use. Deep FT8 checks marginal CRC-valid ordered-statistics
+  results against two sync blocks and the data tones in both halves of
+  the transmission. Before subtracting a strong, unassisted signal, it
+  aligns the decoded waveform and tracks amplitude over three quarters of
+  a symbol. It also retries overlapping candidates with a shorter subtraction
+  window and a second fit to the original audio. Recent transmitter calls, frequencies
   and timings guide up to 32 unaided searches over the next four periods.
 
   Deep FT8 and FT4 also look for weak stations after subtracting stronger
@@ -1111,6 +1119,11 @@ cargo test --locked --release -p qso-ftx --test wspr_tests benchmark_native_rece
   Messages must agree within 5 Hz for FT8 or 8 Hz for FT4. A result unique to one
   decoder needs independent verification. Use `QSO_STUDIO_REPLAY_LOCAL=1` to skip
   the external comparison. Unset `QSO_STUDIO_REPLAY_DIR` to return to the nine fixtures.
+- **Generic CQ a-priori decoding** uses the native station's generic CQ template
+  in directory replay, fresh native runs of the three-way comparison, and
+  miss attribution, with no local or DX callsign context. Set
+  `QSOSTUDIO_NATIVE_CQ_AP=0` to reproduce the previous replay configuration.
+  Use the same setting for comparison and attribution.
 - **Three-way comparison** runs QSO Studio, WSJT-X and JTDX Contest Edition
   against the same recordings at the live audio cutoff. With Python 3.11 or
   newer, unpack the on-air suites under one directory (`ft8_onair_1h`,

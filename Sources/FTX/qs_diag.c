@@ -170,7 +170,8 @@ static int decode_ladder(qs_prober_t* p, double freq, double start, ftx_message_
         if (qs_ft8demod_try(d, ITERATIONS, NULL, NULL, msg, NULL, NULL, NULL)) return QS_METHOD_LDPC;
         if (qs_ft8demod_retry(d, ITERATIONS, msg)) return QS_METHOD_RETRY;
         if (qs_ft8demod_try_osd(d, OSD_ORDER2, NULL, NULL, msg, &herr, &dmin)
-            && herr <= OSD_MAX_HARD_ERRORS && herr + dmin < OSD_MAX_SUM) return QS_METHOD_OSD;
+            && ((herr <= OSD_MAX_HARD_ERRORS && herr + dmin < OSD_MAX_SUM)
+                || qs_ft8demod_confirm_osd(d, msg, herr, dmin))) return QS_METHOD_OSD;
         if (qs_ft8demod_recover(d, msg)) return QS_METHOD_RECOVER;
     }
     // As in the engine, these retries resynchronize and also run after a failed check.

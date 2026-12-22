@@ -3,7 +3,7 @@
 #[allow(dead_code)]
 mod recordings;
 
-use qso_ftx::{FtxDecoder, FtxMode, JT9Context, JT9Decoder};
+use qso_ftx::{FtxMode, JT9Context, JT9Decoder};
 use recordings::recording_slot;
 use std::{env, fs, time::Instant};
 
@@ -19,6 +19,27 @@ fn replay_distinguishes_a_missing_ft4_period_from_consecutive_ft8() {
 }
 
 #[test]
+fn native_replay_can_apply_generic_cq_without_a_station_call() {
+    use qso_ftx::FtxEncoder;
+
+    let mode = FtxMode::Ft8;
+    let message = "CQ KD0TST DM79";
+    let (mut tones, _) = FtxEncoder::tones(message, mode).unwrap();
+    // Corrupt the first six data symbols in the CQ prefix, leaving sync intact.
+    for tone in &mut tones[7..13] {
+        *tone = (*tone + 7) % 8;
+    }
+    let mut samples = vec![0.0; (FtxMode::TX_START * 12_000.0) as usize];
+    samples.extend(FtxEncoder::audio(&tones, mode, 1500.0, 12_000.0));
+    samples.resize((mode.decode_at() * 12_000.0) as usize, 0.0);
+
+    let baseline = recordings::native_replay_decoder(mode, false).decode(&samples, 2);
+    assert!(baseline.iter().all(|row| row.text != message));
+    let rows = recordings::native_replay_decoder(mode, true).decode(&samples, 2);
+    assert!(rows.iter().any(|row| row.text == message && row.ap == 1));
+}
+
+#[test]
 #[ignore = "requires the prepared WAV directory from scripts/decoder_compare.py"]
 fn replay() {
     let mode: FtxMode = env::var("QSOSTUDIO_COMPARE_MODE").unwrap().parse().unwrap();
@@ -28,12 +49,13 @@ fn replay() {
         .parse()
         .unwrap();
     assert!((1..=3).contains(&depth));
-    let mut native = FtxDecoder::new(mode);
     let jt9 = match env::var("QSOSTUDIO_COMPARE_DECODER").as_deref() {
         Ok("qso") => None,
         Ok("wsjtx") => Some(JT9Decoder::new().expect("WSJT-X jt9 is unavailable")),
         _ => panic!("expected qso or wsjtx"),
     };
+    let cq_ap = jt9.is_none() && recordings::native_cq_ap_enabled();
+    let mut native = recordings::native_replay_decoder(mode, cq_ap);
     let mut files: Vec<_> = fs::read_dir(env::var_os("QSOSTUDIO_COMPARE_WAVS").unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -50,6 +72,9 @@ fn replay() {
     assert!(!files.is_empty(), "no prepared WAVs");
     let cutoff = (mode.decode_at() * 12_000.0) as usize;
     println!("\nI\t{mode}\t{cutoff}");
+    if jt9.is_none() {
+        println!("Q\t{}", u8::from(cq_ap));
+    }
     let mut previous = None;
     let mut history_rows = 0;
     let mut resets = 0;

@@ -466,21 +466,9 @@ static int measure(qs_ft4demod_t* d, double f1, int ibest, int check)
                 }
                 count *= 4;
             }
-            // Magnitude is monotone in power, so defer the square roots
-            // until after the maxima. Round each magnitude before subtracting.
             for (int i = 0; i < count; ++i)
                 re[i] = re[i] * re[i] + im[i] * im[i];
-            for (int bit = 2 * nsym - 1; bit >= 0; --bit) {
-                double zero = 0, one = 0;
-                count /= 2;
-                for (int i = 0; i < count; ++i) {
-                    const double a = re[2 * i], b = re[2 * i + 1];
-                    if (a > zero) zero = a;
-                    if (b > one) one = b;
-                    re[i] = a > b ? a : b;
-                }
-                bm[seq][2 * ks + bit] = (float)sqrt(one) - (float)sqrt(zero);
-            }
+            qs_power_bit_metrics(re, 2 * nsym, bm[seq] + 2 * ks);
         }
     }
     // The last symbols don't fill a group of 2 or 4: single-symbol (and 2-symbol) values there.

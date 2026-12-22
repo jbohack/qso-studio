@@ -101,7 +101,8 @@ fn replay_directory(dir: &Path, depth: i32, local_depth: Option<i32>, jt9: Optio
         .collect();
     assert!(!files.is_empty(), "no WAV files in replay directory");
     files.sort();
-    let mut own = FtxDecoder::new(mode);
+    let cq_ap = recordings::native_cq_ap_enabled();
+    let mut own = recordings::native_replay_decoder(mode, cq_ap);
     let mut native = Vec::new();
     let mut external = Vec::new();
     let (mut total, mut shared, mut reference) = (0, 0, 0);
@@ -127,6 +128,7 @@ fn replay_directory(dir: &Path, depth: i32, local_depth: Option<i32>, jt9: Optio
         "{mode} depth {depth}, {} slots, {total} built-in messages",
         files.len()
     );
+    println!("Native generic CQ AP {cq_ap}");
     report_times("Built-in", &mut native);
     if jt9.is_some() {
         report_times("Offline jt9", &mut external);
