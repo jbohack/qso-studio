@@ -94,9 +94,9 @@ Choose how to start a contact.
 - **Call** next to a CQ, **Answer** next to a station calling you, or double-click any decode.
   QSO Studio works one contact, then stops. If you select a station late, what's left
   of the message still goes out in the current period, up to about 8 s into it for FT8 or 2.5 s
-  for FT4. Any later, or in FT2, it waits for the next period of the same parity. Retry counting
-  starts after the first transmission, and a call cut by more than 4 s of FT8 or 1 s of FT4
-  isn't counted.
+  for FT4. Later calls wait for the next period of the same parity. FT2 always needs a full
+  waveform. An opening call cut by more than 4 s of FT8 or 1 s of FT4 doesn't count toward
+  the retry limit. Reports and sign-offs still count.
 - **Call CQ** calls until someone answers, works them, then stops.
 
 Switching to Manual while the automation is running lets the current contact finish first.

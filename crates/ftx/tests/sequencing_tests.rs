@@ -371,7 +371,7 @@ fn t8_very_late_manual_call_is_extra() {
         e.call_manually(&d, &ctx(), at(301) + 7.0, Some(301));
         assert_eq!(e.plan().map(|p| p.slot), Some(301));
         if extra {
-            assert!(e.late_call_is_extra(&ctx()));
+            assert!(e.manual_tx_scheduled(301, true, &ctx()));
             assert!(e.phase().contains("(0/"), "{}", e.phase());
         }
         let mut sent = 1;
@@ -387,8 +387,11 @@ fn t8_very_late_manual_call_is_extra() {
 
     let mut e = manual_engine(OpMode::Hunt);
     e.call_manually(&d(400, "KD0TST K1ABC RR73", -10), &ctx(), at(401) + 7.0, Some(401));
-    assert!(!e.late_call_is_extra(&ctx()));
+    assert!(!e.manual_tx_scheduled(401, true, &ctx()));
     assert_eq!(e.target().map(|t| t.tries), Some(1));
+    ph(&mut e, 401, &[], false);
+    ph(&mut e, 402, &[], true);
+    assert!(!e.running() && e.plan().is_none());
 }
 
 #[test]
