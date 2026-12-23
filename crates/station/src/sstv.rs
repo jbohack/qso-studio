@@ -330,11 +330,16 @@ impl Drop for Session {
 impl Inner {
     /// A session of its own (WSPR, SSTV or JS8) has the radio: QSO controls are paused.
     pub(crate) fn rx_locked(&self) -> bool {
-        self.wspr_locked() || self.sstv.is_some() || self.sstv_sending() || self.js8.is_some()
+        self.wspr_locked() || self.sstv_active() || self.js8.is_some()
+    }
+
+    /// Listening, sending, or about to listen again after sending.
+    pub(crate) fn sstv_active(&self) -> bool {
+        self.sstv.is_some() || self.sstv_sending() || self.sstv_resume.is_some()
     }
 
     pub(crate) fn sstv_blocks(&self, action: &str, value: Option<&str>) -> bool {
-        (self.sstv.is_some() || self.sstv_sending())
+        self.sstv_active()
             && !matches!(
                 action,
                 "halt" | "stop" | "disconnect" | "dismissNotice" | "dismissSwr" | "sstvStart" | "sstvStop" | "sstvDelete"
@@ -381,7 +386,14 @@ impl Inner {
         let Some(preset) = value.and_then(Preset::find) else {
             return ActionResult::fail("Choose an SSTV frequency.");
         };
-        // Already listening: move to the new frequency under the same lease.
+        // About to listen again after sending: on the new frequency instead.
+        if let Some((resume, _, _)) = self.sstv_resume.as_mut() {
+            *resume = preset;
+            self.sstv_version = self.sstv_version.wrapping_add(1);
+            return ActionResult::ok();
+        }
+        // Already listening: move to the new frequency under the same lease. The dial is set even
+        // if it reads right: that also selects data USB, and follows a move still on its way.
         if let Some(session) = self.sstv.as_mut() {
             if std::ptr::eq(session.preset, preset) {
                 return ActionResult::ok();
@@ -391,7 +403,7 @@ impl Inner {
             session.preset = preset;
             session.since = Instant::now();
             session.off_dial = None;
-            session.phase = if self.radio.dial_hz() == preset.dial() || self.radio.scout_set_dial(generation, preset.dial()) {
+            session.phase = if self.radio.scout_set_dial(generation, preset.dial()) || self.radio.dial_hz() == preset.dial() {
                 Phase::Moving
             } else {
                 Phase::TuneByHand
@@ -413,7 +425,7 @@ impl Inner {
             self.radio.end_receive_only();
             return ActionResult::fail("Wait for the radio to report its dial, then try again.");
         }
-        let phase = if read.hz == preset.dial() || self.radio.scout_set_dial(read.generation, preset.dial()) {
+        let phase = if self.radio.scout_set_dial(read.generation, preset.dial()) || read.hz == preset.dial() {
             Phase::Moving
         } else {
             Phase::TuneByHand
@@ -447,19 +459,33 @@ impl Inner {
 
     /// Stops listening and sending.
     pub(crate) fn sstv_stop(&mut self) {
-        self.sstv_resume = None;
         self.sstv_send_cancel("SSTV transmission stopped.");
         self.sstv_finish("SSTV monitor stopped.");
     }
 
     pub(crate) fn sstv_finish(&mut self, reason: &str) {
-        let Some((preset, from_hz)) = self.sstv_release() else { return };
-        let target = preset.dial();
-        // Back to where the radio was, if it's still where SSTV put it.
-        if from_hz != target && self.radio_connected() && self.radio.dial_hz() == target {
+        let moving = self.sstv.as_ref().is_some_and(|s| s.phase == Phase::Moving);
+        let (preset, from_hz) = match self.sstv_resume.take() {
+            // Stopped before it listened again after sending.
+            Some((preset, from_hz, _)) => {
+                self.sstv_version = self.sstv_version.wrapping_add(1);
+                (preset, from_hz)
+            }
+            None => match self.sstv_release() {
+                Some(released) => released,
+                None => return,
+            },
+        };
+        self.return_dial(preset.dial(), from_hz, moving);
+        self.log(reason);
+    }
+
+    /// Back to where the radio was, if it's still where SSTV or JS8 put it. A move there still on
+    /// its way (`moving`) isn't on the dial yet: the return follows it.
+    pub(crate) fn return_dial(&mut self, target: u64, from_hz: u64, moving: bool) {
+        if from_hz != target && self.radio_connected() && (moving || self.radio.dial_hz() == target) {
             self.radio.set_dial(from_hz);
         }
-        self.log(reason);
     }
 
     /// Ends listening and gives the radio back, leaving the dial where it is. Returns where the
@@ -496,9 +522,7 @@ impl Inner {
             Some(session) if started.ok => session.from_hz = from_hz,
             _ => {
                 self.log(format!("SSTV monitor didn't resume after sending: {}", started.message));
-                if self.radio_connected() && self.radio.dial_hz() == preset.dial() && from_hz != preset.dial() {
-                    self.radio.set_dial(from_hz);
-                }
+                self.return_dial(preset.dial(), from_hz, false);
             }
         }
     }
@@ -608,6 +632,12 @@ impl Inner {
     pub(crate) fn sstv_state(&self) -> Value {
         let sending = self.sstv_send_state();
         let Some(session) = self.sstv.as_ref() else {
+            if let Some((preset, _, _)) = self.sstv_resume {
+                return json!({
+                    "phase": "moving", "preset": preset.id, "label": preset.label(), "dialHz": preset.dial(),
+                    "receiving": null, "sending": null,
+                });
+            }
             return if sending.is_null() { Value::Null } else { json!({"phase": "sending", "sending": sending}) };
         };
         let receiving = lock(&self.sstv_monitor).arriving.as_ref().map(|a| a.mode.name());
@@ -626,7 +656,7 @@ impl Inner {
         if self.s.privacy_mode {
             return json!({"privacy": true, "local": local});
         }
-        let reason = if self.sstv.is_some() { "" } else { self.sstv_issue().err().unwrap_or_default() };
+        let reason = if self.sstv.is_some() || self.sstv_resume.is_some() { "" } else { self.sstv_issue().err().unwrap_or_default() };
         let mut m = lock(&self.sstv_monitor);
         m.load();
         let arriving = m.arriving.as_ref().map(|a| json!({
@@ -639,12 +669,15 @@ impl Inner {
             "ready": reason.is_empty(), "reason": reason,
             "presets": PRESETS.iter().map(Preset::json).collect::<Vec<_>>(),
             "dialHz": self.radio.dial_hz(),
-            "session": self.sstv.as_ref().map(|s| json!({
+            "session": self.sstv_resume.map(|(p, _, _)| json!({
+                "preset": p.id, "label": p.label(), "dialHz": p.dial(), "hz": p.hz, "sideband": p.sideband(),
+                "started": qso_common::now(), "phase": "moving", "heard": m.heard,
+            })).or_else(|| self.sstv.as_ref().map(|s| json!({
                 "preset": s.preset.id, "label": s.preset.label(), "dialHz": s.preset.dial(), "hz": s.preset.hz,
                 "sideband": s.preset.sideband(), "started": s.started,
                 "phase": match s.phase { Phase::Moving => "moving", Phase::TuneByHand => "tuneByHand", Phase::Listening => "listening" },
                 "heard": m.heard,
-            })),
+            }))),
             "arriving": arriving,
             "pictures": m.pictures.iter().take(LIST).map(Saved::json).collect::<Vec<_>>(),
             "send": local.then(|| {

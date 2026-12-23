@@ -191,7 +191,7 @@ impl Frame {
 pub(crate) struct Hardware {
     pub(crate) generation: u64,
     pub(crate) radio_lease: u64,
-    pub(crate) output_version: u64,
+    pub(crate) output_epoch: u64,
     pub(crate) sample_rate: f64,
 }
 
@@ -284,7 +284,7 @@ impl Beacon {
         if radio.busy_on_its_own() || radio.tuner_tuning() {
             return Err("The radio is transmitting by itself or the tuner started.");
         }
-        if !simulate() && (!tx.is_open() || tx.version() != self.hardware.output_version) {
+        if !simulate() && (!tx.is_open() || tx.epoch() != self.hardware.output_epoch) {
             return Err("The transmit audio output changed or stopped.");
         }
         if let Some(frame) = &mut self.frame {
@@ -377,7 +377,7 @@ pub(crate) fn arm(
         let permit = permit.clone();
         let radio = radio.clone();
         let tx = tx.clone();
-        let output_version = hardware.output_version;
+        let output_epoch = hardware.output_epoch;
         let connection = hardware.generation;
         let radio_lease = hardware.radio_lease;
         let seconds = off_at - key_at + 0.5;
@@ -387,7 +387,7 @@ pub(crate) fn arm(
             Box::new(radio.scheduled_image_key(dial, seconds, ticket))
         };
         WorkItem::new(move || {
-            let audio_ready = dry || (tx.is_open() && tx.version() == output_version && !Radio::wsjtx_running());
+            let audio_ready = dry || (tx.is_open() && tx.epoch() == output_epoch && !Radio::wsjtx_running());
             let radio_ready = radio.connection_generation() == connection && radio.tx_generation() == radio_lease;
             let utc = qso_common::now();
             if !audio_ready || !radio_ready || utc < key_at || utc >= key_at + MAX_KEY_LATE
@@ -499,7 +499,7 @@ impl Inner {
         let hardware = Hardware {
             generation: reading.generation,
             radio_lease: self.radio.tx_generation(),
-            output_version: self.tx.version(),
+            output_epoch: self.tx.epoch(),
             sample_rate,
         };
         let mut session = Beacon::new(request, cadence, clock, hardware, waveform);
@@ -595,7 +595,7 @@ mod tests {
         let time = Instant::now();
         let clock = Clock { utc: 119.0, time };
         let request = Request { dial_hz: 14_095_600, call: "K1ABC".into(), grid: "FN42".into(), hz: 1500, dbm: 20, percent: 25, periods: 9 };
-        let hardware = Hardware { generation: 0, radio_lease: 0, output_version: 0, sample_rate: 12_000.0 };
+        let hardware = Hardware { generation: 0, radio_lease: 0, output_epoch: 0, sample_rate: 12_000.0 };
         let mut beacon = Beacon::new(request, 4, clock, hardware, Waveform::Ready(Arc::new(vec![])));
         assert_eq!(Beacon::first_slot(113.9), 120);
         assert_eq!(beacon.start, 240);

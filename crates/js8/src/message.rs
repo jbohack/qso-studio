@@ -190,6 +190,16 @@ impl Assembler {
         ended
     }
 
+    /// Ends every message still arriving at `speed`: the clock or the audio jumped.
+    pub fn end(&mut self, speed: Speed) -> Vec<Message> {
+        let (mut ended, open): (Vec<Message>, _) = std::mem::take(&mut self.open).into_iter().partition(|m| m.speed == speed);
+        self.open = open;
+        for m in &mut ended {
+            m.finish(State::Cut);
+        }
+        ended
+    }
+
     /// Messages still arriving.
     pub fn open(&self) -> &[Message] {
         &self.open

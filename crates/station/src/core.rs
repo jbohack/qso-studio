@@ -387,6 +387,8 @@ pub struct Inner {
     pub(crate) sstv_version: u64,
     pub(crate) sstv_tx: Option<crate::sstv_tx::Sending>,
     pub(crate) js8: Option<crate::js8::Session>,
+    /// This session's JS8 contacts, newest first.
+    pub(crate) js8_qsos: Vec<QsoRecord>,
     pub(crate) js8_monitor: Arc<Mutex<crate::js8::Monitor>>,
     pub(crate) js8_version: u64,
     pub(crate) sstv_outgoing: Option<crate::sstv_tx::Outgoing>,
@@ -554,6 +556,7 @@ impl Inner {
             sstv_tx: None,
             sstv_outgoing: None,
             js8: None,
+            js8_qsos: vec![],
             js8_monitor: crate::js8::Monitor::new(&data),
             js8_version: 0,
             sstv_picture_id: 0,
@@ -897,7 +900,7 @@ impl Inner {
             .then(|| (grid.to_owned(), now as i64 / 86_400));
         if field != self.s.field_grid {
             // Also covers privacy mode, which can discard the site while operating.
-            if self.receiver_busy() || self.wspr.is_some() || self.sstv.is_some() || self.js8.is_some() || self.scout.active() {
+            if self.receiver_busy() || self.wspr.is_some() || self.sstv_active() || self.js8.is_some() || self.scout.active() {
                 self.halt_tx();
             }
             self.s.field_grid = field;
@@ -1212,7 +1215,7 @@ impl Inner {
             Some("Band Scout requires a directly controlled serial receiver.")
         } else if self.wspr_locked() {
             Some("Stop WSPR before starting a survey.")
-        } else if self.sstv.is_some() {
+        } else if self.sstv_active() {
             Some("Stop the SSTV monitor before starting a survey.")
         } else if self.js8.is_some() {
             Some("Stop JS8 before starting a survey.")
@@ -1642,7 +1645,12 @@ impl Inner {
     }
     pub fn last_hour_qsos(&self) -> usize {
         let now = qso_common::now();
-        self.qsos.iter().filter(|q| now - q.end < 3600.0).count()
+        self.session_qsos().filter(|q| now - q.end < 3600.0).count()
+    }
+
+    /// Every contact logged since the station started, JS8's included.
+    pub(crate) fn session_qsos(&self) -> impl Iterator<Item = &QsoRecord> {
+        self.qsos.iter().chain(&self.js8_qsos)
     }
 
     pub fn source_line(&self) -> String {
@@ -1720,8 +1728,9 @@ impl Inner {
         self.scout_tick(now);
         self.wspr_tick(now);
         self.sstv_tick();
-        self.sstv_send_tick(now);
-        self.js8_tick(now);
+        // The clock read again: these compare it with a fresh `Instant`.
+        self.sstv_send_tick(qso_common::now());
+        self.js8_tick(qso_common::now());
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;
@@ -4167,7 +4176,10 @@ impl Inner {
         };
         let mut q = rec;
         q.grid = known;
-        if !js8 {
+        // Apart from the FT8, FT4 and FT2 contacts, which steer the automation.
+        if js8 {
+            self.js8_qsos.insert(0, q.clone());
+        } else {
             self.qsos.insert(0, q.clone());
         }
         if self.s.sound_on_log {
@@ -4363,7 +4375,7 @@ impl Inner {
                         worker.retire(old_worked);
                     }
                     // Retain this session's completed contacts, including pending writes.
-                    for q in &me.qsos {
+                    for q in me.qsos.iter().chain(&me.js8_qsos) {
                         me.worked_call_band.insert(format!("{}|{}|{}", q.call, q.band, files::utc_day(q.start)));
                         me.worked_calls.insert(q.call.clone());
                         if let Some(entity) = me.cty.entity(&q.call) {
@@ -4433,7 +4445,7 @@ impl Inner {
                 entries.iter().take_while(|e| e.date >= d0).map(|entry| (**entry).clone()).collect()
             }
             LogScope::Session => {
-                let calls: HashSet<String> = self.qsos.iter().map(|q| format!("{}|{}", q.call, (q.start / 60.0) as i64)).collect();
+                let calls: HashSet<String> = self.session_qsos().map(|q| format!("{}|{}", q.call, (q.start / 60.0) as i64)).collect();
                 let since = self.session_start - 180.0;
                 if calls.is_empty() {
                     vec![]
@@ -5024,6 +5036,7 @@ mod tests {
         exercise_sstv(&api);
         exercise_sstv_send(&api);
         exercise_js8(&api);
+        exercise_js8_automatic(&api);
         exercise_goals(&api, &jobs_rx);
         exercise_awards(&api, &jobs_rx);
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
@@ -5543,7 +5556,11 @@ mod tests {
         assert!(!api.perform("js8Log", Some(&log("W9XYZ", "599")), true).ok);
         let contacts = api.inner.lock().unwrap().qsos.len();
         assert!(api.perform("js8Log", Some(&log("W9XYZ", "-7")), true).ok);
-        assert_eq!(api.inner.lock().unwrap().qsos.len(), contacts, "not among the FT8 and FT4 contacts");
+        {
+            let station = api.inner.lock().unwrap();
+            assert_eq!(station.qsos.len(), contacts, "not among the FT8 and FT4 contacts");
+            assert_eq!(station.session_qsos().count(), contacts + 1, "but in this session's");
+        }
         assert!(api.perform("js8Stop", None, false).ok);
         assert_eq!(tick(), (false, false, dial));
         assert!(!api.inner.lock().unwrap().rx_locked());
@@ -5573,6 +5590,114 @@ mod tests {
         }
         station.s.my_call = call;
         station.settings_dirty = true;
+    }
+
+    /// Switching automatic sending off, and what is still answered.
+    fn exercise_js8_automatic(api: &crate::api::Api) {
+        use crate::web::Handler;
+        use qso_js8::Speed;
+        let call = std::mem::replace(&mut api.inner.lock().unwrap().s.my_call, "K1ABC".into());
+        let js8 = || -> serde_json::Value { serde_json::from_slice(&api.api("js8", &HashMap::new(), true).unwrap()).unwrap() };
+        let tick = || api.inner.lock().unwrap().tick();
+        let ready = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while js8()["send"]["ready"] != true {
+                assert!(Instant::now() < deadline, "{}", js8()["send"]);
+                std::thread::sleep(Duration::from_millis(20));
+                tick();
+            }
+        };
+        let auto = |hz: i64, speed: &str, reply: bool, ack: bool| {
+            let request = serde_json::json!({"preset": "40m", "speed": speed, "hz": hz, "reply": reply, "ack": ack, "heartbeat": 0, "info": "", "status": ""});
+            api.perform("js8Auto", Some(&request.to_string()), true).ok
+        };
+        let now = || qso_common::now() as i64;
+        let hear = |from: &str, text: &str, speed: Speed, start: i64| {
+            crate::js8::hear(&api.inner.lock().unwrap().js8_monitor, "K1ABC", from, text, speed, start);
+        };
+        let switches = || (js8()["session"]["auto"]["reply"] == true, js8()["session"]["auto"]["ack"] == true);
+        assert!(api.perform("js8Start", Some("40m"), true).ok);
+        ready();
+
+        // Off works whatever the page's offset is; switching on needs a good one.
+        assert!(auto(1500, "Normal", true, true));
+        assert!(!auto(2500, "Turbo", true, true));
+        assert!(auto(2500, "Turbo", true, false) && switches() == (true, false));
+        assert!(!auto(2500, "Turbo", true, true));
+        assert!(auto(2500, "Turbo", false, false) && switches() == (false, false));
+
+        // A Turbo question to a station too high for Turbo: answered as high as fits.
+        assert!(auto(2500, "Normal", true, true));
+        hear("W9XYZ", "K1ABC SNR?", Speed::Turbo, now());
+        tick();
+        assert_eq!((js8()["sending"]["speed"].as_str(), js8()["sending"]["hz"].as_i64()), (Some("Turbo"), Some(2440)));
+        assert_eq!(switches(), (true, true));
+
+        // Answers off drops the one waiting for its period.
+        assert!(auto(2500, "Normal", false, true));
+        assert!(js8()["sending"].is_null());
+        ready();
+        for from in ["W9XYZ", "KD0TST", "N1TST"] {
+            hear(from, "HB EN61", Speed::Normal, now());
+        }
+        tick();
+        assert_eq!(js8()["sending"]["automatic"], true);
+        assert_eq!(api.inner.lock().unwrap().js8_waiting().len(), 2);
+        assert!(auto(1500, "Normal", true, false));
+        assert!(js8()["sending"].is_null() && api.inner.lock().unwrap().js8_waiting().is_empty());
+        ready();
+
+        // Too old to answer.
+        hear("W9XYZ", "K1ABC SNR?", Speed::Turbo, now() - 280);
+        tick();
+        assert!(js8()["sending"].is_null());
+        assert!(api.perform("js8Stop", None, true).ok);
+        tick();
+        api.inner.lock().unwrap().s.my_call = call;
+    }
+
+    /// Between a picture sent and listening again, a real radio needs a moment to report its dial.
+    #[test]
+    fn the_wait_to_listen_again_after_a_picture_keeps_the_radio() {
+        use crate::web::Handler;
+        if !in_simulated_child("core::tests::the_wait_to_listen_again_after_a_picture_keeps_the_radio") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|_| {});
+        let preset = crate::sstv::Preset::find("20m").unwrap();
+        let pend = |from: u64| {
+            let mut station = api.inner.lock().unwrap();
+            station.radio.set_dial(preset.dial());
+            station.sstv_resume = Some((preset, from, Instant::now() + Duration::from_secs(10)));
+        };
+        let dial = || api.inner.lock().unwrap().radio.dial_hz();
+        pend(7_074_000);
+        for cmd in ["start", "callCQ", "tune", "band", "wsprStart", "js8Start"] {
+            assert!(!api.perform(cmd, Some("40m"), true).ok, "{cmd}");
+        }
+        assert_eq!((dial(), api_json(&api, "sstv")["session"]["phase"].as_str()), (preset.dial(), Some("moving")));
+        // Stop, and sleeping, go back to the first dial and don't listen again.
+        assert!(api.perform("sstvStop", None, true).ok);
+        assert_eq!(dial(), 7_074_000);
+        pend(7_074_000);
+        {
+            let mut station = api.inner.lock().unwrap();
+            station.woke_from_sleep = true;
+            station.tick();
+            station.tick();
+            assert!(!station.sstv_active());
+        }
+        assert_eq!(dial(), 7_074_000);
+        // Another picture keeps the way back.
+        pend(7_074_000);
+        let mode = qso_sstv::Mode::Robot36;
+        let png = qso_sstv::Picture { mode, width: 320, height: 240, rgb: qso_sstv::test_card(mode), rows: 240, complete: true, offset_hz: 0.0, slant_ppm: 0.0 }.png();
+        let sent = api.sstv_picture(&HashMap::from([("mode".to_string(), "Robot36".to_string())]), &png);
+        let request = serde_json::json!({"preset": "20m", "mode": "Robot36", "picture": sent.message.parse::<u64>().unwrap()}).to_string();
+        let sent = api.perform("sstvSend", Some(&request), true);
+        assert!(sent.ok, "{}", sent.message);
+        assert!(api.perform("sstvStop", None, true).ok);
+        assert_eq!(dial(), 7_074_000);
     }
 
     fn sent_pictures(api: &crate::api::Api) -> usize {
