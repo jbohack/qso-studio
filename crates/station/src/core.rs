@@ -73,10 +73,10 @@ fn missed_reply_period(m: FtxMode, heard_slot: i64, planned: i64, now: f64) -> O
     ((current - heard_slot).rem_euclid(2) == 1 && planned > current).then(|| now - m.start_of_slot(current))
 }
 
-/// `slot`, or when its start would be cut by more than the late limit, the next period of the
+/// `slot`, or when its start would be cut by more than `limit` seconds, the next period of the
 /// same parity that can start on time.
-fn on_time_slot(m: FtxMode, slot: i64, now: f64, lead: f64, handoff: f64) -> i64 {
-    let over = tx_cut(m, slot, now, lead, handoff) - Inner::late_limit(m);
+fn on_time_slot(m: FtxMode, slot: i64, now: f64, lead: f64, handoff: f64, limit: f64) -> i64 {
+    let over = tx_cut(m, slot, now, lead, handoff) - limit;
     if over <= 0.0 {
         return slot;
     }
@@ -2812,7 +2812,7 @@ impl Inner {
         self.super_hound.as_mut().unwrap().contact = Some(contact);
         self.running = true;
         if ready {
-            self.schedule_at(plan, now);
+            self.schedule_at(plan, now, Self::late_limit(self.mode()));
             if !self.tx_slots.contains(&slot) {
                 self.halt_tx();
                 return Err("The Super Hound transmission could not be scheduled.");
@@ -2898,7 +2898,7 @@ impl Inner {
                     } else {
                         format!("Super Hound calling {}", contact.target.call)
                     };
-                    self.schedule_at(plan, now);
+                    self.schedule_at(plan, now, Self::late_limit(self.mode()));
                 }
                 None => {}
             }
@@ -3146,11 +3146,19 @@ impl Inner {
         }
         self.handle(events);
         self.phase = self.engine.phase().to_string();
-        if let Some(p) = self.engine.plan().cloned() {
-            let planned = p.slot;
-            self.schedule(p);
-            self.note_missed_period(&d, planned);
+        self.schedule_manual(&d, &ctx);
+    }
+
+    fn schedule_manual(&mut self, d: &Decode, ctx: &EngineContext) {
+        let Some(plan) = self.engine.plan().cloned() else { return };
+        let m = self.mode();
+        let Some((slot, cut)) = self.schedule_at(plan, qso_common::now(), Self::manual_late_limit(m)) else { return };
+        // Use the final slot and cut: preparing the waveform can cross either late limit.
+        if self.engine.manual_tx_scheduled(slot, cut > Self::late_limit(m), ctx) {
+            self.phase = self.engine.phase().to_string();
+            self.log(format!("Called {} late in the period: sending what's left, not counted as a try", self.qso_call()));
         }
+        self.note_missed_period(d, slot);
     }
 
     /// Says so when a call came too late to start in the period it answers in, so the wait for
@@ -3162,7 +3170,7 @@ impl Inner {
             return;
         }
         let Some(late) = missed_reply_period(m, d.slot, planned, now) else { return };
-        let until = Self::late_limit(m) + m.tx_start() - PTT_LEAD.max(self.s.tx_delay) - self.tx_handoff();
+        let until = Self::manual_late_limit(m) + m.tx_start() - PTT_LEAD.max(self.s.tx_delay) - self.tx_handoff();
         let c = self.qso_call();
         let text = format!(
             "Too late to start this period ({late:.1} s in; a reply can start until {until:.1} s): calling {c} at {} UTC.",
@@ -3173,8 +3181,8 @@ impl Inner {
         self.late_notice = Some((planned, text));
     }
 
-    /// How much of a message's start may be cut when it starts late, so a station picked a few
-    /// seconds into the period is still answered in it. The rest still decodes: the station we
+    /// How much of a message's start the automation may cut when it starts late. A call made by
+    /// hand may cut more (`manual_late_limit`). The rest still decodes: the station we
     /// answer has just called CQ, so WSJT-X decodes replies to its call with a-priori help, and
     /// cutting 4 s of FT8 costs it about 1 dB at the 50% decoding threshold (1.5 dB at 4.5 s;
     /// 3 dB for the built-in decoder at Normal, which has no such help). Measured with
@@ -3189,7 +3197,20 @@ impl Inner {
         }
     }
 
-    /// The first period a transmission can still start in.
+    /// How much may be cut when the operator calls by hand: as long as the reply still has a fair
+    /// chance. Waiting instead means a whole cycle, and that call goes out either way. With 8 s of
+    /// FT8 cut, WSJT-X still decodes about half the replies to its own call at -14 dB and up (all
+    /// of them with 6 s cut); with 2.5 s of FT4 cut, most at -6 dB and up. Half a second more and
+    /// almost nothing decodes, so a later call waits. Measured with tests/late_start_measure.rs.
+    pub fn manual_late_limit(m: FtxMode) -> f64 {
+        match m {
+            FtxMode::Ft8 => 8.0,
+            FtxMode::Ft4 => 2.5,
+            FtxMode::Ft2 => 0.0,
+        }
+    }
+
+    /// The first period a call made by hand can still start in.
     fn earliest_tx_slot(&self) -> i64 {
         let m = self.mode();
         let now = qso_common::now();
@@ -3197,7 +3218,7 @@ impl Inner {
         if m == FtxMode::Ft2 {
             return self.earliest_ft2_slot(now);
         }
-        if tx_cut(m, s, now, PTT_LEAD.max(self.s.tx_delay), self.tx_handoff()) > Self::late_limit(m) {
+        if tx_cut(m, s, now, PTT_LEAD.max(self.s.tx_delay), self.tx_handoff()) > Self::manual_late_limit(m) {
             s + 1
         } else {
             s
@@ -3361,21 +3382,23 @@ impl Inner {
     }
 
     fn schedule(&mut self, plan: TxPlan) {
-        self.schedule_at(plan, qso_common::now());
+        self.schedule_at(plan, qso_common::now(), Self::late_limit(self.mode()));
     }
 
-    fn schedule_at(&mut self, plan: TxPlan, decision_at: f64) {
+    /// `late_limit`: how much of the message's start may be cut to still send it in its period.
+    /// Returns the queued slot and the number of seconds cut from the waveform.
+    fn schedule_at(&mut self, plan: TxPlan, decision_at: f64, late_limit: f64) -> Option<(i64, f64)> {
         if self.on_wspr_dial() || self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
-            return;
+            return None;
         }
         let m = self.mode();
         if !self.radio_connected() {
-            return;
+            return None;
         }
         if m == FtxMode::Ft2 && (!self.ft2_tx_dial_ready() || !self.ft2_tx_delay_ready()) {
             self.halt_tx();
             self.log("FT2 stopped: check the dial and Tx delay before operating.");
-            return;
+            return None;
         }
         if !self.tx.is_open() {
             if let Some(err) = self.open_tx_audio() {
@@ -3384,7 +3407,7 @@ impl Inner {
                 self.notice = Some(err.clone());
                 self.log(format!("Can't transmit: {err}. Stopped."));
                 self.stop();
-                return;
+                return None;
             }
         }
         let now = qso_common::now();
@@ -3394,7 +3417,7 @@ impl Inner {
             && !hound.is_some_and(|c| c.can_send(plan.slot, decision_at)
                 && self.super_hound_matches(&c.target.period) && plan == c.plan(plan.slot))
         {
-            return;
+            return None;
         }
         let fox = hound_tx.is_none() && plan.call.as_deref().is_some_and(|c| self.engine.is_fox(c, now));
         if fox && plan.kind == TxKind::Grid && self.fox_noted != plan.call {
@@ -3453,12 +3476,12 @@ impl Inner {
             self.halt_tx();
             self.log(format!("Tx stopped at the band edge: {why}"));
             self.notice = Some(format!("{why}."));
-            return;
+            return None;
         }
         let shift = if self.s.split_fake_it && self.radio.split_ready() { split_shift(freq) } else { 0 };
         let Some((tones, text)) = FtxEncoder::tones(&plan.message, m) else {
             self.log(format!("Can't send “{}” (not a valid {} message)", plan.message, m));
-            return;
+            return None;
         };
         let sr = self.tx.sample_rate();
         let mut samples = FtxEncoder::audio(&tones, m, (freq - shift) as f64, sr);
@@ -3469,28 +3492,28 @@ impl Inner {
         let lead = PTT_LEAD.max(self.s.tx_delay);
         let mut slot = plan.slot;
         // FT2 needs the entire waveform and enough lead for CAT and the audio buffer.
-        let (play_at, ptt_at) = if hound_tx.is_some() {
+        let (play_at, ptt_at, cut) = if hound_tx.is_some() {
             let play_at = m.start_of_slot(slot) + m.tx_start();
             let ptt_at = play_at - lead;
             if now > ptt_at - 0.15 || ptt_at < m.start_of_slot(slot) {
                 self.log("Super Hound waiting for another complete receive period.");
-                return;
+                return None;
             }
-            (play_at, ptt_at)
+            (play_at, ptt_at, 0.0)
         } else if m == FtxMode::Ft2 {
             let (play_at, ptt_at, deadline) = self.ft2_tx_times(slot);
             if qso_common::now() > deadline {
                 self.engine.ft2_tx_missed(slot);
                 self.log("FT2 transmission skipped: too late for a full frame.");
-                return;
+                return None;
             }
-            (play_at, ptt_at)
+            (play_at, ptt_at, 0.0)
         } else {
             // Too late for this period: advance to the next eligible period of the same parity.
-            slot = on_time_slot(m, slot, now, lead, handoff);
+            slot = on_time_slot(m, slot, now, lead, handoff, late_limit);
             if slot - plan.slot > 4 {
                 self.log("Transmission for an old period dropped");
-                return;
+                return None;
             }
             let cut = tx_cut(m, slot, now, lead, handoff).max(0.0);
             let play_at = m.start_of_slot(slot) + m.tx_start() + cut;
@@ -3498,7 +3521,7 @@ impl Inner {
             let skip = ((cut * sr) as usize).min(samples.len());
             if skip == samples.len() {
                 self.log("Transmission skipped because no waveform samples remained");
-                return;
+                return None;
             }
             if skip > 0 {
                 samples.drain(..skip);
@@ -3507,7 +3530,7 @@ impl Inner {
                 fade_in(&mut samples, (symbol / 8.0 * sr) as usize);
                 self.log(format!("Transmission started {:.1} s late (the start of the message is cut)", skip as f64 / sr));
             }
-            (play_at, ptt_at)
+            (play_at, ptt_at, cut)
         };
         let duration = samples.len() as f64 / sr;
         let dry_run = simulate();
@@ -3536,7 +3559,7 @@ impl Inner {
         if !queued {
             self.halt_tx();
             self.log("Couldn't play the Tx audio. Stopped.");
-            return;
+            return None;
         }
         self.tx_slots.insert(slot);
         self.sent_in_slot.insert(slot, (text.clone(), freq));
@@ -3731,14 +3754,14 @@ impl Inner {
         timer::run_at(off_at, off.clone());
         self.tx_text = text.clone();
         if simulate() {
-            let late = play_at - (m.start_of_slot(slot) + m.tx_start());
             self.log(format!(
                 "DRY RUN Tx slot {slot} ({}) “{text}” at {freq} Hz, PTT in {:.2} s{}",
                 if slot & 1 == 0 { "even" } else { "odd" },
                 ptt_at - now,
-                if late > 0.01 { format!(", late {late:.2} s") } else { String::new() }
+                if cut > 0.01 { format!(", late {cut:.2} s") } else { String::new() }
             ));
         }
+        Some((slot, cut))
     }
 
     /// A quiet spot for our transmissions if the current one has signals on it. With `parity`,
@@ -6817,16 +6840,18 @@ mod tests {
             for (lead, handoff) in [(PTT_LEAD, HANDOFF), (0.5, HANDOFF), (0.5, FX4CR_HANDOFF)] {
                 // A 0.5 s lead skips FT4's ramp instead of keying in the previous period.
                 let early = start - handoff - 0.01;
-                assert_eq!(on_time_slot(m, slot, early, lead, handoff), slot);
+                assert_eq!(on_time_slot(m, slot, early, lead, handoff, Inner::late_limit(m)), slot);
                 assert!((tx_cut(m, slot, early, lead, handoff) - (lead - m.tx_start())).abs() < 1e-8);
-                // Late, but within the limit, counting both the PTT lead and handoff.
-                let latest = wave + Inner::late_limit(m) - lead - handoff;
-                assert_eq!(on_time_slot(m, slot, latest - 0.001, lead, handoff), slot, "{m}");
-                assert!(tx_cut(m, slot, latest - 0.001, lead, handoff) <= Inner::late_limit(m));
-                // Any later: the next period of the same parity, never the other one.
-                assert_eq!(on_time_slot(m, slot, latest + 0.001, lead, handoff), slot + 2, "{m}");
-                assert_eq!(on_time_slot(m, slot, start + m.period() + 0.1, lead, handoff), slot + 2);
-                assert_eq!(on_time_slot(m, slot, latest + 2.0 * m.period() + 0.001, lead, handoff), slot + 4);
+                for limit in [Inner::late_limit(m), Inner::manual_late_limit(m)] {
+                    // Late, but within the limit, counting both the PTT lead and handoff.
+                    let latest = wave + limit - lead - handoff;
+                    assert_eq!(on_time_slot(m, slot, latest - 0.001, lead, handoff, limit), slot, "{m}");
+                    assert!(tx_cut(m, slot, latest - 0.001, lead, handoff) <= limit);
+                    // Any later: the next period of the same parity, never the other one.
+                    assert_eq!(on_time_slot(m, slot, latest + 0.001, lead, handoff, limit), slot + 2, "{m}");
+                    assert_eq!(on_time_slot(m, slot, start + m.period() + 0.1, lead, handoff, limit), slot + 2);
+                    assert_eq!(on_time_slot(m, slot, latest + 2.0 * m.period() + 0.001, lead, handoff, limit), slot + 4);
+                }
             }
         }
     }
@@ -6837,15 +6862,16 @@ mod tests {
         let heard = 2_000_000; // their CQ; the reply goes out in heard + 1
         let reply = m.start_of_slot(heard + 1);
         let (lead, handoff) = (PTT_LEAD.max(0.2), HANDOFF);
-        // Picked 3.5 s into the reply period: still sent in it, about 3.5 s cut.
-        let at = reply + 3.5;
-        assert_eq!(on_time_slot(m, heard + 1, at, lead, handoff), heard + 1);
+        let limit = Inner::manual_late_limit(m);
+        // Picked 7.5 s into the reply period: still sent in it, about 7.5 s cut.
+        let at = reply + 7.5;
+        assert_eq!(on_time_slot(m, heard + 1, at, lead, handoff, limit), heard + 1);
         assert_eq!(missed_reply_period(m, heard, heard + 1, at), None);
-        // The window closes 4 s of the message in: sent in the next period of that parity, said so.
-        let until = Inner::late_limit(m) + m.tx_start() - lead - handoff;
-        assert!(until > 4.0 && until < 4.1, "{until}");
+        // The window closes 8 s of the message in: sent in the next period of that parity, said so.
+        let until = limit + m.tx_start() - lead - handoff;
+        assert!(until > 8.0 && until < 8.1, "{until}");
         let at = reply + until + 0.1;
-        let planned = on_time_slot(m, heard + 1, at, lead, handoff);
+        let planned = on_time_slot(m, heard + 1, at, lead, handoff, limit);
         assert_eq!(planned, heard + 3);
         let late = missed_reply_period(m, heard, planned, at).unwrap();
         assert!((late - (until + 0.1)).abs() < 1e-6);
@@ -6853,6 +6879,70 @@ mod tests {
         // the next period is the right one, nothing was missed.
         assert_eq!(missed_reply_period(m, heard, heard + 1, m.start_of_slot(heard) + 14.5), None);
         assert_eq!(missed_reply_period(m, heard, heard + 3, m.start_of_slot(heard + 2) + 5.0), None);
+    }
+
+    #[test]
+    fn a_manual_call_deferred_during_scheduling_keeps_its_try_and_waits() {
+        if !in_simulated_child("core::tests::a_manual_call_deferred_during_scheduling_keeps_its_try_and_waits") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|_| {});
+        let mut me = api.inner.lock().unwrap();
+        me.watch_band();
+        let m = me.mode();
+        // The initial decision fit, but by the time the waveform is queued the slot has passed.
+        let planned = m.slot(qso_common::now()) - 1;
+        let d = Decode::new(planned - 1, m, -5, 0.1, 1200, "CQ KD0TST DM79", me.dial_hz());
+        let ctx = me.context();
+        me.engine.call_manually(&d, &ctx, m.start_of_slot(planned) + 7.9, Some(planned));
+        me.schedule_manual(&d, &ctx);
+        let queued = me.pending[0].slot;
+        assert!(queued > planned);
+        assert_eq!(me.engine.plan().unwrap().slot, queued);
+        assert_eq!(me.engine.target().unwrap().hold_until, queued);
+        assert_eq!(me.engine.target().unwrap().tries, 1);
+        assert!(!me.events.iter().any(|e| e.text.contains("not counted as a try")));
+        me.halt_tx();
+    }
+
+    /// FT4 keeps the wait for the next late-start window short.
+    #[test]
+    fn a_late_call_goes_out_in_the_current_period_without_using_a_try() {
+        if !in_simulated_child("core::tests::a_late_call_goes_out_in_the_current_period_without_using_a_try") {
+            return;
+        }
+        let m = FtxMode::Ft4;
+        let (api, _jobs) = simulated_station(|s| s.mode = "FT4".into());
+        let mut me = api.inner.lock().unwrap();
+        me.radio.set_dial(14_080_000);
+        me.watch_band();
+        // Past the automation's limit (1.0 s into the period), well before the manual one (2.5 s).
+        let into = |t: f64| t - m.start_of_slot(m.slot(t));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !(1.2..1.5).contains(&into(qso_common::now())) {
+            assert!(std::time::Instant::now() < deadline, "missed the FT4 test window");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let slot = m.slot(qso_common::now());
+        let d = Decode::new(slot - 1, m, -5, 0.1, 1200, "CQ KD0TST DM79", 14_080_000);
+        let row = me.classify(&d, false);
+        let id = row.id.to_string();
+        me.rows.push_back(row);
+        assert!(me.web_perform("call", Some(&id)).ok);
+        assert!(me.running && me.notice.is_none(), "{:?}", me.notice);
+        assert_eq!(me.pending.iter().map(|p| p.slot).collect::<Vec<_>>(), [slot]);
+        // It ends when a whole message would.
+        let end = m.start_of_slot(slot) + m.tx_start() + m.tx_duration() + 0.12;
+        assert!((me.pending[0].off_at - end).abs() < 0.01, "{} {end}", me.pending[0].off_at);
+        assert_eq!(me.engine.target().unwrap().tries, 0);
+        assert!(me.events.iter().any(|e| e.text.contains("not counted as a try")));
+
+        // The automation still leaves a period this far gone.
+        me.halt_tx();
+        assert!(me.pending.is_empty() && !me.running);
+        me.schedule(TxPlan { slot, message: "CQ K1ABC FN42".into(), kind: TxKind::Cq, call: None });
+        assert_eq!(me.pending.iter().map(|p| p.slot).collect::<Vec<_>>(), [slot + 2]);
+        me.halt_tx();
     }
 
     #[test]
