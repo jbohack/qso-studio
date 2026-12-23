@@ -1124,6 +1124,47 @@ mod protocols {
         })
     }
 
+    /// Programs that pose as a Kenwood often don't answer AC (the tuner): the dial is still read,
+    /// and a beacon can still be keyed.
+    #[test]
+    fn a_radio_that_never_answers_about_its_tuner_has_none() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let s2 = sim.clone();
+        let rig = ByteRadio::new(move |cmd| {
+            let mut s = s2.lock().unwrap();
+            match String::from_utf8_lossy(cmd).as_ref() {
+                "ID;" => "ID019;".to_string(),
+                "FA;" => format!("FA{:011};", s.dial),
+                "PC;" => "PC100;".into(),
+                "IF;" => format!("IF{:011}     +000000000{}000000;", s.dial, s.tx as u8),
+                "TX1;" | "TX;" | "TX0;" => {
+                    s.tx = true;
+                    String::new()
+                }
+                "RX;" => {
+                    s.tx = false;
+                    String::new()
+                }
+                _ => "?;".into(),
+            }
+            .into_bytes()
+        });
+        let r = radio();
+        r.connect_link_as(RigKind::Auto, "COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        let end = Instant::now() + Duration::from_secs(12);
+        while r.receive_reading().is_none() {
+            assert!(Instant::now() < end, "no reading of the dial");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ticket = r.plan_beacon_key(14_074_000, Duration::from_millis(900)).expect("a plan");
+        std::thread::sleep(Duration::from_millis(600));
+        let keyed = r.scheduled_beacon_key(14_074_000, 5.0, ticket)();
+        r.ptt(false, 0.0, 0);
+        assert!(keyed, "the check before keying passed");
+        r.disconnect();
+    }
+
     #[test]
     fn kenwood_end_to_end() {
         let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));

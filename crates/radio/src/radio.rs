@@ -1507,6 +1507,8 @@ struct Cat {
     n: u64,
     // Models that don't answer about their tuner or transmitting stop being asked.
     ac_misses: u32,
+    /// The radio has answered a question about its tuner on this connection.
+    tuner_answered: bool,
     tx_misses: u32,
     own_streak: u32,
     tasks: Vec<(Instant, Task)>,
@@ -1528,6 +1530,7 @@ impl Cat {
             fast_until: None,
             n: 0,
             ac_misses: 0,
+            tuner_answered: false,
             tx_misses: 0,
             own_streak: 0,
             tasks: Vec::new(),
@@ -1830,6 +1833,14 @@ impl Cat {
     }
 
     fn set_dial(&mut self, hz: u64) {
+        // The FT-991 can miss a frequency change sent right after TX0.
+        let settle = {
+            let io = self.inner.io();
+            io.unkeyed_at.filter(|_| !io.line_keyed).and_then(|at| (at + Duration::from_millis(100)).checked_duration_since(Instant::now()))
+        };
+        if let Some(settle) = settle {
+            thread::sleep(settle);
+        }
         // Mid-transmission with the dial moved for split: keep the move, come back to `hz`.
         let moved = {
             let mut io = self.inner.io();
@@ -1912,11 +1923,12 @@ impl Cat {
                 && !io.own_tx && !io.restore_pending && Instant::now() < expires
                 && (!beacon || io.beacon_ready())
         };
+        let no_tuner = self.no_tuner();
         if !valid(&self.inner.io())
             || (exact && self.read_freq() != Some(dial))
             || !self.with(|p, port| {
             if beacon && !p.is_fx4cr() {
-                (!p.reads_tuner() || p.read_tuner(port).is_some_and(|t| t != Tuner::Tuning))
+                (!p.reads_tuner() || no_tuner || p.read_tuner(port).is_some_and(|t| t != Tuner::Tuning))
                     && (!p.reads_own_tx() || p.read_own_tx(port) == Some(false))
                     && p.read_freq(port) == Some(dial)
             } else {
@@ -2098,8 +2110,15 @@ impl Cat {
         self.interval = Duration::from_secs(1);
         self.n = 0;
         self.ac_misses = 0;
+        self.tuner_answered = false;
         self.tx_misses = 0;
         self.own_streak = 0;
+    }
+
+    /// It never answered whether its tuner is tuning (many programs that pose as a Kenwood
+    /// don't): it has none to wait for. One that did answer, and stopped, is still waited for.
+    fn no_tuner(&self) -> bool {
+        self.ac_misses >= 3 && !self.tuner_answered
     }
 
     fn poll(&mut self) {
@@ -2170,11 +2189,12 @@ impl Cat {
         let reads_tuner = proto.as_ref().is_some_and(|p| p.reads_tuner());
         let reads_own_tx = proto.as_ref().is_some_and(|p| p.reads_own_tx());
         let mut tuner_now = false;
-        let mut tuner_idle = !reads_tuner;
+        let mut tuner_idle = !reads_tuner || self.no_tuner();
         if reads_tuner && self.ac_misses < 3 {
             match self.with(|p, port| p.read_tuner(port)).flatten() {
                 Some(t) => {
                     self.ac_misses = 0;
+                    self.tuner_answered = true;
                     tuner_now = t == Tuner::Tuning;
                     tuner_idle = !tuner_now;
                 }
