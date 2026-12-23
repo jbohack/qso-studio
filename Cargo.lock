@@ -3652,6 +3652,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qso-js8"
+version = "0.3.0"
+dependencies = [
+ "flate2",
+ "realfft",
+ "rustfft",
+]
+
+[[package]]
 name = "qso-lotw"
 version = "0.3.0"
 dependencies = [
@@ -3689,6 +3698,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "qso-sstv"
+version = "0.3.0"
+dependencies = [
+ "png",
+]
+
+[[package]]
 name = "qso-station"
 version = "0.3.0"
 dependencies = [
@@ -3702,8 +3718,10 @@ dependencies = [
  "qso-common",
  "qso-data",
  "qso-ftx",
+ "qso-js8",
  "qso-lotw",
  "qso-radio",
+ "qso-sstv",
  "serde",
  "serde_json",
  "socket2",

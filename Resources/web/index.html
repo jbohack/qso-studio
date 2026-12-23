@@ -601,6 +601,180 @@
           </section>
         </div>
       </section>
+      <!-- SSTV -->
+      <section class="page" id="p-sstv">
+        <div class="sstv-layout">
+          <div class="sstv-col">
+            <section class="card sstv-radio" aria-labelledby="sstvRadioTitle">
+              <div class="wspr-heading">
+                <div>
+                  <h2 id="sstvRadioTitle">SSTV monitor</h2>
+                  <div class="hint" id="sstvDialStatus"></div>
+                </div>
+                <span class="wspr-state" id="sstvPhase" role="status">Loading…</span>
+              </div>
+              <div class="wspr-heading wspr-tuning">
+                <label class="wspr-field">Frequency
+                  <select class="select" id="sstvPreset" disabled></select>
+                </label>
+                <button class="btn primary" type="button" id="sstvListen" aria-describedby="sstvGuidance" disabled>Start listening</button>
+                <button class="btn danger-outline" type="button" id="sstvStop" hidden>Stop SSTV</button>
+              </div>
+              <div class="hint" id="sstvGuidance"></div>
+            </section>
+            <section class="card sstv-send" aria-labelledby="sstvSendTitle" id="sstvSendCard" hidden>
+              <div class="wspr-heading">
+                <h2 id="sstvSendTitle">Send a picture</h2>
+                <span class="wspr-state" id="sstvSendPhase" role="status">Ready</span>
+              </div>
+              <div class="wspr-fields">
+                <label class="wspr-field">Mode
+                  <select class="select" id="sstvTxMode"></select>
+                </label>
+                <label class="wspr-field">Message
+                  <input class="search" type="text" id="sstvTxText" maxlength="32" autocomplete="off" spellcheck="false" placeholder="TNX FER QSO">
+                </label>
+              </div>
+              <div class="wspr-actions sstv-source">
+                <button class="btn" type="button" id="sstvTxChoose">Choose picture…</button>
+                <button class="btn" type="button" id="sstvTxCard">Call sign card</button>
+                <input type="file" id="sstvTxFile" accept="image/*" hidden>
+              </div>
+              <label class="wspr-check"><input type="checkbox" id="sstvTxCall" checked> Show my call sign on the picture</label>
+              <div class="sstv-frame sstv-tx-frame">
+                <canvas id="sstvTxCanvas" role="img" aria-label="Picture to send"></canvas>
+              </div>
+              <progress id="sstvTxProgress" aria-label="Transmission progress" hidden></progress>
+              <div class="wspr-actions">
+                <button class="btn primary" type="button" id="sstvTxSend" aria-describedby="sstvTxGuidance" disabled>Send picture</button>
+                <button class="btn danger-outline" type="button" id="sstvTxStop" hidden>Stop sending</button>
+              </div>
+              <div class="hint" id="sstvTxGuidance"></div>
+            </section>
+          </div>
+          <div class="sstv-col">
+            <section class="card sstv-live" aria-labelledby="sstvLiveTitle">
+              <div class="wspr-heading">
+                <h2 id="sstvLiveTitle">Receiving</h2>
+                <span class="hint mono-digits" id="sstvLiveInfo"></span>
+              </div>
+              <div class="sstv-frame" id="sstvFrame">
+                <img id="sstvLive" alt="Picture being received" hidden>
+                <div class="sstv-empty" id="sstvLiveEmpty">No picture yet</div>
+              </div>
+              <progress id="sstvProgress" aria-label="Picture progress" hidden></progress>
+            </section>
+            <section class="card sstv-gallery-card" aria-labelledby="sstvGalleryTitle">
+              <div class="wspr-heading">
+                <h2 id="sstvGalleryTitle">Pictures</h2>
+                <span class="sstv-gallery-tools">
+                  <span class="hint" id="sstvCount"></span>
+                  <button class="btn small" type="button" id="sstvOpenFolder" hidden>Open folder</button>
+                </span>
+              </div>
+              <div class="sstv-gallery" id="sstvGallery"></div>
+              <div class="hint" id="sstvFolder"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+      <!-- JS8 -->
+      <section class="page" id="p-js8">
+        <div class="sstv-layout js8-layout">
+          <div class="sstv-col">
+            <section class="card js8-radio" aria-labelledby="js8RadioTitle">
+              <div class="wspr-heading">
+                <div>
+                  <h2 id="js8RadioTitle">JS8</h2>
+                  <div class="hint" id="js8DialStatus"></div>
+                </div>
+                <span class="wspr-state" id="js8Phase" role="status">Loading…</span>
+              </div>
+              <div class="wspr-heading wspr-tuning">
+                <label class="wspr-field">Frequency
+                  <select class="select" id="js8Preset" disabled></select>
+                </label>
+                <button class="btn primary" type="button" id="js8Listen" aria-describedby="js8Guidance" disabled>Start listening</button>
+                <button class="btn danger-outline" type="button" id="js8Stop" hidden>Stop JS8</button>
+              </div>
+              <div class="hint" id="js8Guidance"></div>
+            </section>
+            <form class="card js8-send" aria-labelledby="js8SendTitle" id="js8SendCard" hidden>
+              <div class="wspr-heading">
+                <h2 id="js8SendTitle">Send a message</h2>
+                <span class="wspr-state" id="js8SendPhase" role="status">Ready</span>
+              </div>
+              <div class="wspr-fields">
+                <label class="wspr-field">To
+                  <input class="search" type="text" id="js8To" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Everyone">
+                </label>
+                <label class="wspr-field">Speed
+                  <select class="select" id="js8Speed"></select>
+                </label>
+                <label class="wspr-field">Offset, Hz
+                  <input class="search" type="number" id="js8Hz" min="300" max="3900" step="10" inputmode="numeric">
+                </label>
+              </div>
+              <label class="wspr-field">Message
+                <textarea class="search" id="js8Text" rows="2" maxlength="1000" autocomplete="off" autocapitalize="characters" spellcheck="false"></textarea>
+              </label>
+              <div class="js8-quick" id="js8Quick" role="group" aria-label="Common messages"></div>
+              <div class="hint js8-preview" id="js8Preview"></div>
+              <progress id="js8Progress" aria-label="Transmission progress" hidden></progress>
+              <div class="wspr-actions">
+                <button class="btn primary" type="submit" id="js8Send" aria-describedby="js8SendGuidance" disabled>Send</button>
+                <button class="btn danger-outline" type="button" id="js8Cancel" hidden>Stop sending</button>
+                <button class="btn" type="button" id="js8Log">Log contact…</button>
+              </div>
+              <div class="hint" id="js8SendGuidance"></div>
+            </form>
+            <section class="card js8-auto" aria-labelledby="js8AutoTitle" id="js8AutoCard" hidden>
+              <div class="wspr-heading">
+                <h2 id="js8AutoTitle">Automatic</h2>
+                <span class="wspr-state" id="js8AutoState" role="status">Off</span>
+              </div>
+              <label class="wspr-check"><input type="checkbox" id="js8Reply"> Answer questions sent to me</label>
+              <label class="wspr-check"><input type="checkbox" id="js8Ack"> Answer heartbeats with a report</label>
+              <div class="wspr-fields">
+                <label class="wspr-field">Send a heartbeat
+                  <select class="select" id="js8Heartbeat">
+                    <option value="0">Never</option><option value="10">Every 10 min</option><option value="15">Every 15 min</option>
+                    <option value="30">Every 30 min</option><option value="60">Every hour</option>
+                  </select>
+                </label>
+                <label class="wspr-field">Answer to INFO?
+                  <input class="search" type="text" id="js8Info" maxlength="80" autocomplete="off" spellcheck="false" placeholder="No answer">
+                </label>
+                <label class="wspr-field">Answer to STATUS?
+                  <input class="search" type="text" id="js8Status" maxlength="80" autocomplete="off" spellcheck="false" placeholder="No answer">
+                </label>
+              </div>
+              <div class="hint" id="js8AutoGuidance"></div>
+            </section>
+          </div>
+          <div class="sstv-col">
+            <section class="card js8-messages" aria-labelledby="js8MessagesTitle">
+              <div class="wspr-heading">
+                <h2 id="js8MessagesTitle">Messages</h2>
+                <span class="sstv-gallery-tools">
+                  <select class="select js8-show" id="js8Show" aria-label="Messages to show">
+                    <option value="all">Everything</option><option value="talk">Without heartbeats</option><option value="me">To and from me</option>
+                  </select>
+                  <button class="btn small" type="button" id="js8Folder" hidden>Open folder</button>
+                </span>
+              </div>
+              <div class="js8-list" id="js8Messages"></div>
+            </section>
+            <section class="card js8-stations" aria-labelledby="js8StationsTitle">
+              <div class="wspr-heading">
+                <h2 id="js8StationsTitle">Stations heard</h2>
+                <span class="hint" id="js8Count"></span>
+              </div>
+              <div class="js8-list" id="js8Stations"></div>
+            </section>
+          </div>
+        </div>
+      </section>
       <!-- PSK Reporter -->
       <section class="page" id="p-psk">
         <div class="ctl-row psk-ctl"><div class="seg seg-small" id="pskWindow"></div><div class="seg seg-small" id="pskScope"></div></div>

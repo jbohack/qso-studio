@@ -1,0 +1,9 @@
+[package]
+name = "qso-sstv"
+description = "SSTV receive: VIS detection, slant-corrected decoding of the common analog modes, and a test encoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+png = "0.18"

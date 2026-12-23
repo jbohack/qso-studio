@@ -1,0 +1,11 @@
+[package]
+name = "qso-js8"
+description = "JS8: the modem, message coding and message assembly of JS8Call, in Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2 = "1"
+realfft = "3"
+rustfft = "6"

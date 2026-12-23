@@ -204,6 +204,9 @@ pub type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// The default for `max_seconds`, the longest the transmitter stays keyed.
 pub const DEFAULT_MAX_SECONDS: f64 = 16.0;
+/// The longest an SSTV picture may keep the transmitter keyed: PD290, the longest mode, takes
+/// 290.2 s with its VIS code, plus the relay lead and the tail.
+pub const MAX_IMAGE_SECONDS: f64 = 300.0;
 
 pub struct Radio {
     inner: Arc<Inner>,
@@ -1088,12 +1091,29 @@ impl Radio {
     pub fn scheduled_beacon_key(
         self: &Arc<Self>, dial: u64, max_seconds: f64, ticket: u64,
     ) -> impl FnOnce() -> bool + Send + 'static {
-        let radio = self.clone();
-        let expected = (self.connection_generation(), self.tx_generation());
         // WSPR-2 occupies 110.6 seconds, plus the relay lead and the tail.
         // This independent ceiling also covers a lost station or timing task.
-        let bounded_seconds = max_seconds.min(113.0);
+        self.supervised_key(dial, max_seconds.min(113.0), ticket)
+    }
+
+    /// An SSTV picture: keyed like a WSPR frame (a fresh simplex readback first, the dial confirmed
+    /// throughout and the station's heartbeat every 2 s), for as long as the picture lasts.
+    pub fn scheduled_image_key(
+        self: &Arc<Self>, dial: u64, max_seconds: f64, ticket: u64,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        self.supervised_key(dial, max_seconds.min(MAX_IMAGE_SECONDS), ticket)
+    }
+
+    fn supervised_key(self: &Arc<Self>, dial: u64, bounded_seconds: f64, ticket: u64) -> impl FnOnce() -> bool + Send + 'static {
+        let radio = self.clone();
+        let expected = (self.connection_generation(), self.tx_generation());
         move || radio.key_line_checked(true, bounded_seconds, 0, Some(expected), Some(ticket), Some(KeyGuard::Beacon(dial)))
+    }
+
+    /// When the transmitter's hard keying limit runs out.
+    #[cfg(test)]
+    pub(crate) fn key_deadline(&self) -> Option<Instant> {
+        self.inner.io().line_deadline
     }
 
     /// A live station must confirm the same dial throughout a WSPR frame.
@@ -1487,6 +1507,8 @@ struct Cat {
     n: u64,
     // Models that don't answer about their tuner or transmitting stop being asked.
     ac_misses: u32,
+    /// The radio has answered a question about its tuner on this connection.
+    tuner_answered: bool,
     tx_misses: u32,
     own_streak: u32,
     tasks: Vec<(Instant, Task)>,
@@ -1508,6 +1530,7 @@ impl Cat {
             fast_until: None,
             n: 0,
             ac_misses: 0,
+            tuner_answered: false,
             tx_misses: 0,
             own_streak: 0,
             tasks: Vec::new(),
@@ -1810,6 +1833,14 @@ impl Cat {
     }
 
     fn set_dial(&mut self, hz: u64) {
+        // The FT-991 can miss a frequency change sent right after TX0.
+        let settle = {
+            let io = self.inner.io();
+            io.unkeyed_at.filter(|_| !io.line_keyed).and_then(|at| (at + Duration::from_millis(100)).checked_duration_since(Instant::now()))
+        };
+        if let Some(settle) = settle {
+            thread::sleep(settle);
+        }
         // Mid-transmission with the dial moved for split: keep the move, come back to `hz`.
         let moved = {
             let mut io = self.inner.io();
@@ -1892,11 +1923,12 @@ impl Cat {
                 && !io.own_tx && !io.restore_pending && Instant::now() < expires
                 && (!beacon || io.beacon_ready())
         };
+        let no_tuner = self.no_tuner();
         if !valid(&self.inner.io())
             || (exact && self.read_freq() != Some(dial))
             || !self.with(|p, port| {
             if beacon && !p.is_fx4cr() {
-                (!p.reads_tuner() || p.read_tuner(port).is_some_and(|t| t != Tuner::Tuning))
+                (!p.reads_tuner() || no_tuner || p.read_tuner(port).is_some_and(|t| t != Tuner::Tuning))
                     && (!p.reads_own_tx() || p.read_own_tx(port) == Some(false))
                     && p.read_freq(port) == Some(dial)
             } else {
@@ -2078,8 +2110,15 @@ impl Cat {
         self.interval = Duration::from_secs(1);
         self.n = 0;
         self.ac_misses = 0;
+        self.tuner_answered = false;
         self.tx_misses = 0;
         self.own_streak = 0;
+    }
+
+    /// It never answered whether its tuner is tuning (many programs that pose as a Kenwood
+    /// don't): it has none to wait for. One that did answer, and stopped, is still waited for.
+    fn no_tuner(&self) -> bool {
+        self.ac_misses >= 3 && !self.tuner_answered
     }
 
     fn poll(&mut self) {
@@ -2150,11 +2189,12 @@ impl Cat {
         let reads_tuner = proto.as_ref().is_some_and(|p| p.reads_tuner());
         let reads_own_tx = proto.as_ref().is_some_and(|p| p.reads_own_tx());
         let mut tuner_now = false;
-        let mut tuner_idle = !reads_tuner;
+        let mut tuner_idle = !reads_tuner || self.no_tuner();
         if reads_tuner && self.ac_misses < 3 {
             match self.with(|p, port| p.read_tuner(port)).flatten() {
                 Some(t) => {
                     self.ac_misses = 0;
+                    self.tuner_answered = true;
                     tuner_now = t == Tuner::Tuning;
                     tuner_idle = !tuner_now;
                 }

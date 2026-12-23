@@ -382,6 +382,18 @@ pub struct Inner {
     pub(crate) wspr_history: crate::wspr_history::History,
     pub(crate) wspr_reports: crate::wspr_reports::Reports,
     pub(crate) wspr_rows: VecDeque<crate::wspr::Received>,
+    pub(crate) sstv: Option<crate::sstv::Session>,
+    pub(crate) sstv_monitor: Arc<Mutex<crate::sstv::Monitor>>,
+    pub(crate) sstv_version: u64,
+    pub(crate) sstv_tx: Option<crate::sstv_tx::Sending>,
+    pub(crate) js8: Option<crate::js8::Session>,
+    /// This session's JS8 contacts, newest first.
+    pub(crate) js8_qsos: Vec<QsoRecord>,
+    pub(crate) js8_monitor: Arc<Mutex<crate::js8::Monitor>>,
+    pub(crate) js8_version: u64,
+    pub(crate) sstv_outgoing: Option<crate::sstv_tx::Outgoing>,
+    pub(crate) sstv_picture_id: u64,
+    pub(crate) sstv_resume: Option<(&'static crate::sstv::Preset, u64, Instant)>,
     pub(crate) external_rx: Option<crate::external_rx::ExternalRx>,
     diagnostics: Diagnostics,
     pub s: Settings,
@@ -538,6 +550,17 @@ impl Inner {
             wspr_history: crate::wspr_history::History::new(data.clone()),
             wspr_reports: crate::wspr_reports::Reports::new(),
             wspr_rows: VecDeque::new(),
+            sstv: None,
+            sstv_monitor: crate::sstv::Monitor::new(&data),
+            sstv_version: 0,
+            sstv_tx: None,
+            sstv_outgoing: None,
+            js8: None,
+            js8_qsos: vec![],
+            js8_monitor: crate::js8::Monitor::new(&data),
+            js8_version: 0,
+            sstv_picture_id: 0,
+            sstv_resume: None,
             external_rx: None,
             diagnostics,
             radio: Arc::new(radio),
@@ -877,7 +900,7 @@ impl Inner {
             .then(|| (grid.to_owned(), now as i64 / 86_400));
         if field != self.s.field_grid {
             // Also covers privacy mode, which can discard the site while operating.
-            if self.receiver_busy() || self.wspr.is_some() || self.scout.active() {
+            if self.receiver_busy() || self.wspr.is_some() || self.sstv_active() || self.js8.is_some() || self.scout.active() {
                 self.halt_tx();
             }
             self.s.field_grid = field;
@@ -1154,6 +1177,9 @@ impl Inner {
             self.save_station_settings();
         }
         self.wspr_decoder = None;
+        self.sstv_send_cancel("SSTV transmission stopped: QSO Studio is shutting down.");
+        self.sstv_finish("SSTV monitor stopped: QSO Studio is shutting down.");
+        self.js8_finish("JS8 stopped: QSO Studio is shutting down.");
         self.scout_stop("Station shut down before the return was verified.", false);
         let closed = self.radio.disconnect_with_completion();
         self.rx.stop();
@@ -1171,7 +1197,7 @@ impl Inner {
     }
 
     pub(crate) fn receiver_busy(&self) -> bool {
-        self.beacon.is_some() || self.super_hound.is_some() || self.running || self.engine.running() || self.engine.target().is_some() || self.engine.plan().is_some()
+        self.beacon.is_some() || self.sstv_tx.is_some() || self.js8.as_ref().is_some_and(|s| s.tx.is_some()) || self.super_hound.is_some() || self.running || self.engine.running() || self.engine.target().is_some() || self.engine.plan().is_some()
             || self.tx_queued() || self.tx.is_playing() || self.radio.transmitting() || self.tuning || self.tuner_busy()
             || self.tuner_requested_at.is_some() || self.swr_alert.is_some() || self.wsjtx_running
     }
@@ -1189,6 +1215,10 @@ impl Inner {
             Some("Band Scout requires a directly controlled serial receiver.")
         } else if self.wspr_locked() {
             Some("Stop WSPR before starting a survey.")
+        } else if self.sstv_active() {
+            Some("Stop the SSTV monitor before starting a survey.")
+        } else if self.js8.is_some() {
+            Some("Stop JS8 before starting a survey.")
         } else if self.receiver_busy() {
             Some("Stop operation and resolve any pending transmission, tuning or SWR alert.")
         } else if require_audio && !simulate() &&
@@ -1480,7 +1510,7 @@ impl Inner {
     }
 
     pub fn can_start(&self) -> bool {
-        self.beacon.is_none() && self.super_hound.is_none() && !self.wspr_locked() && !self.on_wspr_dial() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty()
+        self.beacon.is_none() && self.super_hound.is_none() && !self.rx_locked() && !self.on_wspr_dial() && !self.scout.locked() && self.radio_connected() && !self.s.my_call.is_empty()
             && self.s.operating_grid().len() >= 4 && !self.tuning
             && (self.mode() != FtxMode::Ft2 || (self.ft2_tx_dial_ready() && self.ft2_tx_delay_ready()))
             && self.tx_hold().is_none()
@@ -1509,7 +1539,7 @@ impl Inner {
 
     pub(crate) fn set_ft2_dial(&mut self, hz: u64) -> Result<(), &'static str> {
         let band = crate::settings::valid_ft2_dial(hz).ok_or("Enter a dial in Hz within a supported band.")?;
-        if self.mode() != FtxMode::Ft2 || self.receiver_busy() || self.wspr_locked() || self.scout.locked() {
+        if self.mode() != FtxMode::Ft2 || self.receiver_busy() || self.rx_locked() || self.scout.locked() {
             return Err("Select FT2 and stop operation before setting its dial.");
         }
         if self.fx4cr_profile() && !qso_radio::rig::fx4cr::supports_tx(hz) {
@@ -1615,7 +1645,12 @@ impl Inner {
     }
     pub fn last_hour_qsos(&self) -> usize {
         let now = qso_common::now();
-        self.qsos.iter().filter(|q| now - q.end < 3600.0).count()
+        self.session_qsos().filter(|q| now - q.end < 3600.0).count()
+    }
+
+    /// Every contact logged since the station started, JS8's included.
+    pub(crate) fn session_qsos(&self) -> impl Iterator<Item = &QsoRecord> {
+        self.qsos.iter().chain(&self.js8_qsos)
     }
 
     pub fn source_line(&self) -> String {
@@ -1663,6 +1698,9 @@ impl Inner {
         if self.woke_from_sleep {
             self.beacon_stop();
             self.wspr_stop();
+            self.sstv_send_cancel("SSTV transmission stopped: the computer was asleep.");
+            self.sstv_finish("SSTV monitor stopped: the computer was asleep.");
+            self.js8_finish("JS8 stopped: the computer was asleep.");
             self.invalidate_receive();
         }
         self.check_field_day(now);
@@ -1689,6 +1727,10 @@ impl Inner {
         self.beacon_tick(qso_common::now());
         self.scout_tick(now);
         self.wspr_tick(now);
+        self.sstv_tick();
+        // The clock read again: these compare it with a fresh `Instant`.
+        self.sstv_send_tick(qso_common::now());
+        self.js8_tick(qso_common::now());
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;
@@ -1757,7 +1799,7 @@ impl Inner {
             if self.processed.len() > 200 {
                 self.processed.retain(|s| *s > slot - 100);
             }
-            if self.beacon.is_none() && !self.wspr_locked() {
+            if self.beacon.is_none() && !self.rx_locked() {
                 self.finish_slot(slot, m);
             }
         }
@@ -1994,7 +2036,7 @@ impl Inner {
     fn preview_allowed(&self, stamp: DecodeStamp, now: f64, late: bool) -> bool {
         let p = stamp.period;
         p.scout.is_none() && p.excluded.is_none() && p.receiver.mode != FtxMode::Ft2
-            && !self.shutting_down && !self.s.privacy_mode && !self.scout_capturing() && self.wspr.is_none()
+            && !self.shutting_down && !self.s.privacy_mode && !self.scout_capturing() && self.wspr.is_none() && self.sstv.is_none() && self.js8.is_none()
             && stamp.sequence_epoch == self.sequence_epoch && stamp.can_sequence(now)
             && if late {
                 self.reception.delivered(&p, self.receive_identity())
@@ -2071,7 +2113,7 @@ impl Inner {
         heard && slot >= self.early_resume && self.s.depth >= 2
             && self.last_decode_ms < budget
             && Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms) == self.s.depth
-            && self.super_hound.is_none() && self.beacon.is_none() && !self.wspr_locked() && !self.scout_capturing()
+            && self.super_hound.is_none() && self.beacon.is_none() && !self.rx_locked() && !self.scout_capturing()
             && !self.s.privacy_mode && !self.shutting_down
     }
 
@@ -2696,7 +2738,7 @@ impl Inner {
     // MARK: Super Hound
 
     pub(crate) fn super_hound_available(&self) -> bool {
-        !self.shutting_down && !self.s.privacy_mode && self.beacon.is_none() && !self.wspr_locked() && !self.on_wspr_dial()
+        !self.shutting_down && !self.s.privacy_mode && self.beacon.is_none() && !self.rx_locked() && !self.on_wspr_dial()
             && self.s.tx_delay <= FtxMode::TX_START && self.mode() == FtxMode::Ft8
             && !self.scout.locked() && !self.receiver_busy()
             && self.receive_identity().connected && !self.band().is_empty() && self.s.ptt_method != PttMethod::Vox
@@ -2843,7 +2885,7 @@ impl Inner {
 
     fn superfox_permitted(&self, period: Period) -> bool {
         !self.s.privacy_mode && !self.shutting_down
-            && !self.wspr_locked() && !self.scout.locked() && crate::sfrx::eligible(&period)
+            && !self.rx_locked() && !self.scout.locked() && crate::sfrx::eligible(&period)
             && (if self.super_hound.is_some() {
                 !self.tuning && !self.tuner_busy() && !self.radio.transmitting() && !self.tx_queued()
                     && self.tuner_requested_at.is_none() && self.swr_alert.is_none() && !self.wsjtx_running
@@ -2976,6 +3018,8 @@ impl Inner {
         }
         self.sequence_epoch += 1;
         self.wspr_stop();
+        self.sstv_stop();
+        self.js8_finish("JS8 stopped.");
         self.ft2_active_dial = None;
         self.scout_stop("Survey stopped.", true);
         self.goals.reset_preference();
@@ -3035,6 +3079,8 @@ impl Inner {
         }
         self.sequence_epoch += 1;
         self.wspr_stop();
+        self.sstv_stop();
+        self.js8_halt();
         self.ft2_active_dial = None;
         self.goals.reset_preference();
         self.cancel_pending_tx(true);
@@ -3072,7 +3118,7 @@ impl Inner {
 
     /// A click on a decode or a roster entry: call that station.
     pub fn call(&mut self, d: Decode) {
-        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.rx_locked() || self.scout.locked() {
             return;
         }
         if !self.can_start() {
@@ -3249,7 +3295,7 @@ impl Inner {
     }
 
     pub fn set_band(&mut self, b: &str) {
-        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.rx_locked() || self.scout.locked() {
             return;
         }
         self.invalidate_receive();
@@ -3269,7 +3315,7 @@ impl Inner {
     }
 
     pub fn set_mode(&mut self, m: FtxMode) {
-        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.rx_locked() || self.scout.locked() {
             return;
         }
         if m == self.mode() {
@@ -3301,7 +3347,7 @@ impl Inner {
     }
 
     pub fn set_op_mode(&mut self, m: OpMode) {
-        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.rx_locked() || self.scout.locked() {
             return;
         }
         if self.op_mode() != m {
@@ -3317,7 +3363,7 @@ impl Inner {
     /// Manual: nothing is called by itself; you pick a station (or Call CQ) and that one QSO is
     /// worked, then it waits for you again. Automatic: Start runs the strategy.
     pub fn set_manual_control(&mut self, on: bool) {
-        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.rx_locked() || self.scout.locked() {
             return;
         }
         if self.s.manual_control != on {
@@ -3388,7 +3434,7 @@ impl Inner {
     /// `late_limit`: how much of the message's start may be cut to still send it in its period.
     /// Returns the queued slot and the number of seconds cut from the waveform.
     fn schedule_at(&mut self, plan: TxPlan, decision_at: f64, late_limit: f64) -> Option<(i64, f64)> {
-        if self.on_wspr_dial() || self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.on_wspr_dial() || self.beacon.is_some() || self.rx_locked() || self.scout.locked() {
             return None;
         }
         let m = self.mode();
@@ -3846,7 +3892,7 @@ impl Inner {
     }
 
     fn start_tune(&mut self) {
-        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.rx_locked() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() {
@@ -3925,7 +3971,7 @@ impl Inner {
 
     /// The radio's automatic antenna tuner.
     pub fn auto_tune(&mut self) {
-        if self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+        if self.beacon.is_some() || self.rx_locked() || self.scout.locked() {
             return;
         }
         if !self.radio_connected() || self.tuning || self.tuner_busy() || self.tuner_requested_at.is_some() {
@@ -3970,7 +4016,7 @@ impl Inner {
 
     /// Copies station, radio and audio settings from WSJT-X again. The message says what was kept.
     pub fn import_wsjtx(&mut self) -> Result<String, &'static str> {
-        if simulate() || self.beacon.is_some() || self.wspr_locked() || self.scout.locked() {
+        if simulate() || self.beacon.is_some() || self.rx_locked() || self.scout.locked() {
             return Err("Couldn't read WSJT-X's settings");
         }
         let Some(w) = qso_common::WsjtxSettings::load() else {
@@ -4014,7 +4060,7 @@ impl Inner {
     // MARK: Radio
 
     pub fn connect_radio(&mut self) {
-        if self.beacon.is_some() || self.wspr_locked() || self.scout.active() {
+        if self.beacon.is_some() || self.rx_locked() || self.scout.active() {
             return;
         }
         self.invalidate_receive();
@@ -4071,7 +4117,7 @@ impl Inner {
 
     /// Device enumeration and playback must not hold the station lock.
     fn play_sound(&self, name: &str, alarm: Option<u64>) {
-        if alarm.is_none() && (self.beacon.is_some() || self.wspr_locked() || self.scout.active()) {
+        if alarm.is_none() && (self.beacon.is_some() || self.rx_locked() || self.scout.active()) {
             return;
         }
         if simulate() {
@@ -4136,6 +4182,15 @@ impl Inner {
     }
 
     fn log_qso(&mut self, rec: QsoRecord) {
+        self.log_contact(rec, false);
+    }
+
+    /// A JS8 contact. The record's own mode (FT8, FT4 or FT2) doesn't apply.
+    pub(crate) fn log_js8(&mut self, rec: QsoRecord) {
+        self.log_contact(rec, true);
+    }
+
+    fn log_contact(&mut self, rec: QsoRecord, js8: bool) {
         // No grid in the QSO itself (they answered with a report): the one they sent earlier, if heard.
         let known = if rec.grid.is_empty() {
             self.grid_cache.get(&Calls::clean(&rec.call)).or_else(|| self.grid_cache.get(&rec.call)).cloned().unwrap_or_default()
@@ -4144,13 +4199,20 @@ impl Inner {
         };
         let mut q = rec;
         q.grid = known;
-        self.qsos.insert(0, q.clone());
+        // Apart from the FT8, FT4 and FT2 contacts, which steer the automation.
+        if js8 {
+            self.js8_qsos.insert(0, q.clone());
+        } else {
+            self.qsos.insert(0, q.clone());
+        }
         if self.s.sound_on_log {
             self.play_sound(&self.s.log_sound, None);
         }
         // How this QSO came about, as recorded when it finished (by the time this runs, the
         // engine may have moved on to the next station).
-        if q.manual {
+        if js8 {
+            // Not one of the automation's.
+        } else if q.manual {
             self.manual_qsos += 1;
         } else if !q.answered_cq {
             self.run_qsos += 1;
@@ -4159,7 +4221,7 @@ impl Inner {
         }
         let freq = format!("{:.6}", (q.dial_hz + q.tx_freq.max(0) as u64) as f64 / 1e6);
         let mut fields: Vec<(&str, String)> = vec![("call", q.call.clone()), ("gridsquare", q.grid.clone())];
-        let (parent, submode) = q.mode.adif_parts();
+        let (parent, submode) = if js8 { ("MFSK", Some("JS8")) } else { q.mode.adif_parts() };
         fields.push(("mode", parent.into()));
         if let Some(submode) = submode {
             fields.push(("submode", submode.into()));
@@ -4196,7 +4258,9 @@ impl Inner {
         };
         if queued {
             self.pota.queued(attribution);
-            self.goals.pending(&q, &self.cty);
+            if !js8 {
+                self.goals.pending(&q, &self.cty);
+            }
         } else {
             let text = format!("Couldn't queue {} for the local log. Copy the contact from this session before closing QSO Studio.", q.call);
             self.log(text.clone());
@@ -4334,7 +4398,7 @@ impl Inner {
                         worker.retire(old_worked);
                     }
                     // Retain this session's completed contacts, including pending writes.
-                    for q in &me.qsos {
+                    for q in me.qsos.iter().chain(&me.js8_qsos) {
                         me.worked_call_band.insert(format!("{}|{}|{}", q.call, q.band, files::utc_day(q.start)));
                         me.worked_calls.insert(q.call.clone());
                         if let Some(entity) = me.cty.entity(&q.call) {
@@ -4404,7 +4468,7 @@ impl Inner {
                 entries.iter().take_while(|e| e.date >= d0).map(|entry| (**entry).clone()).collect()
             }
             LogScope::Session => {
-                let calls: HashSet<String> = self.qsos.iter().map(|q| format!("{}|{}", q.call, (q.start / 60.0) as i64)).collect();
+                let calls: HashSet<String> = self.session_qsos().map(|q| format!("{}|{}", q.call, (q.start / 60.0) as i64)).collect();
                 let since = self.session_start - 180.0;
                 if calls.is_empty() {
                     vec![]
@@ -4548,6 +4612,9 @@ impl Station {
                         return;
                     }
                     me.wspr_stop();
+                    me.sstv_send_cancel("SSTV transmission stopped: the computer is going to sleep.");
+                    me.sstv_finish("SSTV monitor stopped: the computer is going to sleep.");
+                    me.js8_finish("JS8 stopped: the computer is going to sleep.");
                     if me.beacon.is_some() || me.running || me.tuning || me.radio.transmitting() || me.tx_queued() {
                         me.halt_tx();
                         me.log("The computer is going to sleep: stopped transmitting");
@@ -4989,6 +5056,10 @@ mod tests {
         exercise_external_rx(&api);
         exercise_scout(&api);
         exercise_retired_ft2_controls(&api);
+        exercise_sstv(&api);
+        exercise_sstv_send(&api);
+        exercise_js8(&api);
+        exercise_js8_automatic(&api);
         exercise_goals(&api, &jobs_rx);
         exercise_awards(&api, &jobs_rx);
         assert!(api.perform("set", Some("webEnabled=0"), true).ok);
@@ -5232,6 +5303,432 @@ mod tests {
         assert!(snapshot()["active"].is_null());
     }
 
+    fn exercise_sstv(api: &crate::api::Api) {
+        use crate::web::Handler;
+        let dial = api.inner.lock().unwrap().radio.dial_hz();
+        let sstv = || -> serde_json::Value { serde_json::from_slice(&api.api("sstv", &HashMap::new(), true).unwrap()).unwrap() };
+        let tick = || {
+            let mut station = api.inner.lock().unwrap();
+            station.tick();
+            (station.sstv.is_some(), station.radio.dial_hz())
+        };
+        assert!(sstv()["session"].is_null());
+        assert_eq!(sstv()["ready"], true, "{}", sstv()["reason"]);
+        assert!(!api.perform("sstvStart", Some("nope"), true).ok);
+        assert!(!api.perform("sstvStart", Some("40m"), false).ok, "only from the station computer");
+        assert!(api.perform("sstvStart", Some("40m"), true).ok);
+        // Lower sideband is heard on a USB dial 3.5 kHz below.
+        assert_eq!(tick(), (true, 7_167_500));
+        assert_eq!(sstv()["session"]["phase"], "listening");
+        {
+            let station = api.inner.lock().unwrap();
+            assert!(station.rx_locked() && !station.can_start());
+            station.radio.ptt(true, 0.1, 0);
+            assert!(!station.radio.transmitting());
+            station.radio.set_dial(14_074_000);
+            assert_eq!(station.radio.dial_hz(), 7_167_500, "the lease holds the dial");
+        }
+        for cmd in ["start", "callCQ", "tune", "autotune", "band", "mode", "scoutStart", "wsprStart", "testSound", "connect"] {
+            assert!(!api.perform(cmd, Some("20m"), true).ok, "{cmd}");
+        }
+        // Another frequency, under the same lease.
+        assert!(api.perform("sstvStart", Some("20m"), true).ok);
+        assert_eq!(tick(), (true, 14_230_000));
+        // A phone may stop it; stopping returns the radio to where it was.
+        assert!(api.perform("sstvStop", None, false).ok);
+        assert_eq!(tick(), (false, dial));
+        assert!(!api.inner.lock().unwrap().rx_locked());
+        // Privacy mode, Halt, sleep and a disconnect each end it.
+        assert!(api.perform("sstvStart", Some("15m"), true).ok);
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert_eq!(tick(), (false, dial));
+        assert!(!api.perform("sstvStart", Some("15m"), true).ok);
+        assert!(api.sstv_image(&HashMap::from([("name".to_string(), "x.png".to_string())]), true).is_none());
+        assert!(api.api("sstv", &HashMap::new(), true).is_some_and(|b| b.windows(14).any(|w| w == b"\"privacy\":true")));
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        assert!(api.perform("sstvStart", Some("15m"), true).ok);
+        assert!(api.perform("halt", None, false).ok);
+        assert_eq!(tick(), (false, dial));
+        assert!(api.perform("sstvStart", Some("10m"), true).ok);
+        api.inner.lock().unwrap().woke_from_sleep = true;
+        assert_eq!(tick(), (false, dial));
+        assert!(api.perform("sstvStart", Some("10m"), true).ok);
+        assert!(api.perform("disconnect", None, true).ok);
+        assert!(!tick().0);
+        assert!(!api.perform("sstvStart", Some("10m"), true).ok, "needs a radio");
+        assert!(api.perform("connect", None, true).ok);
+        let mut station = api.inner.lock().unwrap();
+        station.tick();
+        if station.radio.dial_hz() != dial {
+            station.radio.set_dial(dial);
+        }
+    }
+
+    fn exercise_sstv_send(api: &crate::api::Api) {
+        use crate::web::Handler;
+        use qso_sstv::{test_card, Mode, Picture};
+        let (dial, call) = {
+            let station = api.inner.lock().unwrap();
+            (station.radio.dial_hz(), station.s.my_call.clone())
+        };
+        assert!(api.perform("set", Some("myCall=K1ABC"), true).ok);
+        let mode = Mode::Robot36;
+        let card = Picture { mode, width: 320, height: 240, rgb: test_card(mode), rows: 240, complete: true, offset_hz: 0.0, slant_ppm: 0.0 };
+        let png = card.png();
+        let query = |mode: &str| HashMap::from([("mode".to_string(), mode.to_string())]);
+        assert!(!api.sstv_picture(&query("MartinM1"), &png).ok, "the picture must be the mode's size");
+        assert!(!api.sstv_picture(&query("Robot36"), b"not a png").ok);
+        let uploaded = api.sstv_picture(&query("Robot36"), &png);
+        assert!(uploaded.ok, "{}", uploaded.message);
+        let request = |preset: &str, picture: &str| serde_json::json!({"preset": preset, "mode": "Robot36", "picture": picture.parse::<u64>().unwrap()}).to_string();
+        let send = request("20m", &uploaded.message);
+        assert!(!api.perform("sstvSend", Some(&send), false).ok, "only from the station computer");
+        assert!(!api.perform("sstvSend", Some(&request("20m", "999")), true).ok, "a picture not confirmed");
+        assert!(!api.perform("sstvSend", Some(&request("nope", &uploaded.message)), true).ok);
+        // Highest Tx audio limits only where FT8 moves its audio: SSTV's tones are fixed (up to
+        // 2400 Hz on lower sideband, where the VIS code's 1100 Hz is mirrored).
+        for split in ["splitFakeIt=1", "splitFakeIt=0"] {
+            assert!(api.perform("set", Some(split), true).ok);
+            assert!(api.perform("set", Some("txMaxHz=1800"), true).ok);
+            let sent = api.perform("sstvSend", Some(&request("40m", &uploaded.message)), true);
+            assert!(sent.ok, "{split}: {}", sent.message);
+            assert!(api.perform("sstvStop", None, true).ok);
+            let station = api.inner.lock().unwrap();
+            assert!(!station.sstv_sending() && !station.radio.transmitting());
+            station.radio.set_dial(dial);
+        }
+        assert!(api.perform("set", Some("splitFakeIt=1"), true).ok);
+        assert!(api.perform("set", Some("txMaxHz=2600"), true).ok);
+        let tick = |shorten: bool| {
+            let mut station = api.inner.lock().unwrap();
+            if shorten {
+                station.sstv_send_shorten();
+            }
+            station.tick();
+            (station.sstv_sending(), station.radio.transmitting(), station.radio.dial_hz())
+        };
+        let wait = |what: &str, until: &dyn Fn((bool, bool, u64)) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let state = tick(false);
+                if until(state) {
+                    return state;
+                }
+                assert!(Instant::now() < deadline, "{what}: {state:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+
+        // Listening first: the monitor pauses for the transmission, which keys on the dial.
+        assert!(api.perform("sstvStart", Some("20m"), true).ok);
+        tick(false);
+        let sent = api.perform("sstvSend", Some(&send), true);
+        assert!(sent.ok, "{}", sent.message);
+        {
+            let station = api.inner.lock().unwrap();
+            assert!(station.sstv.is_none() && station.sstv_sending() && station.rx_locked() && !station.can_start());
+        }
+        for cmd in ["start", "callCQ", "tune", "band", "sstvStart", "wsprStart", "beaconStart"] {
+            assert!(!api.perform(cmd, Some("20m"), true).ok, "{cmd}");
+        }
+        assert!(!api.perform("sstvSend", Some(&send), true).ok, "one at a time");
+        let (_, _, keyed_on) = wait("keyed", &|(_, transmitting, _)| transmitting);
+        assert_eq!(keyed_on, 14_230_000);
+        let state: serde_json::Value = serde_json::from_slice(&api.api("state", &HashMap::new(), true).unwrap()).unwrap();
+        assert_eq!(state["sstv"]["sending"]["phase"], "transmitting");
+        // Halt Tx unkeys at once and returns the radio to where the monitor started.
+        assert!(api.perform("halt", None, false).ok);
+        let (sending, transmitting, back) = tick(false);
+        assert!(!sending);
+        wait("unkeyed", &|(_, transmitting, _)| !transmitting);
+        assert!(!transmitting || back == dial || back == 14_230_000);
+        assert_eq!(api.inner.lock().unwrap().radio.dial_hz(), dial);
+
+        // Privacy mode stops a transmission too.
+        assert!(api.perform("sstvSend", Some(&send), true).ok);
+        wait("keyed", &|(_, transmitting, _)| transmitting);
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert!(!tick(false).0);
+        let (_, _, left_on) = wait("unkeyed", &|(_, transmitting, _)| !transmitting);
+        assert_eq!(left_on, 14_230_000, "a send without the monitor leaves the radio on the SSTV frequency");
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        api.inner.lock().unwrap().radio.set_dial(dial);
+
+        // A whole transmission: saved as sent, then listening again.
+        let sent_before = sent_pictures(api);
+        assert!(api.perform("sstvStart", Some("20m"), true).ok);
+        tick(false);
+        assert!(api.perform("sstvSend", Some(&send), true).ok);
+        tick(true);
+        wait("sent", &|(sending, transmitting, _)| !sending && !transmitting);
+        wait("listening again", &|_| api.inner.lock().unwrap().sstv.is_some());
+        // The record is written in the background.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sent_pictures(api) == sent_before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(sent_pictures(api), sent_before + 1);
+        assert!(api.perform("sstvStop", None, false).ok);
+        assert_eq!(tick(false).2, dial, "back where the monitor first started");
+        let mut station = api.inner.lock().unwrap();
+        station.s.my_call = call;
+        station.settings_dirty = true;
+    }
+
+    fn exercise_js8(api: &crate::api::Api) {
+        use crate::web::Handler;
+        let (dial, call) = {
+            let station = api.inner.lock().unwrap();
+            (station.radio.dial_hz(), station.s.my_call.clone())
+        };
+        assert!(api.perform("set", Some("myCall=K1ABC"), true).ok);
+        let js8 = || -> serde_json::Value { serde_json::from_slice(&api.api("js8", &HashMap::new(), true).unwrap()).unwrap() };
+        let tick = || {
+            let mut station = api.inner.lock().unwrap();
+            station.tick();
+            (station.js8.is_some(), station.radio.transmitting(), station.radio.dial_hz())
+        };
+        let wait = |what: &str, seconds: u64, until: &dyn Fn((bool, bool, u64)) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            loop {
+                let state = tick();
+                if until(state) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{what}: {state:?} {}", js8()["sending"]);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let send = |preset: &str, hz: i64, text: &str| {
+            serde_json::json!({"preset": preset, "speed": "Turbo", "hz": hz, "to": "W9XYZ", "text": text}).to_string()
+        };
+        let auto = |preset: &str, reply: bool, heartbeat: u32| {
+            serde_json::json!({"preset": preset, "speed": "Turbo", "hz": 1500, "reply": reply, "ack": false, "heartbeat": heartbeat, "info": "", "status": ""})
+                .to_string()
+        };
+        assert!(js8()["session"].is_null());
+        assert_eq!(js8()["ready"], true, "{}", js8()["reason"]);
+        assert!(!api.perform("js8Send", Some(&send("40m", 1500, "SNR?")), true).ok, "not listening");
+        assert!(!api.perform("js8Start", Some("nope"), true).ok);
+        assert!(!api.perform("js8Start", Some("40m"), false).ok, "only from the station computer");
+        assert!(api.perform("js8Start", Some("40m"), true).ok);
+        assert_eq!(tick(), (true, false, 7_078_000));
+        assert_eq!(js8()["session"]["phase"], "listening");
+        assert_eq!(js8()["session"]["auto"]["reply"], false, "nothing is sent by itself to begin with");
+        {
+            let station = api.inner.lock().unwrap();
+            assert!(station.rx_locked() && !station.can_start() && !station.receiver_busy());
+            station.radio.ptt(true, 0.1, 0);
+            assert!(!station.radio.transmitting());
+        }
+        for cmd in ["start", "callCQ", "tune", "autotune", "band", "mode", "scoutStart", "wsprStart", "sstvStart", "sstvSend", "testSound", "connect"] {
+            assert!(!api.perform(cmd, Some("20m"), true).ok, "{cmd}");
+        }
+        // As it will go out.
+        let q = |text: &str| HashMap::from([("text", text), ("to", "W9XYZ"), ("speed", "Turbo")].map(|(k, v)| (k.to_string(), v.to_string())));
+        let preview: serde_json::Value = serde_json::from_slice(&api.api("js8-preview", &q("snr?"), true).unwrap()).unwrap();
+        assert_eq!((preview["text"].as_str(), preview["frames"].as_u64()), (Some("K1ABC: W9XYZ SNR?"), Some(1)));
+        assert!(api.api("js8-preview", &q("snr?"), false).is_none());
+
+        // Refused: elsewhere, out of range, empty, too long, from the phone.
+        for bad in [send("20m", 1500, "SNR?"), send("40m", 100, "SNR?"), send("40m", 3950, "SNR?"), send("40m", 1500, " "), send("40m", 1500, &"ABC ".repeat(400))] {
+            assert!(!api.perform("js8Send", Some(&bad), true).ok, "{bad:.90}");
+        }
+        assert!(!api.perform("js8Send", Some(&send("40m", 1500, "SNR?")), false).ok);
+
+        // A whole transmission, keyed on the dial, and listening again after it.
+        let sent = api.perform("js8Send", Some(&send("40m", 1500, "SNR?")), true);
+        assert!(sent.ok, "{}", sent.message);
+        assert!(!api.perform("js8Send", Some(&send("40m", 1500, "SNR?")), true).ok, "one at a time");
+        assert!(!api.perform("js8Start", Some("20m"), true).ok, "not while sending");
+        api.inner.lock().unwrap().js8_send_shorten();
+        wait("keyed", 10, &|(_, transmitting, hz)| transmitting && hz == 7_078_000);
+        assert_eq!(js8()["sending"]["phase"], "transmitting");
+        wait("listening again", 10, &|(on, transmitting, _)| on && !transmitting && js8()["session"]["phase"] == "listening" && js8()["send"]["ready"] == true);
+        assert_eq!((js8()["messages"][0]["mine"].as_bool(), js8()["messages"][0]["state"].as_str()), (Some(true), Some("complete")));
+        assert_eq!(js8()["messages"][0]["text"], "W9XYZ SNR?");
+        api.inner.lock().unwrap().radio.ptt(true, 0.1, 0);
+        assert!(!api.inner.lock().unwrap().radio.transmitting(), "the lease is held again");
+
+        // Halt Tx from a phone unkeys, ends automatic sending and leaves JS8 listening.
+        assert!(!api.perform("js8Auto", Some(&auto("40m", true, 5)), true).ok);
+        assert!(!api.perform("js8Auto", Some(&auto("40m", true, 10)), false).ok);
+        assert!(api.perform("js8Auto", Some(&auto("40m", true, 10)), true).ok);
+        wait("a heartbeat", 3, &|_| js8()["sending"]["automatic"] == true);
+        assert!(js8()["sending"]["text"].as_str().unwrap().starts_with("K1ABC: @HB HEARTBEAT"));
+        api.inner.lock().unwrap().js8_send_shorten();
+        wait("keyed", 10, &|(_, transmitting, _)| transmitting);
+        assert!(api.perform("halt", None, false).ok);
+        wait("unkeyed", 5, &|(on, transmitting, _)| on && !transmitting);
+        assert!(js8()["sending"].is_null());
+        assert_eq!((js8()["session"]["auto"]["reply"].as_bool(), js8()["session"]["auto"]["heartbeat"].as_u64()), (Some(false), Some(0)));
+        wait("listening again", 5, &|_| js8()["send"]["ready"] == true);
+
+        // An hour without anyone at the page.
+        assert!(api.perform("js8Auto", Some(&auto("40m", true, 0)), true).ok);
+        api.inner.lock().unwrap().js8_unattended();
+        tick();
+        assert_eq!(js8()["session"]["auto"]["reply"], false);
+        assert!(api.inner.lock().unwrap().js8_waiting().is_empty());
+
+        // Another frequency under the same lease, then back where the radio was.
+        assert!(api.perform("js8Start", Some("20m"), true).ok);
+        assert_eq!(tick(), (true, false, 14_078_000));
+        let log = |call: &str, sent: &str| serde_json::json!({"call": call, "grid": "EN61", "sent": sent, "rcvd": "-12"}).to_string();
+        assert!(!api.perform("js8Log", Some(&log("K1ABC", "-7")), true).ok, "ourselves");
+        assert!(!api.perform("js8Log", Some(&log("W9XYZ", "599")), true).ok);
+        let contacts = api.inner.lock().unwrap().qsos.len();
+        assert!(api.perform("js8Log", Some(&log("W9XYZ", "-7")), true).ok);
+        {
+            let station = api.inner.lock().unwrap();
+            assert_eq!(station.qsos.len(), contacts, "not among the FT8 and FT4 contacts");
+            assert_eq!(station.session_qsos().count(), contacts + 1, "but in this session's");
+        }
+        assert!(api.perform("js8Stop", None, false).ok);
+        assert_eq!(tick(), (false, false, dial));
+        assert!(!api.inner.lock().unwrap().rx_locked());
+
+        // Privacy mode, sleep and a disconnect each end it, sending or not.
+        assert!(api.perform("js8Start", Some("30m"), true).ok);
+        tick();
+        assert!(api.perform("js8Send", Some(&send("30m", 1500, "HELLO")), true).ok);
+        assert!(api.perform("set", Some("privacyMode=1"), true).ok);
+        assert_eq!(tick(), (false, false, dial));
+        assert_eq!(js8()["privacy"], true);
+        assert!(!api.perform("js8Start", Some("30m"), true).ok);
+        assert!(api.perform("set", Some("privacyMode=0"), true).ok);
+        wait("ready", 5, &|_| js8()["ready"] == true);
+        assert!(api.perform("js8Start", Some("30m"), true).ok);
+        api.inner.lock().unwrap().woke_from_sleep = true;
+        assert_eq!(tick(), (false, false, dial));
+        assert!(api.perform("js8Start", Some("30m"), true).ok);
+        assert!(api.perform("disconnect", None, true).ok);
+        assert!(!tick().0);
+        assert!(!api.perform("js8Start", Some("30m"), true).ok, "needs a radio");
+        assert!(api.perform("connect", None, true).ok);
+        let mut station = api.inner.lock().unwrap();
+        station.tick();
+        if station.radio.dial_hz() != dial {
+            station.radio.set_dial(dial);
+        }
+        station.s.my_call = call;
+        station.settings_dirty = true;
+    }
+
+    /// Switching automatic sending off, and what is still answered.
+    fn exercise_js8_automatic(api: &crate::api::Api) {
+        use crate::web::Handler;
+        use qso_js8::Speed;
+        let call = std::mem::replace(&mut api.inner.lock().unwrap().s.my_call, "K1ABC".into());
+        let js8 = || -> serde_json::Value { serde_json::from_slice(&api.api("js8", &HashMap::new(), true).unwrap()).unwrap() };
+        let tick = || api.inner.lock().unwrap().tick();
+        let ready = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while js8()["send"]["ready"] != true {
+                assert!(Instant::now() < deadline, "{}", js8()["send"]);
+                std::thread::sleep(Duration::from_millis(20));
+                tick();
+            }
+        };
+        let auto = |hz: i64, speed: &str, reply: bool, ack: bool| {
+            let request = serde_json::json!({"preset": "40m", "speed": speed, "hz": hz, "reply": reply, "ack": ack, "heartbeat": 0, "info": "", "status": ""});
+            api.perform("js8Auto", Some(&request.to_string()), true).ok
+        };
+        let now = || qso_common::now() as i64;
+        let hear = |from: &str, text: &str, speed: Speed, start: i64| {
+            crate::js8::hear(&api.inner.lock().unwrap().js8_monitor, "K1ABC", from, text, speed, start);
+        };
+        let switches = || (js8()["session"]["auto"]["reply"] == true, js8()["session"]["auto"]["ack"] == true);
+        assert!(api.perform("js8Start", Some("40m"), true).ok);
+        ready();
+
+        // Off works whatever the page's offset is; switching on needs a good one.
+        assert!(auto(1500, "Normal", true, true));
+        assert!(!auto(2500, "Turbo", true, true));
+        assert!(auto(2500, "Turbo", true, false) && switches() == (true, false));
+        assert!(!auto(2500, "Turbo", true, true));
+        assert!(auto(2500, "Turbo", false, false) && switches() == (false, false));
+
+        // A Turbo question to a station too high for Turbo: answered as high as fits.
+        assert!(auto(2500, "Normal", true, true));
+        hear("W9XYZ", "K1ABC SNR?", Speed::Turbo, now());
+        tick();
+        assert_eq!((js8()["sending"]["speed"].as_str(), js8()["sending"]["hz"].as_i64()), (Some("Turbo"), Some(2440)));
+        assert_eq!(switches(), (true, true));
+
+        // Answers off drops the one waiting for its period.
+        assert!(auto(2500, "Normal", false, true));
+        assert!(js8()["sending"].is_null());
+        ready();
+        for from in ["W9XYZ", "KD0TST", "N1TST"] {
+            hear(from, "HB EN61", Speed::Normal, now());
+        }
+        tick();
+        assert_eq!(js8()["sending"]["automatic"], true);
+        assert_eq!(api.inner.lock().unwrap().js8_waiting().len(), 2);
+        assert!(auto(1500, "Normal", true, false));
+        assert!(js8()["sending"].is_null() && api.inner.lock().unwrap().js8_waiting().is_empty());
+        ready();
+
+        // Too old to answer.
+        hear("W9XYZ", "K1ABC SNR?", Speed::Turbo, now() - 280);
+        tick();
+        assert!(js8()["sending"].is_null());
+        assert!(api.perform("js8Stop", None, true).ok);
+        tick();
+        api.inner.lock().unwrap().s.my_call = call;
+    }
+
+    /// Between a picture sent and listening again, a real radio needs a moment to report its dial.
+    #[test]
+    fn the_wait_to_listen_again_after_a_picture_keeps_the_radio() {
+        use crate::web::Handler;
+        if !in_simulated_child("core::tests::the_wait_to_listen_again_after_a_picture_keeps_the_radio") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|_| {});
+        let preset = crate::sstv::Preset::find("20m").unwrap();
+        let pend = |from: u64| {
+            let mut station = api.inner.lock().unwrap();
+            station.radio.set_dial(preset.dial());
+            station.sstv_resume = Some((preset, from, Instant::now() + Duration::from_secs(10)));
+        };
+        let dial = || api.inner.lock().unwrap().radio.dial_hz();
+        pend(7_074_000);
+        for cmd in ["start", "callCQ", "tune", "band", "wsprStart", "js8Start"] {
+            assert!(!api.perform(cmd, Some("40m"), true).ok, "{cmd}");
+        }
+        assert_eq!((dial(), api_json(&api, "sstv")["session"]["phase"].as_str()), (preset.dial(), Some("moving")));
+        // Stop, and sleeping, go back to the first dial and don't listen again.
+        assert!(api.perform("sstvStop", None, true).ok);
+        assert_eq!(dial(), 7_074_000);
+        pend(7_074_000);
+        {
+            let mut station = api.inner.lock().unwrap();
+            station.woke_from_sleep = true;
+            station.tick();
+            station.tick();
+            assert!(!station.sstv_active());
+        }
+        assert_eq!(dial(), 7_074_000);
+        // Another picture keeps the way back.
+        pend(7_074_000);
+        let mode = qso_sstv::Mode::Robot36;
+        let png = qso_sstv::Picture { mode, width: 320, height: 240, rgb: qso_sstv::test_card(mode), rows: 240, complete: true, offset_hz: 0.0, slant_ppm: 0.0 }.png();
+        let sent = api.sstv_picture(&HashMap::from([("mode".to_string(), "Robot36".to_string())]), &png);
+        let request = serde_json::json!({"preset": "20m", "mode": "Robot36", "picture": sent.message.parse::<u64>().unwrap()}).to_string();
+        let sent = api.perform("sstvSend", Some(&request), true);
+        assert!(sent.ok, "{}", sent.message);
+        assert!(api.perform("sstvStop", None, true).ok);
+        assert_eq!(dial(), 7_074_000);
+    }
+
+    fn sent_pictures(api: &crate::api::Api) -> usize {
+        use crate::web::Handler;
+        let sstv: serde_json::Value = serde_json::from_slice(&api.api("sstv", &HashMap::new(), true).unwrap()).unwrap();
+        sstv["pictures"].as_array().unwrap().iter().filter(|p| p["sent"] == true).count()
+    }
+
     fn exercise_retired_ft2_controls(api: &crate::api::Api) {
         use crate::web::Handler;
         let dial = api.inner.lock().unwrap().radio.dial_hz();
@@ -5469,7 +5966,10 @@ mod tests {
         let details = get("awards", &[("program", "grid"), ("unit", "PM95")], true);
         assert_eq!(details["contacts"][0]["confirmed"], true);
         assert_eq!(details["contacts"][0]["confirmationSources"], json!(["LoTW report"]));
-        assert_eq!(get("log", &[("scope", "all")], true)["entries"][0]["confirmed"], true);
+        let log = get("log", &[("scope", "all")], true);
+        let entry = |call: &str| log["entries"].as_array().unwrap().iter().find(|e| e["call"] == call).unwrap_or_else(|| panic!("{call}: {log}"));
+        assert_eq!(entry("JA1ABC")["confirmed"], true);
+        assert_eq!(entry("W9XYZ")["mode"], "JS8", "logged by exercise_js8");
         assert_eq!(get("state", &[], true)["lotwNotice"]["confirmations"], 1);
         assert!(get("state", &[], false)["lotwNotice"].is_null());
         assert_eq!(awards()["totals"]["confirmed"], 1);

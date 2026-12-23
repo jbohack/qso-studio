@@ -265,6 +265,8 @@ struct Shared {
     playing: AtomicBool,
     base: Instant,
     version: AtomicU64,
+    /// Bumps only when the output itself changes: opened, closed, stopped or moved.
+    epoch: AtomicU64,
     gen: AtomicU64,
     on_change: Mutex<Option<ChangeCallback>>,
     on_log: Mutex<Option<LogCallback>>,
@@ -285,6 +287,12 @@ const MONO_FRAMES: usize = 16_384;
 
 impl Shared {
     fn changed(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.notify();
+    }
+
+    /// `status()` changed, but the output plays on.
+    fn notify(&self) {
         self.version.fetch_add(1, Ordering::SeqCst);
         let cb = lock(&self.on_change).clone();
         if let Some(cb) = cb {
@@ -376,9 +384,11 @@ impl Shared {
             }
             d.device_name.clone()
         };
-        self.changed();
         if real {
+            self.changed();
             self.log(&format!("Tx audio to {name}: {msg}"));
+        } else {
+            self.notify();
         }
     }
 }
@@ -425,6 +435,7 @@ impl TxAudio {
                 playing: AtomicBool::new(false),
                 base: Instant::now(),
                 version: AtomicU64::new(1),
+                epoch: AtomicU64::new(1),
                 gen: AtomicU64::new(1),
                 on_change: Mutex::new(None),
                 on_log: Mutex::new(None),
@@ -603,6 +614,12 @@ impl TxAudio {
     /// Bumps whenever `status()` changes through open/close or a stream error.
     pub fn version(&self) -> u64 {
         self.shared.version.load(Ordering::SeqCst)
+    }
+
+    /// Which output is open: bumps when it's opened, closed, stops or moves to another device, but
+    /// not for a passing fault such as an underrun.
+    pub fn epoch(&self) -> u64 {
+        self.shared.epoch.load(Ordering::SeqCst)
     }
 }
 
@@ -1059,8 +1076,10 @@ mod tests {
         let gen = tx.shared.gen.load(Ordering::SeqCst);
         // An underrun isn't a reason to reopen or cancel queued audio.
         assert!(tx.play(&[0.5; 10], 101.0, 1.0));
+        let epoch = tx.epoch();
         tx.shared.stream_error(gen, cpal::Error::new(cpal::ErrorKind::Xrun));
         assert!(tx.is_open());
+        assert_eq!(tx.epoch(), epoch, "the same output: a long transmission goes on");
         let mut player = Player::default();
         let pending = lock(&tx.shared.pending).take().expect("waveform survived underrun");
         player.update(Some(pending), tx.shared.stop_seq.load(Ordering::SeqCst));
@@ -1074,6 +1093,7 @@ mod tests {
         tx.set_on_log(Some(Arc::new(move |m: &str| l.lock().unwrap().push(m.to_string()))));
         tx.shared.stream_error(gen, cpal::Error::new(cpal::ErrorKind::DeviceChanged));
         assert!(!tx.is_open());
+        assert_ne!(tx.epoch(), epoch);
         assert!(tx.status().stale);
         player.update(None, tx.shared.stop_seq.load(Ordering::SeqCst));
         assert!(!player.is_playing());
