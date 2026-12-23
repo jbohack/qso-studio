@@ -913,6 +913,33 @@ pub(crate) mod tests {
         assert_eq!(m.lines.iter().filter(|l| l.contains("KD0TST: N0CALL SNR?")).count(), 1);
     }
 
+    /// JS8Call's recordings of the band, one after another, as the receiver would bring them.
+    #[test]
+    fn recordings_off_the_air_become_messages() {
+        let mut band = Vec::new();
+        for name in ["A_1_4", "A_2_9"] {
+            let bytes = std::fs::read(format!("{}/../js8/tests/recordings/{name}.wav", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let data = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+            band.extend(bytes[data..].as_chunks::<2>().0.iter().take(15 * RATE).map(|b| f32::from(i16::from_le_bytes(*b)) / 32_768.0));
+        }
+        let begin = 180.0 * 1_000_000.0;
+        let read: Read = Box::new(move |from, count| {
+            let at = ((from - begin) * RATE as f64).round() as usize;
+            ((at..at + count).map(|i| band.get(i).copied().unwrap_or(0.0)).collect(), true)
+        });
+        let monitor = Monitor::new(&std::env::temp_dir().join(format!("qso-js8-air-{}", std::process::id())));
+        lock(&monitor).begin(7_078_000);
+        let mut listener = Listener::new(begin);
+        for i in 0..=35 * 5 {
+            listener.step(begin + f64::from(i) / 5.0, &read, &monitor, "K1ABC");
+        }
+        let m = lock(&monitor);
+        let heartbeats = m.entries.iter().filter(|e| e.text.starts_with("HEARTBEAT")).count();
+        assert!(m.entries.len() >= 13 && heartbeats >= 8, "{:?}", m.entries);
+        assert!(m.entries.iter().all(|e| e.state == State::Complete && e.speed == Speed::Normal && !e.from.is_empty()), "{:?}", m.entries);
+        assert_eq!(m.lines.len(), m.entries.len(), "each once");
+    }
+
     #[test]
     fn what_was_sent_over_is_not_decoded() {
         let begin = 180.0 * 1_000_000.0;

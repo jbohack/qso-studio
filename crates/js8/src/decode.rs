@@ -25,7 +25,11 @@ const TRACK: usize = 1400;
 /// Where the receiver's passband is taken to be flat enough to measure the noise, Hz.
 const NOISE_RANGE: (f64, f64) = (500.0, 2500.0);
 /// Synchronization symbols, of 21, that show a signal is really there.
-const CLEAR: usize = 11;
+const CLEAR: usize = 9;
+/// The most wrong bits, of 174, in a frame that's believed, and in one found off to the side of
+/// where its synchronization is best.
+const ERRORS: usize = 60;
+const ERRORS_ASIDE: usize = 40;
 /// Below this a decode is doubtful.
 const SUSPECT: f32 = 0.17;
 
@@ -233,7 +237,7 @@ impl Decoder {
         let costas = self.speed.costas();
         let band = last - first + 1;
         let lags = (2 * self.shape.search + 1) as usize;
-        let mut best = vec![(f32::NEG_INFINITY, 0i32); band];
+        let mut syncs = vec![0f32; lags * band];
         // The power in the seven tones above each bin, at each step.
         let mut seven = vec![0f32; rows * band];
         for (row, sums) in power.chunks_exact(bins).zip(seven.chunks_exact_mut(band)) {
@@ -243,7 +247,7 @@ impl Decoder {
         }
         let mut on = vec![[0f32; 3]; band];
         let mut all = vec![[0f32; 3]; band];
-        for lag in (0..lags).map(|l| l as i32 - self.shape.search) {
+        for (lag, syncs) in (-self.shape.search..).zip(syncs.chunks_exact_mut(band)) {
             on.fill([0.0; 3]);
             all.fill([0.0; 3]);
             for (block, tones) in costas.iter().enumerate() {
@@ -261,18 +265,25 @@ impl Decoder {
                     }
                 }
             }
-            for ((on, all), best) in on.iter().zip(&all).zip(&mut best) {
+            for ((on, all), sync) in on.iter().zip(&all).zip(syncs) {
                 let ratio = |on: f32, all: f32| on / ((all - on) / 6.0);
                 // The whole frame, or without its last or first block: one may have faded.
-                let sync = ratio(on[0] + on[1] + on[2], all[0] + all[1] + all[2])
+                *sync = ratio(on[0] + on[1] + on[2], all[0] + all[1] + all[2])
                     .max(ratio(on[0] + on[1], all[0] + all[1]))
                     .max(ratio(on[1] + on[2], all[1] + all[2]));
-                if sync > best.0 {
-                    *best = (sync, lag);
-                }
             }
         }
-        let mut ranked: Vec<f32> = best.iter().map(|b| b.0).filter(|s| s.is_finite()).collect();
+        // The best time at each frequency, and the best that isn't next to it: the first may be
+        // chance, or another station.
+        let best = |k: usize, but: Option<i32>| {
+            (-self.shape.search..)
+                .zip(syncs[k..].iter().step_by(band))
+                .filter(|(lag, sync)| sync.is_finite() && but.is_none_or(|b| (lag - b).abs() > 4))
+                .fold((f32::NEG_INFINITY, 0), |best, (lag, &sync)| if sync > best.0 { (sync, lag) } else { best })
+        };
+        let first_choice: Vec<(f32, i32)> = (0..band).map(|k| best(k, None)).collect();
+        let second_choice: Vec<(f32, i32)> = first_choice.iter().enumerate().map(|(k, b)| best(k, Some(b.1))).collect();
+        let mut ranked: Vec<f32> = first_choice.iter().map(|b| b.0).filter(|s| s.is_finite()).collect();
         if ranked.is_empty() {
             return None;
         }
@@ -281,25 +292,28 @@ impl Decoder {
         if reference.is_nan() || reference <= 0.0 {
             return None;
         }
-        let mut all: Vec<Candidate> = best
-            .iter()
-            .enumerate()
-            .map(|(k, &(sync, lag))| Candidate {
-                hz: (first + k) as f64 * self.bin(),
-                dt: (f64::from(lag) + 0.5) * step as f64 / RATE as f64,
-                sync: sync / reference,
-            })
-            .filter(|c| c.sync.is_finite() && c.sync >= MIN_SYNC)
-            .collect();
-        all.sort_by(|a, b| b.sync.total_cmp(&a.sync));
         let apart = self.shape.apart * self.speed.spacing();
         let mut kept: Vec<Candidate> = Vec::new();
-        for c in all {
-            if kept.len() == MAX_CANDIDATES {
-                break;
-            }
-            if kept.iter().all(|k| (k.hz - c.hz).abs() > apart) {
-                kept.push(c);
+        for choice in [&first_choice, &second_choice] {
+            let mut all: Vec<Candidate> = choice
+                .iter()
+                .enumerate()
+                .map(|(k, &(sync, lag))| Candidate {
+                    hz: (first + k) as f64 * self.bin(),
+                    dt: (f64::from(lag) + 0.5) * step as f64 / RATE as f64,
+                    sync: sync / reference,
+                })
+                .filter(|c| c.sync.is_finite() && c.sync >= MIN_SYNC)
+                .collect();
+            all.sort_by(|a, b| b.sync.total_cmp(&a.sync));
+            let from = kept.len();
+            for c in all {
+                if kept.len() - from == MAX_CANDIDATES {
+                    break;
+                }
+                if kept[from..].iter().all(|k| (k.hz - c.hz).abs() > apart) {
+                    kept.push(c);
+                }
             }
         }
         (!kept.is_empty()).then_some((kept, noise))
@@ -370,23 +384,23 @@ impl Decoder {
         out
     }
 
-    /// The synchronization tones' total power with the frame starting at `start`, `offset` Hz off.
-    fn sync(&self, signal: &[Complex32], start: i64, offset: f64) -> f32 {
+    /// The total power of the synchronization tones in `pattern` with the frame starting at `start`.
+    fn sync(&self, signal: &[Complex32], start: i64, pattern: &[Complex32]) -> f32 {
         let down = self.shape.down;
-        let turn = Complex32::from_polar(1.0, (-TAU * offset / (self.speed.spacing() * down as f64)) as f32);
         let mut total = 0.0;
-        for (i, tone) in self.pattern.chunks_exact(down).enumerate() {
+        for (i, tone) in pattern.chunks_exact(down).enumerate() {
             let at = start + ((i / 7 * 36 + i % 7) * down) as i64;
             if at < 0 || at as usize + down > signal.len() {
                 continue;
             }
-            let mut w = Complex32::new(1.0, 0.0);
-            let mut sum = ZERO;
-            for (z, t) in signal[at as usize..].iter().zip(tone) {
-                sum += z * t * w;
-                w *= turn;
+            let (mut re, mut im) = ([0f32; 4], [0f32; 4]);
+            for (z, t) in signal[at as usize..][..down].as_chunks::<4>().0.iter().zip(tone.as_chunks::<4>().0) {
+                for k in 0..4 {
+                    re[k] += z[k].re * t[k].re - z[k].im * t[k].im;
+                    im[k] += z[k].re * t[k].im + z[k].im * t[k].re;
+                }
             }
-            total += sum.norm_sqr();
+            total += re.iter().sum::<f32>().powi(2) + im.iter().sum::<f32>().powi(2);
         }
         total
     }
@@ -397,32 +411,59 @@ impl Decoder {
         let rate = self.speed.spacing() * down as f64;
         let mut signal = self.narrow(long, candidate.hz);
         let near = ((candidate.dt + self.speed.start()) * rate).round() as i64;
-        let start = (near - down / 4..=near + down / 4)
-            .map(|at| (self.sync(&signal, at, 0.0), at))
-            .fold((0.0, near), |best, now| if now.0 > best.0 { now } else { best })
-            .1;
-        let offset = (-5..=5)
-            .map(|i| f64::from(i) * 0.5)
-            .map(|offset| (self.sync(&signal, start, offset), offset))
-            .fold((0.0, 0.0), |best, now| if now.0 > best.0 { now } else { best })
-            .1;
-        for (i, z) in signal.iter_mut().enumerate() {
-            *z *= Complex32::from_polar(1.0, (-TAU * offset * i as f64 / rate) as f32);
+        // Time and frequency together: apart, the first settles wrongly when the signal lies
+        // between two of the search's bins.
+        let fine = 0.08 * self.speed.spacing();
+        let reach = 3 * down / 8;
+        let mut best = (0.0f32, near, 0.0f64);
+        for i in -6..=6 {
+            let offset = f64::from(i) * fine;
+            let tones = self.pattern_at(offset);
+            for at in near - reach..=near + reach {
+                let sync = self.sync(&signal, at, &tones);
+                if sync > best.0 {
+                    best = (sync, at, offset);
+                }
+            }
         }
+        let (_, start, offset) = best;
+        let turn = |signal: &mut [Complex32], hz: f64| {
+            for (i, z) in signal.iter_mut().enumerate() {
+                *z *= Complex32::from_polar(1.0, (-TAU * hz * i as f64 / rate) as f32);
+            }
+        };
+        turn(&mut signal, offset);
         let hz = candidate.hz + offset;
-        // With fading or interference the synchronization peaks slightly off the data's best
-        // timing: a clear signal gets four more tries, up to a tenth of a symbol either way.
-        let (near, far) = ((down / 16).max(1), (3 * down / 32).max(2));
-        let (decode, hits) = self.symbols(&signal, noise, candidate, hz, start);
+        let (decode, hits) = self.symbols(&signal, noise, candidate, hz, start, ERRORS);
         if decode.is_some() || hits < CLEAR {
             return decode;
         }
-        [near, -near, far, -far].into_iter().find_map(|shift| self.symbols(&signal, noise, candidate, hz, start + shift).0)
+        // Fading, drift and interference put the data's best alignment slightly off the
+        // synchronization's: a signal that is clearly there gets tries all around it.
+        let (near, far) = ((down / 16).max(1), (3 * down / 32).max(2));
+        [0.0, fine, -fine, 2.0 * fine, -2.0 * fine].into_iter().find_map(|hop| {
+            let mut moved = signal.clone();
+            turn(&mut moved, hop);
+            // The more tries, the less a doubtful copy is to be believed.
+            let most = if hop == 0.0 { ERRORS } else { ERRORS_ASIDE };
+            [0, near, -near, far, -far]
+                .into_iter()
+                .filter(|&shift| (hop, shift) != (0.0, 0))
+                .find_map(|shift| self.symbols(&moved, noise, candidate, hz + hop, start + shift, most).0)
+        })
+    }
+
+    /// The synchronization tones, `offset` Hz up.
+    fn pattern_at(&self, offset: f64) -> Vec<Complex32> {
+        let down = self.shape.down;
+        let step = -TAU * offset / (self.speed.spacing() * down as f64);
+        let turns: Vec<Complex32> = (0..down).map(|i| Complex32::from_polar(1.0, (step * i as f64) as f32)).collect();
+        self.pattern.iter().zip(turns.iter().cycle()).map(|(p, t)| p * t).collect()
     }
 
     /// Reads the frame starting at `start` in an aligned baseband, and how many of the 21
     /// synchronization symbols came through.
-    fn symbols(&self, signal: &[Complex32], noise: &[f64], candidate: Candidate, hz: f64, start: i64) -> (Option<(Decode, f64)>, usize) {
+    fn symbols(&self, signal: &[Complex32], noise: &[f64], candidate: Candidate, hz: f64, start: i64, most: usize) -> (Option<(Decode, f64)>, usize) {
         let down = self.shape.down as i64;
         let rate = self.speed.spacing() * down as f64;
 
@@ -471,7 +512,7 @@ impl Decoder {
         }
         normalize(&mut linear);
         normalize(&mut log);
-        let sync = self.sync(signal, start, 0.0);
+        let sync = self.sync(signal, start, &self.pattern);
         let corrected = (0..4).find_map(|pass| {
             match pass {
                 // Without the first symbols, then the next: either may have been trampled.
@@ -480,7 +521,7 @@ impl Decoder {
                 _ => {}
             }
             code::decode(if pass == 1 { &log } else { &linear }, |errors| {
-                errors < 60 && !(sync < 2.0 && errors > 35) && !(pass > 1 && errors > 39) && !(pass == 3 && errors > 30)
+                errors < most && !(sync < 2.0 && errors > 35) && !(pass > 1 && errors > 39) && !(pass == 3 && errors > 30)
             })
         });
         let Some(corrected) = corrected else { return (None, hits) };
