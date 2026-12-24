@@ -746,8 +746,9 @@ search at Normal to leave time for a reply.
 - **QSO Studio's own decoder** (`Sources/FTX`, C) is [ft8_lib](https://github.com/kgoba/ft8_lib)
   extended to work the way WSJT-X does:
   - coherent demodulation over 1, 2 and 3 symbols (1, 2 and 4 for FT4);
-  - a-priori decoding. Once you've sent R-report or RR73, FT8 and FT4 also try exactly
-    RR73, RRR and 73 from the station you're working, within 20 Hz of its frequency;
+  - a-priori decoding. Once PTT and audio have started for your R-report or RR73, FT8 and FT4
+    also try RR73, RRR and 73 from the station you're working in its reply periods, within
+    20 Hz of its frequency. These hints are checked against the entire received codeword;
   - multi-pass signal subtraction;
   - SNR referenced to 2500 Hz of noise.
 
@@ -818,8 +819,9 @@ or times out join the final batch. In native-only Deep, the foreground waits
 up to 1,000 ms on FT8 or 650 ms on FT4 from the start of decoding, including the
 Normal pass. Most computers finish well before that. If the full search is still running at that deadline, unaided
 messages from completed Deep passes can join the final batch. The remaining
-results are display-only. While operating, native Deep drops to Normal, without
-this wait, only after a period whose Normal pass alone overran it. A busy Deep worker skips a new request instead of building a queue.
+results are display-only. While operating, native Deep drops to Normal without waiting
+if the previous decode took more than 50 ms beyond that budget. A busy Deep worker
+skips a new request instead of building a queue.
 
 Only the final batch can be selected to call, advance a contact, trigger alerts
 or enter the log. If `jt9` fails, the built-in results become final. Late results

@@ -151,7 +151,7 @@ pub(super) fn start(
             my_call: job.me.clone(),
             dx_call: job.dx.clone(),
             dx_freq: job.dx_freq,
-            closing: job.closing(),
+            closing: job.closing,
             reply,
             passes,
         })
@@ -331,6 +331,7 @@ mod tests {
             me: String::new(),
             dx: String::new(),
             dx_freq: None,
+            closing: false,
             ctx: Jt9Context::default(),
             decoder: DecoderChoice::Native,
             sfrx_generation: None,
