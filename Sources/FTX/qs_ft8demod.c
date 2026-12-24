@@ -155,7 +155,7 @@ static float block_sync(const kiss_fft_cpx* samples, int i0, int f)
  int start = i0 + i * NSPS2;
         if (start < 0 || start + NSPS2 > NFFT2) continue;
  float zr, zi;
-        qs_correlate32(&samples[start].r, sync_ref[f][i], &zr, &zi);
+        qs_correlate32(samples + start, sync_ref[f][i], &zr, &zi);
         sync += zr * zr + zi * zi;
     }
     return sync;
@@ -570,7 +570,7 @@ int qs_ft8demod_try_coherent(qs_ft8demod_t* d, int iters, int recover, ftx_messa
          int off = t + (36 * m + i) * NSPS2;
                 if (off < 0 || off + NSPS2 > NFFT2) continue;
          float r, im;
-                qs_correlate32(&d->cd[off].r, sync_ref[TWEAK_ZERO][i], &r, &im);
+                qs_correlate32(d->cd + off, sync_ref[TWEAK_ZERO][i], &r, &im);
                 corr[i].r = r; corr[i].i = im;
                 energy += r * r + im * im;
             }

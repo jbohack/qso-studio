@@ -167,7 +167,7 @@ const kiss_fft_cpx* qs_ft4demod_track(qs_ft4demod_t* d, double* f0, int* n)
 /// One symbol of tone t at sample i, correlated: |sum cd * conj(tone)|.
 static inline void sym_corr(const qs_ft4demod_t* d, int i, const float* tone, float* zr_out, float* zi_out)
 {
-    qs_correlate32(&d->cd[i].r, tone, zr_out, zi_out);
+    qs_correlate32(d->cd + i, tone, zr_out, zi_out);
 }
 
 /// Sync at sample i0 (start of the first Costas symbol). f < 0: per symbol, magnitudes summed

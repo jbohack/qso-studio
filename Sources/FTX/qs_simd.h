@@ -4,6 +4,9 @@
 #ifndef QS_SIMD_H
 #define QS_SIMD_H
 
+#include <fft/kiss_fft.h>
+#include <string.h>
+
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
 typedef __m128 qs_v4;
@@ -118,14 +121,30 @@ static inline float v4_sum(qs_v4 a)
     return (x[0] + x[1]) + (x[2] + x[3]);
 }
 
+// Keep pointer arithmetic within the actual array type. The real member of a
+// complex sample isn't the start of a float array spanning its neighbors.
+typedef char qs_packed_complex[sizeof(kiss_fft_cpx) == 2 * sizeof(float) ? 1 : -1];
+static inline void v4_load_complex(const kiss_fft_cpx* p, qs_v4* r, qs_v4* i)
+{
+    float pairs[8];
+    memcpy(pairs, p, sizeof pairs);
+    v4_load2(pairs, r, i);
+}
+static inline void v4_store_complex(kiss_fft_cpx* p, qs_v4 r, qs_v4 i)
+{
+    float pairs[8];
+    v4_store2(pairs, r, i);
+    memcpy(p, pairs, sizeof pairs);
+}
+
 /// One symbol of 32 interleaved complex samples times the conjugate of a reference (32 real
 /// parts, then 32 imaginary parts), summed.
-static inline void qs_correlate32(const float* x, const float* ref, float* re, float* im)
+static inline void qs_correlate32(const kiss_fft_cpx* x, const float* ref, float* re, float* im)
 {
     qs_v4 zr = v4_set1(0), zi = v4_set1(0);
     for (int j = 0; j < 32; j += 4) {
         qs_v4 r, i;
-        v4_load2(x + 2 * j, &r, &i);
+        v4_load_complex(x + j, &r, &i);
         const qs_v4 c = v4_load(ref + j), s = v4_load(ref + 32 + j);
         zr = v4_add(zr, v4_add(v4_mul(r, c), v4_mul(i, s)));
         zi = v4_add(zi, v4_sub(v4_mul(i, c), v4_mul(r, s)));

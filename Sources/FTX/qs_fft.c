@@ -180,20 +180,25 @@ static float* transform(qs_fft_t* p)
     return x;
 }
 
-void qs_fft(qs_fft_t* p, const kiss_fft_cpx* in, kiss_fft_cpx* out)
+// A real transform uses even/odd float pairs. Keep the two input types distinct.
+static inline cv4 load_input(const kiss_fft_cpx* in, const float* pairs, size_t k)
+{
+    cv4 x;
+    if (in) v4_load_complex(in + k, &x.r, &x.i);
+    else v4_load2(pairs + 2 * k, &x.r, &x.i);
+    return x;
+}
+
+static void fft_pairs(qs_fft_t* p, const kiss_fft_cpx* in, const float* pairs, kiss_fft_cpx* out)
 {
     const int m = p->m;
-    const float* x = (const float*)in;
     const qs_v4 s = v4_set1(p->sign);
     // The first radix-4 step, four inputs k at a time. Turn the results so each lane holds one
     // of the four sub-transforms.
     int k = 0;
     for (; k + 4 <= m; k += 4) {
-        cv4 a, b, c, d;
-        v4_load2(x + 2 * (size_t)k, &a.r, &a.i);
-        v4_load2(x + 2 * ((size_t)k + m), &b.r, &b.i);
-        v4_load2(x + 2 * ((size_t)k + 2 * (size_t)m), &c.r, &c.i);
-        v4_load2(x + 2 * ((size_t)k + 3 * (size_t)m), &d.r, &d.i);
+        cv4 a = load_input(in, pairs, k), b = load_input(in, pairs, k + m);
+        cv4 c = load_input(in, pairs, k + 2 * m), d = load_input(in, pairs, k + 3 * m);
         radix4(&a, &b, &c, &d, s);
         v4_transpose(&a.r, &b.r, &c.r, &d.r);
         v4_transpose(&a.i, &b.i, &c.i, &d.i);
@@ -206,7 +211,11 @@ void qs_fft(qs_fft_t* p, const kiss_fft_cpx* in, kiss_fft_cpx* out)
     }
     for (; k < m; ++k) {
         cv4 q[4];
-        for (int j = 0; j < 4; ++j) { q[j].r = v4_set1(x[2 * (k + j * m)]); q[j].i = v4_set1(x[2 * (k + j * m) + 1]); }
+        for (int j = 0; j < 4; ++j) {
+            const size_t idx = k + j * m;
+            q[j].r = v4_set1(in ? in[idx].r : pairs[2 * idx]);
+            q[j].i = v4_set1(in ? in[idx].i : pairs[2 * idx + 1]);
+        }
         radix4(&q[0], &q[1], &q[2], &q[3], s);
         float lane[8], one[4];
         for (int j = 0; j < 4; ++j) {
@@ -217,7 +226,12 @@ void qs_fft(qs_fft_t* p, const kiss_fft_cpx* in, kiss_fft_cpx* out)
         c_store(p->a + 8 * (size_t)k, c_mul(c_load(lane), v4_load(w), v4_load(w + 4)));
     }
     const float* y = transform(p);
-    for (k = 0; k < m; ++k) v4_store2((float*)(out + 4 * (size_t)k), v4_load(y + 8 * (size_t)k), v4_load(y + 8 * (size_t)k + 4));
+    for (k = 0; k < m; ++k) v4_store_complex(out + 4 * (size_t)k, v4_load(y + 8 * (size_t)k), v4_load(y + 8 * (size_t)k + 4));
+}
+
+void qs_fft(qs_fft_t* p, const kiss_fft_cpx* in, kiss_fft_cpx* out)
+{
+    fft_pairs(p, in, NULL, out);
 }
 
 void qs_fft_free(qs_fft_t* p)
@@ -296,7 +310,7 @@ void qs_rfft(qs_fft_t* p, const float* in, kiss_fft_cpx* out)
     // Even samples as the real part and odd samples as the imaginary part, then separate.
     const int half = p->n;
     const kiss_fft_cpx* z = p->spectrum;
-    qs_fft(p, (const kiss_fft_cpx*)in, p->spectrum);
+    fft_pairs(p, NULL, in, p->spectrum);
     out[0].r = z[0].r + z[0].i;
     out[half].r = z[0].r - z[0].i;
     out[0].i = out[half].i = 0;
