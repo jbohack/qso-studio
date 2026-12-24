@@ -65,7 +65,7 @@ static void rank_bits(const float* llr, int order[N])
         const int hi = lo + RUN < N ? lo + RUN : N;
         for (int i = lo + 1; i < hi; ++i) {
             const uint64_t key = keys[0][i];
-     int j = i;
+            int j = i;
             for (; j > lo && keys[0][j - 1] > key; --j) keys[0][j] = keys[0][j - 1];
             keys[0][j] = key;
         }
@@ -76,7 +76,7 @@ static void rank_bits(const float* llr, int order[N])
         uint64_t* y = keys[from ^ 1];
         for (int lo = 0; lo < N; lo += 2 * width) {
             const int mid = lo + width < N ? lo + width : N, hi = lo + 2 * width < N ? lo + 2 * width : N;
-     int a = lo, b = mid;
+            int a = lo, b = mid;
             for (int k = lo; k < hi; ++k) {
                 const int left = b >= hi || (a < mid && x[a] < x[b]);
                 y[k] = left ? x[a] : x[b];
@@ -144,8 +144,8 @@ static void parity_costs(costs_t costs, const float* wt)
     for (int i = 0; i < PARITY_BYTES; ++i) {
         costs[i][0] = 0;
         for (int b = 0; b < 8; ++b) {
-     int k = 8 * (FIRST_BYTE + i) + b;
-     float w = k >= K && k < N ? wt[k] : 0;
+            int k = 8 * (FIRST_BYTE + i) + b;
+            float w = k >= K && k < N ? wt[k] : 0;
             for (int j = 0; j < (1 << b); ++j)
                 costs[i][j + (1 << b)] = costs[i][j] + w;
         }
@@ -156,7 +156,7 @@ static inline float parity_distance(const row_t* a, const row_t* b, const costs_
 {
     float d = 0;
     for (int i = 0; i < PARITY_BYTES; ++i) {
- int k = FIRST_BYTE + i;
+        int k = FIRST_BYTE + i;
         uint64_t bits = a->w[k / 8] ^ b->w[k / 8];
         d += costs[i][(bits >> (8 * (k % 8))) & 255];
     }
@@ -176,12 +176,12 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
     // has the same effect as swapping those bits in every row.
     memcpy(g, g_gen, sizeof g);
     for (int c = 0; c < K; ++c) {
- int piv = -1;
+        int piv = -1;
         for (int col = c; col < N && piv < 0; ++col) {
             for (int r = c; r < K; ++r) if (getb(&g[r], perm[col])) { piv = r; break; }
             if (piv >= 0 && col != c) {
                 // Bring that column to position c (the next most reliable independent one).
-         int t = perm[c]; perm[c] = perm[col]; perm[col] = t;
+                int t = perm[c]; perm[c] = perm[col]; perm[col] = t;
             }
         }
         if (piv < 0) return 0;
@@ -191,7 +191,7 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
         const row_t basis = g[c];
         const int word = perm[c] / 64, bit = perm[c] % 64;
         uint8_t rows[K + 1];
- int count = 0;
+        int count = 0;
         for (int r = 0; r < K; ++r) {
             rows[count] = (uint8_t)r;
             count += (int)((g[r].w[word] >> bit) & 1u);
@@ -202,7 +202,7 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
     // Flippable information positions: not AP-forced bits.
     int flip[K], nflip = 0;
     for (int j = K - 1; j >= 0; --j) {                       // least reliable first
- int orig = perm[j];
+        int orig = perm[j];
         if (ap_mask && orig < 77 && ap_mask[orig]) continue;
         flip[nflip++] = j;
     }
@@ -218,7 +218,7 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
     // The K independent columns are now the identity. Only the remaining
     // parity columns need to be gathered into reliability order for scoring.
     for (int j = 0; j < K; ++j) {
- row_t row = { 0 };
+        row_t row = { 0 };
         setb(&row, j);
         for (int k = K; k < N; ++k)
             row.w[k >> 6] |= (uint64_t)getb(&g[j], perm[k]) << (k & 63);
@@ -236,36 +236,36 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
     row_t bestc = c0;
     float best = distance(&c0, &hard, wt, FLT_MAX);
     for (int a = 0; a < nflip; ++a) {
- row_t c = c0;
+        row_t c = c0;
         xorr(&c, &g[flip[a]]);
- float d = distance(&c, &hard, wt, best);
+        float d = distance(&c, &hard, wt, best);
         if (d < best) { best = d; bestc = c; }
     }
     // Reuse the first flip across its entire row of the triangular search.
     costs_t costs;
     if (n2 >= 32) parity_costs(costs, wt);
     for (int a = 0; a + 1 < n2; ++a) {
- row_t first = c0;
+        row_t first = c0;
         xorr(&first, &g[flip[a]]);
         for (int b = a + 1; b < n2; ++b) {
-     row_t c = first;
+            row_t c = first;
             xorr(&c, &g[flip[b]]);
             if (n2 >= 32) {
-         float estimate = wt[flip[a]] + wt[flip[b]] + parity_distance(&c, &hard, costs);
+                float estimate = wt[flip[a]] + wt[flip[b]] + parity_distance(&c, &hard, costs);
                 // Regrouping nonnegative terms can round differently. Allow
                 // N rounding errors for each sum and rescore every close
                 // contender in the original order, including possible ties.
                 if (estimate > best * (1 + 2 * N * FLT_EPSILON) + N * FLT_MIN) continue;
             }
-     float d = distance(&c, &hard, wt, best);
+            float d = distance(&c, &hard, wt, best);
             if (d < best) { best = d; bestc = c; }
         }
     }
     int e = 0;
     for (int k = 0; k < N; ++k) {
- int b = getb(&bestc, k);
+        int b = getb(&bestc, k);
         cw_out[perm[k]] = (uint8_t)b;
- int orig = perm[k];
+        int orig = perm[k];
         if (ap_mask && orig < 77 && ap_mask[orig]) continue;
         if (b != getb(&hard, k)) ++e;
     }
@@ -293,8 +293,8 @@ int qs_osd_track(const float* llr, const uint8_t* mask, int ft4, ftx_message_t* 
 {
     uint8_t cw[N];
     if (!qs_osd174(llr, mask, 40, cw, NULL, NULL)) {
- int errors;
- float soft[N] = { 0 };
+        int errors;
+        float soft[N] = { 0 };
         bp_decode_soft(llr, 5, cw, &errors, soft);
         for (int i = 0; i < 77; ++i) if (mask[i]) soft[i] = 100.0f * llr[i];
         if (!qs_osd174(soft, mask, 40, cw, NULL, NULL)) return 0;

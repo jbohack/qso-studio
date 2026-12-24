@@ -65,10 +65,10 @@ static void init_sync_tones(void)
         for (int m = 0; m < 4; ++m) {
             for (int s = 0; s < 4; ++s) {
                 for (int j = 0; j < NSS; ++j) {
-             double a = 2 * M_PI * kCostas4[m][s] * j / NSS;
-             double b = 2 * M_PI * (f - (NF - 1) / 2) * 0.5 / FS2 * (s * NSS + j);
-             float ar = (float)cos(a), ai = (float)sin(a);
-             float br = (float)cos(b), bi = (float)sin(b);
+                    double a = 2 * M_PI * kCostas4[m][s] * j / NSS;
+                    double b = 2 * M_PI * (f - (NF - 1) / 2) * 0.5 / FS2 * (s * NSS + j);
+                    float ar = (float)cos(a), ai = (float)sin(a);
+                    float br = (float)cos(b), bi = (float)sin(b);
                     sync_tone[f][m][s][j] = ar * br - ai * bi;
                     sync_tone[f][m][s][NSS + j] = ar * bi + ai * br;
                 }
@@ -95,8 +95,8 @@ static qs_ft4demod_t* make(const qs_ft4demod_t* parent, int nfft)
     // Pass band: flat from -0.5 to 3.5 tone spacings, raised-cosine edges half a spacing wide.
     const double df = 12000.0 / NFFT1;
     for (int i = -WIN_BEFORE; i <= WIN_AFTER; ++i) {
- double f = i * df / BAUD;   // in tone spacings from tone 0
- double w;
+        double f = i * df / BAUD;   // in tone spacings from tone 0
+        double w;
         if (f < -1.0 || f > 4.0) w = 0;
         else if (f < -0.5) w = 0.5 * (1 - cos(M_PI * (f + 1.0) / 0.5));
         else if (f <= 3.5) w = 1;
@@ -105,7 +105,7 @@ static qs_ft4demod_t* make(const qs_ft4demod_t* parent, int nfft)
     }
     for (int t = 0; t < 4; ++t)
         for (int j = 0; j < NSS; ++j) {
-     double a = 2 * M_PI * t * j / NSS;
+            double a = 2 * M_PI * t * j / NSS;
             d->tone_ref[t][j] = d->tone[t][j].r = (float)cos(a);
             d->tone_ref[t][NSS + j] = d->tone[t][j].i = (float)sin(a);
         }
@@ -176,11 +176,11 @@ static float sync4d(const qs_ft4demod_t* d, int i0, int f)
 {
     float sync = 0;
     for (int m = 0; m < 4; ++m) {
- int start = i0 + kSyncAt[m] * NSS;
+        int start = i0 + kSyncAt[m] * NSS;
         if (start < 0 || start + 4 * NSS > NFFT2) continue;
- float br = 0, bi = 0;
+        float br = 0, bi = 0;
         for (int s = 0; s < 4; ++s) {
-     float zr, zi;
+            float zr, zi;
             const float* tone = f < 0 ? d->tone_ref[kCostas4[m][s]] : sync_tone[f][m][s];
             sym_corr(d, start + s * NSS, tone, &zr, &zi);
             if (f < 0) sync += sqrtf(zr * zr + zi * zi);
@@ -221,7 +221,7 @@ static void sync4_joint(const qs_ft4demod_t* d, int i0, float sync[NJ])
             const kiss_fft_cpx* tone = d->tone[kCostas4[m][s]];
             const kiss_fft_cpx* x = d->cd + start + s * NSS;
             for (int h = 0; h < PARTS; ++h) {
-         float zr = 0, zi = 0;
+                float zr = 0, zi = 0;
                 for (int j = h * PART; j < (h + 1) * PART; ++j) {
                     zr += x[j].r * tone[j].r + x[j].i * tone[j].i;
                     zi += x[j].i * tone[j].r - x[j].r * tone[j].i;
@@ -231,10 +231,10 @@ static void sync4_joint(const qs_ft4demod_t* d, int i0, float sync[NJ])
         }
     }
     for (int f = 0; f < NJ; ++f) {
- float total = 0;
+        float total = 0;
         for (int m = 0; m < 4; ++m) {
             if (!used[m]) continue;
-     float br = 0, bi = 0;
+            float br = 0, bi = 0;
             for (int s = 0; s < 4; ++s)
                 for (int h = 0; h < PARTS; ++h) {
                     const kiss_fft_cpx z = part[m][s][h], w = joint_twist[f][s][h];
@@ -254,22 +254,22 @@ enum { COARSE_BEFORE = 166, COARSE_AFTER = 100, COARSE_COUNT = (COARSE_BEFORE + 
 static void sync4_coarse(const qs_ft4demod_t* d, int first, float scores[COARSE_COUNT])
 {
     for (int m = 0; m < 4; ++m) {
- int a = first + kSyncAt[m] * NSS;
- int lo = a < 0 ? (-a + 1) / 2 : 0;
- int hi = (NFFT2 - 4 * NSS - a) / 2;
+        int a = first + kSyncAt[m] * NSS;
+        int lo = a < 0 ? (-a + 1) / 2 : 0;
+        int hi = (NFFT2 - 4 * NSS - a) / 2;
         if (a > NFFT2 - 4 * NSS || lo >= COARSE_COUNT || lo > hi) continue;
         if (hi >= COARSE_COUNT) hi = COARSE_COUNT - 1;
         for (int s = 0; s < 4; ++s) {
-     int t = kCostas4[m][s], i = a + 2 * lo + s * NSS;
+            int t = kCostas4[m][s], i = a + 2 * lo + s * NSS;
             const kiss_fft_cpx u = d->tone[t][1], v = d->tone[t][2];
-     float zr, zi;
+            float zr, zi;
             sym_corr(d, i, d->tone_ref[t], &zr, &zi);
             scores[lo] += sqrtf(zr * zr + zi * zi);
             for (int k = lo + 1; k <= hi; ++k, i += 2) {
-         float dr = d->cd[i + NSS + 1].r - d->cd[i + 1].r;
-         float di = d->cd[i + NSS + 1].i - d->cd[i + 1].i;
-         float re = zr + d->cd[i + NSS].r - d->cd[i].r + dr * u.r + di * u.i;
-         float im = zi + d->cd[i + NSS].i - d->cd[i].i + di * u.r - dr * u.i;
+                float dr = d->cd[i + NSS + 1].r - d->cd[i + 1].r;
+                float di = d->cd[i + NSS + 1].i - d->cd[i + 1].i;
+                float re = zr + d->cd[i + NSS].r - d->cd[i].r + dr * u.r + di * u.i;
+                float im = zi + d->cd[i + NSS].i - d->cd[i].i + di * u.r - dr * u.i;
                 zr = re * v.r - im * v.i;
                 zi = re * v.i + im * v.r;
                 scores[k] += sqrtf(zr * zr + zi * zi);
@@ -326,7 +326,7 @@ static int try_ldpc(const float* const metrics[], int count, int iters, const ui
     float llr[BP_LANES][FTX_LDPC_N];
     const float* forced[BP_LANES];
     for (int k = 0; k < count; ++k) {
- float apmag = 0;
+        float apmag = 0;
         for (int i = 0; i < FTX_LDPC_N; ++i) apmag = fmaxf(apmag, fabsf(metrics[k][i]));
         apmag *= 1.01f;
         memcpy(llr[k], metrics[k], sizeof llr[k]);
@@ -372,7 +372,7 @@ static int prepare(qs_ft4demod_t* d, double f0, double t0, int joint)
         if (scores[k] > smax) { smax = scores[k]; ibest = first + 2 * k; }
     }
     for (int i = ibest - 1; i <= ibest + 1; i += 2) {
- float s = sync4d(d, i, -1);
+        float s = sync4d(d, i, -1);
         if (s > smax) { smax = s; ibest = i; }
     }
     int kbest = (NF - 1) / 2;
@@ -380,7 +380,7 @@ static int prepare(qs_ft4demod_t* d, double f0, double t0, int joint)
     if (!joint) {
         // FT2 and the FT4 fallback hold the coarse start fixed during the frequency search.
         for (int k = 0; k < NF; ++k) {
-     float score = sync4d(d, ibest, k);
+            float score = sync4d(d, ibest, k);
             if (score > smax) { smax = score; kbest = k; }
         }
     } else {
@@ -389,7 +389,7 @@ static int prepare(qs_ft4demod_t* d, double f0, double t0, int joint)
         // Coarsely (1 Hz, 2 samples), then around the best point finely (0.5 Hz, 1 sample).
         const int i1 = ibest;
         for (int i = i1 - JOINT_SPAN; i <= i1 + JOINT_SPAN; i += 2) {
-     float sync[NJ];
+            float sync[NJ];
             sync4_joint(d, i, sync);
             for (int f = 0; f < NJ; ++f)
                 if (sync[f] > smax) { smax = sync[f]; kbest = 2 * f; ibest = i; }
@@ -400,7 +400,7 @@ static int prepare(qs_ft4demod_t* d, double f0, double t0, int joint)
         for (int i = i2c - 2; i <= i2c + 2; ++i) {
             for (int k = k2c - 1; k <= k2c + 1; ++k) {
                 if (k < 0 || k >= NF) continue;
-         float s = sync4d(d, i, k);
+                float s = sync4d(d, i, k);
                 if (s > smax) { smax = s; kbest = k; ibest = i; }
             }
         }
@@ -411,7 +411,7 @@ static int prepare(qs_ft4demod_t* d, double f0, double t0, int joint)
     smax = -1;
     int i2 = ibest;
     for (int i = ibest - 6; i <= ibest + 6; ++i) {
- float s = sync4d(d, i, (NF - 1) / 2);
+        float s = sync4d(d, i, (NF - 1) / 2);
         if (s > smax) { smax = s; i2 = i; }
     }
     ibest = i2;
@@ -435,15 +435,15 @@ static int measure(qs_ft4demod_t* d, double f1, int ibest, int check)
     int nsync = 0, available = 0;
     for (int m = 0; m < 4; ++m)
         for (int s = 0; s < 4; ++s) {
-     int k = kSyncAt[m] + s, best = 0;
+            int k = kSyncAt[m] + s, best = 0;
             const int start = ibest + k * NSS;
             symbol_spectrum(d, start, valid_samples, cs[k]);
             const int middle = start + NSS / 2;
             if (d->nfft != NFFT1 && (middle < 0 || middle >= valid_samples)) continue;
             ++available;
-     float pb = -1;
+            float pb = -1;
             for (int t = 0; t < 4; ++t) {
-         float p = cs[k][t].r * cs[k][t].r + cs[k][t].i * cs[k][t].i;
+                float p = cs[k][t].r * cs[k][t].r + cs[k][t].i * cs[k][t].i;
                 if (p > pb) { pb = p; best = t; }
             }
             if (best == kCostas4[m][s]) nsync++;
@@ -459,12 +459,12 @@ static int measure(qs_ft4demod_t* d, double f1, int ibest, int check)
     double re[256], im[256];
     memset(bm, 0, sizeof bm);
     for (int seq = 0; seq < 3; ++seq) {
- int nsym = 1 << seq;
+        int nsym = 1 << seq;
         for (int ks = 0; ks + nsym <= NN; ks += nsym) {
             // Build the coherent sums one symbol at a time. Patterns with
             // the same prefix share its sum. Expand backward in place.
             re[0] = im[0] = 0;
-     int count = 1;
+            int count = 1;
             for (int s = 0; s < nsym; ++s) {
                 for (int i = count - 1; i >= 0; --i) {
                     const double r = re[i], q = im[i];
@@ -540,17 +540,17 @@ int qs_ft4demod_try_osd(qs_ft4demod_t* d, int order2, const uint8_t* ap_bits, co
                     ftx_message_t* msg, int* hard_errors, float* dmin)
 {
     for (int j = 0; j < 2; ++j) {
- float llr[FTX_LDPC_N];
+        float llr[FTX_LDPC_N];
         memcpy(llr, d->bmet[j == 0 ? 0 : 2], sizeof llr);
         if (ap_bits && ap_mask) {
-     float apmag = 0;
+            float apmag = 0;
             for (int i = 0; i < FTX_LDPC_N; ++i) apmag = fmaxf(apmag, fabsf(llr[i]));
             apmag *= 1.01f;
             for (int i = 0; i < 77; ++i) if (ap_mask[i]) llr[i] = (ap_bits[i] ^ xor_bit(i)) ? apmag : -apmag;
         }
         uint8_t cw[FTX_LDPC_N];
- int herr = 0;
- float dm = 0;
+        int herr = 0;
+        float dm = 0;
         if (!qs_osd174(llr, ap_bits ? ap_mask : NULL, order2, cw, &herr, &dm)) continue;
         uint8_t a91[FTX_LDPC_K_BYTES];
         memset(a91, 0, sizeof a91);
@@ -593,10 +593,10 @@ static int try_pilot_phase(const qs_ft4demod_t* d, int iters, int osd, ftx_messa
         const float step = (float)(2 * M_PI * 0.05 * shift / BAUD);
         const float block_r = cosf(step * SYNC_SPACING), block_i = sinf(step * SYNC_SPACING);
         const float symbol_r = cosf(step), symbol_i = sinf(step);
- float re = 0, im = 0;
- float r = 1, i = 0;
+        float re = 0, im = 0;
+        float r = 1, i = 0;
         for (int m = 0; m < 4; ++m) {
-     float sr = r, si = i;
+            float sr = r, si = i;
             for (int j = 0; j < 4; ++j) {
                 const kiss_fft_cpx z = pilots[4 * m + j];
                 re += z.r * sr + z.i * si;
@@ -628,7 +628,7 @@ static int try_pilot_phase(const qs_ft4demod_t* d, int iters, int osd, ftx_messa
     int bit = 0;
     for (int k = 0; k < NN; ++k) {
         if (k % SYNC_SPACING >= 4) {
-     float scores[4];
+            float scores[4];
             for (int t = 0; t < 4; ++t) {
                 const kiss_fft_cpx z = d->symbols[k][kGray4[t]];
                 scores[t] = z.r * r + z.i * i;
@@ -654,11 +654,11 @@ static int try_pilot_phase(const qs_ft4demod_t* d, int iters, int osd, ftx_messa
     int matches = 0;
     for (int k = 0; k < NN; ++k) {
         if (k % SYNC_SPACING < 4) continue;
- float peak = 0;
- int strongest = -1;
+        float peak = 0;
+        int strongest = -1;
         for (int t = 0; t < 4; ++t) {
             const kiss_fft_cpx z = d->symbols[k][t];
-     float power = z.r * z.r + z.i * z.i;
+            float power = z.r * z.r + z.i * z.i;
             if (power > peak) { peak = power; strongest = t; }
         }
         if (strongest == tones[k + 1]) ++matches; // skip the initial ramp symbol
@@ -695,12 +695,12 @@ int qs_ft4demod_try_coherent(const qs_ft4demod_t* d, int iters, int osd, ftx_mes
     }
 
     for (int radius = 3; radius <= 4; ++radius) {
- float llr[FTX_LDPC_N];
+        float llr[FTX_LDPC_N];
         for (int k = 0; k < FTX_LDPC_N / 2; ++k) {
             const int sym = 4 + k + 4 * (k / 29);
             const int a = sym - radius;
             const int b = sym + radius + 1;
-     float scores[4] = { 0 };
+            float scores[4] = { 0 };
             for (int q = 0; q < PHASES; ++q) {
                 const float* v = proj[q][sym];
                 const float other = peak[q][b] - peak[q][a] - (peak[q][sym + 1] - peak[q][sym]);
