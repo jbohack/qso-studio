@@ -87,6 +87,26 @@ impl Handler for Api {
         self.diagnostics.export()
     }
 
+    fn sstv_picture(&self, q: &HashMap<String, String>, png: &[u8]) -> ActionResult {
+        let mut me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if me.shutting_down {
+            return ActionResult::fail("QSO Studio is shutting down");
+        }
+        me.sstv_picture(q.get("mode").map(String::as_str), png)
+    }
+
+    fn sstv_image(&self, q: &HashMap<String, String>, local: bool) -> Option<(Vec<u8>, bool)> {
+        let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !local && !me.s.web_enabled {
+            return None;
+        }
+        let monitor = me.sstv_monitor.clone();
+        let private = me.s.privacy_mode;
+        drop(me);
+        // Reading a saved picture from disk doesn't hold the station lock.
+        (!private).then(|| crate::sstv::image(&monitor, q.get("name").map(String::as_str))).flatten()
+    }
+
     fn api(&self, name: &str, q: &HashMap<String, String>, local: bool) -> Option<Vec<u8>> {
         let devices = if local && name == "settings" { Devices::find(&self.inner) } else { Devices::default() };
         let me = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,6 +225,7 @@ impl Handler for Api {
             "goals" => me.web_goals(local),
             "scout" => me.web_scout(local),
             "wspr" => me.web_wspr(local),
+            "sstv" => me.web_sstv(local),
             "decodes" => me.web_decodes(),
             "externalDecodes" => me.web_external_decodes(),
             "roster" => me.web_roster(),
@@ -255,6 +276,9 @@ impl Handler for Api {
         if me.wspr_blocks(action, value) {
             return ActionResult::fail("Stop WSPR before changing station controls.");
         }
+        if me.sstv_blocks(action, value) {
+            return ActionResult::fail(me.sstv_block_reason());
+        }
         match action {
             "beaconStart" if local => return me.beacon_start(value),
             "beaconStop" if value.is_none() => {
@@ -268,6 +292,14 @@ impl Handler for Api {
                 me.wspr_stop();
                 return ActionResult::ok();
             }
+            "sstvStart" if local => return me.sstv_start(value),
+            "sstvStop" if value.is_none() => {
+                me.sstv_stop();
+                return ActionResult::ok();
+            }
+            "sstvDelete" if local => return me.sstv_delete(value),
+            "sstvReveal" if local => return me.sstv_reveal(value),
+            "sstvSend" if local => return me.sstv_send(value),
             "verifyFox" => return match me.verify_fox(value.and_then(|v| v.parse().ok())) {
                 Ok(()) => ActionResult::ok(),
                 Err(reason) => ActionResult::fail(reason),
@@ -363,7 +395,7 @@ fn beacon_action_allowed(action: &str, value: Option<&str>) -> bool {
 /// until explicitly reviewed for use from the network.
 fn remote_control(action: &str, value: Option<&str>) -> bool {
     match action {
-        "wsprStop" | "beaconStop" if value.is_none() => true,
+        "wsprStop" | "beaconStop" | "sstvStop" if value.is_none() => true,
         "goalActivate" | "goalPause" | "scoutStop" => true,
         "set" => matches!(value.and_then(|s| s.split_once('=')).map(|(key, _)| key),
             Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "maxCallsFT2" | "watchdogMinutes" | "rosterMinutes"
@@ -385,6 +417,10 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
     assert!(remote_control("set", Some("depth=2")));
     assert!(!remote_control("set", Some("decoderChoice=jtdx")));
     assert!(remote_control("refreshPSK", None));
+    assert!(remote_control("sstvStop", None));
+    for action in ["sstvStart", "sstvDelete", "sstvReveal", "sstvSend"] {
+        assert!(!remote_control(action, Some("20m")), "{action}");
+    }
     assert!(!remote_control("refreshPSK", Some("K1ABC")));
     for action in ["goalSave", "goalSaveList", "goalPin", "goalPreview", "goalDelete", "goalRestart", "goalPreference", "historySet", "historyClear"] {
         assert!(!remote_control(action, None), "{action}");
@@ -601,11 +637,13 @@ impl Inner {
             },
             "scout": self.scout.summary(files::simulate()),
             "wspr": self.wspr_state(now, local),
+            "sstv": self.sstv_state(),
             "pota": self.pota.state(&self.s, now, local),
             "versions": {
                 "goals": self.goal_version(), "awards": self.awards.revision(),
                 "paths": self.history.version(now, self.receive_epoch()),
                 "scout": self.scout.version,
+                "sstv": if !self.s.privacy_mode { self.sstv_versions() } else { 0 },
                 "wspr": if !self.s.privacy_mode { self.wspr_version.wrapping_add(self.wspr_history.version()).wrapping_add(self.wspr_reports.version()) } else { 0 },
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
                 "preview": self.preview_rows(now).iter().chain(self.early_rows(now)).map(|r| r.id).max().map(|id| id.to_string()).unwrap_or_default(),
@@ -625,7 +663,7 @@ impl Inner {
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
             "beacon": self.beacon_state(),
-            "startWhy": if self.can_start() { "".into() } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT".into() } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity".into() } else if self.wspr_locked() { "Stop WSPR before operating".into() } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial".into() }
+            "startWhy": if self.can_start() { "".into() } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT".into() } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity".into() } else if self.wspr_locked() { "Stop WSPR before operating".into() } else if self.sstv.is_some() { "Stop the SSTV monitor before operating".into() } else if self.sstv_sending() { "Stop sending the SSTV picture before operating".into() } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial".into() }
                 else if !self.radio_connected() { "Connect the radio to transmit".into() }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial".into() }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2".into() }
@@ -1032,6 +1070,9 @@ impl Inner {
         if self.wspr_blocks(action, value) {
             return ActionResult::fail("Stop WSPR before changing station controls.");
         }
+        if self.sstv_blocks(action, value) {
+            return ActionResult::fail(self.sstv_block_reason());
+        }
         if self.super_hound.is_some() && matches!(action, "start" | "callCQ" | "call" | "callStation"
             | "tune" | "autotune" | "connect" | "mode" | "band" | "txFreq" | "clearSpot" | "strategy"
             | "manual" | "importWSJTX" | "set") && !(action == "set" && value == Some("privacyMode=1"))
@@ -1322,7 +1363,7 @@ impl Inner {
             }
             "decoderChoice" => {
                 use crate::settings::DecoderChoice;
-                if busy || self.tx_queued() || self.tuner_busy() || self.scout.locked() || self.wspr_locked() || self.super_hound.is_some() {
+                if busy || self.tx_queued() || self.tuner_busy() || self.scout.locked() || self.rx_locked() || self.super_hound.is_some() {
                     return ActionResult::fail("Stop operation before switching decoders");
                 }
                 self.set_decoder_choice(match v {

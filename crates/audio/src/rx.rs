@@ -552,6 +552,12 @@ impl RxAudio {
         move |from, count| copy_period(&shared, from, count)
     }
 
+    /// `newest_time` for a worker thread.
+    pub fn newest_reader(&self) -> impl Fn() -> f64 + Send + 'static {
+        let shared = Arc::clone(&self.shared);
+        move || lock(&shared.data).ring.newest_time()
+    }
+
     /// UTC time of the newest sample, or 0 before any audio.
     pub fn newest_time(&self) -> f64 {
         lock(&self.shared.data).ring.newest_time()

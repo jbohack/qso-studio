@@ -26,6 +26,8 @@ mod qrz;
 pub mod settings;
 pub mod sound;
 mod sfrx;
+mod sstv;
+mod sstv_tx;
 mod superfox;
 mod superhound;
 mod fox_verify;

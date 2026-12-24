@@ -136,6 +136,26 @@ fn beacon_requires_fresh_simplex_readback_and_unkeys_if_the_dial_moves() {
 }
 
 #[test]
+fn an_image_key_is_supervised_like_a_beacon_and_bounded() {
+    let r = ready();
+    let dial = r.radio.dial_hz();
+    r.mock.clear_log();
+    let ticket = r.radio.plan_beacon_key(dial, Duration::from_millis(650)).unwrap();
+    // Asked for longer than any picture: held to the ceiling.
+    let key = r.radio.scheduled_image_key(dial, 10_000.0, ticket);
+    wait_for("image CAT preflight", 1.0, || r.mock.commands().iter().any(|c| c == "FA;"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(key());
+    assert!(r.mock.state().cat_tx);
+    let deadline = r.radio.key_deadline().unwrap();
+    let limit = deadline.saturating_duration_since(std::time::Instant::now()).as_secs_f64();
+    assert!(limit <= crate::MAX_IMAGE_SECONDS && limit > crate::MAX_IMAGE_SECONDS - 5.0, "{limit}");
+    // Without the station's heartbeat it unkeys, as a beacon does.
+    wait_for("image heartbeat watchdog", 3.5, || !r.mock.state().cat_tx && !r.radio.transmitting());
+    assert!(!r.radio.refresh_beacon_watchdog(dial));
+}
+
+#[test]
 fn cancelled_beacon_and_external_ptt_cannot_key() {
     let r = ready();
     let dial = r.radio.dial_hz();

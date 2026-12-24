@@ -243,7 +243,7 @@ impl Inner {
         if self.s.privacy_mode {
             return Err("Turn off Privacy mode before listening for WSPR.");
         }
-        if self.wspr_locked() || self.scout.locked() {
+        if self.rx_locked() || self.scout.locked() {
             return Err("Stop the other receiver session before starting WSPR.");
         }
         if !self.radio_connected() {

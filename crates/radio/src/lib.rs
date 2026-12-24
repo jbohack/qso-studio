@@ -24,7 +24,7 @@ mod wsjtx_watch;
 pub use link::{Link, SerialLink, TcpLink};
 pub use ports::{PortInfo, PortRole, UsbInfo};
 pub use radio::{
-    ChangeCallback, PttMethod, Radio, RadioOptions, RadioStatus, ReceiveReading, RigConfig, State, TextCallback, TxPeaks, DEFAULT_MAX_SECONDS,
+    ChangeCallback, PttMethod, Radio, RadioOptions, RadioStatus, ReceiveReading, RigConfig, State, TextCallback, TxPeaks, DEFAULT_MAX_SECONDS, MAX_IMAGE_SECONDS,
 };
 pub use rig::RigKind;
 pub use wsjtx_watch::{is_wsjtx, wsjtx_running};
