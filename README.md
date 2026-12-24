@@ -542,8 +542,8 @@ data USB: 1.842, 3.578, 7.078, 10.130, 14.078, 18.104, 21.078, 24.922, 28.078, 5
 - **Stations heard:** everyone heard in the last hour, how strong they are, and how well they
   said they hear you.
 - **While JS8 is on:** FT8 and FT4 are paused and their controls locked. **Stop JS8** returns the
-  radio to its previous dial. So do Privacy mode, the computer sleeping and a dial changed by
-  hand.
+  radio to its previous dial. Privacy mode and the computer sleeping do the same. A dial changed by
+  hand stops JS8 too, and stays where you put it.
 - Messages are kept in `js8/messages.txt` in the data folder. JS8 isn't reported to PSK Reporter.
 
 #### Sending a message
@@ -558,7 +558,8 @@ data USB: 1.842, 3.578, 7.078, 10.130, 14.078, 18.104, 21.078, 24.922, 28.078, 5
 A message of several frames is one transmission of up to 285 s, with the radio keyed throughout
 (JS8Call's *Hold PTT between frames*). It's supervised as an [SSTV picture](#sending-a-picture)
 is, with the same requirements. **Stop sending** and **Halt Tx** unkey at once, switch off
-everything automatic and leave JS8 listening. The offset is limited by **Highest Tx audio**.
+everything automatic and leave JS8 listening. The offset is limited by **Highest Tx audio** in
+Settings › Operating.
 
 **Log contact…** logs a contact as MFSK with submode JS8, the way ADIF and LoTW
 expect it.

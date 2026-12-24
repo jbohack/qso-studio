@@ -77,13 +77,14 @@ fn early_pass_decodes_strong_signals_and_nothing_the_final_decode_lacks() {
 }
 
 /// The same decoder serves every period. Its result must not depend on the audio it decoded
-/// before (the spectrum's first frame overlaps the previous call's audio unless cleared).
+/// before (the spectrum's first frame overlaps the previous call's audio unless cleared). Hashed
+/// calls are left out: the tests beside this one add to the calls heard.
 #[test]
 fn early_pass_never_reads_audio_from_an_earlier_period() {
     let fx = fixtures();
     let periods: Vec<Vec<f32>> = fx.iter().map(|(wav, _)| load_wav(wav)).collect();
     let rows = |r: Vec<Raw>| {
-        let mut v: Vec<_> = r.into_iter().map(|r| (r.text, r.freq, r.snr, (r.dt * 100.0).round() as i64)).collect();
+        let mut v: Vec<_> = r.iter().map(|r| (key(&r.text).join(" "), r.freq, r.snr, (r.dt * 100.0).round() as i64)).collect();
         v.sort();
         v
     };

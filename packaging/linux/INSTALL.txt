@@ -29,5 +29,6 @@ play through the sound system. The card's plughw:/hw: entries fail while the sou
 Clock: keep it synced (chrony or systemd-timesyncd); FT8 needs it within about a second.
 
 License: QSO Studio is free software under the GNU General Public License, version 3 or later
-(LICENSE.txt), with no warranty. ft8_lib (LICENSE-ft8_lib.txt) and Leaflet (LICENSE-leaflet.txt)
-keep their own licenses.
+(LICENSE.txt), with no warranty. ft8_lib (LICENSE-ft8_lib.txt), Leaflet (LICENSE-leaflet.txt)
+and TrustedQSL's configuration (LICENSE-tqsl.txt) keep their own licenses. The JS8 modem and its
+word list come from JS8Call (GPL-3.0).

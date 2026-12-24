@@ -76,9 +76,10 @@ impl Preset {
 /// A line of the message list: one received, or one sent.
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
-    /// The assembler's number for a message received; none for one sent.
-    received: Option<u64>,
+    /// For a message received, the listening session and the assembler's number; none for one sent.
+    received: Option<(u64, u64)>,
     id: u64,
+    dial: u64,
     utc: f64,
     speed: Speed,
     hz: f32,
@@ -105,13 +106,13 @@ impl Entry {
     }
 
     /// As it goes into the message file.
-    fn line(&self, dial: u64) -> String {
+    fn line(&self) -> String {
         let stamp = chrono::DateTime::from_timestamp(self.utc as i64, 0).unwrap_or_default().format("%Y-%m-%d %H:%M:%S");
         let snr = self.snr.map_or("Tx".into(), qso_js8::report);
         let from = if self.from.is_empty() { "?" } else { &self.from };
         let to = if self.to.is_empty() { String::new() } else { format!("{} ", self.to) };
         let cut = if self.state == State::Cut { " …" } else { "" };
-        format!("{stamp}  {:.6} MHz  {snr}  {}  {from}: {to}{}{cut}\n", (dial as f64 + f64::from(self.hz)) / 1e6, self.speed.name(), self.text)
+        format!("{stamp}  {:.6} MHz  {snr}  {}  {from}: {to}{}{cut}\n", (self.dial as f64 + f64::from(self.hz)) / 1e6, self.speed.name(), self.text)
     }
 }
 
@@ -160,6 +161,10 @@ pub(crate) struct Monitor {
     stations: HashMap<String, Station>,
     /// Signals lately: when, their lowest tone and width in Hz.
     signals: Vec<(f64, f64, f64)>,
+    /// Counts the times listening began: each numbers its messages from 1 again.
+    session: u64,
+    /// When a contact with each station was last logged.
+    logged: HashMap<String, f64>,
     /// Finished messages the station hasn't looked at yet.
     finished: Vec<Message>,
     /// A message to us is still arriving.
@@ -181,6 +186,8 @@ impl Monitor {
             next: 0,
             stations: HashMap::new(),
             signals: Vec::new(),
+            session: 0,
+            logged: HashMap::new(),
             finished: Vec::new(),
             arriving: false,
             sent: Vec::new(),
@@ -197,6 +204,7 @@ impl Monitor {
             self.signals.clear();
         }
         self.dial = dial;
+        self.session += 1;
         self.finished.clear();
         self.arriving = false;
         self.error = None;
@@ -207,6 +215,7 @@ impl Monitor {
     fn end(&mut self) {
         for e in self.entries.iter_mut().filter(|e| e.state == State::Receiving) {
             e.state = State::Cut;
+            self.lines.push(e.line());
         }
         self.finished.clear();
         self.arriving = false;
@@ -229,13 +238,13 @@ impl Monitor {
         let to_me = !m.to.is_empty() && Calls::same(&m.to, me);
         let utc = m.start as f64;
         let entry = Entry {
-            received: Some(m.id), id: 0, utc, speed: m.speed, hz: m.hz, snr: Some(m.snr), from: m.from.clone(), to: m.to.clone(),
+            received: Some((self.session, m.id)), id: 0, dial: self.dial, utc, speed: m.speed, hz: m.hz, snr: Some(m.snr), from: m.from.clone(), to: m.to.clone(),
             text: wording(m), state: m.state, lost: m.lost,
             kind: if m.heartbeat || m.command == Some(qso_js8::Command::HEARTBEAT_SNR) { "heartbeat" } else if !m.cq.is_empty() { "cq" } else { "message" },
             doubtful: m.suspect || m.checked == Some(false), to_me,
         };
         if m.state != State::Receiving {
-            self.lines.push(entry.line(self.dial));
+            self.lines.push(entry.line());
         }
         match self.entries.iter_mut().find(|e| e.received == entry.received) {
             Some(old) => *old = Entry { id: old.id, ..entry },
@@ -267,12 +276,12 @@ impl Monitor {
     /// Records a transmission, whole or cut short.
     pub(crate) fn sent(&mut self, waiting: &Waiting, me: &str, utc: f64, whole: bool) {
         let entry = Entry {
-            received: None, id: 0, utc, speed: waiting.speed, hz: waiting.hz as f32, snr: None, from: me.into(), to: String::new(),
+            received: None, id: 0, dial: self.dial, utc, speed: waiting.speed, hz: waiting.hz as f32, snr: None, from: me.into(), to: String::new(),
             text: waiting.text.strip_prefix(&format!("{me}: ")).unwrap_or(&waiting.text).into(),
             state: if whole { State::Complete } else { State::Cut }, lost: 0, kind: if waiting.beacon { "heartbeat" } else { "message" },
             doubtful: false, to_me: false,
         };
-        self.lines.push(entry.line(self.dial));
+        self.lines.push(entry.line());
         self.push(entry);
         self.changed();
     }
@@ -310,10 +319,40 @@ impl Monitor {
         self.signals.iter().any(|(_, low, w)| *low < hz + width + 5.0 && low + w > hz - 5.0)
     }
 
-    /// When contact with `call` began: its first message to us or ours to it within the hour.
+    /// Ours to `call`, on this dial.
+    fn sent_to(&self, call: &str) -> impl Iterator<Item = &Entry> + use<'_> {
+        let call = call.to_string();
+        self.entries.iter().filter(move |e| e.received.is_none() && e.dial == self.dial && e.text.split(' ').next().is_some_and(|to| Calls::same(to, &call)))
+    }
+
+    /// When contact with `call` began: its first message to us or ours to it within the hour, on
+    /// this dial and since the last contact logged with it. Heartbeats and reports to them don't
+    /// begin one.
     pub(crate) fn contact_start(&self, call: &str, now: f64) -> Option<f64> {
-        let ours = |e: &Entry| e.received.is_none() && e.text.split(' ').next().is_some_and(|to| Calls::same(to, call));
-        self.entries.iter().filter(|e| now - e.utc < 3600.0 && (ours(e) || (e.to_me && Calls::same(&e.from, call)))).map(|e| e.utc).reduce(f64::min)
+        let since = self.logged.iter().filter(|(c, _)| Calls::same(c, call)).map(|(_, at)| *at).fold(now - 3600.0, f64::max);
+        let theirs = self.entries.iter().filter(|e| e.dial == self.dial && e.to_me && Calls::same(&e.from, call));
+        theirs.chain(self.sent_to(call)).filter(|e| e.utc > since && e.kind != "heartbeat").map(|e| e.utc).reduce(f64::min)
+    }
+
+    /// The offset last sent on: to `call`, or else to anyone.
+    pub(crate) fn sent_hz(&self, call: &str) -> Option<f32> {
+        self.sent_to(call).next().or_else(|| self.entries.iter().find(|e| e.received.is_none() && e.dial == self.dial)).map(|e| e.hz)
+    }
+
+    pub(crate) fn logged(&mut self, call: &str, now: f64) {
+        self.logged.retain(|_, at| now - *at < 3600.0);
+        self.logged.insert(call.to_string(), now);
+    }
+}
+
+/// Takes in a whole message as if it had just been decoded.
+#[cfg(test)]
+pub(crate) fn hear(monitor: &Mutex<Monitor>, me: &str, from: &str, text: &str, speed: Speed, start: i64) {
+    let mut assembler = Assembler::default();
+    for (i, frame) in qso_js8::frames(qso_js8::Sender { call: from, grid: "EN61" }, "", text, speed).into_iter().enumerate() {
+        let decode = qso_js8::Decode { frame, hz: 1500.0, snr: -7, dt: 0.0, quality: 0.9 };
+        let messages = assembler.add(speed, start + (i * speed.period()) as i64, &decode);
+        deliver(&assembler, &messages, monitor, me);
     }
 }
 
@@ -426,7 +465,7 @@ impl Inner {
         if self.s.privacy_mode {
             return Err("Turn off Privacy mode before using JS8.");
         }
-        if self.wspr_locked() || self.beacon.is_some() || self.scout.locked() || self.sstv.is_some() || self.sstv_sending() {
+        if self.wspr_locked() || self.beacon.is_some() || self.scout.locked() || self.sstv_active() {
             return Err("Stop WSPR, SSTV or Band Scout before using JS8.");
         }
         if !self.radio_connected() {
@@ -463,12 +502,13 @@ impl Inner {
             session.off_dial = None;
             // Automatic sending was switched on for the other frequency.
             session.auto.off();
-            session.phase = if self.radio.dial_hz() == preset.hz || self.radio.scout_set_dial(generation, preset.hz) {
+            session.phase = if self.radio.scout_set_dial(generation, preset.hz) || self.radio.dial_hz() == preset.hz {
                 Phase::Moving
             } else {
                 Phase::TuneByHand
             };
             lock(&self.js8_monitor).end();
+            write_lines(&self.js8_monitor);
             self.js8_version = self.js8_version.wrapping_add(1);
             self.log(format!("JS8: moving to {}.", preset.label()));
             return ActionResult::ok();
@@ -485,7 +525,8 @@ impl Inner {
             self.radio.end_receive_only();
             return ActionResult::fail("Wait for the radio to report its dial, then try again.");
         }
-        let phase = if read.hz == preset.hz || self.radio.scout_set_dial(read.generation, preset.hz) {
+        // Set even if the dial reads right: that also selects data USB.
+        let phase = if self.radio.scout_set_dial(read.generation, preset.hz) || read.hz == preset.hz {
             Phase::Moving
         } else {
             Phase::TuneByHand
@@ -525,10 +566,7 @@ impl Inner {
         write_lines(&self.js8_monitor);
         self.js8_version = self.js8_version.wrapping_add(1);
         self.reset_listening();
-        let target = session.preset.hz;
-        if session.from_hz != target && self.radio_connected() && self.radio.dial_hz() == target {
-            self.radio.set_dial(session.from_hz);
-        }
+        self.return_dial(session.preset.hz, session.from_hz, session.phase == Phase::Moving);
         self.log(reason);
     }
 
@@ -767,6 +805,8 @@ impl Listener {
                 // The clock moved, or the audio stopped for a while: start again from now.
                 (track.slot, track.looked) = (Track::next_slot(speed, now), false);
                 track.seen.clear();
+                let cut = self.assembler.end(speed);
+                deliver(&self.assembler, &cut, monitor, me);
                 continue;
             }
             let on_air = (slot + speed.start(), slot + speed.start() + speed.duration());
@@ -793,18 +833,24 @@ impl Listener {
                 track.seen.clear();
             }
             track.looked = !track.looked;
-            if !messages.is_empty() {
-                let mut m = lock(monitor);
-                for message in &messages {
-                    // Our own signal, from another receiver or a monitor output.
-                    if message.from.is_empty() || !Calls::same(&message.from, me) {
-                        m.heard(message, me);
-                    }
-                }
-                m.arriving = self.assembler.open().iter().any(|o| Calls::same(&o.to, me));
-            }
+            deliver(&self.assembler, &messages, monitor, me);
         }
     }
+}
+
+/// Hands messages that changed to the station.
+fn deliver(assembler: &Assembler, messages: &[Message], monitor: &Mutex<Monitor>, me: &str) {
+    if messages.is_empty() {
+        return;
+    }
+    let mut m = lock(monitor);
+    for message in messages {
+        // Our own signal, from another receiver or a monitor output.
+        if message.from.is_empty() || !Calls::same(&message.from, me) {
+            m.heard(message, me);
+        }
+    }
+    m.arriving = assembler.open().iter().any(|o| Calls::same(&o.to, me));
 }
 
 /// A dry run's band: made-up stations, over and over, in real time.
@@ -961,6 +1007,54 @@ pub(crate) mod tests {
         assert_eq!(Track::next_slot(Speed::Normal, 1500.6), 1515);
         assert_eq!(Track::next_slot(Speed::Turbo, 1501.0), 1506);
         assert_eq!(Track::next_slot(Speed::Slow, 1499.0), 1500);
+    }
+
+    /// Each time listening begins, messages are numbered from 1 again.
+    #[test]
+    fn a_new_session_keeps_the_earlier_messages() {
+        let monitor = Monitor::new(&std::env::temp_dir());
+        lock(&monitor).begin(7_078_000);
+        hear(&monitor, "K1ABC", "W9XYZ", "K1ABC SNR?", Speed::Fast, 1000);
+        lock(&monitor).end();
+        lock(&monitor).begin(7_078_000);
+        hear(&monitor, "K1ABC", "KD0TST", "K1ABC GRID?", Speed::Fast, 2000);
+        let m = lock(&monitor);
+        assert_eq!(m.entries.iter().map(|e| e.from.as_str()).collect::<Vec<_>>(), ["KD0TST", "W9XYZ"]);
+    }
+
+    #[test]
+    fn a_contact_starts_on_its_own_dial_after_the_last_one() {
+        let monitor = Monitor::new(&std::env::temp_dir());
+        lock(&monitor).begin(7_078_000);
+        hear(&monitor, "K1ABC", "W9XYZ", "K1ABC SNR?", Speed::Fast, 1000);
+        assert_eq!(lock(&monitor).contact_start("W9XYZ", 1100.0), Some(1000.0));
+        lock(&monitor).begin(14_078_000);
+        assert_eq!(lock(&monitor).contact_start("W9XYZ", 1100.0), None);
+        hear(&monitor, "K1ABC", "W9XYZ", "K1ABC HEARTBEAT SNR -09", Speed::Fast, 1200);
+        hear(&monitor, "K1ABC", "W9XYZ", "K1ABC HELLO", Speed::Fast, 1500);
+        assert_eq!(lock(&monitor).contact_start("W9XYZ", 1600.0), Some(1500.0));
+        lock(&monitor).logged("W9XYZ", 1600.0);
+        assert_eq!(lock(&monitor).contact_start("W9XYZ", 1700.0), None);
+    }
+
+    #[test]
+    fn a_message_cut_short_by_stopping_is_kept() {
+        let monitor = Monitor::new(&std::env::temp_dir());
+        lock(&monitor).begin(7_078_000);
+        let frames = qso_js8::frames(qso_js8::Sender { call: "W9XYZ", grid: "EN61" }, "", "K1ABC THE NET MEETS ON WEDNESDAY", Speed::Fast);
+        assert!(frames.len() > 1);
+        let mut assembler = Assembler::default();
+        let messages = assembler.add(Speed::Fast, 1000, &qso_js8::Decode { frame: frames[0], hz: 1500.0, snr: -7, dt: 0.0, quality: 0.9 });
+        deliver(&assembler, &messages, &monitor, "K1ABC");
+        assert!(lock(&monitor).lines.is_empty());
+        assert!(lock(&monitor).arriving());
+        lock(&monitor).end();
+        assert!(lock(&monitor).lines[0].ends_with(" …\n"));
+        // The clock set back ends it too.
+        let messages = assembler.end(Speed::Fast);
+        deliver(&assembler, &messages, &monitor, "K1ABC");
+        assert_eq!(messages[0].state, State::Cut);
+        assert!(!lock(&monitor).arriving());
     }
 
     #[test]

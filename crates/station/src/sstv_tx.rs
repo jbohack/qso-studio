@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 /// How long the radio may take to reach the dial, over CAT.
 const TUNE_LIMIT: Duration = Duration::from_secs(15);
-/// From the moment everything is ready to the picture's start: room for the PTT lead.
-const START_DELAY: f64 = 1.6;
+/// From the moment everything is ready to PTT.
+const KEY_DELAY: f64 = 1.0;
 
 /// A picture the page composed, waiting to be sent.
 pub(crate) struct Outgoing {
@@ -156,10 +156,10 @@ impl Inner {
             return ActionResult::fail("Couldn't prepare the picture's audio.");
         }
         // The monitor gives the radio back for the transmission and listens again after it.
-        let resume = self.sstv_release().map(|(_, from_hz)| from_hz);
-        if self.radio.dial_hz() != preset.dial() {
-            self.radio.set_dial(preset.dial());
-        }
+        let pending = self.sstv_resume.take().map(|r| r.from_hz);
+        let resume = self.sstv_release().map(|(_, from_hz)| from_hz).or(pending);
+        // Even if the dial reads right: this also selects data USB.
+        self.radio.set_dial(preset.dial());
         let now = qso_common::now();
         self.sstv_tx = Some(Sending {
             preset,
@@ -184,15 +184,14 @@ impl Inner {
     /// Stops a transmission at once (Stop, Halt Tx and every interlock).
     pub(crate) fn sstv_send_cancel(&mut self, reason: &str) {
         let Some(sending) = self.sstv_tx.take() else { return };
+        let moving = matches!(sending.stage, Stage::Preparing { .. });
         if let Stage::Armed(frame) = sending.stage {
             frame.cancel(&self.radio, &self.tx);
         }
         self.sstv_version = self.sstv_version.wrapping_add(1);
         // Interrupted: back to the dial before the monitor started, as stopping it would have.
         if let Some(from_hz) = sending.resume {
-            if self.radio_connected() && self.radio.dial_hz() == sending.preset.dial() && from_hz != sending.preset.dial() {
-                self.radio.set_dial(from_hz);
-            }
+            self.return_dial(sending.preset.dial(), from_hz, moving);
         }
         self.log(reason);
     }
@@ -290,10 +289,10 @@ impl Sending {
                 let hardware = Hardware {
                     generation: reading.generation,
                     radio_lease: radio.tx_generation(),
-                    output_version: tx.version(),
+                    output_epoch: tx.epoch(),
                     sample_rate: self.sample_rate,
                 };
-                let play_at = now + START_DELAY;
+                let play_at = now + beacon::lead(tx, delay) + KEY_DELAY;
                 let frame = beacon::arm(Kind::Long, radio, tx, self.clock, &self.heartbeat, &hardware, dial, play_at, delay, samples)?;
                 self.stage = Stage::Armed(frame);
                 self.hardware = Some(hardware);
@@ -323,7 +322,7 @@ pub(crate) fn supervise(
     if radio.busy_on_its_own() || radio.tuner_tuning() {
         return Err("The radio started transmitting by itself, or its tuner started.");
     }
-    if !simulate() && (!tx.is_open() || tx.version() != hardware.output_version) {
+    if !simulate() && (!tx.is_open() || tx.epoch() != hardware.output_epoch) {
         return Err("The transmit audio output changed or stopped.");
     }
     match frame.state.load(Ordering::Acquire) {

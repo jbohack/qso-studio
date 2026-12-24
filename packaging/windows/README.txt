@@ -26,5 +26,6 @@ WSJT-X: if it's installed, QSO Studio uses its decoder (jt9) and reads its setti
 run both at once with the radio connected: only one program can own the radio's port.
 
 License: QSO Studio is free software under the GNU General Public License, version 3 or later
-(LICENSE.txt), with no warranty. ft8_lib (LICENSE-ft8_lib.txt) and Leaflet (LICENSE-leaflet.txt)
-keep their own licenses.
+(LICENSE.txt), with no warranty. ft8_lib (LICENSE-ft8_lib.txt), Leaflet (LICENSE-leaflet.txt)
+and TrustedQSL's configuration (LICENSE-tqsl.txt) keep their own licenses. The JS8 modem and its
+word list come from JS8Call (GPL-3.0).

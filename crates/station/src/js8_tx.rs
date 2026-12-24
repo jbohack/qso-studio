@@ -42,12 +42,24 @@ const HEARTBEATS: (f64, f64) = (500.0, 1000.0);
 /// A station's heartbeat is answered at most this often, in seconds.
 const ANSWER_EVERY: f64 = 240.0;
 
+/// Which switch lets QSO Studio send a message by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Reply,
+    Report,
+    Heartbeat,
+}
+
 /// A message ready to go out.
 #[derive(Clone, Debug)]
 pub(crate) struct Waiting {
     frames: Vec<Frame>,
     /// Exactly as it's sent.
     pub(crate) text: String,
+    /// As it was asked for: sending this again gives the same frames.
+    given: String,
+    /// What sends it, if not the operator.
+    source: Option<Source>,
     pub(crate) speed: Speed,
     pub(crate) hz: f64,
     /// A heartbeat, or an answer to one.
@@ -56,11 +68,25 @@ pub(crate) struct Waiting {
 }
 
 impl Waiting {
-    fn new(sender: Sender, to: &str, text: &str, speed: Speed, hz: f64, now: f64) -> Option<Waiting> {
-        let frames = qso_js8::frames(sender, to, text, speed);
+    fn new(sender: Sender, to: &str, asked: &str, speed: Speed, hz: f64, now: f64) -> Option<Waiting> {
+        let frames = qso_js8::frames(sender, to, asked, speed);
         let text: String = frames.iter().map(|f| f.content().text()).collect();
         let words: Vec<&str> = text.split_whitespace().collect();
-        (!frames.is_empty()).then(|| Waiting { frames, text: words.join(" "), speed, hz, beacon: false, made: now })
+        let mut waiting = Waiting { frames, text: words.join(" "), given: qso_js8::clean(asked), source: None, speed, hz, beacon: false, made: now };
+        // The address was added to it.
+        if !to.is_empty() && !waiting.given.starts_with(to) && waiting.body(sender.call).starts_with(to) {
+            waiting.given = format!("{to} {}", waiting.given);
+        }
+        (!waiting.frames.is_empty()).then_some(waiting)
+    }
+
+    fn automatic(self, source: Source, made: f64) -> Waiting {
+        Waiting { beacon: source != Source::Reply, source: Some(source), made, ..self }
+    }
+
+    /// Without our own call sign, which every message carries anyway.
+    fn body(&self, me: &str) -> &str {
+        self.text.strip_prefix(me.trim().to_uppercase().as_str()).and_then(|t| t.strip_prefix(": ")).unwrap_or(&self.text)
     }
 
     fn seconds(&self) -> f64 {
@@ -118,6 +144,25 @@ impl Auto {
         self.waiting.clear();
     }
 
+    fn wants(&self, source: Source) -> bool {
+        match source {
+            Source::Reply => self.reply,
+            Source::Report => self.ack,
+            Source::Heartbeat => self.heartbeat > 0,
+        }
+    }
+
+    /// Remembers a message that went out, for AGN?. An AGN? of ours isn't worth repeating, and
+    /// two stations would send it back and forth without end.
+    fn remember(&mut self, sent: &Waiting, me: &str) {
+        let mut words = sent.body(me).split(' ');
+        if let (Some(to), Some(next)) = (words.next(), words.next()) {
+            if Calls::is_callsign(to) && next != "AGN?" {
+                self.last.insert(to.to_string(), sent.given.clone());
+            }
+        }
+    }
+
     pub(crate) fn json(&self) -> Value {
         json!({
             "reply": self.reply, "ack": self.ack, "heartbeat": self.heartbeat, "info": self.info, "status": self.status,
@@ -157,8 +202,6 @@ enum Stage {
 
 pub(crate) struct Sending {
     waiting: Waiting,
-    /// Decided by QSO Studio, not typed.
-    automatic: bool,
     audio: Option<Receiver<Samples>>,
     samples: Option<Samples>,
     sample_rate: f64,
@@ -280,8 +323,13 @@ impl Inner {
         }
     }
 
+    /// The highest offset at a speed.
+    fn js8_top(&self, speed: Speed) -> f64 {
+        f64::from(self.s.tx_max_hz).min(3900.0) - speed.bandwidth()
+    }
+
     fn js8_offset_issue(&self, speed: Speed, hz: f64) -> Option<String> {
-        let top = f64::from(self.s.tx_max_hz).min(3900.0) - speed.bandwidth();
+        let top = self.js8_top(speed);
         (!(300.0..=top).contains(&hz)).then(|| format!("Choose an offset from 300 to {top:.0} Hz (Highest Tx audio is {} Hz).", self.s.tx_max_hz))
     }
 
@@ -313,7 +361,7 @@ impl Inner {
         if let Some(session) = self.js8.as_mut() {
             session.auto.touched = Instant::now();
         }
-        match self.js8_begin(message, false) {
+        match self.js8_begin(message) {
             Ok(()) => ActionResult::ok(),
             Err(reason) => ActionResult::fail(reason),
         }
@@ -327,29 +375,45 @@ impl Inner {
         if !matches!(request.heartbeat, 0 | 10 | 15 | 30 | 60) {
             return ActionResult::fail("Choose how often to send a heartbeat.");
         }
-        let speed = match self.js8_checked(&request.preset, &request.speed, request.hz) {
-            Ok(speed) => speed,
+        let was = self.js8.as_ref().map_or((false, false, 0), |s| (s.auto.reply, s.auto.ack, s.auto.heartbeat));
+        let now = (request.reply, request.ack, request.heartbeat);
+        let adds = (now.0 && !was.0) || (now.1 && !was.1) || (now.2 > 0 && now.2 != was.2);
+        // Switching something off always works, whatever else is on the page.
+        let checked = match self.js8_checked(&request.preset, &request.speed, request.hz) {
+            Ok(speed) => Some((request.hz, speed)),
+            Err(_) if !on || (!adds && now != was) => None,
             Err(reason) => return ActionResult::fail(reason),
         };
         // Being in the middle of a transmission is no obstacle.
-        if let Some(reason) = self.js8_send_issue().filter(|_| on && self.js8_sending().is_none()) {
+        if let Some(reason) = self.js8_send_issue().filter(|_| adds && self.js8_sending().is_none()) {
             return ActionResult::fail(reason);
         }
         let short = |text: &str| qso_js8::clean(text).trim().chars().take(80).collect::<String>().trim().to_string();
         let Some(session) = self.js8.as_mut() else { return ActionResult::fail("Start listening first.") };
         let auto = &mut session.auto;
-        let was = (auto.reply, auto.ack, auto.heartbeat);
         if request.heartbeat > 0 && request.heartbeat != auto.heartbeat {
             auto.next_heartbeat = qso_common::now();
         }
         (auto.reply, auto.ack, auto.heartbeat) = (request.reply, request.ack, request.heartbeat);
         (auto.info, auto.status) = (short(&request.info), short(&request.status));
-        (auto.hz, auto.speed, auto.touched) = (request.hz, speed, Instant::now());
-        if !on {
-            auto.waiting.clear();
+        auto.touched = Instant::now();
+        if let Some((hz, speed)) = checked {
+            (auto.hz, auto.speed) = (hz, speed);
+        }
+        // What was only going out because of a switch now off doesn't. On the air, it finishes.
+        let mut waiting = std::mem::take(&mut auto.waiting);
+        waiting.retain(|w| w.source.is_none_or(|s| auto.wants(s)));
+        auto.waiting = waiting;
+        let unwanted = session.tx.as_ref().is_some_and(|tx| {
+            // Gone out whole counts too, if no tick has seen it yet: it's still to be recorded.
+            let out = matches!(&tx.stage, Stage::Armed(frame) if matches!(frame.state.load(Ordering::Acquire), KEYED | beacon::RELEASING | beacon::FINISHED));
+            !out && tx.waiting.source.is_some_and(|s| !session.auto.wants(s))
+        });
+        if unwanted {
+            self.js8_cancel("JS8: an automatic message waiting to go out was dropped.");
         }
         self.js8_version = self.js8_version.wrapping_add(1);
-        if was != (request.reply, request.ack, request.heartbeat) {
+        if was != now {
             let mut what = Vec::new();
             if request.reply {
                 what.push("answers to questions".to_string());
@@ -365,7 +429,7 @@ impl Inner {
         ActionResult::ok()
     }
 
-    fn js8_begin(&mut self, waiting: Waiting, automatic: bool) -> Result<(), String> {
+    fn js8_begin(&mut self, waiting: Waiting) -> Result<(), String> {
         let Some(session) = self.js8.as_ref() else { return Err("Start listening first.".into()) };
         let dial = session.preset.hz;
         if self.fx4cr_profile() && !qso_radio::rig::fx4cr::supports_tx(dial) {
@@ -393,7 +457,6 @@ impl Inner {
         let session = self.js8.as_mut().expect("checked above");
         session.tx = Some(Sending {
             waiting,
-            automatic,
             audio: Some(audio),
             samples: None,
             sample_rate,
@@ -500,7 +563,7 @@ impl Inner {
         let hardware = Hardware {
             generation: reading.generation,
             radio_lease: self.radio.tx_generation(),
-            output_version: self.tx.version(),
+            output_epoch: self.tx.epoch(),
             sample_rate: sending.sample_rate,
         };
         match beacon::arm(Kind::Long, &self.radio, &self.tx, sending.clock, &sending.heartbeat, &hardware, dial, play_at, delay, samples) {
@@ -519,11 +582,7 @@ impl Inner {
         let Some(session) = self.js8.as_mut() else { return };
         let Some(sending) = session.tx.take() else { return };
         let Stage::Armed(frame) = &sending.stage else { return };
-        // Remembered for AGN?, without our own call sign, which every message carries anyway.
-        let body = sending.waiting.text.strip_prefix(&format!("{me}: ")).unwrap_or(&sending.waiting.text);
-        if let Some((to, _)) = body.split_once(' ').filter(|(to, _)| Calls::is_callsign(to)) {
-            session.auto.last.insert(to.to_string(), body.to_string());
-        }
+        session.auto.remember(&sending.waiting, &me);
         lock(&self.js8_monitor).sent(&sending.waiting, &me, frame.play_at, true);
         self.js8_version = self.js8_version.wrapping_add(1);
     }
@@ -533,6 +592,7 @@ impl Inner {
         let me = self.s.my_call.trim().to_uppercase();
         let grid = grid4(self.s.operating_grid());
         let sender = Sender { call: &me, grid: &grid };
+        let highest = Speed::ALL.map(|speed| (speed, self.js8_top(speed)));
         let Some(session) = self.js8.as_mut() else { return };
         let auto = &mut session.auto;
         let mut m = lock(&self.js8_monitor);
@@ -550,9 +610,16 @@ impl Inner {
             return;
         }
         for message in &finished {
+            // When it ended: one that finished before a long transmission is too old to answer.
+            let made = (message.last + message.speed.period() as i64) as f64;
+            if now - made >= STALE {
+                continue;
+            }
             if let Some(text) = auto.answer(message, &me, &grid, &m.stations()) {
                 // At the speed it was asked at, which the other station is sure to hear.
-                auto.waiting.extend(Waiting::new(sender, "", &text, message.speed, auto.hz, now));
+                // A faster one is wider: it may not fit as high as the offset chosen.
+                let top = highest.iter().find(|(speed, _)| *speed == message.speed).map_or(auto.hz, |(_, top)| *top);
+                auto.waiting.extend(Waiting::new(sender, "", &text, message.speed, auto.hz.min(top), now).map(|w| w.automatic(Source::Reply, made)));
             }
             let known = auto.answered.get(&message.from).is_some_and(|at| now - at < ANSWER_EVERY);
             if auto.ack && message.heartbeat && message.sound() && !known && Calls::is_callsign(&message.from) {
@@ -560,14 +627,14 @@ impl Inner {
                 let width = message.speed.bandwidth();
                 let hz = heartbeat_offset(|hz, w| m.occupied(hz, w), width, now);
                 let text = format!("{} HEARTBEAT SNR {}", message.from, qso_js8::report(message.snr));
-                auto.waiting.extend(Waiting::new(sender, "", &text, message.speed, hz, now).map(|w| Waiting { beacon: true, ..w }));
+                auto.waiting.extend(Waiting::new(sender, "", &text, message.speed, hz, now).map(|w| w.automatic(Source::Report, made)));
             }
         }
-        if auto.heartbeat > 0 && now >= auto.next_heartbeat && !auto.waiting.iter().any(|w| w.text.contains("@HB")) {
+        if auto.heartbeat > 0 && now >= auto.next_heartbeat && !auto.waiting.iter().any(|w| w.source == Some(Source::Heartbeat)) {
             auto.next_heartbeat = now + f64::from(auto.heartbeat) * 60.0;
             let hz = heartbeat_offset(|hz, w| m.occupied(hz, w), auto.speed.bandwidth(), now);
             let text = format!("HB {grid}");
-            auto.waiting.extend(Waiting::new(sender, "", text.trim(), auto.speed, hz, now).map(|w| Waiting { beacon: true, ..w }));
+            auto.waiting.extend(Waiting::new(sender, "", text.trim(), auto.speed, hz, now).map(|w| w.automatic(Source::Heartbeat, now)));
             self.js8_version = self.js8_version.wrapping_add(1);
         }
         auto.waiting.retain(|w| now - w.made < STALE && w.seconds() < LONGEST_SECONDS);
@@ -582,7 +649,7 @@ impl Inner {
         if let Some(waiting) = waiting {
             if let Some(reason) = self.js8_offset_issue(waiting.speed, waiting.hz) {
                 self.js8_failed(&reason);
-            } else if let Err(reason) = self.js8_begin(waiting, true) {
+            } else if let Err(reason) = self.js8_begin(waiting) {
                 self.js8_failed(&reason);
             }
         }
@@ -608,8 +675,13 @@ impl Inner {
             return ActionResult::fail("Enter each report as a number of dB, such as -12.");
         };
         let now = qso_common::now();
-        let start = lock(&self.js8_monitor).contact_start(&call, now).unwrap_or(now);
-        let hz = self.js8.as_ref().map_or(1500.0, |s| s.auto.hz);
+        let (start, hz) = {
+            let mut m = lock(&self.js8_monitor);
+            let found = (m.contact_start(&call, now).unwrap_or(now), m.sent_hz(&call));
+            m.logged(&call, now);
+            found
+        };
+        let hz = hz.map_or_else(|| self.js8.as_ref().map_or(1500.0, |s| s.auto.hz), f64::from);
         self.log_js8(QSORecord {
             call, grid, sent, rcvd, start, end: now, band: js8::band(dial), mode: Default::default(), dial_hz: dial,
             tx_freq: hz as i32, manual: true, answered_cq: false,
@@ -630,7 +702,7 @@ impl Inner {
         json!({
             "phase": phase, "text": sending.waiting.text, "speed": sending.waiting.speed.name(), "hz": sending.waiting.hz.round() as i64,
             "frames": sending.waiting.frames.len(), "period": sending.waiting.speed.period(), "starts": starts, "ends": ends,
-            "automatic": sending.automatic,
+            "automatic": sending.waiting.source.is_some(),
         })
     }
 }
@@ -648,6 +720,11 @@ impl Inner {
             sending.samples = Some(Arc::new(vec![0.1; (0.2 * sending.sample_rate) as usize]));
             sending.waiting.speed = Speed::Turbo;
         }
+    }
+
+    /// The transmission ended, and no tick has seen it yet.
+    pub(crate) fn js8_went_out(&self) -> bool {
+        self.js8_sending().is_some_and(|tx| matches!(&tx.stage, Stage::Armed(frame) if frame.state.load(Ordering::Acquire) == beacon::FINISHED))
     }
 
     pub(crate) fn js8_unattended(&mut self) {
@@ -714,6 +791,35 @@ mod tests {
         assert!(auto.answer(&doubtful, "K1ABC", "FN42", &heard).is_none());
         auto.off();
         assert!(answer(&auto, "K1ABC SNR?").is_none() && !auto.on());
+    }
+
+    /// The offset a contact is logged at: the last sent on, to them if there was one.
+    #[test]
+    fn the_offset_sent_on_is_remembered() {
+        let monitor = js8::Monitor::new(&std::env::temp_dir());
+        let send = |to: &str, hz: f64| lock(&monitor).sent(&Waiting::new(ME, to, "HELLO", Speed::Fast, hz, 0.0).unwrap(), "K1ABC", 0.0, true);
+        assert_eq!(lock(&monitor).sent_hz("W9XYZ"), None);
+        send("W9XYZ", 2000.0);
+        send("KD0TST", 900.0);
+        assert_eq!(lock(&monitor).sent_hz("W9XYZ"), Some(2000.0));
+        assert_eq!(lock(&monitor).sent_hz("N1TST"), Some(900.0), "the last one to anybody");
+    }
+
+    /// AGN? is answered with the message before it, the same frames again, and never with AGN?.
+    #[test]
+    fn the_last_message_is_repeated_as_it_was_sent() {
+        let sent = |to: &str, text: &str| Waiting::new(ME, to, text, Speed::Fast, 1500.0, 0.0).unwrap();
+        for (to, text) in [("W9XYZ", "MSG MEET ON 40M"), ("", "W9XYZ MSG MEET ON 40M"), ("W9XYZ", "w9xyz hello again"), ("W9XYZ", "SNR -07")] {
+            let mut auto = Auto { reply: true, ..Auto::default() };
+            let first = sent(to, text);
+            auto.remember(&first, "K1ABC");
+            auto.remember(&sent("W9XYZ", "AGN?"), "K1ABC");
+            let again = auto.answer(&from("W9XYZ", "K1ABC AGN?"), "K1ABC", "FN42", &[]).expect(text);
+            assert_eq!(sent("", &again).frames, first.frames, "{text}");
+        }
+        let mut auto = Auto { reply: true, ..Auto::default() };
+        auto.remember(&sent("W9XYZ", "AGN?"), "K1ABC");
+        assert!(auto.answer(&from("W9XYZ", "K1ABC AGN?"), "K1ABC", "FN42", &[]).is_none());
     }
 
     /// The transmission is one stretch of audio with each frame at its own period's start.

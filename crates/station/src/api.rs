@@ -598,8 +598,9 @@ impl Inner {
             self.last_tx_report.clone()
         };
         let mut split = vec![format!("{} CQ", self.run_qsos), format!("{} answered", self.hunt_qsos)];
-        if self.manual_qsos > 0 {
-            split.push(format!("{} manual", self.manual_qsos));
+        let manual = self.manual_qsos as usize + self.js8_qsos.len();
+        if manual > 0 {
+            split.push(format!("{manual} manual"));
         }
 
         let mut contact = json!({
@@ -671,7 +672,7 @@ impl Inner {
                 "externalDecodes": self.external_rx.as_ref().map_or(0, |rx| rx.version)
                     .wrapping_add(self.superfox_rx.as_ref().map_or(0, |rx| rx.version()))
                     .wrapping_add(self.sfrx.as_ref().map_or(0, |rx| rx.version)),
-                "log": format!("{}|{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0), self.goals.evidence_version()),
+                "log": format!("{}|{}|{}|{}", stats.total, self.session_qsos().count(), stats.entries.first().map(|e| e.date).unwrap_or(0.0), self.goals.evidence_version()),
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
                 "settings": if local { self.settings_version.wrapping_add(self.lotw.version()) } else { self.settings_version },
                 "psk": psk_version,
@@ -684,7 +685,7 @@ impl Inner {
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
             "beacon": self.beacon_state(),
-            "startWhy": if self.can_start() { "".into() } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT".into() } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity".into() } else if self.wspr_locked() { "Stop WSPR before operating".into() } else if self.sstv.is_some() { "Stop the SSTV monitor before operating".into() } else if self.js8.is_some() { "Stop JS8 before operating".into() } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial".into() }
+            "startWhy": if self.can_start() { "".into() } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT".into() } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity".into() } else if self.wspr_locked() { "Stop WSPR before operating".into() } else if self.sstv_active() { "Stop the SSTV monitor before operating".into() } else if self.js8.is_some() { "Stop JS8 before operating".into() } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial".into() }
                 else if !self.radio_connected() { "Connect the radio to transmit".into() }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial".into() }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2".into() }
@@ -710,7 +711,7 @@ impl Inner {
             "txFreq": self.s.tx_freq, "rxFreq": self.s.rx_freq,
             "meters": meters,
             "clockDT": clock,
-            "counts": {"today": stats.today, "session": self.qsos.len(), "lastHour": self.last_hour_qsos(),
+            "counts": {"today": stats.today, "session": self.session_qsos().count(), "lastHour": self.last_hour_qsos(),
                        "split": split.join(" · "), "total": stats.total, "countries": stats.entities},
             "notice": self.notice.clone().unwrap_or_default(),
             "swrAlert": self.swr_alert.as_ref().map(|a| json!({
@@ -893,10 +894,10 @@ impl Inner {
     fn session_info(&self) -> qso_data::SessionInfo {
         qso_data::SessionInfo {
             session_start: self.session_start,
-            qsos: self.qsos.iter().map(|q| (q.call.clone(), q.start)).collect(),
+            qsos: self.session_qsos().map(|q| (q.call.clone(), q.start)).collect(),
             run_qsos: self.run_qsos as usize,
             hunt_qsos: self.hunt_qsos as usize,
-            manual_qsos: self.manual_qsos as usize,
+            manual_qsos: self.manual_qsos as usize + self.js8_qsos.len(),
             last_hour_qsos: self.last_hour_qsos(),
             answers_sent: self.answers_sent as usize,
         }
