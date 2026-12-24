@@ -51,19 +51,18 @@ fn a_full_cache_drops_the_oldest_calls() {
 }
 
 #[test]
-fn calls_are_kept_ten_minutes_in_either_mode() {
+fn calls_are_kept_ten_minutes_in_each_mode() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    for (n, mode, kept, dropped) in [(6000, FtxMode::Ft8, 39, 43), (6001, FtxMode::Ft4, 79, 83)] {
+    for (n, mode, kept) in [(6000, FtxMode::Ft8, 40), (6001, FtxMode::Ft4, 80), (6002, FtxMode::Ft2, 160)] {
         let heard = call(n);
         let samples = report_from(&heard);
         let silence = vec![0.0; (mode.decode_at() * 12_000.0) as usize];
         let mut decoder = FtxDecoder::new(mode);
-        for slot in 1..=dropped {
+        for _ in 0..kept {
             decoder.decode(&silence, 1);
-            if slot == kept {
-                assert!(known(&heard, &samples), "{mode}: forgotten early");
-            }
         }
+        assert!(known(&heard, &samples), "{mode}: forgotten early");
+        decoder.decode(&silence, 1);
         assert!(!known(&heard, &samples), "{mode}: kept too long");
     }
 }

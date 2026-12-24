@@ -154,10 +154,10 @@ static void hash_age(int protocol)
     int nkeep = 0;
     for (int i = 0; i < HASH_SIZE; ++i) {
         if (g_hash[i].call[0] == '\0') continue;
-        const uint32_t age = g_hash[i].hash >> 24;
+        const uint32_t age = (g_hash[i].hash >> 24) + slot;
         if (age > max_age) continue;
         keep[nkeep] = g_hash[i];
-        keep[nkeep].hash = ((age + slot) << 24) | (g_hash[i].hash & 0x3FFFFFu);
+        keep[nkeep].hash = (age << 24) | (g_hash[i].hash & 0x3FFFFFu);
         nkeep++;
     }
     memset(g_hash, 0, sizeof g_hash);
