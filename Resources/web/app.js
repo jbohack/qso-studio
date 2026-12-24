@@ -6087,7 +6087,9 @@ function renderJs8() {
   if (a && !js8Pending) {
     $("js8Reply").checked = a.reply;
     $("js8Ack").checked = a.ack;
-    if (document.activeElement !== $("js8Heartbeat")) $("js8Heartbeat").value = String(a.heartbeat);
+    // Even while it has the focus: after Halt Tx, an old choice left here would go out with the next change.
+    const every = String(a.heartbeat);
+    if ($("js8Heartbeat").value !== every) $("js8Heartbeat").value = every;
   }
   for (const id of ["js8Reply", "js8Ack", "js8Heartbeat"]) $(id).disabled = !canChange || !session;
   setText($("js8AutoState"), on ? "On" : "Off");
