@@ -393,7 +393,7 @@ pub struct Inner {
     pub(crate) js8_version: u64,
     pub(crate) sstv_outgoing: Option<crate::sstv_tx::Outgoing>,
     pub(crate) sstv_picture_id: u64,
-    pub(crate) sstv_resume: Option<(&'static crate::sstv::Preset, u64, Instant)>,
+    pub(crate) sstv_resume: Option<crate::sstv::Resume>,
     pub(crate) external_rx: Option<crate::external_rx::ExternalRx>,
     diagnostics: Diagnostics,
     pub s: Settings,
@@ -5647,6 +5647,28 @@ mod tests {
         assert!(js8()["sending"].is_null() && api.inner.lock().unwrap().js8_waiting().is_empty());
         ready();
 
+        // Off just after an answer went out whole: it's still among the messages sent.
+        hear("W9XYZ", "K1ABC SNR?", Speed::Turbo, now());
+        tick();
+        assert_eq!(js8()["sending"]["automatic"], true);
+        api.inner.lock().unwrap().js8_send_shorten();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !api.inner.lock().unwrap().js8_went_out() {
+            assert!(Instant::now() < deadline, "{}", js8()["sending"]);
+            std::thread::sleep(Duration::from_millis(20));
+            // The radio is unkeyed 0.35 s after the audio, between two ticks.
+            if js8()["sending"]["ends"].as_f64().is_none_or(|ends| qso_common::now() < ends + 0.1) {
+                tick();
+            }
+        }
+        let mine = || js8()["messages"].as_array().unwrap().iter().filter(|m| m["mine"] == true && m["state"] == "complete").count();
+        let before = mine();
+        assert!(auto(1500, "Normal", false, false));
+        tick();
+        assert_eq!(mine(), before + 1);
+        ready();
+        assert!(auto(1500, "Normal", true, false));
+
         // Too old to answer.
         hear("W9XYZ", "K1ABC SNR?", Speed::Turbo, now() - 280);
         tick();
@@ -5668,7 +5690,7 @@ mod tests {
         let pend = |from: u64| {
             let mut station = api.inner.lock().unwrap();
             station.radio.set_dial(preset.dial());
-            station.sstv_resume = Some((preset, from, Instant::now() + Duration::from_secs(10)));
+            station.sstv_resume = Some(crate::sstv::Resume { preset, sent_on: preset.dial(), from_hz: from, until: Instant::now() + Duration::from_secs(10) });
         };
         let dial = || api.inner.lock().unwrap().radio.dial_hz();
         pend(7_074_000);
@@ -5688,6 +5710,15 @@ mod tests {
             assert!(!station.sstv_active());
         }
         assert_eq!(dial(), 7_074_000);
+        // Another frequency chosen meanwhile: the dial is still where the picture was sent.
+        let forty = crate::sstv::Preset::find("40m").unwrap();
+        for from in [7_074_000, forty.dial()] {
+            pend(from);
+            assert!(api.perform("sstvStart", Some("40m"), true).ok);
+            assert_eq!(dial(), preset.dial());
+            assert!(api.perform("sstvStop", None, true).ok);
+            assert_eq!(dial(), from);
+        }
         // Another picture keeps the way back.
         pend(7_074_000);
         let mode = qso_sstv::Mode::Robot36;

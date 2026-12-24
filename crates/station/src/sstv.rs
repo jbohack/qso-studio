@@ -321,6 +321,18 @@ impl Session {
     }
 }
 
+/// Listening again after a picture was sent, once the radio reports its dial.
+#[derive(Clone, Copy)]
+pub(crate) struct Resume {
+    /// Where to listen: another one may be chosen meanwhile.
+    pub(crate) preset: &'static Preset,
+    /// The dial the picture was sent on, where the radio still is.
+    pub(crate) sent_on: u64,
+    /// The dial before listening started, to return to.
+    pub(crate) from_hz: u64,
+    pub(crate) until: Instant,
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop_worker();
@@ -387,8 +399,8 @@ impl Inner {
             return ActionResult::fail("Choose an SSTV frequency.");
         };
         // About to listen again after sending: on the new frequency instead.
-        if let Some((resume, _, _)) = self.sstv_resume.as_mut() {
-            *resume = preset;
+        if let Some(resume) = self.sstv_resume.as_mut() {
+            resume.preset = preset;
             self.sstv_version = self.sstv_version.wrapping_add(1);
             return ActionResult::ok();
         }
@@ -465,18 +477,18 @@ impl Inner {
 
     pub(crate) fn sstv_finish(&mut self, reason: &str) {
         let moving = self.sstv.as_ref().is_some_and(|s| s.phase == Phase::Moving);
-        let (preset, from_hz) = match self.sstv_resume.take() {
+        let (dial, from_hz) = match self.sstv_resume.take() {
             // Stopped before it listened again after sending.
-            Some((preset, from_hz, _)) => {
+            Some(resume) => {
                 self.sstv_version = self.sstv_version.wrapping_add(1);
-                (preset, from_hz)
+                (resume.sent_on, resume.from_hz)
             }
             None => match self.sstv_release() {
-                Some(released) => released,
+                Some((preset, from_hz)) => (preset.dial(), from_hz),
                 None => return,
             },
         };
-        self.return_dial(preset.dial(), from_hz, moving);
+        self.return_dial(dial, from_hz, moving);
         self.log(reason);
     }
 
@@ -503,12 +515,12 @@ impl Inner {
     /// Listening again after sending, returning in the end to the dial before either. The radio
     /// may need a moment after key-up to report its dial: tried again for a few seconds.
     pub(crate) fn sstv_resume(&mut self, preset: &'static Preset, from_hz: u64) {
-        self.sstv_resume = Some((preset, from_hz, Instant::now() + RESUME_LIMIT));
+        self.sstv_resume = Some(Resume { preset, sent_on: preset.dial(), from_hz, until: Instant::now() + RESUME_LIMIT });
         self.sstv_try_resume();
     }
 
     fn sstv_try_resume(&mut self) {
-        let Some((preset, from_hz, until)) = self.sstv_resume else { return };
+        let Some(Resume { preset, sent_on, from_hz, until }) = self.sstv_resume else { return };
         if self.sstv.is_some() || self.sstv_sending() {
             self.sstv_resume = None;
             return;
@@ -522,7 +534,7 @@ impl Inner {
             Some(session) if started.ok => session.from_hz = from_hz,
             _ => {
                 self.log(format!("SSTV monitor didn't resume after sending: {}", started.message));
-                self.return_dial(preset.dial(), from_hz, false);
+                self.return_dial(sent_on, from_hz, false);
             }
         }
     }
@@ -632,7 +644,7 @@ impl Inner {
     pub(crate) fn sstv_state(&self) -> Value {
         let sending = self.sstv_send_state();
         let Some(session) = self.sstv.as_ref() else {
-            if let Some((preset, _, _)) = self.sstv_resume {
+            if let Some(Resume { preset, .. }) = self.sstv_resume {
                 return json!({
                     "phase": "moving", "preset": preset.id, "label": preset.label(), "dialHz": preset.dial(),
                     "receiving": null, "sending": null,
@@ -669,7 +681,7 @@ impl Inner {
             "ready": reason.is_empty(), "reason": reason,
             "presets": PRESETS.iter().map(Preset::json).collect::<Vec<_>>(),
             "dialHz": self.radio.dial_hz(),
-            "session": self.sstv_resume.map(|(p, _, _)| json!({
+            "session": self.sstv_resume.map(|Resume { preset: p, .. }| json!({
                 "preset": p.id, "label": p.label(), "dialHz": p.dial(), "hz": p.hz, "sideband": p.sideband(),
                 "started": qso_common::now(), "phase": "moving", "heard": m.heard,
             })).or_else(|| self.sstv.as_ref().map(|s| json!({

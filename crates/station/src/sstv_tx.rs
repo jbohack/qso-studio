@@ -156,7 +156,7 @@ impl Inner {
             return ActionResult::fail("Couldn't prepare the picture's audio.");
         }
         // The monitor gives the radio back for the transmission and listens again after it.
-        let pending = self.sstv_resume.take().map(|(_, from_hz, _)| from_hz);
+        let pending = self.sstv_resume.take().map(|r| r.from_hz);
         let resume = self.sstv_release().map(|(_, from_hz)| from_hz).or(pending);
         // Even if the dial reads right: this also selects data USB.
         self.radio.set_dial(preset.dial());
