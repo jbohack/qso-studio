@@ -7,7 +7,8 @@ extern "C"
 #endif
 
 #include <ft8/decode.h>
-#include <fft/kiss_fftr.h>
+#include <fft/kiss_fft.h>
+#include <qs_fft.h>
 
 /// Configuration options for FT4/FT8 monitor
 typedef struct
@@ -37,7 +38,7 @@ typedef struct
     float max_mag;       ///< Maximum detected magnitude (debug stats)
 
     // KISS FFT housekeeping variables
-    kiss_fftr_cfg fft_cfg; ///< Kiss FFT housekeeping object
+    qs_fft_t* fft_cfg; ///< QSO Studio: the real FFT plan
     kiss_fft_scalar* timedata; ///< FFT input scratch (nfft samples)
     kiss_fft_cpx* freqdata;    ///< FFT output scratch (nfft / 2 + 1 bins)
 #ifdef WATERFALL_USE_PHASE

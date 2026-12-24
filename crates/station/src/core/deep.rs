@@ -125,6 +125,7 @@ pub(super) struct Request {
     my_call: String,
     dx_call: String,
     dx_freq: Option<i32>,
+    closing: bool,
     reply: SyncSender<Vec<Raw>>,
     passes: Option<SyncSender<(Instant, Vec<Raw>)>>,
 }
@@ -150,6 +151,7 @@ pub(super) fn start(
             my_call: job.me.clone(),
             dx_call: job.dx.clone(),
             dx_freq: job.dx_freq,
+            closing: job.closing(),
             reply,
             passes,
         })
@@ -187,6 +189,7 @@ pub(super) fn spawn(jobs: Sender<Job>) -> SyncSender<Request> {
                 }
                 last = Some(stamp);
                 decoder.set_ap(&request.my_call, &request.dx_call, request.dx_freq);
+                decoder.expect_closing(request.closing);
                 let rows = match &request.passes {
                     Some(passes) => decoder.decode_deep(&request.samples, passes),
                     None => decoder.decode(&request.samples, 3),
@@ -200,13 +203,27 @@ pub(super) fn spawn(jobs: Sender<Job>) -> SyncSender<Request> {
     tx
 }
 
+/// How long after a period's audio the native decoder may wait for Deep. A reply still starts on
+/// time, as with the slightly longer wait for jt9 ([Jt9Decoder::period_timeout]). Most computers
+/// finish far sooner: the limit is for those with few or slow cores.
+pub(super) fn native_budget(mode: FtxMode) -> Duration {
+    Duration::from_millis(if mode == FtxMode::Ft8 { 1000 } else { 650 })
+}
+
+/// The depth for the next native period. The wait for Deep is bounded, so only a Normal pass that
+/// overran it alone calls for less.
+pub(super) fn native_depth(requested: i32, running: bool, last_ms: i64, mode: FtxMode) -> i32 {
+    const OVERHEAD_MS: i64 = 50;
+    let limit = native_budget(mode).as_millis() as i64 + OVERHEAD_MS;
+    if running && last_ms > limit { requested.min(2) } else { requested }
+}
+
 pub(super) fn ready(pending: &Pending, mode: FtxMode, started: Instant) -> Option<Vec<Raw>> {
-    // Never extend the external decoder deadline or undo a live depth backoff.
+    // Never extend the external decoder's deadline or undo a live depth backoff.
     let Some(passes) = &pending.passes else {
         return pending.result.try_recv().ok();
     };
-    let budget = Duration::from_millis(if mode == FtxMode::Ft8 { 550 } else { 350 });
-    let cutoff = started + budget;
+    let cutoff = started + native_budget(mode);
     if let Some(left) = cutoff.checked_duration_since(Instant::now()) {
         if let Ok(all) = pending.result.recv_timeout(left) {
             return Some(all);
@@ -385,7 +402,7 @@ mod tests {
         assert!(ready(
             &pending,
             FtxMode::Ft4,
-            Instant::now() - Duration::from_secs(1)
+            Instant::now() - Duration::from_secs(2)
         )
         .is_none());
         drop(pending);
@@ -393,10 +410,22 @@ mod tests {
     }
 
     #[test]
-    fn partial_deep_uses_only_unaided_passes_completed_by_the_original_deadline() {
-        for (mode, ms) in [(FtxMode::Ft8, 550), (FtxMode::Ft4, 350)] {
-            let start = Instant::now() - Duration::from_secs(1);
-            let cutoff = start + Duration::from_millis(ms);
+    fn native_deep_backs_off_only_when_a_period_overran_its_wait() {
+        for (mode, ms) in [(FtxMode::Ft8, 1000), (FtxMode::Ft4, 650)] {
+            assert_eq!(native_budget(mode), Duration::from_millis(ms as u64));
+            assert!(native_budget(mode).as_secs_f64() < Jt9Decoder::period_timeout(mode));
+            assert_eq!(native_depth(3, true, ms + 5, mode), 3);
+            assert_eq!(native_depth(3, true, ms + 100, mode), 2);
+            assert_eq!(native_depth(3, false, ms + 100, mode), 3);
+            assert_eq!(native_depth(1, true, ms + 100, mode), 1);
+        }
+    }
+
+    #[test]
+    fn partial_deep_uses_only_unaided_passes_completed_by_the_deadline() {
+        for mode in [FtxMode::Ft8, FtxMode::Ft4] {
+            let start = Instant::now() - Duration::from_secs(2);
+            let cutoff = start + native_budget(mode);
             let (done, result) = mpsc::sync_channel(0);
             let (tx, passes) = mpsc::sync_channel(6);
             let pending = Pending {

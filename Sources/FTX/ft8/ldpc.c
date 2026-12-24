@@ -12,6 +12,7 @@
 #include "ldpc.h"
 #include "constants.h"
 #include "../qs_port.h"
+#include "../qs_simd.h"
 
 #include <stdio.h>
 #include <math.h>
@@ -130,18 +131,28 @@ static int ldpc_check(uint8_t codeword[])
 // Each bit has three edges. The parity matrix is identical for every
 // candidate, so build this map once for all decoder threads.
 static uint16_t check_edges[FTX_LDPC_M][7];
+// The same with every row seven long, so batched decoding needs no branches: a row of six gets
+// the spare edge or bit past the end, whose message is always 1 and whose value is always 0.
+static uint16_t even_edges[FTX_LDPC_M][7];
+static uint8_t even_bits[FTX_LDPC_M][7];
 static qs_once_t edges_once = QS_ONCE_INIT;
 
 static void init_check_edges(void)
 {
     for (int m = 0; m < FTX_LDPC_M; ++m)
     {
+        for (int i = 0; i < 7; ++i)
+        {
+            const uint8_t bit = kFTX_LDPC_Nm[m][i];
+            even_edges[m][i] = 3 * FTX_LDPC_N;
+            even_bits[m][i] = bit ? bit - 1 : FTX_LDPC_N;
+        }
         for (int i = 0; i < kFTX_LDPC_Num_rows[m]; ++i)
         {
             const int n = kFTX_LDPC_Nm[m][i] - 1;
             const uint8_t* checks = kFTX_LDPC_Mn[n];
             const int slot = checks[0] == m + 1 ? 0 : (checks[1] == m + 1 ? 1 : 2);
-            check_edges[m][i] = 3 * n + slot;
+            check_edges[m][i] = even_edges[m][i] = 3 * n + slot;
         }
     }
 }
@@ -151,18 +162,44 @@ void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok)
     bp_decode_soft(codeword, max_iters, plain, ok, NULL);
 }
 
+// fast_tanh(-x / 2) and -2 fast_atanh(x), one codeword per lane, with the factors folded into the
+// coefficients. The first passes 1 near the input where fast_tanh cuts off, so limiting the
+// result does the same.
+static inline qs_v4 v4_tanh_half(qs_v4 x)
+{
+    const qs_v4 x2 = v4_mul(x, x);
+    const qs_v4 a = v4_mul(x, v4_add(v4_set1(-472.5f), v4_mul(x2, v4_add(v4_set1(-13.125f), v4_mul(x2, v4_set1(-0.03125f))))));
+    const qs_v4 b = v4_add(v4_set1(945.0f), v4_mul(x2, v4_add(v4_set1(105.0f), v4_mul(x2, v4_set1(0.9375f)))));
+    return v4_clamp1(v4_ratio(a, b));
+}
+
+static inline qs_v4 v4_message(qs_v4 x)
+{
+    const qs_v4 x2 = v4_mul(x, x);
+    const qs_v4 a = v4_mul(x, v4_add(v4_set1(-1890.0f), v4_mul(x2, v4_add(v4_set1(1470.0f), v4_mul(x2, v4_set1(-128.0f))))));
+    const qs_v4 b = v4_add(v4_set1(945.0f), v4_mul(x2, v4_add(v4_set1(-1050.0f), v4_mul(x2, v4_set1(225.0f)))));
+    return v4_ratio(a, b);
+}
+
 // Blend early belief propagation estimates to rank the information bits for
 // OSD. Later iterations can be dominated by a small trapping set.
+// `state` holds the messages, the round and the early-stop counters, so decoding can start midway.
+enum { EDGES = (FTX_LDPC_N * 3 + 3) & ~3 };       // three per bit, padded to whole vectors
+typedef struct {
+    float check_to_bit[EDGES];
+    int iter, last_errors, stalled;
+} bp_state_t;
+
 static void bp_decode_impl(const float codeword[], int max_iters, uint8_t plain[], int* ok, float* reliability,
-                           bp_soft_prefix_t* prefixes, int count)
+                           bp_soft_prefix_t* prefixes, int count, bp_state_t* state)
 {
-    float check_to_bit[FTX_LDPC_N * 3] = { 0 };
+    float* check_to_bit = state->check_to_bit;
 
     int min_errors = FTX_LDPC_M;
-    int last_errors = FTX_LDPC_M, stalled = 0;
+    int last_errors = state->last_errors, stalled = state->stalled;
     int saved = 0;
 
-    for (int iter = 0; iter < max_iters; ++iter)
+    for (int iter = state->iter; iter < max_iters; ++iter)
     {
         // Do a hard decision guess (all incoming messages are zero in iter 0).
         int plain_sum = 0;
@@ -216,7 +253,7 @@ static void bp_decode_impl(const float codeword[], int max_iters, uint8_t plain[
         // No next hard decision will consume the last round's messages.
         if (iter + 1 == max_iters) break;
 
-        float bit_to_check[FTX_LDPC_N * 3];
+        float bit_to_check[EDGES] = { 0 };
         if (iter == 0)
         {
             qs_once(&edges_once, init_check_edges);
@@ -241,12 +278,12 @@ static void bp_decode_impl(const float codeword[], int max_iters, uint8_t plain[
                 const float a = incoming[0];
                 const float b = incoming[1];
                 const float c = incoming[2];
-                outgoing[0] = -(l + b + c) * 0.5f;
-                outgoing[1] = -(l + a + c) * 0.5f;
-                outgoing[2] = -(l + a + b) * 0.5f;
+                outgoing[0] = l + b + c;
+                outgoing[1] = l + a + c;
+                outgoing[2] = l + a + b;
             }
-            for (int e = 0; e < 3 * FTX_LDPC_N; ++e)
-                bit_to_check[e] = fast_tanh(bit_to_check[e]);
+            for (int e = 0; e < EDGES; e += 4)
+                v4_store(bit_to_check + e, v4_tanh_half(v4_load(bit_to_check + e)));
         }
 
         for (int m = 0; m < FTX_LDPC_M; ++m)
@@ -279,8 +316,8 @@ static void bp_decode_impl(const float codeword[], int max_iters, uint8_t plain[
             }
         }
         // Keep the nonlinear arithmetic contiguous for vectorization.
-        for (int e = 0; e < 3 * FTX_LDPC_N; ++e)
-            check_to_bit[e] = -2.0f * fast_atanh(check_to_bit[e]);
+        for (int e = 0; e < EDGES; e += 4)
+            v4_store(check_to_bit + e, v4_message(v4_load(check_to_bit + e)));
     }
 
     // On convergence or a stall, all later prefixes would stop here too.
@@ -293,7 +330,8 @@ static void bp_decode_impl(const float codeword[], int max_iters, uint8_t plain[
 
 void bp_decode_soft(const float codeword[], int max_iters, uint8_t plain[], int* ok, float* reliability)
 {
-    bp_decode_impl(codeword, max_iters, plain, ok, reliability, NULL, 0);
+    bp_state_t state = { { 0 }, 0, FTX_LDPC_M, 0 };
+    bp_decode_impl(codeword, max_iters, plain, ok, reliability, NULL, 0, &state);
 }
 
 void bp_decode_soft_prefixes(const float codeword[], bp_soft_prefix_t* prefixes, int count)
@@ -302,7 +340,145 @@ void bp_decode_soft_prefixes(const float codeword[], bp_soft_prefix_t* prefixes,
     uint8_t plain[FTX_LDPC_N];
     float reliability[FTX_LDPC_N] = { 0 };
     int errors;
-    bp_decode_impl(codeword, prefixes[count - 1].rounds, plain, &errors, reliability, prefixes, count);
+    bp_state_t state = { { 0 }, 0, FTX_LDPC_M, 0 };
+    bp_decode_impl(codeword, prefixes[count - 1].rounds, plain, &errors, reliability, prefixes, count, &state);
+}
+
+// Most candidates are noise, and fail with every soft-bit metric in turn. Decoding the metrics
+// side by side needs no shuffling: each edge's message is a vector with one lane per codeword.
+int bp_decode_batch(const float* const codewords[], int count, int max_iters, bp_accept_fn accept, void* context)
+{
+    qs_v4 llr[FTX_LDPC_N], check_to_bit[FTX_LDPC_N * 3 + 1], bit_to_check[FTX_LDPC_N * 3 + 1];
+    uint8_t bits[FTX_LDPC_N + 1];                   // hard decisions, one bit per lane
+    uint8_t plain[BP_LANES][FTX_LDPC_N];
+    int last_errors[BP_LANES], stalled[BP_LANES] = { 0 };
+    bool done[BP_LANES], converged[BP_LANES] = { false };
+    int next = 0;                                  // the first lane not yet judged
+
+    if (count > BP_LANES) count = BP_LANES;
+    if (count <= 0) return -1;
+    qs_once(&edges_once, init_check_edges);
+    for (int k = 0; k < BP_LANES; ++k)
+    {
+        done[k] = k >= count;
+        last_errors[k] = FTX_LDPC_M;
+    }
+    for (int n = 0; n < FTX_LDPC_N; ++n)
+    {
+        float lane[BP_LANES];
+        for (int k = 0; k < BP_LANES; ++k) lane[k] = codewords[k < count ? k : 0][n];
+        llr[n] = v4_load(lane);
+    }
+    for (int e = 0; e < FTX_LDPC_N * 3; ++e) check_to_bit[e] = v4_set1(0);
+    bit_to_check[FTX_LDPC_N * 3] = v4_set1(1.0f);
+    bits[FTX_LDPC_N] = 0;
+
+    for (int iter = 0; iter < max_iters; ++iter)
+    {
+        int any = 0;
+        for (int n = 0; n < FTX_LDPC_N; ++n)
+        {
+            const qs_v4* in = &check_to_bit[3 * n];
+            bits[n] = (uint8_t)v4_positive(v4_add(v4_add(llr[n], in[0]), v4_add(in[1], in[2])));
+            any |= bits[n];
+        }
+        // One byte per lane counts its failed checks, at most 83.
+        uint32_t failed = 0;
+        for (int m = 0; m < FTX_LDPC_M; ++m)
+        {
+            const uint8_t* row = even_bits[m];
+            const uint32_t x = bits[row[0]] ^ bits[row[1]] ^ bits[row[2]] ^ bits[row[3]]
+                             ^ bits[row[4]] ^ bits[row[5]] ^ bits[row[6]];
+            failed += (x & 1) | (x & 2) << 7 | (x & 4) << 14 | (x & 8) << 21;
+        }
+        int active = 0, errors_before[BP_LANES], stalled_before[BP_LANES];
+        for (int k = 0; k < count; ++k)
+        {
+            if (done[k]) continue;
+            errors_before[k] = last_errors[k];
+            stalled_before[k] = stalled[k];
+            const int errors = (int)(failed >> (8 * k) & 255);
+            if (!(any >> k & 1)) { done[k] = true; continue; }      // the prohibited all-zero word
+            // The same early stop as bp_decode.
+            if (iter > 0)
+            {
+                stalled[k] = errors < last_errors[k] ? 0 : stalled[k] + 1;
+                if (stalled[k] >= 5 && iter >= 10 && errors > 15) { done[k] = true; continue; }
+            }
+            last_errors[k] = errors;
+            if (errors == 0)
+            {
+                done[k] = converged[k] = true;
+                for (int n = 0; n < FTX_LDPC_N; ++n) plain[k][n] = bits[n] >> k & 1;
+            }
+            else ++active;
+        }
+        for (; next < count && done[next]; ++next)
+            if (converged[next] && accept(context, next, plain[next])) return next;
+        if (next == count) return -1;
+        if (iter + 1 == max_iters) break;
+        // Finish a lone survivor on its own: that costs half as much per round as four lanes.
+        if (iter > 0 && active == 1)
+        {
+            int k = next;
+            while (done[k]) ++k;
+            bp_state_t state = { .check_to_bit = { 0 }, .iter = iter, .last_errors = errors_before[k], .stalled = stalled_before[k] };
+            for (int e = 0; e < FTX_LDPC_N * 3; ++e)
+            {
+                float lane[BP_LANES];
+                v4_store(lane, check_to_bit[e]);
+                state.check_to_bit[e] = lane[k];
+            }
+            int errors;
+            bp_decode_impl(codewords[k], max_iters, plain[k], &errors, NULL, NULL, 0, &state);
+            done[k] = true;
+            converged[k] = errors == 0;
+            break;
+        }
+
+        if (iter == 0)
+        {
+            for (int n = 0; n < FTX_LDPC_N; ++n)
+            {
+                qs_v4* out = &bit_to_check[3 * n];
+                out[0] = out[1] = out[2] = v4_tanh_half(llr[n]);
+            }
+        }
+        else
+        {
+            for (int n = 0; n < FTX_LDPC_N; ++n)
+            {
+                const qs_v4* in = &check_to_bit[3 * n];
+                qs_v4* out = &bit_to_check[3 * n];
+                const qs_v4 a = v4_add(llr[n], in[0]), bc = v4_add(in[1], in[2]);
+                out[0] = v4_tanh_half(v4_add(llr[n], bc));
+                out[1] = v4_tanh_half(v4_add(a, in[2]));
+                out[2] = v4_tanh_half(v4_add(a, in[1]));
+            }
+        }
+        for (int m = 0; m < FTX_LDPC_M; ++m)
+        {
+            // Each edge's message is the product of the other edges.
+            const uint16_t* edges = even_edges[m];
+            const qs_v4 a = bit_to_check[edges[0]], b = bit_to_check[edges[1]], c = bit_to_check[edges[2]];
+            const qs_v4 d = bit_to_check[edges[3]], e = bit_to_check[edges[4]], f = bit_to_check[edges[5]];
+            const qs_v4 g = bit_to_check[edges[6]];
+            const qs_v4 ab = v4_mul(a, b), cd = v4_mul(c, d), ef = v4_mul(e, f);
+            const qs_v4 abg = v4_mul(ab, g), cdef = v4_mul(cd, ef), efg = v4_mul(ef, g);
+            const qs_v4 abcdg = v4_mul(abg, cd), abefg = v4_mul(ab, efg), cdefg = v4_mul(cdef, g);
+            check_to_bit[edges[0]] = v4_message(v4_mul(b, cdefg));
+            check_to_bit[edges[1]] = v4_message(v4_mul(a, cdefg));
+            check_to_bit[edges[2]] = v4_message(v4_mul(d, abefg));
+            check_to_bit[edges[3]] = v4_message(v4_mul(c, abefg));
+            check_to_bit[edges[4]] = v4_message(v4_mul(f, abcdg));
+            check_to_bit[edges[5]] = v4_message(v4_mul(e, abcdg));
+            check_to_bit[edges[6]] = v4_message(v4_mul(ab, cdef));
+        }
+    }
+    // The rounds ran out for the remaining lanes. Judge any converged ones behind them.
+    for (; next < count; ++next)
+        if (converged[next] && accept(context, next, plain[next])) return next;
+    return -1;
 }
 
 // Ideas for approximating tanh/atanh:

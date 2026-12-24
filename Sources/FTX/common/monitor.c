@@ -57,7 +57,7 @@ static int monitor_init_scratch(monitor_t* me)
     me->last_frame = (float*)calloc(me->nfft, sizeof(me->last_frame[0]));
     me->timedata = (kiss_fft_scalar*)malloc(me->nfft * sizeof(me->timedata[0]));
     me->freqdata = (kiss_fft_cpx*)malloc((me->nfft / 2 + 1) * sizeof(me->freqdata[0]));
-    me->fft_cfg = kiss_fftr_alloc(me->nfft, 0, NULL, NULL);
+    me->fft_cfg = qs_rfft_new(me->nfft);
     return me->last_frame && me->timedata && me->freqdata && me->fft_cfg;
 }
 
@@ -134,7 +134,7 @@ void monitor_free(monitor_t* me)
 
 void monitor_free_worker(monitor_t* me)
 {
-    kiss_fftr_free(me->fft_cfg);
+    qs_fft_free(me->fft_cfg);
     free(me->last_frame);
     free(me->timedata);
     free(me->freqdata);
@@ -178,7 +178,7 @@ void monitor_process(monitor_t* me, const float* frame)
         {
             timedata[pos] = me->window[pos] * me->last_frame[pos];
         }
-        kiss_fftr(me->fft_cfg, timedata, freqdata);
+        qs_rfft(me->fft_cfg, timedata, freqdata);
 
         // Loop over possible frequency OSR offsets
         for (int freq_sub = 0; freq_sub < me->wf.freq_osr; ++freq_sub)

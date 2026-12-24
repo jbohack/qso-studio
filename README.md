@@ -746,7 +746,8 @@ search at Normal to leave time for a reply.
 - **QSO Studio's own decoder** (`Sources/FTX`, C) is [ft8_lib](https://github.com/kgoba/ft8_lib)
   extended to work the way WSJT-X does:
   - coherent demodulation over 1, 2 and 3 symbols (1, 2 and 4 for FT4);
-  - a-priori decoding;
+  - a-priori decoding. Once you've sent R-report or RR73, FT8 and FT4 also try exactly
+    RR73, RRR and 73 from the station you're working, within 20 Hz of its frequency;
   - multi-pass signal subtraction;
   - SNR referenced to 2500 Hz of noise.
 
@@ -807,17 +808,18 @@ search at Normal to leave time for a reply.
   These history-assisted results are **read-only**, even when ready before
   the reply deadline. They never seed another search. Gaps, retuning and
   contact changes clear the live track history. The separate callsign cache
-  still resolves hashes that `jt9` shows as `<...>`.
+  still resolves hashes that `jt9` shows as `<...>`. It keeps calls heard in the last
+  10 minutes of decoding, and drops the oldest above 3,072.
 
 **Preview and Deep results.** With Hybrid and `jt9` available, or in Native Deep, Band Activity
 can show the initial built-in results as a read-only **Preview**. Deep starts a
 second native search after the Normal pass. Results ready when `jt9` returns
 or times out join the final batch. In native-only Deep, the foreground waits
-up to 550 ms on FT8 or 350 ms on FT4 from the start of decoding, including the
-Normal pass. If the full search is still running at that deadline, unaided
+up to 1,000 ms on FT8 or 650 ms on FT4 from the start of decoding, including the
+Normal pass. Most computers finish well before that. If the full search is still running at that deadline, unaided
 messages from completed Deep passes can join the final batch. The remaining
-results are display-only. The station skips this wait when operating at
-reduced depth. A busy Deep worker skips a new request instead of building a queue.
+results are display-only. While operating, native Deep drops to Normal, without
+this wait, only after a period whose Normal pass alone overran it. A busy Deep worker skips a new request instead of building a queue.
 
 Only the final batch can be selected to call, advance a contact, trigger alerts
 or enter the log. If `jt9` fails, the built-in results become final. Late results

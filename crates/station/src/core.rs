@@ -366,6 +366,13 @@ struct DecodeJob {
     sfrx_generation: Option<u64>,
 }
 
+impl DecodeJob {
+    /// We sent R-report or RR73: the station we're working should now send RR73, RRR or 73.
+    fn closing(&self) -> bool {
+        matches!(self.ctx.progress, 3 | 4)
+    }
+}
+
 /// Seconds since an arbitrary start, never jumping (unlike the wall clock).
 fn uptime() -> f64 {
     static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -1945,7 +1952,7 @@ impl Inner {
         let depth = if m == FtxMode::Ft2 && self.running {
             self.s.depth.min(2)
         } else {
-            Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms)
+            self.operating_depth(m)
         };
         let target = self.engine.target().cloned();
         let ctx = Jt9Context {
@@ -1982,6 +1989,15 @@ impl Inner {
             if self.publish_period(period, &[], false) {
                 self.run_engine(slot, Vec::new(), false);
             }
+        }
+    }
+
+    /// The decoding depth, less after a period whose decode threatened the reply time.
+    fn operating_depth(&self, m: FtxMode) -> i32 {
+        let (requested, last_ms) = (self.s.depth, self.last_decode_ms);
+        match self.decoder_choice(m) {
+            DecoderChoice::Native => deep::native_depth(requested, self.running, last_ms, m),
+            _ => Jt9Decoder::period_depth(requested, self.running, last_ms),
         }
     }
 
@@ -2070,7 +2086,7 @@ impl Inner {
         let budget = (Jt9Decoder::period_timeout(m) * 1000.0) as i64;
         heard && slot >= self.early_resume && self.s.depth >= 2
             && self.last_decode_ms < budget
-            && Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms) == self.s.depth
+            && self.operating_depth(m) == self.s.depth
             && self.super_hound.is_none() && self.beacon.is_none() && !self.wspr_locked() && !self.scout_capturing()
             && !self.s.privacy_mode && !self.shutting_down
     }
@@ -4735,6 +4751,7 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
                 let mut native = |depth| {
                     let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
                     dec.set_ap(&job.me, &job.dx, job.dx_freq);
+                    dec.expect_closing(job.closing());
                     dec.decode(&job.samples, depth)
                 };
                 let mut history = Vec::new();
@@ -6072,10 +6089,18 @@ mod tests {
         // A final decode that reached the reply deadline, or that cut the operating depth.
         me.last_decode_ms = 1100;
         assert!(!me.early_allowed(slot, mode));
-        me.last_decode_ms = 700;
+        me.last_decode_ms = 1080;
         assert!(me.early_allowed(slot, mode));
         me.running = true;
         assert!(!me.early_allowed(slot, mode));
+        // Waiting for native Deep is bounded, so it doesn't count against the next period.
+        me.last_decode_ms = 1010;
+        assert!(me.early_allowed(slot, mode));
+        // A shared WSJT-X/JTDX decode still backs off sooner.
+        me.native_only = false;
+        me.s.decoder_choice = DecoderChoice::Hybrid;
+        assert!(!me.early_allowed(slot, mode));
+        me.s.decoder_choice = DecoderChoice::Native;
         me.running = false;
         me.last_decode_ms = 0;
         me.s.privacy_mode = true;

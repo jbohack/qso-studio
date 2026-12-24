@@ -40,6 +40,9 @@ void qs_decoder_clear_history(qs_decoder_t* d);
 /// Both calls are also looked up first when hashed calls are resolved (by every decoder), so a
 /// hash collision never turns a message to you into one to someone else.
 void qs_set_ap(qs_decoder_t* d, const char* mycall, const char* dxcall, float dx_freq);
+/// Whether the DX station's next message should end the contact: also try exactly "<my> <dx> RR73",
+/// "73" and "RRR" within a few Hz of `dx_freq`. Call after qs_set_ap, which turns it off.
+void qs_set_ap_closing(qs_decoder_t* d, int expected);
 
 /// Decodes one slot: `samples` are 12000 Hz mono audio starting at the slot boundary. Returns the
 /// number of messages written to `out` (strongest sync first, no duplicates). `depth` 1-3 trades

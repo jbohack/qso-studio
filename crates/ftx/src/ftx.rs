@@ -205,6 +205,15 @@ impl FtxDecoder {
         }
     }
 
+    /// Whether the station set by [Self::set_ap] should now send RR73, RRR or 73: FT8 and FT4 then
+    /// also try exactly those messages near its frequency, as WSJT-X does. Setting AP clears this.
+    pub fn expect_closing(&mut self, expected: bool) {
+        if let Decoder::Native(d) = &mut self.decoder {
+            // SAFETY: valid decoder reached through an exclusive reference.
+            unsafe { ffi::qs_set_ap_closing(d.ptr, expected.into()) }
+        }
+    }
+
     /// A second decoder for the same slot. Only the primary updates the shared call cache.
     pub fn supplemental(mode: FtxMode) -> Self {
         let mut decoder = Self::new(mode);
