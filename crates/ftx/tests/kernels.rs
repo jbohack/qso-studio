@@ -47,6 +47,24 @@ fn assert_close(got: &[Cpx], want: &[Cpx], what: &str) {
     assert!(relative < 2e-6, "{what}: {relative:e}");
 }
 
+// Ask Kiss FFT for the required bytes and lend it pointer-aligned storage for
+// the plan. Both reference implementations support this two-call interface.
+type KissAlloc = unsafe extern "C" fn(c_int, c_int, *mut c_void, *mut usize) -> *mut c_void;
+
+fn kiss_plan(alloc: KissAlloc, n: usize, inverse: c_int) -> Vec<usize> {
+    let n = c_int::try_from(n).unwrap();
+    let mut bytes = 0;
+    // SAFETY: a null buffer with a length pointer only queries the plan size.
+    unsafe { alloc(n, inverse, std::ptr::null_mut(), &mut bytes) };
+    assert!(bytes > 0);
+    let mut storage = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
+    let ptr = storage.as_mut_ptr().cast();
+    // SAFETY: the allocation covers the requested bytes and is aligned for the
+    // scalar C plan's pointers, ints and floats. The backing buffer never moves.
+    assert_eq!(unsafe { alloc(n, inverse, ptr, &mut bytes) }, ptr);
+    storage
+}
+
 #[test]
 fn ffts_match_kiss_fft() {
     let mut rng = Rng(3);
@@ -55,26 +73,28 @@ fn ffts_match_kiss_fft() {
         let x: Vec<_> = (0..n).map(|_| Cpx { r: rng.gauss(), i: rng.gauss() }).collect();
         for inverse in [0, 1] {
             let (mut got, mut want) = (x.clone(), vec![Cpx::default(); n]);
+            let mut kiss = kiss_plan(kiss_fft_alloc, n, inverse);
             // SAFETY: both plans are for n points, as long as the buffers. qs_fft works in place.
             unsafe {
-                let (plan, kiss) = (qs_fft_new(n as c_int, inverse), kiss_fft_alloc(n as c_int, inverse, std::ptr::null_mut(), std::ptr::null_mut()));
-                assert!(!plan.is_null() && !kiss.is_null());
+                let plan = qs_fft_new(n as c_int, inverse);
+                assert!(!plan.is_null());
                 qs_fft(plan, got.as_ptr(), got.as_mut_ptr());
-                kiss_fft(kiss, x.as_ptr(), want.as_mut_ptr());
-                qs_fft_free(plan); // the kiss plan stays: its allocator isn't exported
+                kiss_fft(kiss.as_mut_ptr().cast(), x.as_ptr(), want.as_mut_ptr());
+                qs_fft_free(plan);
             }
             assert_close(&got, &want, &format!("{n} points, inverse {inverse}"));
         }
     }
-    for n in [8, 24, 1152, 3840, 79_200, 192_000] {
+    for n in [8, 24, 288, 576, 1152, 1920, 3840, 39_600, 79_200, 192_000] {
         let x: Vec<f32> = (0..n).map(|_| rng.gauss()).collect();
         let (mut got, mut want) = (vec![Cpx::default(); n / 2 + 1], vec![Cpx::default(); n / 2 + 1]);
+        let mut kiss = kiss_plan(kiss_fftr_alloc, n, 0);
         // SAFETY: n real points in, n / 2 + 1 bins out for both.
         unsafe {
-            let (plan, kiss) = (qs_rfft_new(n as c_int), kiss_fftr_alloc(n as c_int, 0, std::ptr::null_mut(), std::ptr::null_mut()));
-            assert!(!plan.is_null() && !kiss.is_null());
+            let plan = qs_rfft_new(n as c_int);
+            assert!(!plan.is_null());
             qs_rfft(plan, x.as_ptr(), got.as_mut_ptr());
-            kiss_fftr(kiss, x.as_ptr(), want.as_mut_ptr());
+            kiss_fftr(kiss.as_mut_ptr().cast(), x.as_ptr(), want.as_mut_ptr());
             qs_fft_free(plan);
         }
         assert_close(&got, &want, &format!("{n} real points"));
