@@ -226,6 +226,8 @@ impl Handler for Api {
             "scout" => me.web_scout(local),
             "wspr" => me.web_wspr(local),
             "sstv" => me.web_sstv(local),
+            "js8" => me.web_js8(local),
+            "js8-preview" if local => me.js8_preview(q),
             "decodes" => me.web_decodes(),
             "externalDecodes" => me.web_external_decodes(),
             "roster" => me.web_roster(),
@@ -279,6 +281,9 @@ impl Handler for Api {
         if me.sstv_blocks(action, value) {
             return ActionResult::fail(me.sstv_block_reason());
         }
+        if me.js8_blocks(action, value) {
+            return ActionResult::fail("Stop JS8 before changing station controls.");
+        }
         match action {
             "beaconStart" if local => return me.beacon_start(value),
             "beaconStop" if value.is_none() => {
@@ -300,6 +305,19 @@ impl Handler for Api {
             "sstvDelete" if local => return me.sstv_delete(value),
             "sstvReveal" if local => return me.sstv_reveal(value),
             "sstvSend" if local => return me.sstv_send(value),
+            "js8Start" if local => return me.js8_start(value),
+            "js8Stop" if value.is_none() => {
+                me.js8_finish("JS8 stopped.");
+                return ActionResult::ok();
+            }
+            "js8Cancel" if value.is_none() => {
+                me.js8_halt();
+                return ActionResult::ok();
+            }
+            "js8Send" if local => return me.js8_send(value),
+            "js8Auto" if local => return me.js8_auto(value),
+            "js8Log" if local => return me.js8_log(value),
+            "js8Folder" if local => return me.js8_folder(),
             "verifyFox" => return match me.verify_fox(value.and_then(|v| v.parse().ok())) {
                 Ok(()) => ActionResult::ok(),
                 Err(reason) => ActionResult::fail(reason),
@@ -395,7 +413,7 @@ fn beacon_action_allowed(action: &str, value: Option<&str>) -> bool {
 /// until explicitly reviewed for use from the network.
 fn remote_control(action: &str, value: Option<&str>) -> bool {
     match action {
-        "wsprStop" | "beaconStop" | "sstvStop" if value.is_none() => true,
+        "wsprStop" | "beaconStop" | "sstvStop" | "js8Stop" | "js8Cancel" if value.is_none() => true,
         "goalActivate" | "goalPause" | "scoutStop" => true,
         "set" => matches!(value.and_then(|s| s.split_once('=')).map(|(key, _)| key),
             Some("txFirst" | "cqWord" | "maxCalls" | "maxCallsFT4" | "maxCallsFT2" | "watchdogMinutes" | "rosterMinutes"
@@ -418,7 +436,8 @@ fn remote_controls_preserve_operating_access_and_protect_setup() {
     assert!(!remote_control("set", Some("decoderChoice=jtdx")));
     assert!(remote_control("refreshPSK", None));
     assert!(remote_control("sstvStop", None));
-    for action in ["sstvStart", "sstvDelete", "sstvReveal", "sstvSend"] {
+    assert!(remote_control("js8Stop", None) && remote_control("js8Cancel", None));
+    for action in ["sstvStart", "sstvDelete", "sstvReveal", "sstvSend", "js8Start", "js8Send", "js8Auto", "js8Log", "js8Folder"] {
         assert!(!remote_control(action, Some("20m")), "{action}");
     }
     assert!(!remote_control("refreshPSK", Some("K1ABC")));
@@ -579,8 +598,9 @@ impl Inner {
             self.last_tx_report.clone()
         };
         let mut split = vec![format!("{} CQ", self.run_qsos), format!("{} answered", self.hunt_qsos)];
-        if self.manual_qsos > 0 {
-            split.push(format!("{} manual", self.manual_qsos));
+        let manual = self.manual_qsos as usize + self.js8_qsos.len();
+        if manual > 0 {
+            split.push(format!("{manual} manual"));
         }
 
         let mut contact = json!({
@@ -638,11 +658,13 @@ impl Inner {
             "scout": self.scout.summary(files::simulate()),
             "wspr": self.wspr_state(now, local),
             "sstv": self.sstv_state(),
+            "js8": self.js8_state(),
             "pota": self.pota.state(&self.s, now, local),
             "versions": {
                 "goals": self.goal_version(), "awards": self.awards.revision(),
                 "paths": self.history.version(now, self.receive_epoch()),
                 "scout": self.scout.version,
+                "js8": if !self.s.privacy_mode { self.js8_versions() } else { 0 },
                 "sstv": if !self.s.privacy_mode { self.sstv_versions() } else { 0 },
                 "wspr": if !self.s.privacy_mode { self.wspr_version.wrapping_add(self.wspr_history.version()).wrapping_add(self.wspr_reports.version()) } else { 0 },
                 "rows": self.rows.back().map(|r| r.id.to_string()).unwrap_or_default(),
@@ -650,7 +672,7 @@ impl Inner {
                 "externalDecodes": self.external_rx.as_ref().map_or(0, |rx| rx.version)
                     .wrapping_add(self.superfox_rx.as_ref().map_or(0, |rx| rx.version()))
                     .wrapping_add(self.sfrx.as_ref().map_or(0, |rx| rx.version)),
-                "log": format!("{}|{}|{}|{}", stats.total, self.qsos.len(), stats.entries.first().map(|e| e.date).unwrap_or(0.0), self.goals.evidence_version()),
+                "log": format!("{}|{}|{}|{}", stats.total, self.session_qsos().count(), stats.entries.first().map(|e| e.date).unwrap_or(0.0), self.goals.evidence_version()),
                 "events": self.events.front().map(|e| e.id.to_string()).unwrap_or_default(),
                 "settings": if local { self.settings_version.wrapping_add(self.lotw.version()) } else { self.settings_version },
                 "psk": psk_version,
@@ -663,7 +685,7 @@ impl Inner {
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
             "beacon": self.beacon_state(),
-            "startWhy": if self.can_start() { "".into() } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT".into() } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity".into() } else if self.wspr_locked() { "Stop WSPR before operating".into() } else if self.sstv.is_some() { "Stop the SSTV monitor before operating".into() } else if self.sstv_sending() { "Stop sending the SSTV picture before operating".into() } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial".into() }
+            "startWhy": if self.can_start() { "".into() } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT".into() } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity".into() } else if self.wspr_locked() { "Stop WSPR before operating".into() } else if self.sstv_sending() { "Stop sending the SSTV picture before operating".into() } else if self.sstv_active() { "Stop the SSTV monitor before operating".into() } else if self.js8.is_some() { "Stop JS8 before operating".into() } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial".into() }
                 else if !self.radio_connected() { "Connect the radio to transmit".into() }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial".into() }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2".into() }
@@ -689,7 +711,7 @@ impl Inner {
             "txFreq": self.s.tx_freq, "rxFreq": self.s.rx_freq,
             "meters": meters,
             "clockDT": clock,
-            "counts": {"today": stats.today, "session": self.qsos.len(), "lastHour": self.last_hour_qsos(),
+            "counts": {"today": stats.today, "session": self.session_qsos().count(), "lastHour": self.last_hour_qsos(),
                        "split": split.join(" · "), "total": stats.total, "countries": stats.entities},
             "notice": self.notice.clone().unwrap_or_default(),
             "swrAlert": self.swr_alert.as_ref().map(|a| json!({
@@ -872,10 +894,10 @@ impl Inner {
     fn session_info(&self) -> qso_data::SessionInfo {
         qso_data::SessionInfo {
             session_start: self.session_start,
-            qsos: self.qsos.iter().map(|q| (q.call.clone(), q.start)).collect(),
+            qsos: self.session_qsos().map(|q| (q.call.clone(), q.start)).collect(),
             run_qsos: self.run_qsos as usize,
             hunt_qsos: self.hunt_qsos as usize,
-            manual_qsos: self.manual_qsos as usize,
+            manual_qsos: self.manual_qsos as usize + self.js8_qsos.len(),
             last_hour_qsos: self.last_hour_qsos(),
             answers_sent: self.answers_sent as usize,
         }
@@ -1072,6 +1094,9 @@ impl Inner {
         }
         if self.sstv_blocks(action, value) {
             return ActionResult::fail(self.sstv_block_reason());
+        }
+        if self.js8_blocks(action, value) {
+            return ActionResult::fail("Stop JS8 before changing station controls.");
         }
         if self.super_hound.is_some() && matches!(action, "start" | "callCQ" | "call" | "callStation"
             | "tune" | "autotune" | "connect" | "mode" | "band" | "txFreq" | "clearSpot" | "strategy"

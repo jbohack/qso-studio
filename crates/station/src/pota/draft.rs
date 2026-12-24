@@ -118,7 +118,7 @@ fn validated_parks(parks: &[Park]) -> Result<Vec<Park>, &'static str> {
 }
 
 fn operating(me: &Inner) -> bool {
-    me.receiver_busy() || me.wspr.is_some() || me.sstv.is_some() || me.scout.active()
+    me.receiver_busy() || me.rx_locked() || me.scout.active()
 }
 
 pub(super) fn start(me: &mut Inner, action: &str, value: Option<&str>, jobs: &Sender<Job>, now: f64) -> ActionResult {

@@ -194,7 +194,7 @@ impl Frame {
 pub(crate) struct Hardware {
     pub(crate) generation: u64,
     pub(crate) radio_lease: u64,
-    pub(crate) output_version: u64,
+    pub(crate) output_epoch: u64,
     pub(crate) sample_rate: f64,
 }
 
@@ -202,7 +202,8 @@ pub(crate) struct Hardware {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Wspr,
-    Sstv,
+    /// A picture or a message: minutes at most, however long its audio is.
+    Long,
 }
 
 pub(crate) struct Beacon {
@@ -286,7 +287,7 @@ impl Beacon {
         if radio.busy_on_its_own() || radio.tuner_tuning() {
             return Err("The radio is transmitting by itself or the tuner started.");
         }
-        if !simulate() && (!tx.is_open() || tx.version() != self.hardware.output_version) {
+        if !simulate() && (!tx.is_open() || tx.epoch() != self.hardware.output_epoch) {
             return Err("The transmit audio output changed or stopped.");
         }
         if let Some(frame) = &mut self.frame {
@@ -338,6 +339,11 @@ impl Beacon {
     }
 }
 
+/// How long before its audio a transmission keys the radio.
+pub(crate) fn lead(tx: &TxAudio, delay: f64) -> f64 {
+    PTT_LEAD.max(delay).max(tx.latency() + 0.2)
+}
+
 /// Arms one transmission of `samples` on `dial`, its audio starting at `play_at` (UTC): PTT is
 /// planned after a fresh readback of the dial and keyed on the timing thread, and released after
 /// the audio. Only keys while the station's clock and heartbeat stay current.
@@ -348,16 +354,16 @@ pub(crate) fn arm(
 ) -> Result<Frame, &'static str> {
     let wspr = kind == Kind::Wspr;
     let dry = simulate();
-    let lead = PTT_LEAD.max(delay).max(tx.latency() + 0.2);
+    let lead = lead(tx, delay);
     let key_at = play_at - lead;
     let audio_end = play_at + samples.len() as f64 / hardware.sample_rate;
     let off_at = audio_end + RELEASE_MARGIN;
     if lead > MAX_LEAD || key_at - qso_common::now() < KEY_NOTICE {
-        return Err(if wspr { "The audio output or clock cannot meet the WSPR start time." } else { "The audio output can't start the picture in time." });
+        return Err(if wspr { "The audio output or clock cannot meet the WSPR start time." } else { "The audio output can't start the transmission in time." });
     }
     let permit = Arc::new(AtomicBool::new(false));
     if !dry && !tx.play_complete(samples, play_at, permit.clone()) {
-        return Err(if wspr { "The audio output refused the WSPR frame." } else { "The audio output refused the picture." });
+        return Err(if wspr { "The audio output refused the WSPR frame." } else { "The audio output refused the transmission." });
     }
     let until_key = key_at - qso_common::now();
     let ticket = match radio.plan_beacon_key(dial, Duration::from_secs_f64(until_key.max(0.0))) {
@@ -374,7 +380,7 @@ pub(crate) fn arm(
         let permit = permit.clone();
         let radio = radio.clone();
         let tx = tx.clone();
-        let output_version = hardware.output_version;
+        let output_epoch = hardware.output_epoch;
         let connection = hardware.generation;
         let radio_lease = hardware.radio_lease;
         let seconds = off_at - key_at + 0.5;
@@ -384,7 +390,7 @@ pub(crate) fn arm(
             Box::new(radio.scheduled_image_key(dial, seconds, ticket))
         };
         WorkItem::new(move || {
-            let audio_ready = dry || (tx.is_open() && tx.version() == output_version && !Radio::wsjtx_running());
+            let audio_ready = dry || (tx.is_open() && tx.epoch() == output_epoch && !Radio::wsjtx_running());
             let radio_ready = radio.connection_generation() == connection && radio.tx_generation() == radio_lease;
             let utc = qso_common::now();
             if !audio_ready || !radio_ready || utc < key_at || utc >= key_at + MAX_KEY_LATE
@@ -496,7 +502,7 @@ impl Inner {
         let hardware = Hardware {
             generation: reading.generation,
             radio_lease: self.radio.tx_generation(),
-            output_version: self.tx.version(),
+            output_epoch: self.tx.epoch(),
             sample_rate,
         };
         let mut session = Beacon::new(request, cadence, clock, hardware, waveform);
@@ -592,7 +598,7 @@ mod tests {
         let time = Instant::now();
         let clock = Clock { utc: 119.0, time };
         let request = Request { dial_hz: 14_095_600, call: "K1ABC".into(), grid: "FN42".into(), hz: 1500, dbm: 20, percent: 25, periods: 9 };
-        let hardware = Hardware { generation: 0, radio_lease: 0, output_version: 0, sample_rate: 12_000.0 };
+        let hardware = Hardware { generation: 0, radio_lease: 0, output_epoch: 0, sample_rate: 12_000.0 };
         let mut beacon = Beacon::new(request, 4, clock, hardware, Waveform::Ready(Arc::new(vec![])));
         assert_eq!(Beacon::first_slot(113.9), 120);
         assert_eq!(beacon.start, 240);

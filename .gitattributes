@@ -1,0 +1,12 @@
+# The same bytes on every system: the LoTW fixtures are signed and length-prefixed text.
+* text=auto eol=lf
+*.png  binary
+*.icns binary
+*.ico  binary
+*.gz   binary
+*.z    binary
+*.wav  binary
+*.p12  binary
+# Leaflet as published, with its CRLF line endings.
+Resources/web/vendor/leaflet.css         -text
+Resources/web/vendor/LICENSE-leaflet.txt -text

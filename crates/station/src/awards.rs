@@ -115,7 +115,7 @@ impl Ledger {
         let key = Self::key(&log.station_call, &log.station_grid);
         let mut next = self.clone();
         let scope = next.scopes.entry(key).or_default();
-        let mut counts = MatchCounts { invalid: report.invalid, ..MatchCounts::default() };
+        let mut counts = MatchCounts { invalid: report.invalid + report.other_modes, ..MatchCounts::default() };
         let matcher = Matcher::new(log);
         let returned_facts = report.facts.len();
         let mut eligible = 0;
@@ -726,5 +726,25 @@ mod tests {
         assert_eq!(next.write(&path), Err(DAMAGED));
         assert_eq!(fs::read(&path).unwrap(), damaged);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// JS8 contacts are DATA at LoTW: a report of nothing else is still a sound one.
+    #[test]
+    fn a_report_of_other_modes_only_moves_the_checkpoint() {
+        let log = GoalLog::load(&[], &qso_data::CountryFile::default(), "K1ABC", "FN42").unwrap();
+        let ledger = Ledger::load(&std::env::temp_dir().join("qso-no-confirmations.json")).unwrap();
+        let accepted = |mode: &str, date: &str| {
+            let text = format!(
+                "<programid:4>LoTW <app_lotw_lastqsl:19>2026-12-01 00:00:00 <app_lotw_numrec:1>1 <eoh>\
+                 <station_callsign:5>K1ABC <call:5>W9XYZ <band:3>20m {mode} <qso_date:8>{date} <time_on:6>120000 <qsl_rcvd:1>Y <eor>"
+            );
+            let (_, counts, accepted) = ledger.stage(&log, Report::parse(text.as_bytes(), true).unwrap()).unwrap();
+            assert!(accepted || counts.invalid == 1);
+            accepted
+        };
+        assert!(accepted("<mode:4>DATA <app_lotw_mode:4>DATA", "20261130"));
+        assert!(accepted("<mode:2>CW <app_lotw_mode:2>CW", "20261130"));
+        assert!(!accepted("<mode:4>DATA <app_lotw_mode:4>DATA", "20261199"), "a damaged record");
+        assert!(!accepted("", "20261130"), "no mode at all");
     }
 }

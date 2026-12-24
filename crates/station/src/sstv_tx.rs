@@ -24,9 +24,9 @@ use std::time::{Duration, Instant};
 
 /// How long the radio may take to reach the dial, over CAT.
 const TUNE_LIMIT: Duration = Duration::from_secs(15);
-/// From the moment everything is ready to the picture's start: room for the longest PTT lead that
-/// `beacon::arm` allows, and the notice it needs before keying.
-const START_DELAY: f64 = beacon::MAX_LEAD + beacon::KEY_NOTICE + 0.1;
+/// From the moment everything is ready to PTT: the notice `beacon::arm` needs before keying. The PTT
+/// lead, however long it is, comes on top.
+const KEY_DELAY: f64 = beacon::KEY_NOTICE + 0.1;
 
 /// A picture the page composed, waiting to be sent.
 pub(crate) struct Outgoing {
@@ -95,8 +95,8 @@ impl Inner {
             Some("Turn off Privacy mode to send SSTV pictures.")
         } else if self.sstv_tx.is_some() {
             Some("A picture is already being sent.")
-        } else if self.wspr_locked() || self.beacon.is_some() || self.scout.locked() || self.super_hound.is_some() {
-            Some("Stop WSPR, Band Scout or Super Hound before sending a picture.")
+        } else if self.wspr_locked() || self.beacon.is_some() || self.scout.locked() || self.super_hound.is_some() || self.js8.is_some() {
+            Some("Stop WSPR, JS8, Band Scout or Super Hound before sending a picture.")
         } else if !self.radio_connected() {
             Some("Connect the radio to send pictures.")
         } else if self.receiver_busy() {
@@ -157,10 +157,10 @@ impl Inner {
             return ActionResult::fail("Couldn't prepare the picture's audio.");
         }
         // The monitor gives the radio back for the transmission and listens again after it.
-        let resume = self.sstv_release().map(|(_, from_hz)| from_hz);
-        if self.radio.dial_hz() != preset.dial() {
-            self.radio.set_dial(preset.dial());
-        }
+        let pending = self.sstv_resume.take().map(|r| r.from_hz);
+        let resume = self.sstv_release().map(|(_, from_hz)| from_hz).or(pending);
+        // Even if the dial reads right: this also selects data USB.
+        self.radio.set_dial(preset.dial());
         let now = qso_common::now();
         self.sstv_tx = Some(Sending {
             preset,
@@ -185,15 +185,14 @@ impl Inner {
     /// Stops a transmission at once (Stop, Halt Tx and every interlock).
     pub(crate) fn sstv_send_cancel(&mut self, reason: &str) {
         let Some(sending) = self.sstv_tx.take() else { return };
+        let moving = matches!(sending.stage, Stage::Preparing { .. });
         if let Stage::Armed(frame) = sending.stage {
             frame.cancel(&self.radio, &self.tx);
         }
         self.sstv_version = self.sstv_version.wrapping_add(1);
         // Interrupted: back to the dial before the monitor started, as stopping it would have.
         if let Some(from_hz) = sending.resume {
-            if self.radio_connected() && self.radio.dial_hz() == sending.preset.dial() && from_hz != sending.preset.dial() {
-                self.radio.set_dial(from_hz);
-            }
+            self.return_dial(sending.preset.dial(), from_hz, moving);
         }
         self.log(reason);
     }
@@ -291,11 +290,11 @@ impl Sending {
                 let hardware = Hardware {
                     generation: reading.generation,
                     radio_lease: radio.tx_generation(),
-                    output_version: tx.version(),
+                    output_epoch: tx.epoch(),
                     sample_rate: self.sample_rate,
                 };
-                let play_at = now + START_DELAY;
-                let frame = beacon::arm(Kind::Sstv, radio, tx, self.clock, &self.heartbeat, &hardware, dial, play_at, delay, samples)?;
+                let play_at = now + beacon::lead(tx, delay) + KEY_DELAY;
+                let frame = beacon::arm(Kind::Long, radio, tx, self.clock, &self.heartbeat, &hardware, dial, play_at, delay, samples)?;
                 self.stage = Stage::Armed(frame);
                 self.hardware = Some(hardware);
                 Ok(false)
@@ -310,8 +309,9 @@ impl Sending {
     }
 }
 
-/// One tick of a keyed or armed picture, checked as a beacon frame is: Some(()) once it's done.
-fn supervise(
+/// One tick of a keyed or armed picture or JS8 message, checked as a beacon frame is: true once
+/// it's done.
+pub(crate) fn supervise(
     frame: &mut Frame, hardware: Option<&Hardware>, dial: u64, now: f64, radio: &Arc<Radio>, tx: &Arc<TxAudio>,
 ) -> Result<bool, &'static str> {
     let Some(hardware) = hardware else { return Err("The transmission lost its radio.") };
@@ -323,25 +323,25 @@ fn supervise(
     if radio.busy_on_its_own() || radio.tuner_tuning() {
         return Err("The radio started transmitting by itself, or its tuner started.");
     }
-    if !simulate() && (!tx.is_open() || tx.version() != hardware.output_version) {
+    if !simulate() && (!tx.is_open() || tx.epoch() != hardware.output_epoch) {
         return Err("The transmit audio output changed or stopped.");
     }
     match frame.state.load(Ordering::Acquire) {
         FAILED => Err("PTT or the transmit audio couldn't start on time. Check the radio and its dial."),
         FINISHED if frame.started || simulate() => Ok(true),
-        FINISHED => Err("The audio output didn't confirm the picture's start."),
+        FINISHED => Err("The audio output didn't confirm the transmission's start."),
         KEYED => {
             if !radio.refresh_beacon_watchdog(dial) && !matches!(frame.state.load(Ordering::Acquire), RELEASING | FINISHED) {
-                return Err("The transmitter stopped before the picture ended.");
+                return Err("The transmitter stopped before the transmission ended.");
             }
             if !simulate() && !frame.started && now > frame.play_at {
                 frame.started = tx.last_play().is_some_and(|play| play.requested == frame.play_at && play.skipped_samples == 0);
                 if !frame.started && now > frame.play_at + 0.2 {
-                    return Err("The transmit audio missed the picture's start.");
+                    return Err("The transmit audio missed the transmission's start.");
                 }
             }
             if !simulate() && frame.started && now + tx.latency() + 0.25 < frame.audio_end && !tx.is_playing() {
-                return Err("The transmit audio stopped during the picture.");
+                return Err("The transmit audio stopped during the transmission.");
             }
             Ok(false)
         }
