@@ -515,6 +515,25 @@ impl QSOEngine {
             self.cq_left += 1;
         }
     }
+
+    /// Waveform preparation can move the first manual transmission to a later period.
+    /// Hold the sequence until then. Only a truncated opening call can earn an extra try.
+    pub fn manual_tx_scheduled(&mut self, slot: i64, very_late: bool, ctx: &EngineContext) -> bool {
+        let (Some(t), Some(plan)) = (&mut self.target, &mut self.plan) else {
+            return false;
+        };
+        if !t.manual || plan.slot != t.hold_until {
+            return false;
+        }
+        plan.slot = slot;
+        t.hold_until = slot;
+        if !very_late || t.step != Step::Calling {
+            return false;
+        }
+        t.tries = 0;
+        self.phase = self.describe(ctx, &[]);
+        true
+    }
     pub fn phase(&self) -> &str {
         &self.phase
     }

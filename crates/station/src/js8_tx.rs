@@ -268,7 +268,7 @@ fn heartbeat_offset(occupied: impl Fn(f64, f64) -> bool, width: f64, now: f64) -
 }
 
 impl Inner {
-    fn js8_sending(&self) -> Option<&Sending> {
+    pub(crate) fn js8_sending(&self) -> Option<&Sending> {
         self.js8.as_ref().and_then(|s| s.tx.as_ref())
     }
 

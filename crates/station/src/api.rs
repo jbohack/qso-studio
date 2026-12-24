@@ -685,7 +685,7 @@ impl Inner {
             "opModes": OpMode::ALL.iter().map(|m| json!({"id": m.id(), "label": m.label(), "detail": m.detail()})).collect::<Vec<_>>(),
             "canStart": self.can_start(),
             "beacon": self.beacon_state(),
-            "startWhy": if self.can_start() { "".into() } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT".into() } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity".into() } else if self.wspr_locked() { "Stop WSPR before operating".into() } else if self.sstv_active() { "Stop the SSTV monitor before operating".into() } else if self.js8.is_some() { "Stop JS8 before operating".into() } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial".into() }
+            "startWhy": if self.can_start() { "".into() } else if self.beacon.is_some() { "Stop the WSPR beacon before operating FT".into() } else if self.super_hound.is_some() { "Choose a recent SuperFox decode in Band Activity".into() } else if self.wspr_locked() { "Stop WSPR before operating".into() } else if self.sstv_sending() { "Stop sending the SSTV picture before operating".into() } else if self.sstv_active() { "Stop the SSTV monitor before operating".into() } else if self.js8.is_some() { "Stop JS8 before operating".into() } else if self.on_wspr_dial() { "Select a QSO frequency to leave the WSPR dial".into() }
                 else if !self.radio_connected() { "Connect the radio to transmit".into() }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_dial_ready() { "Select an FT2 preset or set a custom FT2 dial".into() }
                 else if m == FtxMode::Ft2 && !self.ft2_tx_delay_ready() { "Set Tx delay to 0.4 s or less for FT2".into() }

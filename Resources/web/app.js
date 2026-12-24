@@ -669,8 +669,7 @@ function renderDash() {
     fill(sub, "x" + s.transmitting + s.txText, () => [s.transmitting ? "Sending " : "Next ",
       h("span", { class: "sending" + (s.transmitting ? " tx" : ""), text: s.txText })]);
   } else if (wspr) {
-    const session = rxSession();
-    const detail = join(session.phase, session.dialHz ? dialLabel(session.dialHz) : "", "QSO controls paused");
+    const detail = join(...rxSession().status, "QSO controls paused");
     fill(sub, "wspr" + detail, () => [detail]);
   } else if (!can && !s.swrAlert && !s.notice) {
     const progress = s.scout.legCount > 0 && s.scout.legIndex != null ? `Band ${s.scout.legIndex + 1} of ${s.scout.legCount}` : "";
@@ -805,13 +804,13 @@ function renderContact(startWhy) {
   const locked = !!s.scout?.locked;
   const wspr = rxLocked();
   const goal = !s.privacy && !locked && !wspr && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
-  fill($("cBody"), JSON.stringify([c, s.manual, s.running, startWhy, goal, locked, rxSession()?.name]), () => {
+  fill($("cBody"), JSON.stringify([c, s.manual, s.running, startWhy, goal, locked, wspr && rxLockName()]), () => {
     if (goal) return h("div", { class: "contact-goal" },
       h("div", null, h("b", { text: goal.label }), h("div", { class: "hint", text: join(goal.status, matchingCQs(goal.matches)) })),
       goalButton("View path", () => openPropagation("station", GOALS?.items.find((item) => item.id === goal.id))));
     if (!c.call && locked) return h("div", { class: "empty" }, "QSO controls are paused during Band Scout. ",
       propButton("Survey status", () => openPropagation("scout")));
-    if (!c.call && wspr) return h("div", { class: "empty" }, `QSO controls are paused during ${rxSession().name}. `,
+    if (!c.call && wspr) return h("div", { class: "empty" }, `QSO controls are paused during ${rxLockName()}. `,
       propButton(`${rxSession().name} status`, () => setPage(rxSession().page)));
     if (!c.call && startWhy) return h("div", { class: "empty", text: startWhy });
     if (!c.call) return h("div", { class: "empty", text: s.running ? "Your next contact will appear here."
@@ -1832,7 +1831,7 @@ function renderBand() {
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
   tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
-  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? `Stop ${rxSession().name} to restore station controls.`
+  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? `Stop ${rxLockName()} to restore station controls.`
     : s.scout?.locked ? "Finish Band Scout before tuning." : !s.connected ? "Connect the radio before tuning."
     : s.tuner.busy || s.tuner.starting ? "Wait for the antenna tuner to finish."
     : s.transmitting && !s.tuning ? "Wait for the transmission to finish before tuning." : s.tuning
@@ -4849,7 +4848,7 @@ async function loadSettings() {
   if (typing && typing.closest?.(".lotw-form") && /^(INPUT|SELECT)$/.test(typing.tagName) && typing.type !== "file") { delete seen.settings; return; }
   const can = !S?.scout?.locked && !rxLocked();
   $("settingsHint").hidden = can;
-  setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${rxSession()?.name || "Band Scout"}.`);
+  setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${rxLocked() ? rxLockName() : "Band Scout"}.`);
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
@@ -5112,14 +5111,14 @@ function wsprLocked() { return !!(S?.wspr || S?.beacon); }
 /** A receive-only session has the radio: QSO controls are paused. */
 function rxLocked() { return wsprLocked() || !!S?.sstv || !!S?.js8; }
 const rxLockName = () => S?.sstv?.sending ? "the SSTV transmission" : S?.sstv ? "the SSTV monitor" : S?.js8 ? "JS8" : "WSPR";
-/** The session that has the radio: its name, page, phase and dial. */
+/** The session that has the radio: its name, title and page, and what it's doing. */
 function rxSession() {
-  if (wsprLocked()) return { name: "WSPR", title: S.beacon ? "WSPR beacon" : "WSPR monitor", page: "wspr", phase: wsprPhase(), dialHz: (S.beacon || S.wspr).dialHz };
-  const s = S?.sstv || S?.js8;
-  if (!s) return null;
-  const phase = ({ moving: "Tuning", tuneByHand: "Set the dial", sending: "Sending" })[s.phase] || "Listening";
-  if (S.sstv) return { name: "SSTV", title: s.sending ? "SSTV transmission" : "SSTV monitor", page: "sstv", phase: s.sending ? "Sending" : phase, dialHz: s.dialHz };
-  return { name: "JS8", title: "JS8", page: "js8", phase, dialHz: s.dialHz };
+  if (wsprLocked()) return { name: "WSPR", title: S.beacon ? "WSPR beacon" : "WSPR monitor", page: "wspr", status: [wsprPhase(), dialLabel((S.beacon || S.wspr).dialHz)] };
+  if (S?.sstv) return { name: "SSTV", title: S.sstv.sending ? "Sending SSTV" : "SSTV monitor", page: "sstv", status: sstvStatus(S.sstv) };
+  if (!S?.js8) return null;
+  const { phase, dialHz } = S.js8;
+  return { name: "JS8", title: "JS8", page: "js8",
+    status: [({ moving: "Tuning", tuneByHand: "Set the dial", sending: "Sending" })[phase] || "Listening", dialHz ? dialLabel(dialHz) : ""] };
 }
 function wsprPhase() {
   if (S.beacon) return S.beacon.phase === "transmitting" ? "Transmitting" : "Waiting for beacon slot";
@@ -5597,6 +5596,15 @@ async function changeSstv(action, value = null) {
   }
 }
 
+/** What SSTV is doing, for the Dashboard: from the station's state, which every page has. */
+function sstvStatus(state) {
+  const { sending } = state;
+  if (sending) return [sending.mode, sending.label, sstvLeft(sending)];
+  return [state.phase === "moving" ? "Tuning" : state.phase === "tuneByHand" ? "Set the dial" : state.receiving ? "Receiving " + state.receiving : "Listening", state.label];
+}
+const sstvLeft = (sending) => sending.phase === "transmitting" && sending.ends
+  ? `${sstvDuration(Math.max(0, sending.ends - S.now))} left` : "tuning and checking the radio";
+
 function sstvPhase(session) {
   if (!session) return "Idle";
   if (session.phase === "moving") return "Tuning";
@@ -5642,8 +5650,9 @@ function renderSstv() {
   else if (session) guidance = join(
     `Listening on ${session.label}`, session.sideband === "LSB" ? `heard on a USB dial at ${sstvMHz(session.dialHz)}` : "",
     session.heard ? `${session.heard} received` : "", "QSO controls are paused");
+  else if (sending) guidance = d.local ? "Listening is paused while a picture is sent."
+    : join(`Sending ${sending.mode} on ${sending.label}`, sstvLeft(sending), "Stop SSTV or Halt Tx unkeys at once");
   else if (!d.local) guidance = "Start the SSTV monitor on the station computer.";
-  else if (sending) guidance = "Listening is paused while a picture is sent.";
   else if (!d.ready) guidance = d.reason;
   else if (chosen) guidance = chosen.sideband === "LSB"
     ? `${chosen.band} SSTV uses lower sideband. The radio stays in data USB at ${sstvMHz(chosen.dialHz)} and the picture is decoded from the mirrored audio. Transmitting is locked while listening.`
@@ -5853,7 +5862,7 @@ function renderSstvSend(d, sending, canChange, chosen) {
       progress.max = sending.seconds;
       progress.value = clamp(sending.seconds - left, 0, sending.seconds);
     }
-    guidance = join(`Sending ${sending.mode} on ${sending.label}`, on ? `${sstvDuration(left)} left` : "tuning and checking the radio",
+    guidance = join(`Sending ${sending.mode} on ${sending.label}`, sstvLeft(sending),
       "Stop sending or Halt Tx unkeys at once");
   } else if (!send.ready) guidance = send.reason;
   else if (!chosen) guidance = "Choose a frequency above.";

@@ -52,11 +52,55 @@ fn deep_ft8_recovers_weak_signals_with_linear_drift() {
 }
 
 #[test]
-fn deep_ft8_rejects_unmodulated_noise() {
-    let mut dec = FtxDecoder::new(FtxMode::Ft8);
-    for seed in [7, 13, 29] {
-        let got = dec.decode(&noise(seed), 3);
-        assert!(got.is_empty(), "noise seed {seed}: {got:?}");
+fn ft8_recovers_drift_at_the_live_cutoff() {
+    let mode = FtxMode::Ft8;
+    let text = "CQ KD0TST DM79";
+    // Positive and negative slopes in Normal, plus a weak peak farther
+    // down the candidate list that needs Deep's wider drift search.
+    for (depth, seed, slope, snr) in [
+        (2, 38, 0.93, -14.0),
+        (2, 59, -0.90, -14.0),
+        (3, 24, -0.60, -20.0),
+    ] {
+        let mut samples = noise(seed);
+        add_drifting_ft8(&mut samples, text, 1300.0, slope, snr);
+        samples.truncate((mode.decode_at() * SAMPLE_RATE) as usize);
+        let rows = FtxDecoder::new(mode).decode(&samples, depth);
+        assert_eq!(rows.len(), 1, "depth {depth}, seed {seed}");
+        assert_eq!(rows[0].text, text);
+        assert_eq!(rows[0].ap, 0);
+        assert!(rows[0].freq.abs_diff(1300) <= 3);
+    }
+}
+
+#[test]
+fn ft8_rejects_an_unrelated_partial_track_at_the_live_cutoff() {
+    let mode = FtxMode::Ft8;
+    let text = "CQ KD0TST DM79";
+    let mut samples = noise(26);
+    add_drifting_ft8(&mut samples, text, 1300.0, 0.93, -14.0);
+    samples.truncate((mode.decode_at() * SAMPLE_RATE) as usize);
+    // A candidate whose first sync block was clipped used to produce a
+    // false message more than 1 kHz away from the only signal.
+    for depth in [2, 3] {
+        let rows = FtxDecoder::new(mode).decode(&samples, depth);
+        assert!(rows
+            .iter()
+            .all(|r| r.text == text && r.freq.abs_diff(1300) <= 3));
+        if depth == 3 {
+            assert_eq!(rows.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn ft8_rejects_unmodulated_noise() {
+    for depth in [2, 3] {
+        let mut dec = FtxDecoder::new(FtxMode::Ft8);
+        for seed in [7, 13, 29] {
+            let got = dec.decode(&noise(seed), depth);
+            assert!(got.is_empty(), "depth {depth}, noise seed {seed}: {got:?}");
+        }
     }
 }
 
