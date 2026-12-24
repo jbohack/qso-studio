@@ -1049,6 +1049,20 @@ static void osd_settings(void)
     osd_order2 = getenv("QS_OSD_ORDER2") ? atoi(getenv("QS_OSD_ORDER2")) : 8;
 }
 
+// A waterfall bin inside the window can synchronize to a station outside it.
+// Check both before supplying an entire payload. Without a demodulator the
+// waterfall bin is the only available frequency.
+static bool closing_in_range(const qs_decoder_t* d, const void* dm, float bin)
+{
+    enum { CLOSING_MAX_HZ = 20 };
+    if (!d->ap_closing || d->ap_dx_freq <= 0 || fabsf(bin - d->ap_dx_freq) > CLOSING_MAX_HZ) return false;
+    if (!dm) return true;
+    double freq, start;
+    if (d->protocol == QS_FT4) freq = qs_ft4demod_frequency(dm);
+    else qs_ft8demod_position(dm, &freq, &start);
+    return fabs(freq - d->ap_dx_freq) <= CLOSING_MAX_HZ;
+}
+
 /// Decodes candidate i into ctx->res[i]: WSJT-X-style demodulation, then ft8_lib's decoder, then
 /// AP (strongest assumption first, for the better candidates only). Safe to run in parallel,
 /// one demodulator each.
@@ -1158,13 +1172,13 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
         r->gated |= QS_GATE_OSD_SCORE;
     }
     // ftx_check_received checks the received payload and parity separately for closings.
-    enum { CLOSING_MAX_HZ = 20 };
+    const bool try_closing = closing_in_range(d, dm, fc);
     static const int8_t order[AP_TEMPLATES] = { 3, 4, 5, 6, 2, 1 };
     for (int a = 0; a < AP_TEMPLATES; ++a) {
         const int type = order[a], closing = type > AP_CLOSING;
         if (!d->ap_ok[type - 1]) continue;
         if (type == 3 && d->ap_dx_freq > 0 && fabsf(fc - d->ap_dx_freq) > 60) continue;
-        if (closing && (!d->ap_closing || d->ap_dx_freq <= 0 || fabsf(fc - d->ap_dx_freq) > CLOSING_MAX_HZ)) continue;
+        if (closing && !try_closing) continue;
         int herr = 0;
         int got = dm
             ? dm_try(ft4, dm, ctx->ldpc_iterations, d->ap_bits[type - 1], d->ap_mask[type - 1], &r->msg, &herr)

@@ -103,6 +103,26 @@ fn other_messages_never_read_as_the_closing() {
 }
 
 #[test]
+fn closing_window_checks_the_synchronized_frequency() {
+    // The coarse bins (1503.125 and 1500 Hz) are inside the window, but
+    // synchronization finds the signal on the far side of the 20 Hz limit.
+    for (mode, dx, snr, seed, message) in [
+        (FtxMode::Ft8, 1523, -22.5, 1, "KD0TST K1ABC RR73"),
+        (FtxMode::Ft4, 1480, -18.5, 11, "KD0TST K1ABC RRR"),
+    ] {
+        let samples = period(mode, message, 1502.0, snr, seed);
+        let mut decoder = FtxDecoder::new(mode);
+        let mut rows = |closing| {
+            decoder.clear_history();
+            decoder.set_ap("KD0TST", "K1ABC", Some(dx));
+            decoder.expect_closing(closing);
+            decoder.decode(&samples, 2)
+        };
+        assert_eq!(rows(true), rows(false), "{mode}: out-of-window hint");
+    }
+}
+
+#[test]
 fn a_closing_is_tried_only_when_due_and_near_the_station() {
     let mode = FtxMode::Ft8;
     let message = "KD0TST K1ABC RR73";
