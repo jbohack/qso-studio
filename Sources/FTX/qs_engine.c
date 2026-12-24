@@ -327,7 +327,7 @@ void qs_set_ap(qs_decoder_t* d, const char* mycall, const char* dxcall, float dx
 
 void qs_set_ap_closing(qs_decoder_t* d, int expected)
 {
-    if (d) d->ap_closing = expected != 0;
+    if (d) d->ap_closing = expected != 0 && d->protocol != QS_FT2;
 }
 
 /// `text` starts with `call`, bracketed or not (a nonstandard call is sent hashed and decodes as
@@ -1157,9 +1157,8 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
     } else if (dm && osd_order2 >= 0) {
         r->gated |= QS_GATE_OSD_SCORE;
     }
-    // Assuming a whole message leaves only the received signs to check it: the codewords of a DX
-    // station's report and of a closing differ in at least 40 of the 174, and noise in about 87.
-    enum { CLOSING_MAX_HARD_ERRORS = 36, CLOSING_MAX_HZ = 20 };
+    // ftx_check_received checks the received payload and parity separately for closings.
+    enum { CLOSING_MAX_HZ = 20 };
     static const int8_t order[AP_TEMPLATES] = { 3, 4, 5, 6, 2, 1 };
     for (int a = 0; a < AP_TEMPLATES; ++a) {
         const int type = order[a], closing = type > AP_CLOSING;
@@ -1172,7 +1171,12 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
             : ftx_decode_candidate_ap(&mon->wf, c, ctx->ldpc_iterations, d->ap_bits[type - 1], d->ap_mask[type - 1],
                                       &r->msg, &status, &herr);
         if (!got) continue;
-        if (herr > (closing ? CLOSING_MAX_HARD_ERRORS : ctx->ap_max_hard_errors)) { reject(r); continue; }
+        if (!closing && herr > ctx->ap_max_hard_errors) { reject(r); continue; }
+        if (closing) {
+            uint8_t bits[77];
+            payload_bits(&r->msg, bits);
+            if (memcmp(bits, d->ap_bits[type - 1], sizeof bits) != 0) { reject(r); continue; }
+        }
         char chk[FTX_MAX_MESSAGE_LENGTH + 8];
         ftx_message_offsets_t o;
         if (ftx_message_decode(&r->msg, &lookup_only, chk, &o) != FTX_MESSAGE_RC_OK) { reject(r); continue; }

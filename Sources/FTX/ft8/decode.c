@@ -260,7 +260,7 @@ bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
 
 // QSO Studio: a-priori ("AP") decoding, as WSJT-X does. ap_bits/ap_mask give known payload bits
 // (77, MSB first, before the FT4 XOR); those likelihoods are set to strong values before LDPC.
-// hard_errors (optional) receives how many of the other received bits disagree with the result.
+// hard_errors counts unforced bits. Check a fully assumed payload independently.
 bool ftx_decode_candidate_ap(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, int max_iterations,
                              const uint8_t* ap_bits, const uint8_t* ap_mask,
                              ftx_message_t* message, ftx_decode_status_t* status, int* hard_errors)
@@ -295,16 +295,7 @@ bool ftx_decode_candidate_ap(const ftx_waterfall_t* wf, const ftx_candidate_t* c
 
     uint8_t plain174[FTX_LDPC_N]; // message bits (0/1)
     bp_decode(log174, max_iterations, plain174, &status->ldpc_errors);
-    if (hard_errors)
-    {
-        int e = 0;
-        for (int i = 0; i < FTX_LDPC_N; ++i)
-        {
-            if (ap_mask && i < 77 && ap_mask[i]) continue;
-            if ((received[i] > 0) != (plain174[i] != 0)) ++e;
-        }
-        *hard_errors = e;
-    }
+    if (hard_errors && !ftx_check_received(received, plain174, ap_mask, hard_errors)) return false;
     // ldpc_decode(log174, max_iterations, plain174, &status->ldpc_errors);
 
     if (status->ldpc_errors > 0)

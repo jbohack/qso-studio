@@ -162,6 +162,25 @@ void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok)
     bp_decode_soft(codeword, max_iters, plain, ok, NULL);
 }
 
+int ftx_check_received(const float* received, const uint8_t* plain, const uint8_t* ap_mask, int* hard_errors)
+{
+    int errors = 0, assumed = 0, disagreements = 0;
+    for (int i = 0; i < FTX_LDPC_N; ++i) {
+        const int wrong = (received[i] > 0) != (plain[i] != 0);
+        if (ap_mask && i < 77 && ap_mask[i]) {
+            ++assumed;
+            disagreements += wrong;
+        } else {
+            errors += wrong;
+        }
+    }
+    *hard_errors = errors;
+    // A closing must meet the original 36/97 error limit on the CRC and
+    // parity, and independently the same error rate on the supplied bits.
+    enum { MAX_ERRORS = 36, MAX_PAYLOAD_ERRORS = 77 * MAX_ERRORS / (FTX_LDPC_N - 77) };
+    return assumed != 77 || (errors <= MAX_ERRORS && disagreements <= MAX_PAYLOAD_ERRORS);
+}
+
 // fast_tanh(-x / 2) and -2 fast_atanh(x), one codeword per lane, with the factors folded into the
 // coefficients. The first passes 1 near the input where fast_tanh cuts off, so limiting the
 // result does the same.

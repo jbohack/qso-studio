@@ -314,16 +314,7 @@ static int accept_codeword(void* context, int lane, const uint8_t plain[FTX_LDPC
     if (!nz) return 0;
     a->msg->hash = crc_rx;
     for (int i = 0; i < 10; ++i) a->msg->payload[i] = a91[i] ^ kFT4_XOR_sequence[i];
-    if (a->hard_errors) {
-        const float* received = a->metrics[lane];
- int e = 0;
-        for (int i = 0; i < FTX_LDPC_N; ++i) {
-            if (a->ap_mask && i < 77 && a->ap_mask[i]) continue;
-            if ((received[i] > 0) != (plain[i] != 0)) ++e;
-        }
-        *a->hard_errors = e;
-    }
-    return 1;
+    return !a->hard_errors || ftx_check_received(a->metrics[lane], plain, a->ap_mask, a->hard_errors);
 }
 
 /// LDPC on up to four sets of soft bits. The first in order that decodes wins.

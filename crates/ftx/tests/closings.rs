@@ -18,16 +18,45 @@ impl Rng {
 
 /// Noise with `message` at `snr` dB in 2500 Hz.
 fn period(mode: FtxMode, message: &str, hz: f64, snr: f64, seed: u64) -> Vec<f32> {
-    let mut rng = Rng(seed);
-    let mut x: Vec<f32> = (0..(mode.decode_at() * 12_000.0) as usize).map(|_| 0.03 * rng.gauss() as f32).collect();
     let (tones, sent) = FtxEncoder::tones(message, mode).unwrap();
     assert_eq!(sent, message);
+    noisy_period(mode, &tones, hz, snr, seed)
+}
+
+fn noisy_period(mode: FtxMode, tones: &[u8], hz: f64, snr: f64, seed: u64) -> Vec<f32> {
+    let mut rng = Rng(seed);
+    let mut x: Vec<f32> = (0..(mode.decode_at() * 12_000.0) as usize).map(|_| 0.03 * rng.gauss() as f32).collect();
     let gain = 0.03 * (2.0 * 2500.0 / 6000.0 * 10f64.powf(snr / 10.0)).sqrt() as f32;
     let start = (mode.tx_start() * 12_000.0) as usize;
-    for (y, s) in x[start..].iter_mut().zip(FtxEncoder::audio(&tones, mode, hz, 12_000.0)) {
+    for (y, s) in x[start..].iter_mut().zip(FtxEncoder::audio(tones, mode, hz, 12_000.0)) {
         *y += gain * s;
     }
     x
+}
+
+#[test]
+fn closing_must_agree_with_the_received_payload() {
+    let message = "KD0TST K1ABC RR73";
+    for mode in [FtxMode::Ft8, FtxMode::Ft4] {
+        let mut decoder = FtxDecoder::new(mode);
+        let (mut tones, _) = FtxEncoder::tones(message, mode).unwrap();
+        // Invert each complete payload symbol, preserving synchronization, CRC and parity.
+        if mode == FtxMode::Ft8 {
+            for tone in &mut tones[7..32] {
+                *tone = [7, 4, 5, 6, 1, 2, 3, 0][usize::from(*tone)];
+            }
+        } else {
+            for i in (5..34).chain(38..47) {
+                tones[i] ^= 2;
+            }
+        }
+        for seed in 1..=4 {
+            let samples = noisy_period(mode, &tones, f64::from(DX_HZ), -18.0, seed);
+            let plain = decode(&mut decoder, &samples, false);
+            let hinted = decode(&mut decoder, &samples, true);
+            assert_eq!(hinted, plain, "{mode} seed {seed}: hint invented a closing");
+        }
+    }
 }
 
 /// The rows of one period, with and without a closing expected from K1ABC.
@@ -61,14 +90,15 @@ fn an_expected_closing_decodes_weaker_signals() {
 /// A false RR73 would end and log the contact.
 #[test]
 fn other_messages_never_read_as_the_closing() {
-    let mode = FtxMode::Ft8;
-    let mut decoder = FtxDecoder::new(mode);
     let messages = ["KD0TST K1ABC R-02", "KD0TST K1ABC -01", "KD0TST/P K1ABC RR73", "CQ K1ABC FN42", "KD0TST K1ABC FN42"];
-    for seed in 0..40 {
-        let message = messages[seed as usize % messages.len()];
-        let snr = -18.0 - f64::from(seed as u32 / 5);
-        let rows = decode(&mut decoder, &period(mode, message, f64::from(DX_HZ), snr, seed + 100), true);
-        assert!(!rows.iter().any(|r| r != message && r.starts_with("KD0TST K1ABC")), "{message} at {snr} dB: {rows:?}");
+    for (mode, level) in [(FtxMode::Ft8, -18.0), (FtxMode::Ft4, -14.0)] {
+        let mut decoder = FtxDecoder::new(mode);
+        for seed in 0..40 {
+            let message = messages[seed as usize % messages.len()];
+            let snr = level - f64::from(seed as u32 / 5);
+            let rows = decode(&mut decoder, &period(mode, message, f64::from(DX_HZ), snr, seed + 100), true);
+            assert!(!rows.iter().any(|r| r != message && r.starts_with("KD0TST K1ABC")), "{mode} {message} at {snr} dB: {rows:?}");
+        }
     }
 }
 

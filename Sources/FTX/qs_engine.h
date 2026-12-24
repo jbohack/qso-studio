@@ -41,7 +41,7 @@ void qs_decoder_clear_history(qs_decoder_t* d);
 /// hash collision never turns a message to you into one to someone else.
 void qs_set_ap(qs_decoder_t* d, const char* mycall, const char* dxcall, float dx_freq);
 /// Whether the DX station's next message should end the contact: also try exactly "<my> <dx> RR73",
-/// "73" and "RRR" within a few Hz of `dx_freq`. Call after qs_set_ap, which turns it off.
+/// "73" and "RRR" within 20 Hz of `dx_freq` on FT8/FT4. Call after qs_set_ap, which turns it off.
 void qs_set_ap_closing(qs_decoder_t* d, int expected);
 
 /// Decodes one slot: `samples` are 12000 Hz mono audio starting at the slot boundary. Returns the
