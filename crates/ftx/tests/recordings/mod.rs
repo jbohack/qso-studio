@@ -1,6 +1,21 @@
 //! The nine recorded FT8 periods and corresponding WSJT-X reference decodes.
-use qso_ftx::{FtxMode, JT9Decoder, Raw};
+use qso_ftx::{FtxDecoder, FtxMode, JT9Decoder, Raw};
 use std::path::{Path, PathBuf};
+
+/// Compare against the station's generic CQ template without injecting callsign hints.
+#[allow(dead_code)] // Shared by several independent integration test binaries.
+pub fn native_replay_decoder(mode: FtxMode, cq_ap: bool) -> FtxDecoder {
+    let mut decoder = FtxDecoder::new(mode);
+    if cq_ap {
+        decoder.set_ap("", "", None);
+    }
+    decoder
+}
+
+#[allow(dead_code)] // Shared by several independent integration test binaries.
+pub fn native_cq_ap_enabled() -> bool {
+    std::env::var("QSOSTUDIO_NATIVE_CQ_AP").as_deref() != Ok("0")
+}
 
 fn wav_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Tests/wav")

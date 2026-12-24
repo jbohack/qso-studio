@@ -268,7 +268,7 @@ static int symbol_metrics(const qs_ft8demod_t* d, const kiss_fft_cpx* samples, i
     // 3. Soft bits.
     float *bmeta = bmet[0], *bmetb = bmet[1], *bmetc = bmet[2], *bmetd = bmet[3];
     memset(bmet, 0, 4 * FTX_LDPC_N * sizeof(float));
-    static QS_TLS float s2[512];
+    static QS_TLS double power[512];
     for (int nsym = 1; nsym <= 3; ++nsym) {
         int nt = 1 << (3 * nsym);
         for (int ihalf = 0; ihalf < 2; ++ihalf) {
@@ -285,11 +285,12 @@ static int symbol_metrics(const qs_ft8demod_t* d, const kiss_fft_cpx* samples, i
                         r = cs[ks][kGray[i1]].r + cs[ks + 1][kGray[i2b]].r + cs[ks + 2][kGray[i3]].r;
                         im = cs[ks][kGray[i1]].i + cs[ks + 1][kGray[i2b]].i + cs[ks + 2][kGray[i3]].i;
                     }
-                    s2[i] = (float)sqrt(r * r + im * im);
+                    power[i] = r * r + im * im;
                 }
                 int i32 = k * 3 + ihalf * 87;
                 float bits[9];
-                float peak = qs_bit_metrics(s2, 3 * nsym, bits);
+                double peak_power = qs_power_bit_metrics(power, 3 * nsym, bits);
+                float peak = nsym == 1 ? (float)sqrt(peak_power) : 0;
                 // A final partial group includes a sync symbol. Keep only data bits.
                 for (int ib = 0; ib < 3 * nsym && i32 + ib < (ihalf + 1) * 87; ++ib) {
                     bmet[nsym - 1][i32 + ib] = bits[ib];
@@ -419,15 +420,32 @@ static int prepare_window(const qs_ft8demod_t* d, int start, window_t* window)
 // Confirm correlated metrics against the original per-symbol peaks. At
 // least a third of data tones must agree (chance is one eighth), and a
 // strong fragment cannot stand in for an absent data block.
-static int window_matches(const window_t* window, const ftx_message_t* msg, int both_halves)
+static int data_matches(const int strongest[NN], const ftx_message_t* msg, int both_halves)
 {
     uint8_t tones[NN];
     ft8_encode(msg->payload, tones);
     int matches[2] = { 0 };
     for (int i = 0; i < NN; ++i)
-        if (i % 36 >= 7 && window->strongest[i] == tones[i]) ++matches[i / 36];
+        if (i % 36 >= 7 && strongest[i] == tones[i]) ++matches[i / 36];
     if ((matches[0] + matches[1]) * 3 < 58) return 0;
     return !both_halves || (matches[0] * 4 >= 29 && matches[1] * 4 >= 29);
+}
+
+// Check only marginal CRC-valid OSD winners. Use the original signal at
+// the alignment that produced the soft bits, before coherent refinement.
+int qs_ft8demod_confirm_osd(const qs_ft8demod_t* d, const ftx_message_t* msg, int hard_errors, float distance)
+{
+    if (hard_errors > 35 || hard_errors + distance >= 50) return 0;
+    const int start = (int)lround(d->t1 * 200.0);
+    int strongest[NN], hits[3] = { 0 };
+    for (int i = 0; i < NN; ++i) {
+        kiss_fft_cpx row[8];
+        int k = symbol_spectrum(d, d->cd, start + i * NSPS2, row);
+        strongest[i] = (row[k].r || row[k].i) ? k : -1;
+        if (i % 36 < 7 && strongest[i] == kCostas[i % 36]) ++hits[i / 36];
+    }
+    int blocks = (hits[0] >= 3) + (hits[1] >= 3) + (hits[2] >= 3);
+    return blocks >= 2 && data_matches(strongest, msg, 1);
 }
 
 // With the carrier aligned, adjacent FT8 symbols share a slowly varying phase.
@@ -461,7 +479,7 @@ static int try_window(const window_t* window, int iters, int radius, int confirm
     normalize(llr, FTX_LDPC_N);
     for (int i = 0; i < FTX_LDPC_N; ++i) llr[i] *= 2.83f;
     if (!try_ldpc(llr, iters, NULL, NULL, llr, msg, NULL) && !qs_osd_recover(llr, 0, msg)) return 0;
-    return !confirm_data || window_matches(window, msg, both_halves);
+    return !confirm_data || data_matches(window->strongest, msg, both_halves);
 }
 
 // Use the Costas phases at the ends of each data block to estimate
@@ -512,7 +530,7 @@ static int try_pilot_phase(const window_t* window, int iters, ftx_message_t* msg
     normalize(llr, FTX_LDPC_N);
     for (int i = 0; i < FTX_LDPC_N; ++i) llr[i] *= 2.83f;
     if (!try_ldpc(llr, iters, NULL, NULL, llr, msg, NULL) && !qs_osd_recover(llr, 0, msg)) return 0;
-    return window_matches(window, msg, 1);
+    return data_matches(window->strongest, msg, 1);
 }
 
 // The usual sync search sums individual tone powers. For a weaker signal,
@@ -571,7 +589,11 @@ int qs_ft8demod_try_coherent(qs_ft8demod_t* d, int iters, int recover, ftx_messa
     if (!recover) return 0;
     window_t window;
     int have_window = prepare_window(d, aligned, &window);
-    if (have_window && try_window(&window, iters, 3, 0, 0, msg)) return 2;
+    // This window can accept a codeword without a separate data-tone check.
+    // If the first sync block is clipped, require support from two blocks
+    // so that one noise peak cannot supply all the synchronization evidence.
+    if (have_window && (aligned >= 0 || window.sync_blocks >= 2) &&
+        try_window(&window, iters, 3, 0, 0, msg)) return 2;
     if (synced)
         for (int j = 0; j < 4; ++j)
             if (qs_osd_recover(metrics[j], 0, msg)) return 2;

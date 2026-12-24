@@ -93,9 +93,11 @@ device uses QSO Studio's synthesized chimes.
 Choose how to start a contact.
 
 - **Call** next to a CQ, **Answer** next to a station calling you, or double-click any decode.
-  QSO Studio works one contact, then stops. If you select a station too late for the next
-  transmit period, it waits for the next period of the same parity. Retry counting starts
-  after the first transmission.
+  QSO Studio works one contact, then stops. If you select a station late, what's left
+  of the message still goes out in the current period, up to about 8 s into it for FT8 or 2.5 s
+  for FT4. Later calls wait for the next period of the same parity. FT2 always needs a full
+  waveform. An opening call cut by more than 4 s of FT8 or 1 s of FT4 doesn't count toward
+  the retry limit. Reports and sign-offs still count.
 - **Call CQ** calls until someone answers, works them, then stops.
 
 Switching to Manual while the automation is running lets the current contact finish first.
@@ -761,12 +763,14 @@ leaves the power setting alone and omits this imprecise value from the display a
   for QSO Studio; on Windows, the timer resolution is 1 ms). When the Tx delay exceeds FT4's
   waveform offset, ordinary FT4 transmissions key at the boundary and skip the start of the ramp.
 - **Late starts are cut short, not sent whole.** A transmission that starts late skips the part
-  of the message already due, so it still ends on time. QSO Studio cuts at most 4 s of FT8 or
-  1 s of FT4, so a station you pick up to about 4 s into the period (with the default Tx delay)
-  is answered in it; any later, it waits for the next period of the same parity, and says so.
-  Cutting 4 s of FT8 costs about 1 dB at the station you answer, which has just called CQ:
-  WSJT-X decodes replies to its own call with a-priori help. WSJT-X starts until three quarters
-  of the period have passed, when too little may be left to decode.
+  of the message already due, so it still ends on time. The automation cuts at most 4 s of
+  FT8 or 1 s of FT4. A station you pick yourself is answered in the current period with up to 8 s
+  of FT8 or 2.5 s of FT4 cut; any later, it waits for the next period of the same parity, and
+  says so. Cutting 4 s of FT8 costs about 1 dB at the station you answer, which has just called
+  CQ: WSJT-X decodes replies to its own call with a-priori help. In simulations it decoded all
+  replies at -16 dB and up with 6 s cut, about half at -14 dB and up with 8 s cut, and none with
+  9 s cut. Other decoders may need more of the message. WSJT-X itself starts until three quarters
+  of the period have passed, when too little is left to decode.
 
 ## Decoding
 
@@ -835,23 +839,31 @@ search at Normal to leave time for a reply.
   synchronization frequency when a strong neighbor pulls the estimate away
   from the signal. Both depths also try coherent windows of seven and nine
   symbols. If the four FT4 sync blocks agree on a stable carrier phase, they
-  use that phase for one more attempt at reading the data tones. Deep also
-  refines the frequency against the decoded waveform and retries up to 60
-  remaining FT4 candidates by aligning the four
-  sync blocks together while allowing a different phase on each block.
+  use that phase for one more attempt at reading the data tones. A final
+  retry aligns the four sync blocks while allowing a different phase on
+  each block. Normal retries up to 16 remaining FT4 candidates this way
+  and Deep up to 60. Deep also refines the frequency against the decoded waveform.
 
   Normal and Deep FT8 combine neighboring symbols over a range of carrier phases
-  and check timing and frequency across the sync blocks. Additional phase windows
+  and check timing and frequency across the sync blocks. If the recording
+  cuts off the start of a signal, the seven-symbol phase window requires
+  support from at least two sync blocks. Additional phase windows
   require corroboration in two sync blocks and both halves of the data. Both
   depths can estimate the carrier phase between consecutive sync blocks.
+  For signals that still haven't decoded, Normal tries correcting linear
+  frequency drift among the top 32 candidates per pass and Deep the top 128.
   When subtraction still reveals signals in a period with at least ten decodes,
   Normal can rescan the remaining audio once and Deep up to twice, with at most
   120 candidates per scan.
 
-  Deep FT8 also tries correcting linear drift and retries overlapping candidates
-  with a shorter subtraction window and a second fit to the original audio.
-  For strong, unassisted signals, a shorter subtraction window follows
-  changes in amplitude more closely. Recent transmitter calls, frequencies
+  Deep keeps the full first FT8 search. On later FT8 passes and all FT4
+  passes, it skips poorly synchronized candidates beyond the top 300 to
+  limit CPU use. Deep FT8 checks marginal CRC-valid ordered-statistics
+  results against two sync blocks and the data tones in both halves of
+  the transmission. Before subtracting a strong, unassisted signal, it
+  aligns the decoded waveform and tracks amplitude over three quarters of
+  a symbol. It also retries overlapping candidates with a shorter subtraction
+  window and a second fit to the original audio. Recent transmitter calls, frequencies
   and timings guide up to 32 unaided searches over the next four periods.
 
   Deep FT8 and FT4 also look for weak stations after subtracting stronger
@@ -1181,6 +1193,11 @@ cargo test --locked --release -p qso-ftx --test wspr_tests benchmark_native_rece
   Messages must agree within 5 Hz for FT8 or 8 Hz for FT4. A result unique to one
   decoder needs independent verification. Use `QSO_STUDIO_REPLAY_LOCAL=1` to skip
   the external comparison. Unset `QSO_STUDIO_REPLAY_DIR` to return to the nine fixtures.
+- **Generic CQ a-priori decoding** uses the native station's generic CQ template
+  in directory replay, fresh native runs of the three-way comparison, and
+  miss attribution, with no local or DX callsign context. Set
+  `QSOSTUDIO_NATIVE_CQ_AP=0` to reproduce the previous replay configuration.
+  Use the same setting for comparison and attribution.
 - **Three-way comparison** runs QSO Studio, WSJT-X and JTDX Contest Edition
   against the same recordings at the live audio cutoff. With Python 3.11 or
   newer, unpack the on-air suites under one directory (`ft8_onair_1h`,
