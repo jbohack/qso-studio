@@ -814,6 +814,7 @@ mod protocols {
     use super::*;
     use crate::mock::ByteRadio;
     use crate::RigKind;
+    use std::sync::atomic::AtomicBool;
 
     /// A radio's state as the protocol mocks keep it.
     #[derive(Default)]
@@ -1162,6 +1163,37 @@ mod protocols {
         let keyed = r.scheduled_beacon_key(14_074_000, 5.0, ticket)();
         r.ptt(false, 0.0, 0);
         assert!(keyed, "the check before keying passed");
+        r.disconnect();
+    }
+
+    /// A radio that has a tuner and stops answering about it for a while is asked again.
+    #[test]
+    fn a_tuner_that_answers_again_is_believed() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let quiet = Arc::new(AtomicBool::new(false));
+        let (s2, q2) = (sim.clone(), quiet.clone());
+        let rig = ByteRadio::new(move |cmd| {
+            let s = s2.lock().unwrap();
+            match String::from_utf8_lossy(cmd).as_ref() {
+                "ID;" => "ID023;".to_string(),
+                "FA;" => format!("FA{:011};", s.dial),
+                "PC;" => "PC100;".into(),
+                "AC;" if !q2.load(Ordering::SeqCst) => "AC000;".into(),
+                "IF;" => format!("IF{:011}     +000000000{}000000;", s.dial, s.tx as u8),
+                _ => "?;".into(),
+            }
+            .into_bytes()
+        });
+        let r = radio();
+        r.connect_link_as(RigKind::Auto, "COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        wait_for("a reading", 5.0, || r.receive_reading().is_some());
+        quiet.store(true, Ordering::SeqCst);
+        // Longer than the misses after which a radio with no tuner stops being asked.
+        std::thread::sleep(Duration::from_secs(6));
+        assert!(r.receive_reading().is_none(), "its tuner may be tuning");
+        quiet.store(false, Ordering::SeqCst);
+        wait_for("a reading again", 5.0, || r.receive_reading().is_some());
         r.disconnect();
     }
 

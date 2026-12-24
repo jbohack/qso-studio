@@ -2116,7 +2116,8 @@ impl Cat {
     }
 
     /// It never answered whether its tuner is tuning (many programs that pose as a Kenwood
-    /// don't): it has none to wait for. One that did answer, and stopped, is still waited for.
+    /// don't): it has none to wait for. One that did answer, and stopped, is still asked and waited
+    /// for.
     fn no_tuner(&self) -> bool {
         self.ac_misses >= 3 && !self.tuner_answered
     }
@@ -2190,7 +2191,7 @@ impl Cat {
         let reads_own_tx = proto.as_ref().is_some_and(|p| p.reads_own_tx());
         let mut tuner_now = false;
         let mut tuner_idle = !reads_tuner || self.no_tuner();
-        if reads_tuner && self.ac_misses < 3 {
+        if reads_tuner && !self.no_tuner() {
             match self.with(|p, port| p.read_tuner(port)).flatten() {
                 Some(t) => {
                     self.ac_misses = 0;
@@ -2198,7 +2199,7 @@ impl Cat {
                     tuner_now = t == Tuner::Tuning;
                     tuner_idle = !tuner_now;
                 }
-                None if fa.is_some() => self.ac_misses += 1,
+                None if fa.is_some() => self.ac_misses = self.ac_misses.saturating_add(1),
                 None => {}
             }
         }

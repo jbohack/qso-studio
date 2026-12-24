@@ -268,7 +268,7 @@ fn heartbeat_offset(occupied: impl Fn(f64, f64) -> bool, width: f64, now: f64) -
 }
 
 impl Inner {
-    fn js8_sending(&self) -> Option<&Sending> {
+    pub(crate) fn js8_sending(&self) -> Option<&Sending> {
         self.js8.as_ref().and_then(|s| s.tx.as_ref())
     }
 
@@ -405,8 +405,9 @@ impl Inner {
         waiting.retain(|w| w.source.is_none_or(|s| auto.wants(s)));
         auto.waiting = waiting;
         let unwanted = session.tx.as_ref().is_some_and(|tx| {
-            let keyed = matches!(&tx.stage, Stage::Armed(frame) if frame.state.load(Ordering::Acquire) == KEYED);
-            !keyed && tx.waiting.source.is_some_and(|s| !session.auto.wants(s))
+            // Gone out whole counts too, if no tick has seen it yet: it's still to be recorded.
+            let out = matches!(&tx.stage, Stage::Armed(frame) if matches!(frame.state.load(Ordering::Acquire), KEYED | beacon::RELEASING | beacon::FINISHED));
+            !out && tx.waiting.source.is_some_and(|s| !session.auto.wants(s))
         });
         if unwanted {
             self.js8_cancel("JS8: an automatic message waiting to go out was dropped.");
@@ -719,6 +720,11 @@ impl Inner {
             sending.samples = Some(Arc::new(vec![0.1; (0.2 * sending.sample_rate) as usize]));
             sending.waiting.speed = Speed::Turbo;
         }
+    }
+
+    /// The transmission ended, and no tick has seen it yet.
+    pub(crate) fn js8_went_out(&self) -> bool {
+        self.js8_sending().is_some_and(|tx| matches!(&tx.stage, Stage::Armed(frame) if frame.state.load(Ordering::Acquire) == beacon::FINISHED))
     }
 
     pub(crate) fn js8_unattended(&mut self) {

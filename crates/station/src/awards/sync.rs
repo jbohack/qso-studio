@@ -238,8 +238,8 @@ pub(super) fn action(inner: &Mutex<Inner>, me: MutexGuard<'_, Inner>, action: &s
     run(inner, me, request, &Native)
 }
 
-fn idle(me: &Inner) -> bool {
-    !me.s.field_battery_saver && !me.receiver_busy() && me.wspr.is_none() && !me.scout.active()
+pub(crate) fn idle(me: &Inner) -> bool {
+    !me.s.field_battery_saver && !me.receiver_busy() && !me.rx_locked() && !me.scout.active()
 }
 
 fn due(me: &Inner, now: i64) -> bool {
