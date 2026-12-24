@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 
 /// How long the radio may take to reach the dial, over CAT.
 const TUNE_LIMIT: Duration = Duration::from_secs(15);
-/// From the moment everything is ready to the picture's start: room for the PTT lead.
-const START_DELAY: f64 = 1.6;
+/// From the moment everything is ready to the picture's start: room for the longest PTT lead that
+/// `beacon::arm` allows, and the notice it needs before keying.
+const START_DELAY: f64 = beacon::MAX_LEAD + beacon::KEY_NOTICE + 0.1;
 
 /// A picture the page composed, waiting to be sent.
 pub(crate) struct Outgoing {

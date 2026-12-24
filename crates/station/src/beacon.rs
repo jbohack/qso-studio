@@ -23,6 +23,9 @@ const PREPARE_SECONDS: f64 = 3.0;
 const FIRST_SLOT_LEAD: f64 = 6.0;
 const MAX_KEY_LATE: f64 = 0.08;
 const RELEASE_MARGIN: f64 = 0.35;
+/// The longest PTT lead (a slow audio output needs more), and the notice `arm` needs before keying.
+pub(crate) const MAX_LEAD: f64 = 1.0;
+pub(crate) const KEY_NOTICE: f64 = 0.9;
 const CLOCK_TOLERANCE: f64 = 0.25;
 const TICK_TIMEOUT: u64 = 400;
 pub(crate) const ARMED: u8 = 0;
@@ -349,7 +352,7 @@ pub(crate) fn arm(
     let key_at = play_at - lead;
     let audio_end = play_at + samples.len() as f64 / hardware.sample_rate;
     let off_at = audio_end + RELEASE_MARGIN;
-    if lead > 1.0 || key_at - qso_common::now() < 0.9 {
+    if lead > MAX_LEAD || key_at - qso_common::now() < KEY_NOTICE {
         return Err(if wspr { "The audio output or clock cannot meet the WSPR start time." } else { "The audio output can't start the picture in time." });
     }
     let permit = Arc::new(AtomicBool::new(false));
@@ -420,7 +423,7 @@ pub(crate) fn arm(
     timer::run_at(key_at, on.clone());
     timer::run_at(off_at, off.clone());
     Ok(Frame { ticket, on, off, permit, state, play_at, audio_end, started: dry })
-    }
+}
 
 impl Inner {
     pub(crate) fn beacon_state(&self) -> Value {

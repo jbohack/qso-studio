@@ -649,7 +649,7 @@ function renderDash() {
     icon.innerHTML = iconKind === "atu" ? ICON.fork : iconKind === "tx" ? ICON.tx : iconKind === "run" ? ICON.antenna : ICON.ear;
   }
   const head = $("stHead");
-  head.textContent = can || s.swrAlert || s.notice ? s.headline : s.beacon ? "WSPR beacon" : s.wspr ? "WSPR monitor" : "Band Scout";
+  head.textContent = can || s.swrAlert || s.notice ? s.headline : s.beacon ? "WSPR beacon" : s.wspr ? "WSPR monitor" : s.sstv?.sending ? "Sending SSTV" : s.sstv ? "SSTV monitor" : "Band Scout";
   head.className = "headline" + (s.tuner.busy ? " atu" : "");
   const sub = $("stSub");
   if (s.tuner.busy) {
@@ -660,7 +660,7 @@ function renderDash() {
     fill(sub, "x" + s.transmitting + s.txText, () => [s.transmitting ? "Sending " : "Next ",
       h("span", { class: "sending" + (s.transmitting ? " tx" : ""), text: s.txText })]);
   } else if (wspr) {
-    const detail = join(wsprPhase(), dialLabel((s.beacon || s.wspr).dialHz), "QSO controls paused");
+    const detail = join(...(s.sstv ? sstvStatus(s.sstv) : [wsprPhase(), dialLabel((s.beacon || s.wspr).dialHz)]), "QSO controls paused");
     fill(sub, "wspr" + detail, () => [detail]);
   } else if (!can && !s.swrAlert && !s.notice) {
     const progress = s.scout.legCount > 0 && s.scout.legIndex != null ? `Band ${s.scout.legIndex + 1} of ${s.scout.legCount}` : "";
@@ -795,14 +795,14 @@ function renderContact(startWhy) {
   const locked = !!s.scout?.locked;
   const wspr = rxLocked();
   const goal = !s.privacy && !locked && !wspr && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
-  fill($("cBody"), JSON.stringify([c, s.manual, s.running, startWhy, goal, locked, wspr]), () => {
+  fill($("cBody"), JSON.stringify([c, s.manual, s.running, startWhy, goal, locked, wspr && rxLockName()]), () => {
     if (goal) return h("div", { class: "contact-goal" },
       h("div", null, h("b", { text: goal.label }), h("div", { class: "hint", text: join(goal.status, matchingCQs(goal.matches)) })),
       goalButton("View path", () => openPropagation("station", GOALS?.items.find((item) => item.id === goal.id))));
     if (!c.call && locked) return h("div", { class: "empty" }, "QSO controls are paused during Band Scout. ",
       propButton("Survey status", () => openPropagation("scout")));
-    if (!c.call && wspr) return h("div", { class: "empty" }, "QSO controls are paused during WSPR. ",
-      propButton("WSPR status", () => setPage("wspr")));
+    if (!c.call && wspr) return h("div", { class: "empty" }, `QSO controls are paused during ${rxLockName()}. `,
+      s.sstv ? propButton("SSTV status", () => setPage("sstv")) : propButton("WSPR status", () => setPage("wspr")));
     if (!c.call && startWhy) return h("div", { class: "empty", text: startWhy });
     if (!c.call) return h("div", { class: "empty", text: s.running ? "Your next contact will appear here."
       : s.manual ? "Choose Call next to a CQ to work that station." : "Press Start to begin. Your contact will appear here." });
@@ -1813,7 +1813,7 @@ function renderBand() {
   modeControls($("bMode"), lock);
   if (s.superHound?.enabled) $("externalDecodes").open = true;
   bandSelect($("bBand"), lock);
-  $("bBandHint").textContent = s.superHound?.enabled ? "Super Hound stays on the current dial" : wspr ? "WSPR controls the receive dial" : s.scout?.locked ? "Band Scout controls receive sampling"
+  $("bBandHint").textContent = s.superHound?.enabled ? "Super Hound stays on the current dial" : wspr ? `${s.sstv ? "SSTV" : "WSPR"} controls the receive dial` : s.scout?.locked ? "Band Scout controls receive sampling"
     : s.followingWSJTX ? "Following WSJT-X's band and mode"
     : s.mode.name === "FT2" && !s.ft2DialReady ? "Select a preset or set a custom FT2 dial." : "";
   $("ft2Dial").hidden = s.mode.name !== "FT2" || !s.local;
@@ -1822,7 +1822,7 @@ function renderBand() {
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
   tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
-  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? "Stop WSPR to restore station controls."
+  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? `Stop ${rxLockName()} to restore station controls.`
     : s.scout?.locked ? "Finish Band Scout before tuning." : !s.connected ? "Connect the radio before tuning."
     : s.tuner.busy || s.tuner.starting ? "Wait for the antenna tuner to finish."
     : s.transmitting && !s.tuning ? "Wait for the transmission to finish before tuning." : s.tuning
@@ -4837,7 +4837,7 @@ async function loadSettings() {
   if (typing && typing.closest?.(".lotw-form") && /^(INPUT|SELECT)$/.test(typing.tagName) && typing.type !== "file") { delete seen.settings; return; }
   const can = !S?.scout?.locked && !rxLocked();
   $("settingsHint").hidden = can;
-  setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${rxLocked() ? "WSPR" : "Band Scout"}.`);
+  setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${rxLocked() ? rxLockName() : "Band Scout"}.`);
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
@@ -5576,6 +5576,15 @@ async function changeSstv(action, value = null) {
   }
 }
 
+/** What SSTV is doing, for the Dashboard: from the station's state, which every page has. */
+function sstvStatus(state) {
+  const { sending } = state;
+  if (sending) return [sending.mode, sending.label, sstvLeft(sending)];
+  return [state.phase === "moving" ? "Tuning" : state.phase === "tuneByHand" ? "Set the dial" : state.receiving ? "Receiving " + state.receiving : "Listening", state.label];
+}
+const sstvLeft = (sending) => sending.phase === "transmitting" && sending.ends
+  ? `${sstvDuration(Math.max(0, sending.ends - S.now))} left` : "tuning and checking the radio";
+
 function sstvPhase(session) {
   if (!session) return "Idle";
   if (session.phase === "moving") return "Tuning";
@@ -5621,8 +5630,9 @@ function renderSstv() {
   else if (session) guidance = join(
     `Listening on ${session.label}`, session.sideband === "LSB" ? `heard on a USB dial at ${sstvMHz(session.dialHz)}` : "",
     session.heard ? `${session.heard} received` : "", "QSO controls are paused");
+  else if (sending) guidance = d.local ? "Listening is paused while a picture is sent."
+    : join(`Sending ${sending.mode} on ${sending.label}`, sstvLeft(sending), "Stop SSTV or Halt Tx unkeys at once");
   else if (!d.local) guidance = "Start the SSTV monitor on the station computer.";
-  else if (sending) guidance = "Listening is paused while a picture is sent.";
   else if (!d.ready) guidance = d.reason;
   else if (chosen) guidance = chosen.sideband === "LSB"
     ? `${chosen.band} SSTV uses lower sideband. The radio stays in data USB at ${sstvMHz(chosen.dialHz)} and the picture is decoded from the mirrored audio. Transmitting is locked while listening.`
@@ -5832,7 +5842,7 @@ function renderSstvSend(d, sending, canChange, chosen) {
       progress.max = sending.seconds;
       progress.value = clamp(sending.seconds - left, 0, sending.seconds);
     }
-    guidance = join(`Sending ${sending.mode} on ${sending.label}`, on ? `${sstvDuration(left)} left` : "tuning and checking the radio",
+    guidance = join(`Sending ${sending.mode} on ${sending.label}`, sstvLeft(sending),
       "Stop sending or Halt Tx unkeys at once");
   } else if (!send.ready) guidance = send.reason;
   else if (!chosen) guidance = "Choose a frequency above.";

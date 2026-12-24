@@ -1710,7 +1710,9 @@ impl Inner {
         self.scout_tick(now);
         self.wspr_tick(now);
         self.sstv_tick();
-        self.sstv_send_tick(now);
+        // A fresh clock, as for the beacon: what ran above may have taken a while, and a stale time
+        // would read as a clock jump and stop the picture.
+        self.sstv_send_tick(qso_common::now());
         if let Some(at) = self.auto_connect_at {
             if uptime() >= at {
                 self.auto_connect_at = None;
@@ -1787,7 +1789,7 @@ impl Inner {
         if now - self.last_follow > 3.0 {
             self.last_follow = now;
             self.follow_wsjtx();
-            if self.beacon.is_none() && self.s.lotw_upload && !simulate() && !self.scout.locked() {
+            if self.beacon.is_none() && !self.sstv_sending() && self.s.lotw_upload && !simulate() && !self.scout.locked() {
                 self.lotw.pump(&self.s.lotw_location, false);
             }
             if let Some(t) = self.tune_started {
@@ -5393,6 +5395,7 @@ mod tests {
         assert_eq!(keyed_on, 14_230_000);
         let state: serde_json::Value = serde_json::from_slice(&api.api("state", &HashMap::new(), true).unwrap()).unwrap();
         assert_eq!(state["sstv"]["sending"]["phase"], "transmitting");
+        assert_eq!(state["startWhy"], "Stop sending the SSTV picture before operating");
         // Halt Tx unkeys at once and returns the radio to where the monitor started.
         assert!(api.perform("halt", None, false).ok);
         let (sending, transmitting, back) = tick(false);
