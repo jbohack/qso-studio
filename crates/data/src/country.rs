@@ -46,6 +46,25 @@ const TOO_BIG: [&str; 60] = [
 /// Suffixes that say how, not where: K1ABC/P, K1ABC/QRP…
 const IGNORED: [&str; 7] = ["P", "M", "QRP", "R", "A", "LH", "B"];
 
+/// The US state a call names after its own: "Oregon" for W1AW/7OR (call area, then state). Only
+/// after a US call, and only with the digit: K1ABC/VA is Canada, K1ABC/OH Finland.
+pub fn us_state(call: &str) -> Option<&'static str> {
+    state_suffix(&Calls::clean(call)).map(|(_, name)| name)
+}
+
+/// The state's code and name, of a call already upper case.
+fn state_suffix(call: &str) -> Option<(&str, &'static str)> {
+    let (home, rest) = call.split_once('/')?;
+    let american = matches!(home.as_bytes(), [b'K' | b'N' | b'W', ..] | [b'A', b'A'..=b'L', ..]);
+    if !american || !Calls::is_callsign(home) {
+        return None;
+    }
+    rest.split('/').find_map(|part| {
+        let code = part.strip_prefix(|c: char| c.is_ascii_digit())?;
+        crate::region::us_state_name(code).map(|name| (code, name))
+    })
+}
+
 fn is_newline(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
@@ -264,7 +283,7 @@ impl CountryFile {
         self.prefixes.get(&word.to_uppercase()).cloned()
     }
 
-    /// The entity of a callsign, handling portable forms (K1ABC/P, VP2E/K1ABC, K1ABC/KH6).
+    /// The entity of a callsign, handling portable forms (K1ABC/P, VP2E/K1ABC, K1ABC/KH6, W1AW/7OR).
     pub fn entity(&self, raw: &str) -> Option<Entity> {
         if let Some(hit) = self.cache.lock().unwrap().get(raw) {
             return hit.clone();
@@ -285,6 +304,18 @@ impl CountryFile {
         let parts: Vec<&str> = call.split('/').filter(|p| !p.is_empty()).collect();
         if parts.contains(&"MM") || parts.contains(&"AM") {
             return None; // maritime / aeronautical
+        }
+        // W1AW/7OR is in Oregon, though 7O is Yemen's prefix (and 4V, of W1AW/4VA, Haiti's).
+        if let Some((code, _)) = state_suffix(call) {
+            let prefix = match code {
+                "AK" => "KL",
+                "HI" => "KH6",
+                "PR" => "KP4",
+                _ => "K",
+            };
+            if let Some(e) = self.prefixes.get(prefix) {
+                return Some(e.clone());
+            }
         }
         let kept: Vec<&str> = parts
             .iter()
@@ -424,6 +455,48 @@ mod tests {
         assert!(f.approximate_location("K1ABC").is_none()); // too big
         let m = f.approximate_location("3A2ABC").unwrap(); // Monaco
         assert!((m.lat - 43.73).abs() < 1e-9 && (m.lon - 7.40).abs() < 1e-9);
+    }
+
+    #[test]
+    fn us_state_suffixes() {
+        let f = repo_cty();
+        // As sent on the air. By their first letters these are Yemen, Haiti, West Malaysia, Sri
+        // Lanka, Mauritania, China… or nowhere at all.
+        for (call, state) in [
+            ("W1AW/7OR", "Oregon"), ("W1AW/4VA", "Virginia"), ("W1AW/9WI", "Wisconsin"), ("W1AW/4SC", "South Carolina"),
+            ("W1AW/5TX", "Texas"), ("W1AW/3PA", "Pennsylvania"), ("W1AW/1VT", "Vermont"), ("W1AW/0CO", "Colorado"),
+            ("K1ABC/7WA", "Washington"), ("N0CALL/3DC", "District of Columbia"), ("AA1ABC/8MI", "Michigan"),
+            ("<W1AW/7OR>", "Oregon"), ("w1aw/7or", "Oregon"), ("W1AW/7OR/P", "Oregon"), ("KH6ABC/6CA", "California"),
+        ] {
+            assert_eq!(name(&f, call).as_deref(), Some("United States"), "{call}");
+            assert_eq!(f.entity(call).unwrap().continent, "NA", "{call}");
+            assert_eq!(us_state(call), Some(state), "{call}");
+        }
+        // Every state, whatever the digit. Alaska, Hawaii and Puerto Rico are DXCC entities of their own.
+        for (code, state) in crate::region::US_STATES {
+            let country = if matches!(code, "AK" | "HI" | "PR") { state } else { "United States" };
+            for area in 0..=9 {
+                let call = format!("W1AW/{area}{code}");
+                assert_eq!((name(&f, &call).as_deref(), us_state(&call)), (Some(country), Some(state)), "{call}");
+            }
+        }
+        // Real countries keep their prefixes, before or after the call.
+        for (call, country) in [
+            ("7O1ABC", "Yemen"), ("7O/K1ABC", "Yemen"), ("K1ABC/7O", "Yemen"), ("7O1/K1ABC", "Yemen"), ("K1ABC/9M2", "West Malaysia"),
+            ("W1AW/KP4", "Puerto Rico"), ("W1AW/KH2", "Guam"), ("W1AW/KL7", "Alaska"), ("K1ABC/C6A", "Bahamas"),
+            ("K1ABC/6Y", "Jamaica"), ("K1ABC/3DA", "Kingdom of Eswatini"), ("K1ABC/VA", "Canada"), ("K1ABC/OH", "Finland"),
+            ("K1ABC/VE3", "Canada"), ("W1AW/7", "United States"), ("W1AW", "United States"),
+        ] {
+            assert_eq!(name(&f, call).as_deref(), Some(country), "{call}");
+            assert_eq!(us_state(call), None, "{call}");
+        }
+        // Only a US call names a US state.
+        assert_eq!(name(&f, "DL1ABC/7OR").as_deref(), Some("Yemen"));
+        assert_eq!(us_state("DL1ABC/7OR"), None);
+        assert_eq!(name(&f, "W1AW/7OR/MM"), None);
+        // Calling CQ DX, it isn't DX for a US station.
+        assert!(!cq_is_for(&f, "K1ABC", "DX", "W1AW/7OR"));
+        assert!(cq_is_for(&f, "DL1ABC", "DX", "W1AW/7OR"));
     }
 
     #[test]

@@ -333,7 +333,13 @@ fn full_name(area: &str, country: &str) -> String {
     table.iter().find(|(k, _)| *k == area).map(|(_, v)| v.to_string()).unwrap_or_else(|| area.to_string())
 }
 
-const US_STATES: [(&str, &str); 52] = [
+/// "Oregon" for "OR".
+pub(crate) fn us_state_name(code: &str) -> Option<&'static str> {
+    US_STATES.iter().find(|(k, _)| *k == code).map(|(_, name)| *name)
+}
+
+/// With the District of Columbia and Puerto Rico.
+pub(crate) const US_STATES: [(&str, &str); 52] = [
     ("AL", "Alabama"), ("AK", "Alaska"), ("AZ", "Arizona"), ("AR", "Arkansas"), ("CA", "California"), ("CO", "Colorado"),
     ("CT", "Connecticut"), ("DE", "Delaware"), ("DC", "District of Columbia"), ("FL", "Florida"), ("GA", "Georgia"),
     ("HI", "Hawaii"), ("ID", "Idaho"), ("IL", "Illinois"), ("IN", "Indiana"), ("IA", "Iowa"), ("KS", "Kansas"),
