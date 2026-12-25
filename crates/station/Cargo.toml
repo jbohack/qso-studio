@@ -16,6 +16,8 @@ keepawake = "0.5"
 qso-ftx = { path = "../ftx" }
 qso-radio = { path = "../radio" }
 qso-audio = { path = "../audio" }
+qso-sstv = { path = "../sstv" }
+qso-js8 = { path = "../js8" }
 qso-data = { path = "../data" }
 cpal = "0.18.2"
 ureq = "2"

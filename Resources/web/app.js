@@ -89,6 +89,8 @@ const ICON = {
   settings: svg('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
   more: svg('<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>'),
   ear: svg('<path d="M6 8.5a6 6 0 0 1 12 0c0 3.5-3 4.5-3 7.5a3 3 0 0 1-6 0"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.5-1.5 2-1.5 3"/>'),
+  chat: svg('<path d="M4 5h16a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 20 17h-8l-5 4v-4H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 5z"/><path d="M7 9.5h10M7 13h6"/>'),
+  picture: svg('<rect x="3" y="4.5" width="18" height="15" rx="2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M3.5 17.5l5-5 4 4 2.5-2.5 5.5 5"/>'),
   antenna: svg('<path d="M5 12.5a7 7 0 0 1 14 0"/><path d="M8.5 12.5a3.5 3.5 0 0 1 7 0"/><circle cx="12" cy="13" r="1.2"/><path d="M12 14v6"/>'),
   tx: svg('<circle cx="8" cy="12" r="1.6"/><path d="M12 8.5a5 5 0 0 1 0 7M15.5 6a8.5 8.5 0 0 1 0 12M19 4a12 12 0 0 1 0 16"/>'),
   fork: svg('<path d="M9 3v8a3 3 0 0 0 6 0V3M12 14v7"/>'),
@@ -142,8 +144,8 @@ async function act(action, value = null, confirm = null, report = toast) {
     report("Finish Band Scout and verify the return dial to use this control.", false);
     return false;
   }
-  if (wsprLocked() && scoutBlockedActions.has(action) && !(action === "set" && value === "privacyMode=1")) {
-    report("Stop WSPR to use this control.", false);
+  if (rxLocked() && scoutBlockedActions.has(action) && !(action === "set" && value === "privacyMode=1")) {
+    report(`Stop ${rxLockName()} to use this control.`, false);
     return false;
   }
   const ctl = new AbortController();
@@ -267,6 +269,8 @@ const PAGES = [
   { id: "pota", title: "POTA / SOTA", icon: "peaks" },
   { id: "prop", title: "Propagation", icon: "prop" },
   { id: "wspr", title: "WSPR", icon: "antenna" },
+  { id: "sstv", title: "SSTV", icon: "picture" },
+  { id: "js8", title: "JS8", icon: "chat" },
   { id: "psk", title: "PSK Reporter", icon: "psk" },
   { id: "log", title: "Log", icon: "log", tab: "Log" },
   { id: "stats", title: "Statistics", icon: "stats" },
@@ -298,6 +302,8 @@ function setPage(id) {
   if (page !== id) invalidateAwardView();
   if (page === "prop" && id !== page) leavePropagation();
   if (page === "wspr" && id !== page) leaveWspr();
+  if (page === "sstv" && id !== page) leaveSstv();
+  if (page === "js8" && id !== page) leaveJs8();
   page = id; setPref("page", id);
   for (const p of PAGES) $("p-" + p.id).classList.toggle("on", p.id === id);
   const inMore = !PAGES.find((p) => p.id === id).tab;
@@ -385,7 +391,9 @@ function setOffline(off) {
   if (page === "prop" && propView === "station") renderPaths();
   if (page === "wspr") renderWspr();
   $("topScoutStop").disabled = off;
-  $("topWsprStop").disabled = off || wsprPending;
+  $("topWsprStop").disabled = off || wsprPending || sstvPending || js8Pending;
+  if (page === "sstv") renderSstv();
+  if (page === "js8") renderJs8();
   renderPota();
 }
 
@@ -447,6 +455,8 @@ function render() {
   if (page === "dash") renderDash();
   if (page === "band") renderBand();
   if (page === "wspr") renderWspr();
+  if (page === "sstv") renderSstv();
+  if (page === "js8") renderJs8();
   if (isPropView("station")) renderPaths();
   if (isPropView("scout")) renderScout();
   fetchForPage();
@@ -478,6 +488,8 @@ function fetchForPage(force = false) {
   }
   if (page === "activity" && changed("events", v.events + "|" + S.privacy)) loadEvents();
   if (page === "wspr" && changed("wspr", wsprStateKey())) loadWspr();
+  if (page === "sstv" && changed("sstv", sstvStateKey())) loadSstv();
+  if (page === "js8" && changed("js8", js8StateKey())) loadJs8();
   if (page === "prop") {
     if (propView === "weather" && changed("prop", Math.floor(Date.now() / 60000))) loadProp();
     if (propView === "station" && changed("paths", pathKey())) loadPaths();
@@ -488,7 +500,7 @@ function fetchForPage(force = false) {
   // Also every 3 s while open (as on the Mac): a radio or sound device plugged in shows up, and
   // the radio and LoTW lines stay current. Not while a control here is in use.
   const idle = !$("setBody").contains(document.activeElement);
-  const settingsKey = JSON.stringify([v.settings, S.scout?.locked, S.scout?.phase === "checkDial", wsprLocked()]);
+  const settingsKey = JSON.stringify([v.settings, S.scout?.locked, S.scout?.phase === "checkDial", rxLocked()]);
   if (page === "settings" && (changed("settings", settingsKey) || (idle && Date.now() - settingsAt > 3000))) loadSettings();
   if (page === "settings" && changed("awards", awardKey())) loadAwards();
   if (page === "settings") renderAwardSettings();
@@ -500,6 +512,8 @@ function onPageShown() {
   if (page === "dash") { ensureDashMap(); setTimeout(() => { dashMap && dashMap.invalidateSize(); drawWF(); }, 60); }
   if (page === "map") { ensureFullMap(); setTimeout(() => fullMap && fullMap.invalidateSize(), 60); }
   if (page === "prop") renderPropagation();
+  if (page === "sstv") delete seen.sstv;
+  if (page === "js8") delete seen.js8;
   if (page === "wspr") {
     delete seen.wspr;
     if (wsprMap) requestAnimationFrame(() => { if (page === "wspr") wsprMap.invalidateSize(); });
@@ -514,10 +528,10 @@ function renderShell() {
   // DX only: the buttons, and the lists again when it changed (here or on another device).
   const dx = dxOn();
   for (const b of document.querySelectorAll(".dx-toggle")) {
-    b.disabled = !!s.scout?.locked || wsprLocked();
+    b.disabled = !!s.scout?.locked || rxLocked();
     b.classList.toggle("on", dx);
     b.setAttribute("aria-pressed", String(dx));
-    b.title = s.scout?.locked ? "Paused during Band Scout" : wsprLocked() ? "Paused during WSPR" : `Show and answer only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
+    b.title = s.scout?.locked ? "Paused during Band Scout" : rxLocked() ? `Paused during ${rxLockName()}` : `Show and answer only stations outside ${s.myCountry || "your country"}, and call CQ DX. Stations calling you are still shown and answered.`;
   }
   renderHideWorked();
   if (renderShell._dx !== dx) {
@@ -530,10 +544,14 @@ function renderShell() {
   let cls = "off", text = "Listening";
   if (s.tuner.busy) { cls = "atu"; text = s.tuner.atu ? "Tuner tuning" : "Radio transmitting"; }
   else if (s.tuner.starting) { cls = "atu"; text = "Tuner starting"; }
-  else if (s.transmitting) { cls = "tx"; text = s.tuning ? "Tuning" : "Transmitting"; }
+  else if (s.transmitting) { cls = "tx"; text = s.tuning ? "Tuning" : s.sstv?.sending ? "SSTV TX" : s.js8 ? "JS8 TX" : "Transmitting"; }
   else if (s.running) { cls = "on"; text = "Tx Enabled"; }
   else if (s.beacon) { cls = "on"; text = "Beacon enabled"; }
   else if (s.wspr) text = "WSPR RX";
+  else if (s.sstv?.sending) { cls = "on"; text = "SSTV TX starting"; }
+  else if (s.sstv) text = "SSTV RX";
+  else if (s.js8?.sending || s.js8?.automatic) { cls = "on"; text = s.js8.sending ? "JS8 TX starting" : "JS8 automatic"; }
+  else if (s.js8) text = "JS8 RX";
   else if (s.superHound?.enabled) text = "Super Hound RX";
   else if (s.scout?.locked) text = s.scout.phase === "checkDial" ? "Check dial" : "Receive only";
   else if (s.connected) { cls = "off"; text = "Tx Off"; }
@@ -543,15 +561,15 @@ function renderShell() {
   // ones); on a computer, Auto zoom there too.
   const onDash = page === "dash" && !desk();
   $("top").classList.toggle("scout-active", !!s.scout?.locked);
-  $("top").classList.toggle("wspr-active", wsprLocked());
+  $("top").classList.toggle("wspr-active", rxLocked());
   $("topScoutStop").hidden = !canStopScout(s.scout?.phase);
   $("topScoutStop").disabled = scoutPending || !propagationOnline();
-  $("topWsprStop").hidden = !wsprLocked();
-  $("topWsprStop").disabled = wsprPending || !propagationOnline();
-  setText($("topWsprStop"), s.beacon ? "Stop beacon" : "Stop WSPR");
-  $("topWsprStop").title = s.beacon ? "Stop the WSPR beacon session" : "Stop listening for WSPR signals";
-  $("topHalt").hidden = onDash && !s.scout?.locked && !wsprLocked();
-  $("topZoom").hidden = !(desk() && page === "dash") || !!s.scout?.locked || wsprLocked();
+  $("topWsprStop").hidden = !rxLocked();
+  $("topWsprStop").disabled = wsprPending || sstvPending || js8Pending || !propagationOnline();
+  setText($("topWsprStop"), s.beacon ? "Stop beacon" : s.sstv ? "Stop SSTV" : s.js8 ? "Stop JS8" : "Stop WSPR");
+  $("topWsprStop").title = s.beacon ? "Stop the WSPR beacon session" : s.sstv ? "Stop the SSTV monitor" : s.js8 ? "Stop JS8 and return to the previous dial" : "Stop listening for WSPR signals";
+  $("topHalt").hidden = onDash && !s.scout?.locked && !rxLocked();
+  $("topZoom").hidden = !(desk() && page === "dash") || !!s.scout?.locked || rxLocked();
   renderAutoZoom();
   $("topHalt").disabled = !s.connected;
   const sk = $("topSkip"), skip = s.running && s.contact.working && s.qsoCall;
@@ -560,7 +578,7 @@ function renderShell() {
   // As in the Mac sidebar: the radio and the audio, each with a dot, and Connect when it isn't.
   const r = s.radio, au = s.audio;
   const radioLine = r.state === "connected" ? join("CAT", r.port) : s.followingWSJTX ? `Following WSJT-X · ${s.band}` : `Listening only · ${s.band}`;
-  const canConnect = s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial");
+  const canConnect = s.local && !rxLocked() && (!s.scout?.locked || s.scout.phase === "checkDial");
   fill($("sideStatus"), JSON.stringify([r, canConnect, s.followingWSJTX, s.band, au.ok, au.name, Math.round(au.level), s.decodeMs, s.privacy, s.mode.name, s.counts.today, s.appVersion]), () => [
     h("div", { class: "ss-row" }, h("span", { class: "ss-dot " + (r.state === "connected" ? "ok" : r.state === "failed" ? "bad" : "off") }),
       h("div", null, h("b", { text: r.state === "connected" ? r.text : "Radio" }), h("small", { text: radioLine }))),
@@ -603,7 +621,7 @@ function renderNotices(el) {
     h("button", { class: "btn small", onclick: () => act("dismissNotice") }, "Dismiss")));
   if (!s.audio.ok && (s.audio.title === "Microphone access is off" || s.audio.title === "No sound from the radio")) out.push(notice("red", ICON.micOff, s.audio.title, s.audio.detail));
   if (s.radio.state === "failed") out.push(notice("red", ICON.cable, "Radio", s.radio.text,
-    s.local && !wsprLocked() && (!s.scout?.locked || s.scout.phase === "checkDial") ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
+    s.local && !rxLocked() && (!s.scout?.locked || s.scout.phase === "checkDial") ? h("button", { class: "btn small", onclick: () => act("connect") }, "Connect") : null));
   fill(el, JSON.stringify([t, s.tuning, s.tuneLeft, s.txFreq, s.notice, s.audio.title, s.radio, s.scout?.phase]), () => out);
 }
 
@@ -626,7 +644,7 @@ function segment(el, items, current, onPick, disabled, label) {
 }
 
 function renderDash() {
-  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !wspr;
+  const s = S, wspr = rxLocked(), can = !s.scout?.locked && !wspr;
   const superHound = !!s.superHound?.enabled;
   const canConfigure = can && !superHound;
   renderNotices($("dNotices"));
@@ -640,7 +658,7 @@ function renderDash() {
     icon.innerHTML = iconKind === "atu" ? ICON.fork : iconKind === "tx" ? ICON.tx : iconKind === "run" ? ICON.antenna : ICON.ear;
   }
   const head = $("stHead");
-  head.textContent = can || s.swrAlert || s.notice ? s.headline : s.beacon ? "WSPR beacon" : s.wspr ? "WSPR monitor" : "Band Scout";
+  head.textContent = can || s.swrAlert || s.notice ? s.headline : rxSession()?.title || "Band Scout";
   head.className = "headline" + (s.tuner.busy ? " atu" : "");
   const sub = $("stSub");
   if (s.tuner.busy) {
@@ -651,7 +669,7 @@ function renderDash() {
     fill(sub, "x" + s.transmitting + s.txText, () => [s.transmitting ? "Sending " : "Next ",
       h("span", { class: "sending" + (s.transmitting ? " tx" : ""), text: s.txText })]);
   } else if (wspr) {
-    const detail = join(wsprPhase(), dialLabel((s.beacon || s.wspr).dialHz), "QSO controls paused");
+    const detail = join(...rxSession().status, "QSO controls paused");
     fill(sub, "wspr" + detail, () => [detail]);
   } else if (!can && !s.swrAlert && !s.notice) {
     const progress = s.scout.legCount > 0 && s.scout.legIndex != null ? `Band ${s.scout.legIndex + 1} of ${s.scout.legCount}` : "";
@@ -784,16 +802,16 @@ function renderContact(startWhy) {
     h("button", { class: "btn small", title: $("topSkip").title, onclick: () => act("skip", who) }, "Skip"),
   ] : []);
   const locked = !!s.scout?.locked;
-  const wspr = wsprLocked();
+  const wspr = rxLocked();
   const goal = !s.privacy && !locked && !wspr && !s.tuner.busy && !s.running && !s.transmitting && !s.swrAlert && !c.call ? s.goal : null;
-  fill($("cBody"), JSON.stringify([c, s.manual, s.running, startWhy, goal, locked, wspr]), () => {
+  fill($("cBody"), JSON.stringify([c, s.manual, s.running, startWhy, goal, locked, wspr && rxLockName()]), () => {
     if (goal) return h("div", { class: "contact-goal" },
       h("div", null, h("b", { text: goal.label }), h("div", { class: "hint", text: join(goal.status, matchingCQs(goal.matches)) })),
       goalButton("View path", () => openPropagation("station", GOALS?.items.find((item) => item.id === goal.id))));
     if (!c.call && locked) return h("div", { class: "empty" }, "QSO controls are paused during Band Scout. ",
       propButton("Survey status", () => openPropagation("scout")));
-    if (!c.call && wspr) return h("div", { class: "empty" }, "QSO controls are paused during WSPR. ",
-      propButton("WSPR status", () => setPage("wspr")));
+    if (!c.call && wspr) return h("div", { class: "empty" }, `QSO controls are paused during ${rxLockName()}. `,
+      propButton(`${rxSession().name} status`, () => setPage(rxSession().page)));
     if (!c.call && startWhy) return h("div", { class: "empty", text: startWhy });
     if (!c.call) return h("div", { class: "empty", text: s.running ? "Your next contact will appear here."
       : s.manual ? "Choose Call next to a CQ to work that station." : "Press Start to begin. Your contact will appear here." });
@@ -878,7 +896,7 @@ function rerenderDx() {
 }
 for (const b of document.querySelectorAll(".dx-toggle")) {
   b.addEventListener("click", () => {
-    if (!S || S.scout?.locked || wsprLocked()) return;
+    if (!S || S.scout?.locked || rxLocked()) return;
     const on = !S.dxOnly;
     S.dxOnly = on;                                    // at once; the app confirms on the next refresh
     rerenderDx();
@@ -985,7 +1003,7 @@ function syncPeriodAnimation() {
   if (periodAnimation !== null) cancelAnimationFrame(periodAnimation);
   if (periodTimer !== null) clearTimeout(periodTimer);
   periodAnimation = periodTimer = null;
-  if (!S || page !== "dash" || document.hidden || wsprLocked()) return;
+  if (!S || page !== "dash" || document.hidden || rxLocked()) return;
   if (fieldBatterySaver()) {
     periodTimer = setTimeout(() => {
       periodTimer = null;
@@ -1004,7 +1022,7 @@ function syncPeriodAnimation() {
   }
 }
 function drawPeriod() {
-  if (!S || page !== "dash" || document.hidden || wsprLocked()) return;
+  if (!S || page !== "dash" || document.hidden || rxLocked()) return;
   const m = S.mode;
   const now = (Date.now() + clockOffset) / 1000;
   const slot = Math.floor(now / m.period);
@@ -1658,7 +1676,7 @@ let DECODES = null, decodeRequest = 0, bandRefresh;
 // after the expected cutoff and while a preview is waiting for the merge.
 function scheduleBandRefresh() {
   clearTimeout(bandRefresh);
-  if (S.privacy || S.mode.name === "FT2" || S.scout?.locked || wsprLocked() ||
+  if (S.privacy || S.mode.name === "FT2" || S.scout?.locked || rxLocked() ||
       document.hidden || fieldBatterySaver()) return;
   const now = Date.now();
   const phase = ((now + clockOffset) / 1000) % S.mode.period;
@@ -1798,13 +1816,13 @@ function renderExternalDecodes() {
 }
 
 function renderBand() {
-  const s = S, wspr = wsprLocked(), can = !s.scout?.locked && !wspr && !s.superHound?.enabled;
+  const s = S, wspr = rxLocked(), can = !s.scout?.locked && !wspr && !s.superHound?.enabled;
   renderNotices($("bNotices"));
   const lock = !can || s.followingWSJTX;
   modeControls($("bMode"), lock);
   if (s.superHound?.enabled) $("externalDecodes").open = true;
   bandSelect($("bBand"), lock);
-  $("bBandHint").textContent = s.superHound?.enabled ? "Super Hound stays on the current dial" : wspr ? "WSPR controls the receive dial" : s.scout?.locked ? "Band Scout controls receive sampling"
+  $("bBandHint").textContent = s.superHound?.enabled ? "Super Hound stays on the current dial" : wspr ? `${rxSession().name} controls the receive dial` : s.scout?.locked ? "Band Scout controls receive sampling"
     : s.followingWSJTX ? "Following WSJT-X's band and mode"
     : s.mode.name === "FT2" && !s.ft2DialReady ? "Select a preset or set a custom FT2 dial." : "";
   $("ft2Dial").hidden = s.mode.name !== "FT2" || !s.local;
@@ -1813,7 +1831,7 @@ function renderBand() {
   stepper($("bRx"), "Rx", s.rxFreq, "rxFreq", !can);
   $("bClear").disabled = !can;
   tuneButtons($("tuneBtn"), $("autotuneBtn"), can);
-  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? "Stop WSPR to restore station controls."
+  $("tuneHint").textContent = s.superHound?.enabled ? "Stop Super Hound before tuning." : wspr ? `Stop ${rxLockName()} to restore station controls.`
     : s.scout?.locked ? "Finish Band Scout before tuning." : !s.connected ? "Connect the radio before tuning."
     : s.tuner.busy || s.tuner.starting ? "Wait for the antenna tuner to finish."
     : s.transmitting && !s.tuning ? "Wait for the transmission to finish before tuning." : s.tuning
@@ -1862,7 +1880,9 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   let done = true;
   if (k === "." && !e.shiftKey) act("halt");
-  else if (sheetDone || S.swrAlert || S.scout?.locked || wsprLocked() || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
+  // Privacy mode also ends WSPR, SSTV and JS8, which pause the other shortcuts.
+  else if (k === "p" && e.shiftKey && S.local && !S.privacy && rxLocked() && !sheetDone) act("set", "privacyMode=1");
+  else if (sheetDone || S.swrAlert || S.scout?.locked || rxLocked() || e.target.closest?.("input, select, textarea, form, [contenteditable]")) return;
   else if (k === "enter" && !e.shiftKey) {
     if (S.running) act("stop"); else if (S.canStart) act(S.manual ? "callCQ" : "start"); else toast(S.startWhy || "Can't start yet");
   } else if (e.shiftKey && k === "m") act("manual", S.manual ? "0" : "1");
@@ -4174,7 +4194,7 @@ function scoutSelection() {
 function scoutCanStart() {
   return scout?.local && !scout.readiness && !!scout.dialHz && !scoutPending && !scoutError && !S?.scout?.locked
     && !canStopScout(scout.survey?.phase) && !["returning", "checkDial"].includes(scout.survey?.phase)
-    && !S?.swrAlert && !S?.notice && !wsprLocked() && propagationOnline() && scoutSelection().length > 0;
+    && !S?.swrAlert && !S?.notice && !rxLocked() && propagationOnline() && scoutSelection().length > 0;
 }
 const scoutListenSeconds = () => scoutPreset === "quick" ? 30 : 60;
 async function changeScout(action, value = null) {
@@ -4826,9 +4846,9 @@ async function loadSettings() {
     && (typing.type === "text" || (typing.type === "date" && typing.value !== typing.defaultValue))) { delete seen.settings; return; }
   // Same for a LoTW password or station location field.
   if (typing && typing.closest?.(".lotw-form") && /^(INPUT|SELECT)$/.test(typing.tagName) && typing.type !== "file") { delete seen.settings; return; }
-  const can = !S?.scout?.locked && !wsprLocked();
+  const can = !S?.scout?.locked && !rxLocked();
   $("settingsHint").hidden = can;
-  setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${wsprLocked() ? "WSPR" : "Band Scout"}.`);
+  setText($("settingsHint"), can ? "" : `Radio and operating settings are paused during ${rxLocked() ? rxLockName() : "Band Scout"}.`);
   // Until the answer is back, the page shows the old values: one change at a time, so a quick
   // second tap on a stepper can't send the same value again.
   const set = (k, v) => { body.classList.add("busy"); return act("set", `${k}=${v}`).finally(() => setTimeout(loadSettings, 150)); };
@@ -4850,7 +4870,7 @@ async function loadSettings() {
   };
   const ro = (label, value) => row(label, h("span", { class: "val", text: value || "—" }));
   const toggle = (label, k, v, small) => row(label, h("label", { class: "switch" },
-    h("input", { type: "checkbox", checked: v, disabled: !can && !(wsprLocked() && k === "privacyMode" && !v),
+    h("input", { type: "checkbox", checked: v, disabled: !can && !(rxLocked() && k === "privacyMode" && !v),
       onchange: (e) => set(k, e.target.checked ? 1 : 0) }), h("span")), small);
   const step = (label, k, v, min, max, by, fmt) => row(label, h("div", { class: "stepper" },
     h("button", { disabled: !can || v <= min, title: `Lower ${label}`, "aria-label": `Lower ${label}`, onclick: () => set(k, Math.round(Math.max(min, v - by) * 100) / 100) }, "−"),
@@ -4977,11 +4997,11 @@ async function loadSettings() {
       toggle("No repeat QSOs", "skipWorked", o.skipWorked, "skip stations already worked on this band today (UTC)"),
       toggle("Split operation (Fake It)", "splitFakeIt", o.splitFakeIt, "as in WSJT-X: Tx audio always 1500–2000 Hz. The dial moves in 500 Hz steps while transmitting, so the audio stays where the passband is flat and its harmonics fall outside it."),
       toggle("Move off busy Tx frequencies automatically (before a CQ or a call)", "autoClearFreq", o.autoClearFreq),
-      ...(o.splitFakeIt ? [] : [row("Highest Tx audio", h("div", { class: "stepper" },
+      row("Highest Tx audio", h("div", { class: "stepper" },
         h("button", { disabled: !can || o.txMaxHz <= 1000, title: "Lower highest Tx audio", "aria-label": "Lower highest Tx audio", onclick: () => set("txMaxHz", o.txMaxHz - 100) }, "−"),
         h("span", { text: `${o.txMaxHz} Hz` }),
         h("button", { disabled: !can || o.txMaxHz >= 3000, title: "Raise highest Tx audio", "aria-label": "Raise highest Tx audio", onclick: () => set("txMaxHz", o.txMaxHz + 100) }, "+")),
-        "without split, moving off a busy frequency stays at or below this. Lower it if the radio loses power on high audio.")]),
+        `the top of a JS8 signal${o.splitFakeIt ? "" : ", and of where moving off a busy frequency may go"}. Lower it if the radio loses power on high audio.`),
       step("Tx watchdog", "watchdogMinutes", o.watchdogMinutes, 0, 60, 5, (v) => (v === 0 ? "Off" : `${v} min`)),
       step("Keep stations in the roster", "rosterMinutes", o.rosterMinutes, 1, 15, 1, (v) => `${v} min`),
       seg("Decoding", "depth", o.depth, [[1, "Fast"], [2, "Normal"], [3, "Deep"]]),
@@ -5088,6 +5108,18 @@ let wsprMap = null, wsprPoints = [], wsprMapKey = "";
 const wsprSlotSeconds = 120;
 
 function wsprLocked() { return !!(S?.wspr || S?.beacon); }
+/** A receive-only session has the radio: QSO controls are paused. */
+function rxLocked() { return wsprLocked() || !!S?.sstv || !!S?.js8; }
+const rxLockName = () => S?.sstv?.sending ? "the SSTV transmission" : S?.sstv ? "the SSTV monitor" : S?.js8 ? "JS8" : "WSPR";
+/** The session that has the radio: its name, title and page, and what it's doing. */
+function rxSession() {
+  if (wsprLocked()) return { name: "WSPR", title: S.beacon ? "WSPR beacon" : "WSPR monitor", page: "wspr", status: [wsprPhase(), dialLabel((S.beacon || S.wspr).dialHz)] };
+  if (S?.sstv) return { name: "SSTV", title: S.sstv.sending ? "Sending SSTV" : "SSTV monitor", page: "sstv", status: sstvStatus(S.sstv) };
+  if (!S?.js8) return null;
+  const { phase, dialHz } = S.js8;
+  return { name: "JS8", title: "JS8", page: "js8",
+    status: [({ moving: "Tuning", tuneByHand: "Set the dial", sending: "Sending" })[phase] || "Listening", dialHz ? dialLabel(dialHz) : ""] };
+}
 function wsprPhase() {
   if (S.beacon) return S.beacon.phase === "transmitting" ? "Transmitting" : "Waiting for beacon slot";
   if (!S.wspr) return "Idle";
@@ -5514,11 +5546,675 @@ for (const id of ["wsprStartAt", "wsprStopAt"]) $(id).addEventListener("input", 
 $("wsprListen").addEventListener("click", startWspr);
 $("wsprSetDial").addEventListener("click", setWsprDial);
 $("wsprStop").addEventListener("click", () => changeWspr("wsprStop"));
-$("topWsprStop").addEventListener("click", () => changeWspr(S?.beacon ? "beaconStop" : "wsprStop"));
+$("topWsprStop").addEventListener("click", () => S?.sstv ? changeSstv("sstvStop") : S?.js8 ? changeJs8("js8Stop") : changeWspr(S?.beacon ? "beaconStop" : "wsprStop"));
 $("wsprBeaconStop").addEventListener("click", () => changeWspr("beaconStop"));
 $("wsprBeaconForm").addEventListener("submit", startWsprBeacon);
 $("wsprReportLookup").addEventListener("click", lookupWsprReports);
 $("wsprFit").addEventListener("click", fitWsprMap);
+
+// ---------------------------------------------------------------- SSTV
+
+let sstvData = null, sstvError = false, sstvPending = false, sstvSeq = 0;
+const sstvStateKey = () => JSON.stringify([
+  S.versions.sstv, S.privacy, S.receiveDialHz, S.connected, S.running, S.tuning, S.transmitting,
+  rxLocked(), !!S.scout?.locked, S.radio.state, Math.floor(S.now / 5),
+]);
+const sstvTime = (utc) => new Date(utc * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+const sstvMHz = (hz) => (hz / 1e6).toFixed(3) + " MHz";
+const sstvImage = (name) => "/api/sstv-image?name=" + encodeURIComponent(name);
+
+async function loadSstv() {
+  const seq = ++sstvSeq, privacy = S.privacy;
+  try {
+    const data = await getJSON("/api/sstv");
+    if (page !== "sstv" || seq !== sstvSeq || privacy !== S.privacy) return;
+    sstvData = data;
+    sstvError = false;
+  } catch {
+    if (page !== "sstv" || seq !== sstvSeq) return;
+    sstvError = true;
+  }
+  renderSstv();
+}
+
+function leaveSstv() {
+  sstvSeq++;
+}
+
+async function changeSstv(action, value = null) {
+  if (sstvPending || !S || !propagationOnline()) return false;
+  sstvPending = true;
+  renderShell();
+  if (page === "sstv") renderSstv();
+  try {
+    return await act(action, value);
+  } finally {
+    sstvPending = false;
+    delete seen.sstv;
+    if (page === "sstv") await loadSstv();
+    renderShell();
+  }
+}
+
+/** What SSTV is doing, for the Dashboard: from the station's state, which every page has. */
+function sstvStatus(state) {
+  const { sending } = state;
+  if (sending) return [sending.mode, sending.label, sstvLeft(sending)];
+  return [state.phase === "moving" ? "Tuning" : state.phase === "tuneByHand" ? "Set the dial" : state.receiving ? "Receiving " + state.receiving : "Listening", state.label];
+}
+const sstvLeft = (sending) => sending.phase === "transmitting" && sending.ends
+  ? `${sstvDuration(Math.max(0, sending.ends - S.now))} left` : "tuning and checking the radio";
+
+function sstvPhase(session) {
+  if (!session) return "Idle";
+  if (session.phase === "moving") return "Tuning";
+  if (session.phase === "tuneByHand") return "Set the dial";
+  return sstvData?.arriving ? "Receiving " + sstvData.arriving.mode : "Listening";
+}
+
+function renderSstv() {
+  if (!S) return;
+  const d = sstvData, session = d?.session, privacy = S.privacy || d?.privacy;
+  const sending = S.sstv?.sending || null;
+  const canChange = propagationOnline() && !sstvPending && !sstvError && S.local && !privacy && !!d?.local;
+  const preset = $("sstvPreset");
+  const old = preset.value;
+  fill(preset, JSON.stringify(d?.presets || []), () => (d?.presets || []).map((p) =>
+    new Option(join(p.label, p.note), p.id)));
+  if (session) preset.value = session.preset;
+  else if (old && [...preset.options].some((o) => o.value === old)) preset.value = old;
+  else {
+    const here = (d?.presets || []).find((p) => p.dialHz === S.receiveDialHz)
+      || (d?.presets || []).find((p) => p.band === S.band) || (d?.presets || []).find((p) => p.id === "20m");
+    if (here) preset.value = here.id;
+  }
+  preset.disabled = !canChange || !!sending || (!session && !d?.ready && !d?.send?.ready);
+
+  const status = $("sstvPhase");
+  setText(status, privacy ? "Private" : !d ? sstvError ? "Status unavailable" : "Loading…" : sending && !session ? "Paused" : sstvPhase(session));
+  status.classList.toggle("wspr-rx", !!session);
+  const chosen = (d?.presets || []).find((p) => p.id === preset.value);
+  setText($("sstvDialStatus"), join(
+    session ? `Radio dial ${sstvMHz(session.dialHz)} USB` : S.receiveDialHz ? "Current dial " + dialLabel(S.receiveDialHz) : "",
+    d?.simulated ? "Simulated radio" : ""));
+  $("sstvListen").hidden = !!session || !!sending;
+  $("sstvListen").disabled = !canChange || !d?.ready || !chosen;
+  $("sstvStop").hidden = !session;
+  $("sstvStop").disabled = sstvPending || !propagationOnline();
+
+  let guidance = "";
+  if (privacy) guidance = "Turn off Privacy mode to monitor SSTV.";
+  else if (!d) guidance = sstvError ? "Couldn't load SSTV status. Retrying…" : "Reading station status…";
+  else if (session?.phase === "tuneByHand") guidance = `The radio can't be tuned from here. Set it to ${sstvMHz(session.dialHz)} in its data USB mode.`;
+  else if (session?.phase === "moving") guidance = `Tuning the radio to ${sstvMHz(session.dialHz)}…`;
+  else if (session) guidance = join(
+    `Listening on ${session.label}`, session.sideband === "LSB" ? `heard on a USB dial at ${sstvMHz(session.dialHz)}` : "",
+    session.heard ? `${session.heard} received` : "", "QSO controls are paused");
+  else if (sending) guidance = d.local ? "Listening is paused while a picture is sent."
+    : join(`Sending ${sending.mode} on ${sending.label}`, sstvLeft(sending), "Stop SSTV or Halt Tx unkeys at once");
+  else if (!d.local) guidance = "Start the SSTV monitor on the station computer.";
+  else if (!d.ready) guidance = d.reason;
+  else if (chosen) guidance = chosen.sideband === "LSB"
+    ? `${chosen.band} SSTV uses lower sideband. The radio stays in data USB at ${sstvMHz(chosen.dialHz)} and the picture is decoded from the mirrored audio. Transmitting is locked while listening.`
+    : `The radio is tuned to ${sstvMHz(chosen.dialHz)} in data USB. Transmitting is locked while listening.`;
+  setText($("sstvGuidance"), guidance);
+  if (d?.error) setText($("sstvGuidance"), join(guidance, d.error));
+
+  // The picture arriving: a preview, redrawn as lines come in.
+  const a = !privacy && d?.arriving, live = $("sstvLive");
+  if (a?.preview != null) {
+    const src = "/api/sstv-image?preview=" + a.preview;
+    if (live.dataset.src !== src) { live.dataset.src = src; live.src = src; }
+    live.hidden = false;
+  } else if (!a && live.dataset.src) {
+    delete live.dataset.src;
+    live.removeAttribute("src");
+    live.hidden = true;
+  }
+  $("sstvLiveEmpty").hidden = !live.hidden;
+  setText($("sstvLiveEmpty"), a ? `Receiving ${a.mode}…` : session?.phase === "listening" ? "Waiting for a picture" : "No picture being received");
+  setText($("sstvLiveTitle"), a ? `Receiving ${a.mode}` : "Receiving");
+  // Recognised partway through (its start code missed): drawn from the first line heard, so how
+  // far it has to go isn't known.
+  const progress = $("sstvProgress");
+  progress.hidden = !a || a.joined;
+  if (a && !a.joined) {
+    progress.max = a.height;
+    progress.value = a.rows;
+  }
+  const elapsed = a ? Math.max(0, S.now - a.since) : 0;
+  setText($("sstvLiveInfo"), !a ? "" : a.joined
+    ? join(`${a.width}×${a.height}`, "joined partway", plural(a.rows, "line"))
+    : join(`${a.width}×${a.height}`, `${Math.min(100, Math.round(100 * a.rows / a.height))}%`, `${Math.max(0, Math.round(a.seconds - elapsed))} s left`));
+
+  const pictures = privacy ? [] : d?.pictures || [];
+  setText($("sstvCount"), d && !privacy ? d.total > pictures.length ? `Newest ${pictures.length} of ${d.total}` : plural(d.total, "picture") : "");
+  fill($("sstvGallery"), JSON.stringify([privacy, pictures.map((p) => p.name), !!d]), () => pictures.length
+    ? pictures.map((p) => h("button", { class: "sstv-thumb", type: "button", "data-focus-key": p.name, onclick: () => showSstvPicture(p) },
+      h("img", { src: sstvImage(p.name), alt: `${p.mode} picture ${p.sent ? "sent" : "received"} ${sstvTime(p.utc)}`, loading: "lazy" }),
+      h("span", {}, h("b", { text: p.mode }), " · " + join(p.band, p.sent ? "sent" : p.complete ? "" : "partial")),
+      h("span", { class: "mono-digits", text: sstvTime(p.utc) })))
+    : [h("div", { class: "hint", text: privacy ? "Hidden in Privacy mode." : !d ? "" : "Pictures you receive and send are saved here." })]);
+  setText($("sstvFolder"), d?.folder && pictures.length ? "Saved in " + d.folder : "");
+  renderSstvSend(d, sending, canChange, chosen);
+  $("sstvOpenFolder").hidden = !d?.folder;
+}
+
+async function showSstvPicture(p) {
+  const content = h("div", { class: "sstv-view" },
+    h("img", { src: sstvImage(p.name), alt: `${p.mode} picture` }),
+    h("div", { class: "hint", text: join(p.mode, `${p.width}×${p.height}`, sstvMHz(p.hz) + " " + p.sideband, p.complete ? "" : "Partial picture") }));
+  const actions = S?.local
+    ? [{ label: "Show in folder", value: "reveal", cls: "primary" }, { label: "Delete", value: "delete", cls: "danger" }]
+    : [{ label: "Download", value: "save", cls: "primary" }];
+  if (sstvData?.send && !p.sent) actions.splice(1, 0, { label: "Reply with this picture", value: "reply" });
+  const r = await sheet({ title: join(p.sent ? "Sent" : "", sstvTime(p.utc)), content, actions });
+  if (r === "reveal") await act("sstvReveal", p.name);
+  else if (r === "reply") useSstvPicture(sstvImage(p.name), "received");
+  else if (r === "save") {
+    const link = h("a", { href: sstvImage(p.name), download: p.name });
+    document.body.append(link);
+    link.click();
+    link.remove();
+  } else if (r === "delete") {
+    const ok = await ask({ title: "Delete this picture?", text: "It's removed from the SSTV folder.", ok: "Delete", cls: "danger" });
+    if (ok) await changeSstv("sstvDelete", p.name);
+  }
+}
+
+// Sending: the page composes the picture at the mode's exact size, so what's shown is what's sent.
+let sstvTxSource = null, sstvTxComposed = "";
+
+function sstvTxMode() {
+  return sstvData?.send?.modes.find((m) => m.id === $("sstvTxMode").value) || null;
+}
+
+let sstvTxSources = 0;
+function setSstvSource(image, kind) {
+  sstvTxSource = { image, kind, id: ++sstvTxSources };
+  composeSstv();
+  $("sstvSendCard").scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+/** A picture to send from this page's server: one received, to reply with. */
+function useSstvPicture(url, kind) {
+  const image = new Image();
+  image.onload = () => setSstvSource(image, kind);
+  image.onerror = () => toast("That picture couldn't be opened.", false);
+  image.src = url;
+}
+
+/** A picture file: decoded here (the page's policy allows no blob: images), turned upright. */
+async function useSstvFile(file) {
+  try {
+    setSstvSource(await createImageBitmap(file, { imageOrientation: "from-image" }), "file");
+    return;
+  } catch { /* an older engine: read it as a data: URL */ }
+  const reader = new FileReader();
+  reader.onload = () => useSstvPicture(String(reader.result), "file");
+  reader.onerror = () => toast("That picture couldn't be opened.", false);
+  reader.readAsDataURL(file);
+}
+
+function sstvFitText(g, text, size, max, weight = 700) {
+  let px = size;
+  do {
+    g.font = `${weight} ${px}px -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif`;
+    if (g.measureText(text).width <= max) break;
+    px -= 1;
+  } while (px > 6);
+  return px;
+}
+
+function sstvOutlined(g, text, x, y, px) {
+  g.lineJoin = "round";
+  g.lineWidth = Math.max(2, px / 7);
+  g.strokeStyle = "rgba(0,0,0,0.85)";
+  g.strokeText(text, x, y);
+  g.fillStyle = "#fff";
+  g.fillText(text, x, y);
+}
+
+/** The call sign card: the station's call and grid on a plain background. */
+function sstvCard(g, w, h, send) {
+  const sky = g.createLinearGradient(0, 0, w, h);
+  sky.addColorStop(0, "#123a6b");
+  sky.addColorStop(1, "#1d8a8a");
+  g.fillStyle = sky;
+  g.fillRect(0, 0, w, h);
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  const call = send.call || "";
+  const px = sstvFitText(g, call, Math.round(h * 0.26), w * 0.86, 800);
+  sstvOutlined(g, call, w / 2, h * 0.4, px);
+  const line = join(send.grid, "SSTV");
+  const small = sstvFitText(g, line, Math.round(h * 0.09), w * 0.8, 600);
+  sstvOutlined(g, line, w / 2, h * 0.4 + px * 0.75, small);
+}
+
+function composeSstv() {
+  const send = sstvData?.send, m = sstvTxMode(), c = $("sstvTxCanvas");
+  if (!send || !m) return;
+  const { width: w, height: h } = m;
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  const g = c.getContext("2d");
+  g.save();
+  g.fillStyle = "#000";
+  g.fillRect(0, 0, w, h);
+  const image = sstvTxSource?.image;
+  if (image) {
+    // Fill the frame, cropping the longer side.
+    const nw = image.naturalWidth || image.width, nh = image.naturalHeight || image.height;
+    const scale = Math.max(w / nw, h / nh);
+    const iw = nw * scale, ih = nh * scale;
+    g.imageSmoothingQuality = "high";
+    g.drawImage(image, (w - iw) / 2, (h - ih) / 2, iw, ih);
+  } else {
+    sstvCard(g, w, h, send);
+  }
+  const caption = join($("sstvTxCall").checked && image ? send.call : "", $("sstvTxText").value.trim());
+  if (caption) {
+    const bar = Math.round(h * 0.14);
+    g.fillStyle = "rgba(0,0,0,0.55)";
+    g.fillRect(0, h - bar, w, bar);
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    const px = sstvFitText(g, caption, Math.round(bar * 0.62), w * 0.94);
+    sstvOutlined(g, caption, w / 2, h - bar / 2, px);
+  }
+  g.restore();
+  sstvTxComposed = JSON.stringify([m.id, send.call, send.grid, $("sstvTxCall").checked, $("sstvTxText").value, sstvTxSource?.id || 0]);
+  c.setAttribute("aria-label", join("Picture to send", m.name, sstvTxSource ? (sstvTxSource.kind === "received" ? "reply" : "your picture") : "call sign card", caption));
+}
+
+function sstvDuration(seconds) {
+  const s = Math.round(seconds);
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+}
+
+function renderSstvSend(d, sending, canChange, chosen) {
+  const send = d?.send, card = $("sstvSendCard");
+  card.hidden = !send || !!S.privacy;
+  if (card.hidden) return;
+  const select = $("sstvTxMode");
+  fill(select, JSON.stringify(send.modes.map((m) => m.id)), () =>
+    send.modes.map((m) => new Option(`${m.name} · ${sstvDuration(m.seconds)}`, m.id)));
+  if (!select.value || !send.modes.some((m) => m.id === select.value)) select.value = pref("sstvTxMode", "MartinM1");
+  if (!send.modes.some((m) => m.id === select.value)) select.value = send.modes[0]?.id || "";
+  const key = JSON.stringify([select.value, send.call, send.grid, $("sstvTxCall").checked, $("sstvTxText").value, sstvTxSource?.id || 0]);
+  if (key !== sstvTxComposed) composeSstv();
+
+  const phase = $("sstvSendPhase");
+  const on = sending?.phase === "transmitting";
+  setText(phase, !sending ? "Ready" : on ? "Transmitting" : sending.phase === "starting" ? "Keying" : "Preparing");
+  phase.classList.toggle("sstv-state-tx", !!sending);
+  for (const id of ["sstvTxMode", "sstvTxText", "sstvTxChoose", "sstvTxCard", "sstvTxCall"]) $(id).disabled = !!sending || !canChange;
+  $("sstvTxSend").hidden = !!sending;
+  $("sstvTxSend").disabled = !canChange || !send.ready || !chosen || !sstvTxMode();
+  $("sstvTxStop").hidden = !sending;
+  $("sstvTxStop").disabled = !propagationOnline();
+  const progress = $("sstvTxProgress");
+  progress.hidden = !sending?.ends;
+  let guidance;
+  if (sending) {
+    const left = sending.ends ? Math.max(0, sending.ends - S.now) : sending.seconds;
+    if (sending.ends) {
+      progress.max = sending.seconds;
+      progress.value = clamp(sending.seconds - left, 0, sending.seconds);
+    }
+    guidance = join(`Sending ${sending.mode} on ${sending.label}`, sstvLeft(sending),
+      "Stop sending or Halt Tx unkeys at once");
+  } else if (!send.ready) guidance = send.reason;
+  else if (!chosen) guidance = "Choose a frequency above.";
+  else {
+    const m = sstvTxMode();
+    guidance = join(m ? `${m.name} keeps the transmitter on for ${sstvDuration(m.seconds)}` : "",
+      chosen.sideband === "LSB" ? `sent as LSB from the USB dial at ${sstvMHz(chosen.dialHz)}` : "",
+      d.session ? "listening pauses while sending" : "");
+  }
+  setText($("sstvTxGuidance"), guidance);
+}
+
+async function sendSstv() {
+  const d = sstvData, m = sstvTxMode(), p = (d?.presets || []).find((x) => x.id === $("sstvPreset").value);
+  if (!d?.send?.ready || !m || !p || sstvPending) return;
+  composeSstv();
+  const preview = h("img", { class: "sstv-sheet-preview", src: $("sstvTxCanvas").toDataURL("image/png"), alt: "Picture to send" });
+  // Highest Tx audio (without split) is set below SSTV's top tone: perhaps because the radio
+  // loses power on high audio. SSTV's tones can't move, so say so rather than refuse.
+  const top = d.send.highestTone?.[p.sideband === "LSB" ? "lsb" : "usb"] || 2300;
+  const audio = !d.send.split && d.send.txMaxHz < top
+    ? h("div", { class: "s-text", text: `SSTV uses audio up to ${top} Hz, above your Highest Tx audio (${d.send.txMaxHz} Hz). If you set that lower because the radio loses power on high audio, the picture's bright parts may go out weaker.` })
+    : null;
+  const content = h("div", {}, preview, audio,
+    h("div", { class: "s-text", text: `The radio transmits continuously for ${sstvDuration(m.seconds)} at its current power. SSTV keeps the transmitter on the whole time: turn the power down if the radio or amplifier isn't rated for that.` }),
+    h("div", { class: "s-text", text: "Listen first and make sure the frequency is clear. Identify with your call sign, on the picture or as your licence requires." }));
+  const ok = await sheet({ title: `Send ${m.name} on ${p.label}?`, content, actions: [{ label: "Send", value: "send", cls: "primary" }] });
+  if (ok !== "send" || !sstvData?.send?.ready) return;
+  const blob = await new Promise((resolve) => $("sstvTxCanvas").toBlob(resolve, "image/png"));
+  if (!blob) { toast("The picture couldn't be prepared.", false); return; }
+  let res;
+  try {
+    const r = await fetch("/api/sstv-picture?mode=" + encodeURIComponent(m.id), { method: "POST", headers: { "Content-Type": "image/png" }, body: blob });
+    res = await r.json();
+  } catch {
+    res = { ok: false, message: "The picture couldn't be sent to QSO Studio." };
+  }
+  if (!res.ok) { toast(res.message, false); return; }
+  await changeSstv("sstvSend", JSON.stringify({ preset: p.id, mode: m.id, picture: Number(res.message) }));
+}
+
+$("sstvListen").addEventListener("click", () => changeSstv("sstvStart", $("sstvPreset").value));
+$("sstvPreset").addEventListener("change", () => {
+  if (sstvData?.session) changeSstv("sstvStart", $("sstvPreset").value);
+  else renderSstv();
+});
+$("sstvStop").addEventListener("click", () => changeSstv("sstvStop"));
+$("sstvOpenFolder").addEventListener("click", () => act("sstvReveal"));
+$("sstvTxChoose").addEventListener("click", () => $("sstvTxFile").click());
+$("sstvTxFile").addEventListener("change", () => {
+  const file = $("sstvTxFile").files?.[0];
+  $("sstvTxFile").value = "";
+  if (file) useSstvFile(file);
+});
+$("sstvTxCard").addEventListener("click", () => { sstvTxSource = null; composeSstv(); });
+$("sstvTxMode").addEventListener("change", () => { setPref("sstvTxMode", $("sstvTxMode").value); composeSstv(); renderSstv(); });
+$("sstvTxText").addEventListener("input", () => { setPref("sstvTxText", $("sstvTxText").value); composeSstv(); });
+$("sstvTxCall").addEventListener("change", composeSstv);
+$("sstvTxSend").addEventListener("click", sendSstv);
+// At once, whatever else is waiting for an answer.
+$("sstvTxStop").addEventListener("click", () => act("sstvStop").then(loadSstv));
+$("sstvTxText").value = pref("sstvTxText", "");
+
+// ---------------------------------------------------------------- JS8
+
+let js8Data = null, js8Error = false, js8Pending = false, js8Seq = 0;
+let js8PreviewSeq = 0, js8PreviewTimer = 0, js8PreviewKey = "", js8Preview = null;
+/** The message Enter was pressed on before its preview came: sent as soon as it does. */
+let js8SendKey = "";
+const js8StateKey = () => JSON.stringify([
+  S.versions.js8, S.privacy, S.receiveDialHz, S.connected, S.running, S.tuning, S.transmitting, S.js8?.phase, S.js8?.sending?.phase,
+  rxLocked(), !!S.scout?.locked, S.radio.state, Math.floor(S.now / 5),
+]);
+const js8Report = (snr) => snr == null ? "" : (snr < 0 ? "−" : "+") + String(Math.abs(snr)).padStart(2, "0") + " dB";
+const js8Sent = (snr) => (snr < 0 ? "-" : "+") + String(Math.abs(snr)).padStart(2, "0");
+/** The usual messages. The ones to a station need one in To. */
+const JS8_QUICK = [
+  { label: "CQ", title: "Call anyone", text: (d) => "CQ CQ CQ " + js8Grid(d), all: true },
+  { label: "Heartbeat", title: "Say you're here; stations set to answer send a report", text: (d) => "HB " + js8Grid(d), all: true },
+  { label: "Report", title: "How well you hear them", text: (d) => {
+    const heard = js8Heard(d, $("js8To").value);
+    return heard ? "SNR " + js8Sent(heard.snr) : "";
+  } },
+  { label: "SNR?", title: "Ask how well they hear you", text: () => "SNR?" },
+  { label: "GRID?", title: "Ask for their grid", text: () => "GRID?" },
+  { label: "INFO?", title: "Ask about their station", text: () => "INFO?" },
+  { label: "STATUS?", title: "Ask for their status", text: () => "STATUS?" },
+  { label: "HEARING?", title: "Ask whom they hear", text: () => "HEARING?" },
+  { label: "AGN?", title: "Ask them to repeat", text: () => "AGN?" },
+  { label: "73", title: "Best regards", text: () => "73" },
+];
+const js8Grid = (d) => (d?.send?.grid || "").slice(0, 4).toUpperCase();
+const js8Heard = (d, call) => (d?.stations || []).find((s) => s.call === call.trim().toUpperCase());
+
+async function loadJs8() {
+  const seq = ++js8Seq, privacy = S.privacy;
+  try {
+    const data = await getJSON("/api/js8");
+    if (page !== "js8" || seq !== js8Seq || privacy !== S.privacy) return;
+    js8Data = data;
+    js8Error = false;
+  } catch {
+    if (page !== "js8" || seq !== js8Seq) return;
+    js8Error = true;
+  }
+  renderJs8();
+}
+
+function leaveJs8() {
+  js8Seq++;
+}
+
+async function changeJs8(action, value = null) {
+  if (js8Pending || !S || !propagationOnline()) return false;
+  js8Pending = true;
+  renderShell();
+  if (page === "js8") renderJs8();
+  try {
+    return await act(action, value);
+  } finally {
+    js8Pending = false;
+    delete seen.js8;
+    if (page === "js8") await loadJs8();
+    renderShell();
+  }
+}
+
+/** How the message would go out: its frames depend on the station's own coding, so it's asked. */
+function previewJs8() {
+  const text = $("js8Text").value.trim(), to = $("js8To").value.trim(), speed = $("js8Speed").value;
+  const key = JSON.stringify([text, to, speed]);
+  if (key === js8PreviewKey) return;
+  js8PreviewKey = key;
+  js8Preview = null;
+  js8SendKey = "";
+  const seq = ++js8PreviewSeq;
+  clearTimeout(js8PreviewTimer);
+  if (!text || !speed) return;
+  js8PreviewTimer = setTimeout(async () => {
+    let got = null;
+    try { got = await getJSON("/api/js8-preview?" + new URLSearchParams({ text, to, speed })); } catch { got = null; }
+    if (seq !== js8PreviewSeq) return;
+    js8Preview = got;
+    // Asked again a little later if it failed.
+    if (!got) js8PreviewTimer = setTimeout(() => { js8PreviewKey = ""; if (page === "js8") renderJs8(); }, 2000);
+    const send = got && js8SendKey === key;
+    js8SendKey = "";
+    if (page !== "js8") return;
+    renderJs8();
+    if (send) sendJs8();
+  }, 200);
+}
+
+function chooseJs8(call, speed) {
+  if (!js8Data?.local) return;
+  $("js8To").value = call;
+  if (speed) { $("js8Speed").value = speed; setPref("js8Speed", speed); }
+  renderJs8();
+  $("js8Text").focus();
+}
+
+function js8AutoRequest() {
+  return JSON.stringify({
+    preset: js8Data.session.preset, speed: $("js8Speed").value, hz: Number($("js8Hz").value), reply: $("js8Reply").checked,
+    ack: $("js8Ack").checked, heartbeat: Number($("js8Heartbeat").value), info: $("js8Info").value, status: $("js8Status").value,
+  });
+}
+const js8Automatic = () => { const a = js8Data?.session?.auto; return !!a && (a.reply || a.ack || a.heartbeat > 0); };
+/** Settings the automatic messages use changed. */
+function updateJs8Auto() {
+  if (js8Data?.session && js8Automatic()) changeJs8("js8Auto", js8AutoRequest());
+}
+
+function renderJs8() {
+  if (!S) return;
+  const d = js8Data, session = d?.session, privacy = S.privacy || d?.privacy;
+  const sending = d?.sending || null;
+  const canChange = propagationOnline() && !js8Pending && !js8Error && S.local && !privacy && !!d?.local;
+  const preset = $("js8Preset");
+  const old = preset.value;
+  fill(preset, JSON.stringify(d?.presets || []), () => (d?.presets || []).map((p) => new Option(p.label, p.id)));
+  if (session) preset.value = session.preset;
+  else if (old && [...preset.options].some((o) => o.value === old)) preset.value = old;
+  else {
+    const here = (d?.presets || []).find((p) => p.id === S.band) || (d?.presets || []).find((p) => p.id === "40m");
+    if (here) preset.value = here.id;
+  }
+  preset.disabled = !canChange || !!sending || (!session && !d?.ready);
+
+  const status = $("js8Phase");
+  setText(status, privacy ? "Private" : !d ? js8Error ? "Status unavailable" : "Loading…" : !session ? "Idle"
+    : ({ moving: "Tuning", tuneByHand: "Set the dial", sending: "Sending" })[session.phase] || "Listening");
+  status.classList.toggle("wspr-rx", !!session && !sending);
+  status.classList.toggle("wspr-tx", !!sending);
+  const chosen = (d?.presets || []).find((p) => p.id === preset.value);
+  setText($("js8DialStatus"), join(
+    session ? `Radio dial ${sstvMHz(session.dialHz)} USB` : S.receiveDialHz ? "Current dial " + dialLabel(S.receiveDialHz) : "",
+    d?.simulated ? "Simulated radio" : ""));
+  $("js8Listen").hidden = !!session;
+  $("js8Listen").disabled = !canChange || !d?.ready || !chosen;
+  $("js8Stop").hidden = !session;
+  $("js8Stop").disabled = js8Pending || !propagationOnline();
+  let guidance = "";
+  if (privacy) guidance = "Turn off Privacy mode to use JS8.";
+  else if (!d) guidance = js8Error ? "Couldn't load JS8 status. Retrying…" : "Reading station status…";
+  else if (session?.phase === "tuneByHand") guidance = `The radio can't be tuned from here. Set it to ${sstvMHz(session.dialHz)} in its data USB mode.`;
+  else if (session?.phase === "moving") guidance = `Tuning the radio to ${sstvMHz(session.dialHz)}…`;
+  else if (session) guidance = "Decoding Slow, Normal, Fast and Turbo together. FT8 and FT4 are paused.";
+  else if (!d.local) guidance = "Start JS8 on the station computer.";
+  else if (!d.ready) guidance = d.reason;
+  else guidance = "Typed messages with stations using JS8Call or QSO Studio. FT8 and FT4 pause while JS8 is on.";
+  setText($("js8Guidance"), d?.error && !privacy ? join(guidance, d.error) : guidance);
+
+  // Sending: only on the station computer.
+  $("js8SendCard").hidden = $("js8AutoCard").hidden = !d?.local || privacy || !session;
+  const speeds = d?.speeds || [], speed = $("js8Speed"), want = speed.value || pref("js8Speed", "Normal");
+  fill(speed, JSON.stringify(speeds), () => speeds.map((s) => new Option(`${s.name} · ${s.period} s, ${Math.round(s.bandwidth)} Hz`, s.name)));
+  if (speeds.some((s) => s.name === want)) speed.value = want;
+  previewJs8();
+  const to = $("js8To").value.trim();
+  fill($("js8Quick"), JSON.stringify([!!to, js8Grid(d), js8Heard(d, to)?.snr]), () => JS8_QUICK.map((q) => {
+    const text = q.text(d).trim();
+    return h("button", { class: "btn small", type: "button", "data-focus-key": q.label, title: q.title, disabled: !text || (!q.all && !to), onclick: () => {
+      if (q.all) $("js8To").value = "";
+      $("js8Text").value = text;
+      renderJs8();
+      $("js8Text").focus();
+    } }, q.label);
+  }));
+  const p = js8Preview;
+  setText($("js8Preview"), !$("js8Text").value.trim() ? "Click a station or a message to answer it. A call sign or @ALLCALL works in To; leave it empty to send to everyone listening."
+    : !p ? "…" : p.error || `Sends “${p.text}” in ${plural(p.frames, "frame")}, ${plural(p.seconds, "second")}.`);
+  const tx = sending && $("js8Progress");
+  $("js8Progress").hidden = !sending;
+  if (tx) {
+    const now = S.now, total = (sending.ends || 0) - (sending.starts || 0);
+    if (sending.phase === "transmitting" && total > 0) { tx.max = total; tx.value = Math.min(total, Math.max(0, now - sending.starts)); }
+    else tx.removeAttribute("value");
+  }
+  const sendPhase = $("js8SendPhase");
+  setText(sendPhase, !sending ? d?.send?.ready ? "Ready" : "Not ready" : sending.phase === "transmitting" ? "Transmitting" : "Waiting for its period");
+  sendPhase.classList.toggle("wspr-tx", !!sending);
+  $("js8Send").hidden = !!sending;
+  // Without a preview yet, a click or Enter waits for it.
+  $("js8Send").disabled = !canChange || !d?.send?.ready || !$("js8Text").value.trim() || !!p?.error;
+  $("js8Cancel").hidden = !sending;
+  $("js8Cancel").disabled = !propagationOnline();
+  $("js8Log").disabled = !canChange;
+  setText($("js8SendGuidance"), sending ? `${sending.automatic ? "Automatic: " : ""}${sending.text} · ${sending.hz} Hz · ${sending.speed}`
+    : session && !d?.send?.ready ? d?.send?.reason || "" : "Listen first, and choose an offset nobody is using.");
+
+  const a = session?.auto, on = js8Automatic();
+  if (a && !js8Pending) {
+    $("js8Reply").checked = a.reply;
+    $("js8Ack").checked = a.ack;
+    // Even while it has the focus: after Halt Tx, an old choice left here would go out with the next change.
+    const every = String(a.heartbeat);
+    if ($("js8Heartbeat").value !== every) $("js8Heartbeat").value = every;
+  }
+  for (const id of ["js8Reply", "js8Ack", "js8Heartbeat"]) $(id).disabled = !canChange || !session;
+  setText($("js8AutoState"), on ? "On" : "Off");
+  $("js8AutoState").classList.toggle("wspr-tx", on);
+  setText($("js8AutoGuidance"), a?.heartbeat > 0 && a.nextHeartbeat
+    ? `Next heartbeat after ${new Date(a.nextHeartbeat * 1000).toISOString().slice(11, 16)} UTC. The radio transmits by itself: stay with it.`
+    : on ? "The radio transmits by itself: stay with it. This goes off after an hour without anyone at this page."
+      : "Answers SNR?, GRID?, HEARING?, AGN?, INFO? and STATUS?, and acknowledges MSG. Off each time JS8 starts.");
+
+  renderJs8Lists(privacy ? null : d);
+}
+
+function renderJs8Lists(d) {
+  const show = $("js8Show").value, minute = Math.floor(S.now / 30);
+  const messages = (d?.messages || []).filter((m) => show === "all" || (show === "talk" ? m.kind !== "heartbeat" : m.mine || m.toMe));
+  // Rows fill in To, on the station computer while there's something to send with.
+  const writable = !!d?.local && !!d?.session;
+  fill($("js8Messages"), JSON.stringify([messages, writable]), () => messages.length ? messages.map((m) => {
+    const who = m.from || "Unknown station";
+    const line = h("span", { class: "js8-what" }, h("b", { text: who }), " ", m.to && m.to !== "@HB" && m.to !== "@ALLCALL" ? h("span", { text: "to " + m.to + ": " }) : "", m.text,
+      m.state === "receiving" ? h("small", { text: " receiving…" }) : m.state === "cut" ? h("small", { text: m.mine ? " stopped" : " cut off" }) : "");
+    const info = h("small", { class: "js8-info", text: join(m.mine ? "Sent" : js8Report(m.snr), `${m.hz} Hz`, m.speed,
+      m.lost && m.state !== "receiving" ? "incomplete" : "", m.doubtful ? "may be wrong" : "") });
+    const time = h("small", { text: new Date(m.utc * 1000).toISOString().slice(11, 19) });
+    const cls = "js8-row" + (m.mine ? " js8-mine" : m.toMe ? " js8-me" : "") + (m.doubtful ? " js8-doubtful" : "");
+    return m.mine || !m.from || !writable ? h("div", { class: cls }, line, time, info)
+      : h("button", { class: cls, type: "button", "data-focus-key": `m${m.id}`, title: `Write to ${m.from}`, onclick: () => chooseJs8(m.from, m.speed) }, line, time, info);
+  }) : h("div", { class: "sstv-empty", text: d?.session ? "Nothing heard yet" : "Start listening to see messages" }));
+  const stations = d?.stations || [];
+  setText($("js8Count"), stations.length ? plural(stations.length, "station") : "");
+  fill($("js8Stations"), JSON.stringify([stations, minute, writable]), () => stations.length ? stations.map((s) => {
+    const age = Math.max(0, Math.round((S.now - s.utc) / 60));
+    const kids = [h("span", { class: "js8-what" }, h("b", { text: s.call }), " ", s.grid), h("small", { text: age ? `${age} min ago` : "now" }),
+      h("small", { class: "js8-info", text: join(js8Report(s.snr), s.report != null ? `hears you ${js8Report(s.report)}` : "", `${s.hz} Hz`, s.speed) })];
+    return writable ? h("button", { class: "js8-row", type: "button", "data-focus-key": s.call, title: `Write to ${s.call}`, onclick: () => chooseJs8(s.call, s.speed) }, kids)
+      : h("div", { class: "js8-row" }, kids);
+  }) : h("div", { class: "sstv-empty", text: "None yet" }));
+  $("js8Folder").hidden = !d?.local;
+}
+
+async function sendJs8(event) {
+  event?.preventDefault();
+  const d = js8Data;
+  if (!d?.send?.ready || !d.session || js8Pending) return;
+  previewJs8();
+  if (!js8Preview) js8SendKey = js8PreviewKey;
+  if (!js8Preview || js8Preview.error) return;
+  const ok = await changeJs8("js8Send", JSON.stringify({
+    preset: d.session.preset, speed: $("js8Speed").value, hz: Number($("js8Hz").value), to: $("js8To").value, text: $("js8Text").value,
+  }));
+  if (ok) { $("js8Text").value = ""; renderJs8(); }
+}
+
+async function logJs8() {
+  const d = js8Data, call = $("js8To").value.trim().toUpperCase(), heard = js8Heard(d, call);
+  const field = (id, label, value, max) => h("label", { class: "wspr-field" }, label,
+    h("input", { class: "search", type: "text", id, value, maxlength: max, autocomplete: "off", spellcheck: "false" }));
+  const content = h("div", { class: "js8-log" },
+    field("js8LogCall", "Call sign", call.startsWith("@") ? "" : call, 12), field("js8LogGrid", "Grid", heard?.grid || "", 6),
+    field("js8LogSent", "Report sent, dB", heard ? js8Sent(heard.snr) : "", 4),
+    field("js8LogRcvd", "Report received, dB", heard?.report != null ? js8Sent(heard.report) : "", 4));
+  const typed = () => JSON.stringify(Object.fromEntries([["call", "js8LogCall"], ["grid", "js8LogGrid"], ["sent", "js8LogSent"], ["rcvd", "js8LogRcvd"]]
+    .map(([k, id]) => [k, content.querySelector("#" + id).value.trim()])));
+  const ok = await sheet({ title: "Log a JS8 contact", text: "Logged now, on this frequency, as MFSK with submode JS8.", content, actions: [{ label: "Log contact", value: "log", cls: "primary" }] });
+  if (ok === "log" && await changeJs8("js8Log", typed())) toast("Contact logged");
+}
+
+$("js8Listen").addEventListener("click", () => changeJs8("js8Start", $("js8Preset").value));
+$("js8Preset").addEventListener("change", () => {
+  if (js8Data?.session) changeJs8("js8Start", $("js8Preset").value);
+  else renderJs8();
+});
+$("js8Stop").addEventListener("click", () => changeJs8("js8Stop"));
+// At once, whatever else is waiting for an answer.
+$("js8Cancel").addEventListener("click", () => act("js8Cancel").then(loadJs8));
+$("js8SendCard").addEventListener("submit", sendJs8);
+$("js8Log").addEventListener("click", logJs8);
+$("js8Folder").addEventListener("click", () => act("js8Folder"));
+$("js8Show").addEventListener("change", () => { setPref("js8Show", $("js8Show").value); renderJs8(); });
+for (const id of ["js8To", "js8Text"]) $(id).addEventListener("input", renderJs8);
+$("js8Text").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.isComposing) { e.preventDefault(); $("js8SendCard").requestSubmit(); }
+});
+$("js8Speed").addEventListener("change", () => { setPref("js8Speed", $("js8Speed").value); renderJs8(); updateJs8Auto(); });
+$("js8Hz").addEventListener("change", () => { setPref("js8Hz", $("js8Hz").value); updateJs8Auto(); });
+for (const id of ["js8Reply", "js8Ack", "js8Heartbeat"]) $(id).addEventListener("change", () => {
+  if (js8Data?.session) changeJs8("js8Auto", js8AutoRequest());
+});
+for (const id of ["js8Info", "js8Status"]) {
+  $(id).value = pref(id, "");
+  $(id).addEventListener("change", () => { setPref(id, $(id).value); updateJs8Auto(); });
+}
+$("js8Hz").value = pref("js8Hz", "1500");
+$("js8Show").value = pref("js8Show", "all");
 
 // ---------------------------------------------------------------- offline reference atlas
 
@@ -5981,7 +6677,7 @@ document.addEventListener("visibilitychange", () => {
   // Back from the background (or the lock screen): what's shown is old until the Mac answers.
   markStale();
   if (Date.now() - reqStart > 4000) inflight = false;      // frozen while suspended: its answer is old anyway
-  for (const k of ["settings", "stats", "awards", "log", "events", "prop", "paths", "scout", "wspr"]) delete seen[k];
+  for (const k of ["settings", "stats", "awards", "log", "events", "prop", "paths", "scout", "wspr", "sstv"]) delete seen[k];
   refreshState();
   loadWaterfall(true);
 });
@@ -5996,6 +6692,7 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   if (dashMap) tiles(dashMap, mapStyle());
   if (fullMap) tiles(fullMap, "detailed");
   if (wsprMap && !S?.privacy) tiles(wsprMap, "detailed");
+  if (pskMap) tiles(pskMap, "detailed");
   for (const c of document.querySelectorAll(".page.on canvas.chart")) if (c._opts) drawChart(c);
 });
 

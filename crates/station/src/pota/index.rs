@@ -483,7 +483,7 @@ impl Qso<'_> {
     fn sota_row(&self, day: &SummitDay) -> Option<String> {
         let q = &self.contact;
         let mode = match q.mode.as_str() {
-            "FT8" | "FT4" | "FT2" | "MFSK" | "JT65" | "JT9" | "PSK31" | "RTTY" | "DATA" => "DATA",
+            "FT8" | "FT4" | "FT2" | "JS8" | "MFSK" | "JT65" | "JT9" | "PSK31" | "RTTY" | "DATA" => "DATA",
             "CW" => "CW",
             "SSB" | "USB" | "LSB" => "SSB",
             "FM" => "FM",
@@ -694,5 +694,16 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("V2,K1ABC/P,,14/11/2026,2359,14.081500MHz,DATA,K8ABC,W6/SC-001,"));
+    }
+
+    #[test]
+    fn js8_counts_for_sota() {
+        let mut contact = qso("K4ABC", "20m", "155530");
+        contact.insert("submode".into(), "JS8".into());
+        let mut index = Index::default();
+        index.insert(&contact, "20261115");
+        let query = HashMap::from([("date", "20261114"), ("program", "sota"), ("summit", "W1/HA-001")].map(|(k, v)| (k.to_string(), v.to_string())));
+        let export = index.export("K1ABC/P", &query);
+        assert!(format!("{export:?}").contains("DATA"), "{export:?}");
     }
 }

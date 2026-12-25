@@ -552,6 +552,12 @@ impl RxAudio {
         move |from, count| copy_period(&shared, from, count)
     }
 
+    /// `newest_time` for a worker thread.
+    pub fn newest_reader(&self) -> impl Fn() -> f64 + Send + 'static {
+        let shared = Arc::clone(&self.shared);
+        move || lock(&shared.data).ring.newest_time()
+    }
+
     /// UTC time of the newest sample, or 0 before any audio.
     pub fn newest_time(&self) -> f64 {
         lock(&self.shared.data).ring.newest_time()
@@ -727,6 +733,13 @@ fn open(shared: &Arc<Shared>, device: &str, right: bool, chunks: &mpsc::Sender<C
     None
 }
 
+/// The system's own buffer, except on a Linux sound server: left to itself, PulseAudio (and
+/// PipeWire in its place) buffers about 2 s, so audio arrives in lumps and transmissions can't
+/// start on time. 2048 frames are 43 ms at 48 kHz.
+fn buffer_size(host: &str) -> cpal::BufferSize {
+    if host == "pulseaudio" { cpal::BufferSize::Fixed(2048) } else { cpal::BufferSize::Default }
+}
+
 /// The stream configuration: the device's own (on macOS changing it would change the device's
 /// rate for every app, WSJT-X included); on ALSA 48 kHz when the device can (hw: devices
 /// often default to their highest rate).
@@ -738,7 +751,9 @@ pub(crate) fn choose_config(
     let fmt = def.sample_format();
     let mut cfg = def.config();
     // The device's own host: a sound-server device converts rates itself.
-    let alsa = matches!(dev.id(), Ok(id) if id.host().name().eq_ignore_ascii_case("alsa"));
+    let host = dev.id().map(|id| id.host().name().to_ascii_lowercase()).unwrap_or_default();
+    cfg.buffer_size = buffer_size(&host);
+    let alsa = host == "alsa";
     if alsa && cfg.sample_rate != 48_000 {
         let ranges: Vec<cpal::SupportedStreamConfigRange> = if input {
             dev.supported_input_configs().map(|r| r.collect()).unwrap_or_default()
@@ -850,6 +865,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Left to itself the sound server buffers seconds of audio.
+    #[test]
+    fn only_the_sound_server_gets_a_buffer_size() {
+        assert_eq!(buffer_size("pulseaudio"), cpal::BufferSize::Fixed(2048));
+        for host in ["alsa", "coreaudio", "wasapi", ""] {
+            assert_eq!(buffer_size(host), cpal::BufferSize::Default);
+        }
+    }
 
     #[test]
     fn coverage_rejects_padding_stalls_clock_steps_and_overwrites() {

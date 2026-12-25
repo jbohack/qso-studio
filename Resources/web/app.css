@@ -731,7 +731,7 @@ html.desk {
 .desk .dash-grid { flex: 1; min-height: 0; margin-top: 10px; display: grid; gap: 10px;
   grid-template-columns: minmax(0, 1fr) clamp(320px, 30%, 420px); grid-template-rows: minmax(200px, 56fr) minmax(170px, 44fr); }
 .desk .dash-grid .panel { margin: 0; min-height: 0; }
-.desk .p-map { grid-column: 1; grid-row: 1; position: relative; }
+.desk .p-map { grid-column: 1; grid-row: 1; position: relative; container: dashmap / inline-size; }
 .desk .p-contact { grid-column: 2; grid-row: 1; }
 .desk .p-wf { grid-column: 1; grid-row: 2; }
 .desk .p-cqs { grid-column: 2; grid-row: 2; }
@@ -740,6 +740,8 @@ html.desk {
 .desk .p-map .legend { position: absolute; left: 8px; bottom: 8px; z-index: 450; border: 0; border-radius: 8px;
   padding: 4px 8px; gap: 4px 10px; font-size: 11px; color: var(--text);
   background: color-mix(in srgb, var(--card) 82%, transparent); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); max-width: calc(100% - 16px); }
+/* A narrow map's legend wraps along the whole bottom: the scale goes above it. */
+@container dashmap (max-width: 640px) { .leaflet-bottom.leaflet-right { bottom: 56px; } }
 .desk .p-map .legend .seg-small button { font-size: 10.5px; }
 .desk .p-wf .wf-wrap { flex: 1; min-height: 0; }
 .desk #wfCanvas { height: 100%; }
@@ -1040,6 +1042,93 @@ html:not(.desk) :is(#dashGoal, #rGoalFilter, .goals-content .btn, .goal-filter-e
 @media (max-width: 760px) {
   .portable-workspace { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ---------- SSTV ---------- */
+
+.sstv-layout {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px;
+  max-width: 1440px; margin: auto;
+}
+/* One column: the cards in their own order. Two: settings and sending, then what's received. */
+.sstv-col { display: contents; }
+.sstv-radio { order: 1; }
+.sstv-live { order: 2; }
+.sstv-send { order: 3; }
+.sstv-gallery-card { order: 4; }
+.sstv-layout .card { min-width: 0; margin: 0; }
+.sstv-layout .hint, .sstv-layout .wspr-tuning { margin-top: 8px; }
+.sstv-layout .wspr-heading > .hint, .sstv-layout .wspr-heading > div > .hint { margin-top: 0; }
+.sstv-layout .btn { white-space: normal; }
+.sstv-gallery-tools { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sstv-frame {
+  position: relative; margin-top: 8px; aspect-ratio: 4 / 3; width: 100%;
+  background: var(--chip); border-radius: 10px; overflow: hidden;
+  display: grid; place-items: center;
+}
+.sstv-frame img, .sstv-frame canvas { width: 100%; height: 100%; object-fit: contain; image-rendering: auto; display: block; }
+/* The picture to send keeps its own shape (5:4 for Martin, 4:3 for Robot), whole. */
+.sstv-tx-frame { aspect-ratio: auto; display: block; }
+.sstv-tx-frame canvas { height: auto; }
+.sstv-send progress { width: 100%; height: 8px; display: block; margin: 8px 0 2px; accent-color: var(--tx); }
+.sstv-send .wspr-fields, .sstv-send .wspr-actions, .sstv-send .wspr-check { margin-top: 8px; }
+.sstv-send .wspr-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); }
+.sstv-state-tx { background: color-mix(in srgb, var(--tx) 20%, var(--card)) !important; color: var(--text) !important; }
+.sstv-sheet-preview { width: 100%; max-height: 40vh; object-fit: contain; background: var(--chip); border-radius: 8px; display: block; margin-bottom: 6px; }
+.sstv-empty { color: var(--muted); font-size: 13px; padding: 12px; text-align: center; }
+.sstv-live progress { width: 100%; height: 8px; display: block; margin: 8px 0 2px; accent-color: var(--rx); }
+.sstv-gallery {
+  display: grid; gap: 8px; margin-top: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+}
+.sstv-thumb {
+  display: grid; gap: 4px; padding: 0; margin: 0; min-width: 0; text-align: left;
+  background: none; border: 0; color: var(--text); font: inherit; cursor: pointer;
+}
+.sstv-thumb img {
+  width: 100%; aspect-ratio: 4 / 3; object-fit: cover; display: block;
+  background: var(--chip); border-radius: 8px;
+}
+.sstv-thumb:focus-visible img { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sstv-thumb span { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sstv-thumb b { color: var(--text); font-weight: 600; }
+.sstv-view { display: grid; gap: 6px; margin-bottom: 4px; }
+.sstv-view img { width: 100%; max-height: 62vh; object-fit: contain; background: var(--chip); border-radius: 8px; display: block; }
+@media (min-width: 900px) {
+  .sstv-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+  .sstv-col { display: grid; gap: 10px; align-content: start; min-width: 0; }
+}
+
+/* ---------- JS8 ---------- */
+
+.js8-radio { order: 1; }
+.js8-messages { order: 2; }
+.js8-send { order: 3; }
+.js8-auto { order: 4; }
+.js8-stations { order: 5; }
+.js8-layout .wspr-fields, .js8-layout .wspr-actions, .js8-send > .wspr-field { margin-top: 8px; }
+.js8-layout .wspr-field .search { margin-bottom: 0; }
+.js8-send textarea { resize: vertical; min-height: calc(var(--control) * 1.6); font-family: inherit; }
+.js8-send .wspr-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.js8-send progress { width: 100%; height: 8px; display: block; margin: 8px 0 2px; accent-color: var(--tx); }
+.js8-quick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.js8-preview { overflow-wrap: anywhere; }
+.js8-show { min-height: var(--compact); font-size: var(--compact-font); padding: 4px 8px; color: var(--text); }
+.js8-list { margin-top: 8px; max-height: 62vh; overflow-y: auto; }
+.js8-row {
+  display: grid; gap: 2px 8px; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline;
+  width: 100%; padding: 7px 8px; border: 0; border-top: 0.5px solid var(--line); background: none;
+  color: var(--text); font: inherit; font-size: 14px; text-align: left;
+}
+button.js8-row { cursor: pointer; }
+.js8-row:first-child { border-top: 0; }
+.js8-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
+.js8-row .js8-what { overflow-wrap: anywhere; }
+.js8-row small { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.js8-row small.js8-info { grid-column: 1 / -1; }
+.js8-row.js8-me { background: color-mix(in srgb, var(--rx) 12%, transparent); }
+.js8-row.js8-mine { background: color-mix(in srgb, var(--tx) 9%, transparent); }
+.js8-row.js8-doubtful .js8-what { color: var(--muted); }
+.js8-log { display: grid; gap: 8px; }
 
 /* ---------- WSPR ---------- */
 

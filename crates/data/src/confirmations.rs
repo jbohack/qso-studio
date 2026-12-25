@@ -59,6 +59,8 @@ pub struct Report {
     pub last_qsl: Option<String>,
     pub explicit_lotw: bool,
     pub invalid: usize,
+    /// Sound records of modes that awards here don't count (JS8 is DATA at LoTW, CW, SSB).
+    pub other_modes: usize,
 }
 
 fn is_lotw(header: &std::collections::HashMap<String, String>) -> bool {
@@ -71,7 +73,7 @@ impl Report {
             return Err("LoTW report exceeds 32 MiB. Split it into smaller reports.");
         }
         let mut facts = BTreeSet::new();
-        let mut invalid = 0;
+        let (mut invalid, mut other_modes) = (0, 0);
         let header = adif::strict_report(bytes, MAX_REPORT_RECORDS, |header, record| {
             let get = |key| record.get(key).map_or("", |value| value.trim());
             let source = if is_lotw(header) {
@@ -97,6 +99,13 @@ impl Report {
             let lotw_mode_invalid = !get("app_lotw_mode").is_empty() && own_mode.is_none() && source == Source::LotwReport;
             let two_way_mismatch = get("app_lotw_2xqsl").eq_ignore_ascii_case("N")
                 || !get("band_rx").is_empty() && !get("band_rx").eq_ignore_ascii_case(get("band"));
+            let named = [get("mode"), get("submode"), get("app_lotw_mode")];
+            let other_mode = mode.is_none() && own_mode.is_none() && named.iter().any(|m| !m.is_empty())
+                && named.iter().all(|m| m.parse::<FtxMode>().is_err());
+            if other_mode && !two_way_mismatch && !get("call").is_empty() && utc_start(get("qso_date"), get("time_on")).is_some() {
+                other_modes += 1;
+                return;
+            }
             if lotw_mode_invalid || two_way_mismatch {
                 invalid += 1;
                 return;
@@ -143,7 +152,7 @@ impl Report {
             Some(_) => return Err("The LoTW report has an invalid last-confirmation date."),
             None => None,
         };
-        Ok(Self { facts, last_qsl, explicit_lotw, invalid })
+        Ok(Self { facts, last_qsl, explicit_lotw, invalid, other_modes })
     }
 }
 

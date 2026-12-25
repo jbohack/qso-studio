@@ -136,6 +136,26 @@ fn beacon_requires_fresh_simplex_readback_and_unkeys_if_the_dial_moves() {
 }
 
 #[test]
+fn an_image_key_is_supervised_like_a_beacon_and_bounded() {
+    let r = ready();
+    let dial = r.radio.dial_hz();
+    r.mock.clear_log();
+    let ticket = r.radio.plan_beacon_key(dial, Duration::from_millis(650)).unwrap();
+    // Asked for longer than any picture: held to the ceiling.
+    let key = r.radio.scheduled_image_key(dial, 10_000.0, ticket);
+    wait_for("image CAT preflight", 1.0, || r.mock.commands().iter().any(|c| c == "FA;"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(key());
+    assert!(r.mock.state().cat_tx);
+    let deadline = r.radio.key_deadline().unwrap();
+    let limit = deadline.saturating_duration_since(std::time::Instant::now()).as_secs_f64();
+    assert!(limit <= crate::MAX_IMAGE_SECONDS && limit > crate::MAX_IMAGE_SECONDS - 5.0, "{limit}");
+    // Without the station's heartbeat it unkeys, as a beacon does.
+    wait_for("image heartbeat watchdog", 3.5, || !r.mock.state().cat_tx && !r.radio.transmitting());
+    assert!(!r.radio.refresh_beacon_watchdog(dial));
+}
+
+#[test]
 fn cancelled_beacon_and_external_ptt_cannot_key() {
     let r = ready();
     let dial = r.radio.dial_hz();
@@ -794,6 +814,7 @@ mod protocols {
     use super::*;
     use crate::mock::ByteRadio;
     use crate::RigKind;
+    use std::sync::atomic::AtomicBool;
 
     /// A radio's state as the protocol mocks keep it.
     #[derive(Default)]
@@ -1102,6 +1123,78 @@ mod protocols {
             };
             reply.into_bytes()
         })
+    }
+
+    /// Programs that pose as a Kenwood often don't answer AC (the tuner): the dial is still read,
+    /// and a beacon can still be keyed.
+    #[test]
+    fn a_radio_that_never_answers_about_its_tuner_has_none() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let s2 = sim.clone();
+        let rig = ByteRadio::new(move |cmd| {
+            let mut s = s2.lock().unwrap();
+            match String::from_utf8_lossy(cmd).as_ref() {
+                "ID;" => "ID019;".to_string(),
+                "FA;" => format!("FA{:011};", s.dial),
+                "PC;" => "PC100;".into(),
+                "IF;" => format!("IF{:011}     +000000000{}000000;", s.dial, s.tx as u8),
+                "TX1;" | "TX;" | "TX0;" => {
+                    s.tx = true;
+                    String::new()
+                }
+                "RX;" => {
+                    s.tx = false;
+                    String::new()
+                }
+                _ => "?;".into(),
+            }
+            .into_bytes()
+        });
+        let r = radio();
+        r.connect_link_as(RigKind::Auto, "COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        let end = Instant::now() + Duration::from_secs(12);
+        while r.receive_reading().is_none() {
+            assert!(Instant::now() < end, "no reading of the dial");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ticket = r.plan_beacon_key(14_074_000, Duration::from_millis(900)).expect("a plan");
+        std::thread::sleep(Duration::from_millis(600));
+        let keyed = r.scheduled_beacon_key(14_074_000, 5.0, ticket)();
+        r.ptt(false, 0.0, 0);
+        assert!(keyed, "the check before keying passed");
+        r.disconnect();
+    }
+
+    /// A radio that has a tuner and stops answering about it for a while is asked again.
+    #[test]
+    fn a_tuner_that_answers_again_is_believed() {
+        let sim = Arc::new(Mutex::new(Sim { dial: 14_074_000, ..Sim::default() }));
+        let quiet = Arc::new(AtomicBool::new(false));
+        let (s2, q2) = (sim.clone(), quiet.clone());
+        let rig = ByteRadio::new(move |cmd| {
+            let s = s2.lock().unwrap();
+            match String::from_utf8_lossy(cmd).as_ref() {
+                "ID;" => "ID023;".to_string(),
+                "FA;" => format!("FA{:011};", s.dial),
+                "PC;" => "PC100;".into(),
+                "AC;" if !q2.load(Ordering::SeqCst) => "AC000;".into(),
+                "IF;" => format!("IF{:011}     +000000000{}000000;", s.dial, s.tx as u8),
+                _ => "?;".into(),
+            }
+            .into_bytes()
+        });
+        let r = radio();
+        r.connect_link_as(RigKind::Auto, "COM7", 115_200, rig.link());
+        connected(&r, &sim);
+        wait_for("a reading", 5.0, || r.receive_reading().is_some());
+        quiet.store(true, Ordering::SeqCst);
+        // Longer than the misses after which a radio with no tuner stops being asked.
+        std::thread::sleep(Duration::from_secs(6));
+        assert!(r.receive_reading().is_none(), "its tuner may be tuning");
+        quiet.store(false, Ordering::SeqCst);
+        wait_for("a reading again", 5.0, || r.receive_reading().is_some());
+        r.disconnect();
     }
 
     #[test]
