@@ -40,11 +40,11 @@ static int dm_try(int ft4, void* d, int iters, const uint8_t* b, const uint8_t* 
 }
 #include "qs_port.h"
 #include <ft8/message.h>
-#include <fft/kiss_fftr.h>
 
 // MARK: - Callsign hash table (resolves <...> references), shared by decoding and encoding
 
-#define HASH_SIZE 1024
+/// At most HASH_MAX calls are kept, then the oldest makes way. There are 1024 home slots, spread out.
+enum { HASH_SIZE = 4096, HASH_MAX = 3072 };
 /// `seq`: when the call was last saved (a counter). A 10- or 12-bit hash matches several calls once
 /// a few hundred are known; the latest one heard is the likely one (WSJT-X keeps the last writer).
 typedef struct { char call[12]; uint32_t hash; uint32_t seq; } hash_entry_t;
@@ -57,7 +57,28 @@ typedef struct { char call[12]; uint32_t n22; } hash_pin_t;
 static hash_pin_t g_pin_my, g_pin_dx;
 static qs_mutex_t g_hash_lock = QS_MUTEX_INIT;
 
-static int hash_home(uint32_t n22) { return (int)((((n22 >> 12) & 0x3FFu) * 23u) % HASH_SIZE); }
+/// From the 10 top bits, which every form of a call's hash includes.
+static int hash_home(uint32_t n22) { return (int)(((n22 >> 12) & 0x3FFu) * (HASH_SIZE / 1024)); }
+
+/// Drops the call saved longest ago. The entries after it move up where they can: with linear
+/// probing, an empty slot would cut the probe chain and hide every call stored past it.
+static void hash_evict(void)
+{
+    int gap = -1;
+    for (int i = 0; i < HASH_SIZE; ++i)
+        if (g_hash[i].call[0] != '\0' && (gap < 0 || g_hash_seq - g_hash[i].seq > g_hash_seq - g_hash[gap].seq)) gap = i;
+    if (gap < 0) return;
+    for (int i = (gap + 1) % HASH_SIZE; g_hash[i].call[0] != '\0'; i = (i + 1) % HASH_SIZE) {
+        const int home = hash_home(g_hash[i].hash & 0x3FFFFFu);
+        // It may fill the gap unless its home lies after the gap.
+        if ((i - home + HASH_SIZE) % HASH_SIZE >= (i - gap + HASH_SIZE) % HASH_SIZE) {
+            g_hash[gap] = g_hash[i];
+            gap = i;
+        }
+    }
+    memset(&g_hash[gap], 0, sizeof g_hash[gap]);
+    g_hash_count--;
+}
 
 static void hash_save(const char* call, uint32_t hash)
 {
@@ -72,13 +93,15 @@ static void hash_save(const char* call, uint32_t hash)
         }
         idx = (idx + 1) % HASH_SIZE;
     }
-    if (g_hash[idx].call[0] == '\0' && g_hash_count < HASH_SIZE - 16) {
-        strncpy(g_hash[idx].call, call, 11);
-        g_hash[idx].call[11] = '\0';
-        g_hash[idx].hash = hash & 0x3FFFFFu;
-        g_hash[idx].seq = ++g_hash_seq;
-        g_hash_count++;
+    if (g_hash_count >= HASH_MAX) {
+        hash_evict();
+        for (idx = hash_home(hash); g_hash[idx].call[0] != '\0'; ) idx = (idx + 1) % HASH_SIZE;
     }
+    strncpy(g_hash[idx].call, call, 11);
+    g_hash[idx].call[11] = '\0';
+    g_hash[idx].hash = hash & 0x3FFFFFu;
+    g_hash[idx].seq = ++g_hash_seq;
+    g_hash_count++;
     qs_mutex_unlock(&g_hash_lock);
 }
 
@@ -96,7 +119,7 @@ static bool hash_lookup(ftx_callsign_hash_type_t type, uint32_t hash, char* call
     }
     // Every call with this hash has the same 10 top bits, so the same home slot: they're all in
     // the probe chain from there to the first empty slot. The most recently saved one wins.
-    int idx = (int)((((hash >> (12 - shift)) & 0x3FFu) * 23u) % HASH_SIZE), best = -1;
+    int idx = hash_home(hash << shift), best = -1;
     for (int probes = 0; probes < HASH_SIZE && g_hash[idx].call[0] != '\0'; ++probes) {
         if (((g_hash[idx].hash & 0x3FFFFFu) >> shift) == hash && (best < 0 || g_hash[idx].seq - g_hash[best].seq < 0x80000000u))
             best = idx;
@@ -120,20 +143,21 @@ static void hash_pin(const char* mycall, const char* dxcall)
     qs_mutex_unlock(&g_hash_lock);
 }
 
-/// Ages every entry by one slot; drops those not seen for max_age slots. The table is rebuilt
-/// from the survivors: with linear probing, simply emptying a slot would cut the probe chain and
-/// hide every call stored past it (a W1AW/4 reply would decode as <...>).
-static void hash_age(uint8_t max_age)
+/// Ages every entry by one slot of `protocol` and drops those not seen for 10 minutes, whatever
+/// the mode. The table is rebuilt from the survivors, to keep the probe chains whole.
+static void hash_age(int protocol)
 {
+    // In units of 3.75 s, an FT2 slot.
+    const uint32_t slot = protocol == QS_FT8 ? 4 : protocol == QS_FT4 ? 2 : 1, max_age = 160;
     static hash_entry_t keep[HASH_SIZE];
     qs_mutex_lock(&g_hash_lock);
     int nkeep = 0;
     for (int i = 0; i < HASH_SIZE; ++i) {
         if (g_hash[i].call[0] == '\0') continue;
-        uint8_t age = (uint8_t)(g_hash[i].hash >> 24);
+        const uint32_t age = (g_hash[i].hash >> 24) + slot;
         if (age > max_age) continue;
         keep[nkeep] = g_hash[i];
-        keep[nkeep].hash = (((uint32_t)age + 1u) << 24) | (g_hash[i].hash & 0x3FFFFFu);
+        keep[nkeep].hash = (age << 24) | (g_hash[i].hash & 0x3FFFFFu);
         nkeep++;
     }
     memset(g_hash, 0, sizeof g_hash);
@@ -197,6 +221,8 @@ typedef struct {
     unsigned slot;
 } signal_track_t;
 
+enum { AP_CLOSING = 3, AP_TEMPLATES = 6 };
+
 struct qs_decoder {
     int protocol;
     monitor_t mon;
@@ -206,9 +232,11 @@ struct qs_decoder {
     void* demod;                  // WSJT-X-style demodulation, FT8 or FT4 (holds the slot's spectrum)
     int nworkers;                 // candidates are demodulated in parallel, one scratch each
     void* workers[16];
-    // AP templates: [0] CQ, [1] my call, [2] my call + DX call.
-    int ap_ok[3];
-    uint8_t ap_bits[3][77], ap_mask[3][77];
+    // AP templates: [0] CQ, [1] my call, [2] my call + DX call, then the same with all of RR73,
+    // 73 and RRR, used only while one is expected.
+    int ap_ok[AP_TEMPLATES];
+    uint8_t ap_bits[AP_TEMPLATES][77], ap_mask[AP_TEMPLATES][77];
+    bool ap_closing;
     char ap_my[16], ap_dx[16];
     float ap_dx_freq;
     bool supplemental;
@@ -270,6 +298,7 @@ void qs_set_ap(qs_decoder_t* d, const char* mycall, const char* dxcall, float dx
     if (!d) return;
     char t[64], my[24], dx[24];
     memset(d->ap_ok, 0, sizeof(d->ap_ok));
+    d->ap_closing = false;
     d->ap_my[0] = d->ap_dx[0] = 0;
     // Hashed calls to us (and from the DX) resolve to them first.
     hash_pin(mycall, dxcall);
@@ -286,9 +315,19 @@ void qs_set_ap(qs_decoder_t* d, const char* mycall, const char* dxcall, float dx
             snprintf(t, sizeof t, "%s %s FN42", my, dx);
             d->ap_ok[2] = ap_template(t, 58, d->ap_bits[2], d->ap_mask[2]);
             if (d->ap_ok[2]) strcpy(d->ap_dx, dxcall);
+            static const char* const closings[AP_TEMPLATES - AP_CLOSING] = { "RR73", "73", "RRR" };
+            for (int k = AP_CLOSING; k < AP_TEMPLATES; ++k) {
+                snprintf(t, sizeof t, "%s %s %s", my, dx, closings[k - AP_CLOSING]);
+                d->ap_ok[k] = ap_template(t, 77, d->ap_bits[k], d->ap_mask[k]);
+            }
         }
     }
     d->ap_dx_freq = dx_freq;
+}
+
+void qs_set_ap_closing(qs_decoder_t* d, int expected)
+{
+    if (d) d->ap_closing = expected != 0 && d->protocol != QS_FT2;
 }
 
 /// `text` starts with `call`, bracketed or not (a nonstandard call is sent hashed and decodes as
@@ -311,7 +350,7 @@ static int ap_consistent(int type, const char* text, const char* my, const char*
     if (type == 1) return strncmp(text, "CQ ", 3) == 0;
     const char* p = starts_with_call(text, my);
     if (!p) return 0;
-    if (type == 3 && !starts_with_call(p, dx)) return 0;
+    if (type >= 3 && !starts_with_call(p, dx)) return 0;
     return 1;
 }
 
@@ -423,14 +462,14 @@ static void rect_baseline(const float* x, int n, int nsym, int sample_rate, qs_b
 {
     int nb = nsym / 2 + 1;
     double* spec = calloc(nb, sizeof(double));
-    kiss_fftr_cfg cfg = kiss_fftr_alloc(nsym, 0, NULL, NULL);
+    qs_fft_t* cfg = qs_rfft_new(nsym);
     kiss_fft_cpx* out = malloc(sizeof(kiss_fft_cpx) * nb);
     float* in = malloc(sizeof(float) * nsym);
     if (!spec || !cfg || !out || !in) goto done;
     int frames = 0;
     for (int pos = 0; pos + nsym <= n; pos += nsym, ++frames) {
         memcpy(in, x + pos, sizeof(float) * nsym);
-        kiss_fftr(cfg, in, out);
+        qs_rfft(cfg, in, out);
         for (int k = 0; k < nb; ++k) spec[k] += (double)out[k].r * out[k].r + (double)out[k].i * out[k].i;
     }
     if (frames > 0) {
@@ -439,7 +478,7 @@ static void rect_baseline(const float* x, int n, int nsym, int sample_rate, qs_b
     }
 done:
     free(spec); free(out); free(in);
-    if (cfg) kiss_fftr_free(cfg);
+    qs_fft_free(cfg);
 }
 
 static bool stopband(const double* spec, int edge, int direction, int bins)
@@ -476,7 +515,7 @@ static void windowed_baseline(monitor_t* mon, const float* x, int n, qs_base_t* 
     int frames = 0;
     for (int pos = 0; pos + size <= n; pos += hop, ++frames) {
         for (int i = 0; i < size; ++i) mon->timedata[i] = x[pos + i] * window[i];
-        kiss_fftr(mon->fft_cfg, mon->timedata, mon->freqdata);
+        qs_rfft(mon->fft_cfg, mon->timedata, mon->freqdata);
         for (int k = 0; k < nb; ++k) {
             kiss_fft_cpx v = mon->freqdata[k];
             spec[k] += (double)v.r * v.r + (double)v.i * v.i;
@@ -1010,6 +1049,20 @@ static void osd_settings(void)
     osd_order2 = getenv("QS_OSD_ORDER2") ? atoi(getenv("QS_OSD_ORDER2")) : 8;
 }
 
+// A waterfall bin inside the window can synchronize to a station outside it.
+// Check both before supplying an entire payload. Without a demodulator the
+// waterfall bin is the only available frequency.
+static bool closing_in_range(const qs_decoder_t* d, const void* dm, float bin)
+{
+    enum { CLOSING_MAX_HZ = 20 };
+    if (!d->ap_closing || d->ap_dx_freq <= 0 || fabsf(bin - d->ap_dx_freq) > CLOSING_MAX_HZ) return false;
+    if (!dm) return true;
+    double freq, start;
+    if (d->protocol == QS_FT4) freq = qs_ft4demod_frequency(dm);
+    else qs_ft8demod_position(dm, &freq, &start);
+    return fabs(freq - d->ap_dx_freq) <= CLOSING_MAX_HZ;
+}
+
 /// Decodes candidate i into ctx->res[i]: WSJT-X-style demodulation, then ft8_lib's decoder, then
 /// AP (strongest assumption first, for the better candidates only). Safe to run in parallel,
 /// one demodulator each.
@@ -1070,7 +1123,11 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
         if (r->ok) decoded(r, QS_METHOD_LDPC);
     }
     if (!r->ok && !fixed_start) {
-        r->ok = ftx_decode_candidate(&mon->wf, c, ctx->ldpc_iterations, &r->msg, &status);
+        // By now the demodulator's soft bits have failed. The waterfall's coarser ones rarely
+        // succeed, and never needed more rounds than this on recorded audio.
+        enum { WATERFALL_ITERATIONS = 20 };
+        const int rounds = ctx->ldpc_iterations < WATERFALL_ITERATIONS ? ctx->ldpc_iterations : WATERFALL_ITERATIONS;
+        r->ok = ftx_decode_candidate(&mon->wf, c, rounds, &r->msg, &status);
         r->ldpc_errors = status.ldpc_errors;
         if (r->ok) decoded(r, QS_METHOD_WATERFALL);
     }
@@ -1114,16 +1171,26 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
     } else if (dm && osd_order2 >= 0) {
         r->gated |= QS_GATE_OSD_SCORE;
     }
-    for (int type = 3; type >= 1; --type) {
+    // ftx_check_received checks the received payload and parity separately for closings.
+    const bool try_closing = closing_in_range(d, dm, fc);
+    static const int8_t order[AP_TEMPLATES] = { 3, 4, 5, 6, 2, 1 };
+    for (int a = 0; a < AP_TEMPLATES; ++a) {
+        const int type = order[a], closing = type > AP_CLOSING;
         if (!d->ap_ok[type - 1]) continue;
         if (type == 3 && d->ap_dx_freq > 0 && fabsf(fc - d->ap_dx_freq) > 60) continue;
+        if (closing && !try_closing) continue;
         int herr = 0;
         int got = dm
             ? dm_try(ft4, dm, ctx->ldpc_iterations, d->ap_bits[type - 1], d->ap_mask[type - 1], &r->msg, &herr)
             : ftx_decode_candidate_ap(&mon->wf, c, ctx->ldpc_iterations, d->ap_bits[type - 1], d->ap_mask[type - 1],
                                       &r->msg, &status, &herr);
         if (!got) continue;
-        if (herr > ctx->ap_max_hard_errors) { reject(r); continue; }
+        if (!closing && herr > ctx->ap_max_hard_errors) { reject(r); continue; }
+        if (closing) {
+            uint8_t bits[77];
+            payload_bits(&r->msg, bits);
+            if (memcmp(bits, d->ap_bits[type - 1], sizeof bits) != 0) { reject(r); continue; }
+        }
         char chk[FTX_MAX_MESSAGE_LENGTH + 8];
         ftx_message_offsets_t o;
         if (ftx_message_decode(&r->msg, &lookup_only, chk, &o) != FTX_MESSAGE_RC_OK) { reject(r); continue; }
@@ -1132,7 +1199,7 @@ static void cand_attempt(const cand_ctx_t* ctx, int i, void* dm, bool fixed_star
         // or exchange (as for OSD).
         if (type == 1 && !plausible_standard_message(chk)) { reject(r); continue; }
         decoded(r, QS_METHOD_AP);
-        r->ap = type;
+        r->ap = closing ? 3 : type;
         return;
     }
 refine:
@@ -1567,7 +1634,7 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
     kiss_fft_cpx* scratch = NULL;
     const int max_candidates = depth >= 3 ? MAX_CANDIDATES : (depth == 2 ? 250 : 140);
     const int min_score = depth >= 3 ? 3 : (depth == 2 ? 7 : 10);
-    const int ldpc_iterations = depth >= 3 ? 80 : (depth == 2 ? 30 : 20);
+    const int ldpc_iterations = depth >= 3 ? 40 : (depth == 2 ? 30 : 20);
     enum { FT8_RESCAN_CANDIDATES = 120, FT8_CROWDED_SIGNALS = 10 };
     const int initial_passes = depth >= 3 ? (ft4 ? 3 : 4) : (depth == 2 ? 2 : 1);
     int passes = initial_passes;
@@ -1785,7 +1852,7 @@ int qs_decode_with_progress(qs_decoder_t* d, const float* samples, int n, int de
     free(work);
     free(cands);
     free(res);
-    if (!d->supplemental) hash_age(40); // about 10 minutes of FT8 slots
+    if (!d->supplemental) hash_age(d->protocol);
     return found;
 }
 

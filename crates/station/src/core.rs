@@ -259,13 +259,15 @@ struct PendingTx {
     shift: i32,
     ticket: Option<u64>,
     exact: Option<Arc<ExactPlayback>>,
-    signoff: Option<SignoffTx>,
+    tracked: Option<TrackedTx>,
     on: Arc<WorkItem>,
     off: Arc<WorkItem>,
 }
 
-/// Match a keyed sign-off to the first sample reported by the audio output.
-struct SignoffTx {
+/// Match a keyed message to the first sample reported by the audio output.
+struct TrackedTx {
+    closing: Option<ClosingTx>,
+    finish_log: bool,
     call: String,
     band: String,
     mode: FtxMode,
@@ -273,6 +275,16 @@ struct SignoffTx {
     play_at: f64,
     keyed: Arc<AtomicBool>,
     audio_start: Arc<PlaybackStart>,
+}
+
+/// Only a transmitted R-report or RR73 for this contact can enable a whole-message hint.
+struct ClosingTx {
+    slot: i64,
+    sequence_epoch: u64,
+    receiver: ReceiveIdentity,
+    call: String,
+    start: f64,
+    step: Step,
 }
 
 impl PendingTx {
@@ -361,6 +373,7 @@ struct DecodeJob {
     me: String,
     dx: String,
     dx_freq: Option<i32>,
+    closing: bool,
     ctx: Jt9Context,
     decoder: DecoderChoice,
     sfrx_generation: Option<u64>,
@@ -431,6 +444,7 @@ pub struct Inner {
     /// Operator actions can invalidate sequencing while leaving received messages valid.
     sequence_epoch: u64,
 
+    closing_tx: Option<ClosingTx>,
     /// The last time the radio was keyed for a transmission (not Tune).
     pub last_tx_at: Option<f64>,
     /// Bumped by every settings change, so the phone's Settings page reloads.
@@ -589,6 +603,7 @@ impl Inner {
             early_slot: i64::MIN,
             early_resume: i64::MIN,
             sequence_epoch: 0,
+            closing_tx: None,
             last_tx_at: None,
             settings_version: 0,
             tuner_started: None,
@@ -1715,7 +1730,7 @@ impl Inner {
             self.log("The computer was asleep: stopped");
         }
         self.watch_swr();
-        self.record_started_signoffs(now);
+        self.record_started_transmissions(now);
         self.expire_unsent_log(now);
         if !simulate() {
             self.check_tx_output();
@@ -1988,7 +2003,7 @@ impl Inner {
         let depth = if m == FtxMode::Ft2 && self.running {
             self.s.depth.min(2)
         } else {
-            Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms)
+            self.operating_depth(m)
         };
         let target = self.engine.target().cloned();
         let ctx = Jt9Context {
@@ -2015,6 +2030,7 @@ impl Inner {
             me: self.s.my_call.clone(),
             dx: target.as_ref().map(|t| t.call.clone()).unwrap_or_default(),
             dx_freq: target.as_ref().map(|t| t.freq),
+            closing: self.expects_closing(slot),
             ctx,
             decoder: self.decoder_choice(m),
             sfrx_generation: self.sfrx.as_ref().filter(|_| self.superfox_permitted(period)).map(|rx| rx.generation),
@@ -2025,6 +2041,24 @@ impl Inner {
             if self.publish_period(period, &[], false) {
                 self.run_engine(slot, Vec::new(), false);
             }
+        }
+    }
+
+    fn expects_closing(&self, slot: i64) -> bool {
+        let (Some(sent), Some(target)) = (&self.closing_tx, self.engine.target()) else {
+            return false;
+        };
+        sent.sequence_epoch == self.sequence_epoch && sent.receiver == self.receive_identity()
+            && sent.slot < slot && (sent.slot & 1) != (slot & 1)
+            && sent.start == target.start && sent.step == target.step && sent.call == target.call
+    }
+
+    /// The decoding depth, less after a period whose decode threatened the reply time.
+    fn operating_depth(&self, m: FtxMode) -> i32 {
+        let (requested, last_ms) = (self.s.depth, self.last_decode_ms);
+        match self.decoder_choice(m) {
+            DecoderChoice::Native => deep::native_depth(requested, self.running, last_ms, m),
+            _ => Jt9Decoder::period_depth(requested, self.running, last_ms),
         }
     }
 
@@ -2113,7 +2147,7 @@ impl Inner {
         let budget = (Jt9Decoder::period_timeout(m) * 1000.0) as i64;
         heard && slot >= self.early_resume && self.s.depth >= 2
             && self.last_decode_ms < budget
-            && Jt9Decoder::period_depth(self.s.depth, self.running, self.last_decode_ms) == self.s.depth
+            && self.operating_depth(m) == self.s.depth
             && self.super_hound.is_none() && self.beacon.is_none() && !self.rx_locked() && !self.scout_capturing()
             && !self.s.privacy_mode && !self.shutting_down
     }
@@ -2642,32 +2676,34 @@ impl Inner {
         self.unsent_log.push(q);
     }
 
-    /// A sign-off is sent once PTT succeeded and the scheduled waveform actually starts.
-    fn record_started_signoffs(&mut self, now: f64) {
-        if self.unsent_log.is_empty() {
-            return;
-        }
+    /// Planning a message advances the sequencer before PTT and audio can fail.
+    /// Require both before enabling closing hints or releasing a held log entry.
+    fn record_started_transmissions(&mut self, now: f64) {
         let radio = &self.radio;
         let simulated = simulate();
         let started = self.pending.iter_mut().find_map(|p| {
-            let signoff = p.signoff.as_ref()?;
-            if !signoff.keyed.load(Ordering::Acquire) {
+            let tx = p.tracked.as_ref()?;
+            if !tx.keyed.load(Ordering::Acquire) {
                 return None;
             }
             let at = if simulated {
-                signoff.play_at
+                tx.play_at
             } else {
-                signoff.audio_start.at()?
+                tx.audio_start.at()?
             };
-            if at <= now && at < p.off_at && signoff.generation == radio.tx_generation() {
-                p.signoff.take().map(|signoff| (signoff, at))
+            if at <= now && at < p.off_at && tx.generation == radio.tx_generation() {
+                p.tracked.take().map(|tx| (tx, at))
             } else {
                 None
             }
         });
-        if let Some((signoff, at)) = started {
+        if let Some((tx, at)) = started {
+            self.closing_tx = tx.closing;
+            if !tx.finish_log {
+                return;
+            }
             if let Some(i) = self.unsent_log.iter().position(|q| {
-                Calls::same(&q.call, &signoff.call) && q.band == signoff.band && q.mode == signoff.mode
+                Calls::same(&q.call, &tx.call) && q.band == tx.band && q.mode == tx.mode
                     && at >= q.end && at - q.end < 180.0
             }) {
                 self.log_held(i, at);
@@ -3067,7 +3103,7 @@ impl Inner {
             self.tx.stop(); // the queued audio, too
             self.tx_text.clear();
         }
-        self.record_started_signoffs(now);
+        self.record_started_transmissions(now);
         self.pending.retain(|p| !p.on.is_cancelled());
     }
 
@@ -3591,15 +3627,25 @@ impl Inner {
         // The timer thread may run immediately. Never arm it for a waveform
         // the output refused, or cancel its release after it has already keyed.
         let kind = plan.kind;
-        let signoff = plan.call.filter(|_| hound_tx.is_none() && matches!(kind, TxKind::Rr73 | TxKind::SeventyThree)).and_then(|call| {
+        let tracked = plan.call.filter(|_| hound_tx.is_none()).and_then(|call| {
             let band = Bands::name(dial);
-            self.unsent_log.iter().any(|q| Calls::same(&q.call, &call) && q.mode == m && q.band == band).then(|| SignoffTx {
+            let finish_log = matches!(kind, TxKind::Rr73 | TxKind::SeventyThree)
+                && self.unsent_log.iter().any(|q| Calls::same(&q.call, &call) && q.mode == m && q.band == band);
+            let closing = self.engine.target().filter(|t| {
+                m != FtxMode::Ft2 && t.call == call && matches!((t.step, kind),
+                    (Step::RogerReport, TxKind::RogerReport) | (Step::Rr73, TxKind::Rr73))
+            }).map(|t| ClosingTx {
+                slot, sequence_epoch: self.sequence_epoch, receiver: self.receive_identity(),
+                call: t.call.clone(), start: t.start, step: t.step,
+            });
+            (finish_log || closing.is_some()).then(|| TrackedTx {
+                closing, finish_log,
                 call, band, mode: m, generation: self.radio.tx_generation(), play_at,
                 keyed: Arc::new(AtomicBool::new(false)), audio_start: Arc::new(PlaybackStart::default()),
             })
         });
-        let queued = dry_run || match (&signoff, &exact) {
-            (Some(signoff), _) => self.tx.play_tracked(&samples, play_at, self.gain(), exact.clone(), signoff.audio_start.clone()),
+        let queued = dry_run || match (&tracked, &exact) {
+            (Some(tx), _) => self.tx.play_tracked(&samples, play_at, self.gain(), exact.clone(), tx.audio_start.clone()),
             (None, Some(exact)) => self.tx.play_exact(&samples, play_at, self.gain(), exact.clone()),
             (None, None) => self.tx.play(&samples, play_at, self.gain()),
         };
@@ -3649,7 +3695,7 @@ impl Inner {
                     files::all_log(vec![all_line]);
                 }
                 let _ = jobs.send(Box::new(move |me: &mut Inner| {
-                    me.record_started_signoffs(qso_common::now());
+                    me.record_started_transmissions(qso_common::now());
                     me.transmitting = false;
                     if me.radio.tx_generation() == tx_generation && me.mode() == m {
                         if sent {
@@ -3669,7 +3715,7 @@ impl Inner {
         };
         let on = {
             let off = off.clone();
-            let signoff_keyed = signoff.as_ref().map(|tx| tx.keyed.clone());
+            let tracked_key = tracked.as_ref().map(|tx| tx.keyed.clone());
             let text = text.clone();
             let tx = self.tx.clone();
             let exact = exact.clone();
@@ -3778,7 +3824,7 @@ impl Inner {
                 } else {
                     files::all_log(vec![all_line]);
                 }
-                if let Some(keyed) = signoff_keyed {
+                if let Some(keyed) = tracked_key {
                     keyed.store(true, Ordering::Release);
                 }
                 timer::log_timing("PTT on", ptt_at);
@@ -3792,7 +3838,7 @@ impl Inner {
             })
         };
         let off_at = play_at + duration + 0.12;
-        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, ticket, exact, signoff, on: on.clone(), off: off.clone() });
+        self.pending.push(PendingTx { slot, ptt_at, off_at, shift, ticket, exact, tracked, on: on.clone(), off: off.clone() });
         if self.pending.len() > 20 {
             let n = self.pending.len() - 20;
             self.pending.drain(..n);
@@ -4803,6 +4849,7 @@ fn spawn_decoder(jobs: Sender<Job>, rx: Receiver<DecodeJob>) {
                 let mut native = |depth| {
                     let dec = decoders.entry(m).or_insert_with(|| FtxDecoder::new(m));
                     dec.set_ap(&job.me, &job.dx, job.dx_freq);
+                    dec.expect_closing(job.closing);
                     dec.decode(&job.samples, depth)
                 };
                 let mut history = Vec::new();
@@ -6599,6 +6646,17 @@ mod tests {
         let stamp = me.decode_stamp(slot, mode);
         let early = Decode::new(slot, mode, -5, 0.1, 1200, "CQ KD0TST DM79", stamp.period.receiver.dial);
         assert!(me.early_allowed(slot, mode));
+        // SSTV still owns the receiver while waiting to resume after a picture.
+        let preset = crate::sstv::Preset::find("20m").unwrap();
+        me.sstv_resume = Some(crate::sstv::Resume {
+            preset,
+            sent_on: preset.dial(),
+            from_hz: stamp.period.receiver.dial,
+            until: Instant::now() + Duration::from_secs(10),
+        });
+        assert!(!me.early_allowed(slot, mode));
+        me.sstv_resume = None;
+        assert!(me.early_allowed(slot, mode));
         me.tx_slots.insert(slot);
         assert!(!me.early_allowed(slot, mode));
         me.tx_slots.clear();
@@ -6609,10 +6667,18 @@ mod tests {
         // A final decode that reached the reply deadline, or that cut the operating depth.
         me.last_decode_ms = 1100;
         assert!(!me.early_allowed(slot, mode));
-        me.last_decode_ms = 700;
+        me.last_decode_ms = 1080;
         assert!(me.early_allowed(slot, mode));
         me.running = true;
         assert!(!me.early_allowed(slot, mode));
+        // Waiting for native Deep is bounded, so it doesn't count against the next period.
+        me.last_decode_ms = 1010;
+        assert!(me.early_allowed(slot, mode));
+        // A shared WSJT-X/JTDX decode still backs off sooner.
+        me.native_only = false;
+        me.s.decoder_choice = DecoderChoice::Hybrid;
+        assert!(!me.early_allowed(slot, mode));
+        me.s.decoder_choice = DecoderChoice::Native;
         me.running = false;
         me.last_decode_ms = 0;
         me.s.privacy_mode = true;
@@ -7157,6 +7223,43 @@ mod tests {
     }
 
     #[test]
+    fn closing_hint_requires_a_transmitted_report_for_this_contact() {
+        if !in_simulated_child("core::tests::closing_hint_requires_a_transmitted_report_for_this_contact") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|_| {});
+        let mut me = api.inner.lock().unwrap();
+        let d = heard(&me, "K1ABC KD0TST -05");
+        answer(&mut me, &d);
+        let mut plan = me.engine.plan().cloned().unwrap();
+        assert_eq!(plan.kind, TxKind::RogerReport);
+        plan.slot += 2;
+        let reply = plan.slot + 1;
+        assert!(!me.expects_closing(reply), "only planned");
+        me.schedule(plan.clone());
+        me.cancel_pending_tx(false);
+        assert!(!me.expects_closing(reply), "cancelled before PTT");
+
+        me.schedule(plan);
+        let pending = me.pending.last().unwrap();
+        let play_at = pending.tracked.as_ref().unwrap().play_at;
+        pending.on.perform();
+        me.record_started_transmissions(play_at - 0.01);
+        assert!(!me.expects_closing(reply), "keyed without audio");
+        me.record_started_transmissions(play_at);
+        assert!(me.expects_closing(reply));
+        assert!(!me.expects_closing(reply - 2), "older audio");
+        assert!(!me.expects_closing(reply + 1), "our transmit parity");
+        assert!(me.qsos.is_empty());
+        me.sequence_epoch += 1;
+        assert!(!me.expects_closing(reply), "new sequence");
+        me.sequence_epoch -= 1;
+        answer(&mut me, &d);
+        assert!(!me.expects_closing(reply), "new contact with the same station");
+        me.halt_tx();
+    }
+
+    #[test]
     fn a_contact_finished_on_their_roger_is_logged_when_our_rr73_goes_out() {
         if !in_simulated_child("core::tests::a_contact_finished_on_their_roger_is_logged_when_our_rr73_goes_out") {
             return;
@@ -7169,7 +7272,7 @@ mod tests {
                 if let Ok(job) = job {
                     job(&mut me);
                 }
-                me.record_started_signoffs(qso_common::now());
+                me.record_started_transmissions(qso_common::now());
             }
         };
         // Their R-report: we have everything, but they don't have our roger until RR73 goes out.
@@ -7186,7 +7289,8 @@ mod tests {
             // Trigger PTT independently while the later audio is still pending.
             let pending = me.pending.last().unwrap();
             pending.on.perform();
-            assert!(pending.signoff.as_ref().unwrap().keyed.load(Ordering::Acquire));
+            assert!(pending.tracked.as_ref().unwrap().keyed.load(Ordering::Acquire));
+            assert!(!me.expects_closing(pending.slot + 1));
             while let Ok(job) = jobs.try_recv() {
                 job(&mut me);
             }
@@ -7203,7 +7307,7 @@ mod tests {
             answer(&mut me, &d);
             let plan = me.engine.plan().cloned().unwrap();
             me.schedule(plan);
-            me.pending.last().unwrap().signoff.as_ref().unwrap().play_at + 0.25
+            me.pending.last().unwrap().tracked.as_ref().unwrap().play_at + 0.25
         };
         run_jobs(until);
         let mut me = api.inner.lock().unwrap();
@@ -7211,7 +7315,8 @@ mod tests {
         assert_eq!((me.qsos[0].call.as_str(), me.qsos[0].rcvd.as_str()), ("KD0TST", "-05"));
         assert!(me.unsent_log.is_empty());
         // A repeated RR73 (they asked again) logs nothing more.
-        me.record_started_signoffs(qso_common::now());
+        me.record_started_transmissions(qso_common::now());
+        assert!(me.expects_closing(me.pending.last().unwrap().slot + 1));
         assert_eq!(me.qsos.len(), 1);
         me.halt_tx();
     }
@@ -7276,7 +7381,7 @@ mod tests {
                 shift: 0,
                 ticket: None,
                 exact: None,
-                signoff: None,
+                tracked: None,
                 on: WorkItem::new(|| panic!("cancelled key job ran")),
                 off: WorkItem::new(|| panic!("cancelled unkey job ran")),
             };

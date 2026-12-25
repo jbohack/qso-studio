@@ -125,6 +125,8 @@ extern "C" {
         dxcall: *const c_char,
         dx_freq: c_float,
     );
+    /// Also try the DX station's RR73, 73 and RRR near `dx_freq`. Call after `qs_set_ap`.
+    pub fn qs_set_ap_closing(d: *mut qs_decoder_t, expected: c_int);
     /// Decodes one slot of 12000 Hz mono audio from the slot boundary. Returns the number of
     /// messages written to `out`.
     pub fn qs_decode(

@@ -49,11 +49,43 @@ static void init_gen(void)
     }
 }
 
-typedef struct { float a; int i; } rel_t;
-static int by_rel(const void* x, const void* y)
+/// The bits from the most to the least reliable, ties in bit order. A nonnegative float sorts as
+/// its bit pattern, so each key is one integer: the complement of the magnitude, then the index.
+static void rank_bits(const float* llr, int order[N])
 {
-    float a = ((const rel_t*)x)->a, b = ((const rel_t*)y)->a;
-    return a > b ? -1 : a < b ? 1 : ((const rel_t*)x)->i - ((const rel_t*)y)->i;
+    uint64_t keys[2][N];
+    for (int i = 0; i < N; ++i) {
+        const float a = fabsf(llr[i]);
+        uint32_t bits;
+        memcpy(&bits, &a, sizeof bits);
+        keys[0][i] = (uint64_t)(0x7FFFFFFFu - (bits & 0x7FFFFFFFu)) << 8 | (unsigned)i;
+    }
+    enum { RUN = 6 };                                    // short runs by insertion, then merge
+    for (int lo = 0; lo < N; lo += RUN) {
+        const int hi = lo + RUN < N ? lo + RUN : N;
+        for (int i = lo + 1; i < hi; ++i) {
+            const uint64_t key = keys[0][i];
+            int j = i;
+            for (; j > lo && keys[0][j - 1] > key; --j) keys[0][j] = keys[0][j - 1];
+            keys[0][j] = key;
+        }
+    }
+    int from = 0;
+    for (int width = RUN; width < N; width *= 2, from ^= 1) {
+        const uint64_t* x = keys[from];
+        uint64_t* y = keys[from ^ 1];
+        for (int lo = 0; lo < N; lo += 2 * width) {
+            const int mid = lo + width < N ? lo + width : N, hi = lo + 2 * width < N ? lo + 2 * width : N;
+            int a = lo, b = mid;
+            for (int k = lo; k < hi; ++k) {
+                const int left = b >= hi || (a < mid && x[a] < x[b]);
+                y[k] = left ? x[a] : x[b];
+                a += left;
+                b += !left;
+            }
+        }
+    }
+    for (int k = 0; k < N; ++k) order[k] = (int)(keys[from][k] & 255);
 }
 
 /// Does this codeword (original bit order) carry a valid CRC, and not the all-zero message?
@@ -133,15 +165,12 @@ static inline float parity_distance(const row_t* a, const row_t* b, const costs_
 
 int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_out, int* hard_errors, float* dmin_out)
 {
-    static QS_TLS row_t g[K];
-    static QS_TLS rel_t rel[N];
-    static QS_TLS int perm[N];                             // permuted position -> original bit
-    static QS_TLS float wt[N];                             // reliability, permuted
+    row_t g[K];
+    int perm[N];                  // permuted position -> original bit
+    float wt[N];                  // reliability, permuted
     qs_once(&g_once, init_gen);
 
-    for (int i = 0; i < N; ++i) { rel[i].a = fabsf(llr[i]); rel[i].i = i; }
-    qsort(rel, N, sizeof rel[0], by_rel);
-    for (int k = 0; k < N; ++k) perm[k] = rel[k].i;
+    rank_bits(llr, perm);
 
     // Reduce in place in the original bit order. Swapping the column indices
     // has the same effect as swapping those bits in every row.
@@ -157,14 +186,17 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
         }
         if (piv < 0) return 0;
         if (piv != c) { row_t t = g[c]; g[c] = g[piv]; g[piv] = t; }
-        // The pivot bit varies by row. Apply an all-zero or all-one mask
-        // to avoid a hard-to-predict branch in the elimination loop.
+        // List the other rows with the pivot bit, without a hard-to-predict branch, then clear
+        // it in those. A message bit's column often still has just the pivot itself.
         const row_t basis = g[c];
         const int word = perm[c] / 64, bit = perm[c] % 64;
+        uint8_t rows[K + 1];
+        int count = 0;
         for (int r = 0; r < K; ++r) {
-            const uint64_t mask = 0 - ((g[r].w[word] >> bit) & 1u);
-            for (int k = 0; k < W; ++k) g[r].w[k] ^= basis.w[k] & mask;
+            rows[count] = (uint8_t)r;
+            count += (int)((g[r].w[word] >> bit) & 1u);
         }
+        for (int i = 0; i < count; ++i) xorr(&g[rows[i]], &basis);
         g[c] = basis;
     }
     // Flippable information positions: not AP-forced bits.
@@ -210,7 +242,7 @@ int qs_osd174(const float* llr, const uint8_t* ap_mask, int order2, uint8_t* cw_
         if (d < best) { best = d; bestc = c; }
     }
     // Reuse the first flip across its entire row of the triangular search.
-    static QS_TLS costs_t costs;
+    costs_t costs;
     if (n2 >= 32) parity_costs(costs, wt);
     for (int a = 0; a + 1 < n2; ++a) {
         row_t first = c0;

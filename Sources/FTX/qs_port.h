@@ -12,13 +12,6 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-// Thread-local storage.
-#if defined(_MSC_VER)
-#define QS_TLS __declspec(thread)
-#else
-#define QS_TLS __thread
-#endif
-
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -37,6 +30,7 @@
 #include <sys/sysctl.h>
 #else
 #include <unistd.h>
+#include "qs_pool.h"
 #endif
 #endif
 
@@ -138,32 +132,9 @@ static inline void qs_parallel_apply(size_t n, void* ctx, qs_apply_fn work)
     CloseThreadpoolWork(item);
 }
 #else
-typedef struct { void* ctx; qs_apply_fn work; size_t i; } qs_apply_job_t;
-static inline void* qs_apply_thread(void* p)
-{
-    qs_apply_job_t* j = (qs_apply_job_t*)p;
-    j->work(j->ctx, j->i);
-    return NULL;
-}
-enum { QS_MAX_APPLY = 64 };
 static inline void qs_parallel_apply(size_t n, void* ctx, qs_apply_fn work)
 {
-    // Index 0 runs on the calling thread; a thread that can't be started runs its index here too.
-    qs_apply_job_t jobs[QS_MAX_APPLY];
-    pthread_t th[QS_MAX_APPLY];
-    int started[QS_MAX_APPLY];
-    size_t nt = n < QS_MAX_APPLY ? n : QS_MAX_APPLY;
-    for (size_t i = 1; i < nt; ++i) {
-        jobs[i].ctx = ctx; jobs[i].work = work; jobs[i].i = i;
-        started[i] = pthread_create(&th[i], NULL, qs_apply_thread, &jobs[i]) == 0;
-        if (!started[i]) work(ctx, i);
-    }
-    if (n > 0) work(ctx, 0);
-    for (size_t i = nt; i < n; ++i) work(ctx, i);
-    for (size_t i = 1; i < nt; ++i) {
-        if (!started[i]) continue;
-        pthread_join(th[i], NULL);
-    }
+    qs_pool_apply(n, ctx, work);
 }
 #endif
 

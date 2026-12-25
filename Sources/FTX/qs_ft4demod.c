@@ -14,7 +14,8 @@
 #include <string.h>
 #include <fft/kiss_fft.h>
 #include "qs_port.h"
-#include <fft/kiss_fftr.h>
+#include "qs_simd.h"
+#include "qs_fft.h"
 #include <ft8/constants.h>
 #include <ft8/crc.h>
 #include <ft8/encode.h>
@@ -39,8 +40,7 @@ struct qs_ft4demod {
     const struct qs_ft4demod* parent; // a worker: uses the parent's slot spectrum
     int valid_samples;            // captured samples on the baseband grid
     int nfft;                     // FT2 uses half the input FFT; the baseband geometry is shared
-    kiss_fftr_cfg fwd;
-    kiss_fft_cfg inv;
+    qs_fft_t *fwd, *inv;
     float* in;
     kiss_fft_cpx* X;              // spectrum of the slot, NFFT1/2+1 bins
     kiss_fft_cpx* c1;             // NFFT2 scratch
@@ -50,11 +50,12 @@ struct qs_ft4demod {
     double f1, t1;
     kiss_fft_cpx symbols[NN][4];
     kiss_fft_cpx tone[4][NSS];    // e^(+2 pi i t j / 32): tone t over one symbol
+    float tone_ref[4][2 * NSS];   // the same, real parts then imaginary
 };
 
 static qs_once_t sync_once = QS_ONCE_INIT, joint_once = QS_ONCE_INIT;
 static void init_joint_twist(void);
-static kiss_fft_cpx sync_tone[NF][4][4][NSS];
+static float sync_tone[NF][4][4][2 * NSS];                // real parts, then imaginary
 
 static void init_sync_tones(void)
 {
@@ -68,8 +69,8 @@ static void init_sync_tones(void)
                     double b = 2 * M_PI * (f - (NF - 1) / 2) * 0.5 / FS2 * (s * NSS + j);
                     float ar = (float)cos(a), ai = (float)sin(a);
                     float br = (float)cos(b), bi = (float)sin(b);
-                    sync_tone[f][m][s][j].r = ar * br - ai * bi;
-                    sync_tone[f][m][s][j].i = ar * bi + ai * br;
+                    sync_tone[f][m][s][j] = ar * br - ai * bi;
+                    sync_tone[f][m][s][NSS + j] = ar * bi + ai * br;
                 }
             }
         }
@@ -83,11 +84,11 @@ static qs_ft4demod_t* make(const qs_ft4demod_t* parent, int nfft)
     d->parent = parent;
     d->nfft = nfft;
     if (!parent) {
-        d->fwd = kiss_fftr_alloc(nfft, 0, NULL, NULL);
+        d->fwd = qs_rfft_new(nfft);
         d->in = malloc(sizeof(float) * nfft);
         d->X = malloc(sizeof(kiss_fft_cpx) * (nfft / 2 + 1));
     }
-    d->inv = kiss_fft_alloc(NFFT2, 1, NULL, NULL);
+    d->inv = qs_fft_new(NFFT2, 1);
     d->c1 = malloc(sizeof(kiss_fft_cpx) * NFFT2);
     d->cd = malloc(sizeof(kiss_fft_cpx) * NFFT2);
     if ((!parent && (!d->fwd || !d->in || !d->X)) || !d->inv || !d->c1 || !d->cd) { qs_ft4demod_free(d); return NULL; }
@@ -105,7 +106,8 @@ static qs_ft4demod_t* make(const qs_ft4demod_t* parent, int nfft)
     for (int t = 0; t < 4; ++t)
         for (int j = 0; j < NSS; ++j) {
             double a = 2 * M_PI * t * j / NSS;
-            d->tone[t][j].r = (float)cos(a); d->tone[t][j].i = (float)sin(a);
+            d->tone_ref[t][j] = d->tone[t][j].r = (float)cos(a);
+            d->tone_ref[t][NSS + j] = d->tone[t][j].i = (float)sin(a);
         }
     qs_once(&sync_once, init_sync_tones);
     if (nfft == NFFT1) qs_once(&joint_once, init_joint_twist);
@@ -119,8 +121,7 @@ qs_ft4demod_t* qs_ft4demod_new_worker(const qs_ft4demod_t* parent) { return pare
 void qs_ft4demod_free(qs_ft4demod_t* d)
 {
     if (!d) return;
-    if (d->fwd) kiss_fftr_free(d->fwd);
-    if (d->inv) kiss_fft_free(d->inv);
+    qs_fft_free(d->fwd); qs_fft_free(d->inv);
     free(d->in); free(d->X); free(d->c1); free(d->cd);
     free(d);
 }
@@ -132,7 +133,7 @@ void qs_ft4demod_load(qs_ft4demod_t* d, const float* x, int n)
     d->valid_samples = d->nfft == NFFT1 ? NFFT2 : (n + NDOWN / 2 - 1) / (NDOWN / 2);
     memcpy(d->in, x, sizeof(float) * n);
     memset(d->in + n, 0, sizeof(float) * (d->nfft - n));
-    kiss_fftr(d->fwd, d->in, d->X);
+    qs_rfft(d->fwd, d->in, d->X);
 }
 
 /// The band around tone 0 at f0, at 666.7 samples/s, tone 0 at DC.
@@ -150,7 +151,7 @@ static void downsample(qs_ft4demod_t* d, double f0)
         const kiss_fft_cpx x = X[i0 + i];
         d->c1[i < 0 ? NFFT2 + i : i] = (kiss_fft_cpx){ x.r * w, x.i * w };
     }
-    kiss_fft(d->inv, d->c1, d->cd);
+    qs_fft(d->inv, d->c1, d->cd);
     const float fac = (NFFT1 / d->nfft) / sqrtf((float)NFFT1 * NFFT2);
     for (int i = 0; i < NFFT2; ++i) { d->cd[i].r *= fac; d->cd[i].i *= fac; }
 }
@@ -164,16 +165,9 @@ const kiss_fft_cpx* qs_ft4demod_track(qs_ft4demod_t* d, double* f0, int* n)
 }
 
 /// One symbol of tone t at sample i, correlated: |sum cd * conj(tone)|.
-static inline void sym_corr(const qs_ft4demod_t* d, int i, const kiss_fft_cpx* tone, float* zr_out, float* zi_out)
+static inline void sym_corr(const qs_ft4demod_t* d, int i, const float* tone, float* zr_out, float* zi_out)
 {
-    float zr = 0, zi = 0;
-    for (int j = 0; j < NSS; ++j) {
-        const kiss_fft_cpx a = tone[j];
-        const kiss_fft_cpx c = d->cd[i + j];
-        zr += c.r * a.r + c.i * a.i;
-        zi += c.i * a.r - c.r * a.i;
-    }
-    *zr_out = zr; *zi_out = zi;
+    qs_correlate32(d->cd + i, tone, zr_out, zi_out);
 }
 
 /// Sync at sample i0 (start of the first Costas symbol). f < 0: per symbol, magnitudes summed
@@ -187,7 +181,7 @@ static float sync4d(const qs_ft4demod_t* d, int i0, int f)
         float br = 0, bi = 0;
         for (int s = 0; s < 4; ++s) {
             float zr, zi;
-            const kiss_fft_cpx* tone = f < 0 ? d->tone[kCostas4[m][s]] : sync_tone[f][m][s];
+            const float* tone = f < 0 ? d->tone_ref[kCostas4[m][s]] : sync_tone[f][m][s];
             sym_corr(d, start + s * NSS, tone, &zr, &zi);
             if (f < 0) sync += sqrtf(zr * zr + zi * zi);
             else { br += zr; bi += zi; }
@@ -269,7 +263,7 @@ static void sync4_coarse(const qs_ft4demod_t* d, int first, float scores[COARSE_
             int t = kCostas4[m][s], i = a + 2 * lo + s * NSS;
             const kiss_fft_cpx u = d->tone[t][1], v = d->tone[t][2];
             float zr, zi;
-            sym_corr(d, i, d->tone[t], &zr, &zi);
+            sym_corr(d, i, d->tone_ref[t], &zr, &zi);
             scores[lo] += sqrtf(zr * zr + zi * zi);
             for (int k = lo + 1; k <= hi; ++k, i += 2) {
                 float dr = d->cd[i + NSS + 1].r - d->cd[i + 1].r;
@@ -297,22 +291,17 @@ static void normalize(float* b, int n)
 
 static inline int xor_bit(int i) { return (kFT4_XOR_sequence[i / 8] >> (7 - i % 8)) & 1; }
 
-static int try_ldpc(const float* llr_in, int iters, const uint8_t* ap_bits, const uint8_t* ap_mask,
-                    ftx_message_t* msg, int* hard_errors)
+typedef struct {
+    const uint8_t* ap_mask;
+    const float* const* metrics;  // as received, for hard_errors
+    ftx_message_t* msg;
+    int* hard_errors;
+} accept_t;
+
+/// Takes a converged codeword if its CRC is right, and writes the message.
+static int accept_codeword(void* context, int lane, const uint8_t plain[FTX_LDPC_N])
 {
-    float llr[FTX_LDPC_N];
-    memcpy(llr, llr_in, sizeof(llr));
-    if (ap_bits && ap_mask) {
-        float apmag = 0;
-        for (int i = 0; i < FTX_LDPC_N; ++i) apmag = fmaxf(apmag, fabsf(llr[i]));
-        apmag *= 1.01f;
-        // The known payload bits as sent: FT4 XORs the payload with a fixed sequence.
-        for (int i = 0; i < 77; ++i) if (ap_mask[i]) llr[i] = (ap_bits[i] ^ xor_bit(i)) ? apmag : -apmag;
-    }
-    uint8_t plain[FTX_LDPC_N];
-    int errors = 0;
-    bp_decode(llr, iters, plain, &errors);
-    if (errors > 0) return 0;
+    const accept_t* a = (const accept_t*)context;
     uint8_t a91[FTX_LDPC_K_BYTES];
     memset(a91, 0, sizeof(a91));
     for (int i = 0; i < FTX_LDPC_K; ++i) if (plain[i]) a91[i / 8] |= (uint8_t)(0x80u >> (i % 8));
@@ -323,17 +312,38 @@ static int try_ldpc(const float* llr_in, int iters, const uint8_t* ap_bits, cons
     int nz = 0;                                          // all-zero codeword: the classic false decode
     for (int i = 0; i < 10; ++i) nz |= a91[i];
     if (!nz) return 0;
-    msg->hash = crc_rx;
-    for (int i = 0; i < 10; ++i) msg->payload[i] = a91[i] ^ kFT4_XOR_sequence[i];
-    if (hard_errors) {
-        int e = 0;
-        for (int i = 0; i < FTX_LDPC_N; ++i) {
-            if (ap_mask && i < 77 && ap_mask[i]) continue;
-            if ((llr_in[i] > 0) != (plain[i] != 0)) ++e;
-        }
-        *hard_errors = e;
+    a->msg->hash = crc_rx;
+    for (int i = 0; i < 10; ++i) a->msg->payload[i] = a91[i] ^ kFT4_XOR_sequence[i];
+    return !a->hard_errors || ftx_check_received(a->metrics[lane], plain, a->ap_mask, a->hard_errors);
+}
+
+/// LDPC on up to four sets of soft bits. The first in order that decodes wins.
+static int try_ldpc(const float* const metrics[], int count, int iters, const uint8_t* ap_bits, const uint8_t* ap_mask,
+                    ftx_message_t* msg, int* hard_errors)
+{
+    accept_t a = { ap_bits ? ap_mask : NULL, metrics, msg, hard_errors };
+    if (!ap_bits || !ap_mask) return bp_decode_batch(metrics, count, iters, accept_codeword, &a) >= 0;
+    float llr[BP_LANES][FTX_LDPC_N];
+    const float* forced[BP_LANES];
+    for (int k = 0; k < count; ++k) {
+        float apmag = 0;
+        for (int i = 0; i < FTX_LDPC_N; ++i) apmag = fmaxf(apmag, fabsf(metrics[k][i]));
+        apmag *= 1.01f;
+        memcpy(llr[k], metrics[k], sizeof llr[k]);
+        // The known payload bits as sent: FT4 XORs the payload with a fixed sequence.
+        for (int i = 0; i < 77; ++i) if (ap_mask[i]) llr[k][i] = (ap_bits[i] ^ xor_bit(i)) ? apmag : -apmag;
+        forced[k] = llr[k];
     }
-    return 1;
+    return bp_decode_batch(forced, count, iters, accept_codeword, &a) >= 0;
+}
+
+static int try_one(const float* llr, int iters, ftx_message_t* msg)
+{
+    accept_t a = { NULL, &llr, msg, NULL };
+    uint8_t plain[FTX_LDPC_N];
+    int errors = 0;
+    bp_decode_soft(llr, iters, plain, &errors, NULL);
+    return errors == 0 && accept_codeword(&a, 0, plain);
 }
 
 static void symbol_spectrum(qs_ft4demod_t* d, int start, int valid, kiss_fft_cpx cs[4])
@@ -343,7 +353,7 @@ static void symbol_spectrum(qs_ft4demod_t* d, int start, int valid, kiss_fft_cpx
         return;
     }
     for (int t = 0; t < 4; ++t)
-        sym_corr(d, start, d->tone[t], &cs[t].r, &cs[t].i);
+        sym_corr(d, start, d->tone_ref[t], &cs[t].r, &cs[t].i);
 }
 
 static int measure(qs_ft4demod_t* d, double f1, int ibest, int check);
@@ -445,7 +455,7 @@ static int measure(qs_ft4demod_t* d, double f1, int ibest, int check)
 
     // 3. Soft bits for all 103 symbols (206 bits), from 1, 2 and 4 symbols at a time, as
     //    get_ft4_bitmetrics; the data bits are then taken out between the Costas arrays.
-    static QS_TLS float bm[3][2 * NN];
+    float bm[3][2 * NN];
     double re[256], im[256];
     memset(bm, 0, sizeof bm);
     for (int seq = 0; seq < 3; ++seq) {
@@ -509,24 +519,20 @@ double qs_ft4demod_frequency(const qs_ft4demod_t* d)
 int qs_ft4demod_try(qs_ft4demod_t* d, int iters, const uint8_t* ap_bits, const uint8_t* ap_mask,
                     ftx_message_t* msg, int* hard_errors, double* f_out, double* t_out)
 {
-    for (int j = 0; j < 3; ++j) {
-        if (try_ldpc(d->bmet[j], iters, ap_bits, ap_mask, msg, hard_errors)) {
-            if (f_out) *f_out = d->f1;
-            if (t_out) *t_out = d->t1;
-            return 1;
-        }
-    }
-    return 0;
+    const float* const metrics[3] = { d->bmet[0], d->bmet[1], d->bmet[2] };
+    if (!try_ldpc(metrics, 3, iters, ap_bits, ap_mask, msg, hard_errors)) return 0;
+    if (f_out) *f_out = d->f1;
+    if (t_out) *t_out = d->t1;
+    return 1;
 }
 
 int qs_ft4demod_retry(const qs_ft4demod_t* d, int iters, ftx_message_t* msg)
 {
-    float llr[FTX_LDPC_N];
-    for (int metric = 0; metric <= 2; metric += 2) {
-        for (int i = 0; i < FTX_LDPC_N; ++i) llr[i] = 2.0f * d->bmet[metric][i];
-        if (try_ldpc(llr, iters, NULL, NULL, msg, NULL)) return 1;
-    }
-    return 0;
+    float llr[2][FTX_LDPC_N];
+    for (int k = 0; k < 2; ++k)
+        for (int i = 0; i < FTX_LDPC_N; ++i) llr[k][i] = 2.0f * d->bmet[2 * k][i];
+    const float* const metrics[2] = { llr[0], llr[1] };
+    return try_ldpc(metrics, 2, iters, NULL, NULL, msg, NULL);
 }
 
 /// OSD on soft bits that BP couldn't decode (deep decoding). Same results as try.
@@ -636,7 +642,7 @@ static int try_pilot_phase(const qs_ft4demod_t* d, int iters, int osd, ftx_messa
     }
     normalize(llr, FTX_LDPC_N);
     for (int k = 0; k < FTX_LDPC_N; ++k) llr[k] *= 2.83f;
-    int result = try_ldpc(llr, iters, NULL, NULL, msg, NULL) ? 1 : 0;
+    int result = try_one(llr, iters, msg);
     if (!result && osd && qs_osd_recover(llr, 1, msg)) result = 2;
     if (!result) return 0;
 
@@ -705,7 +711,7 @@ int qs_ft4demod_try_coherent(const qs_ft4demod_t* d, int iters, int osd, ftx_mes
         }
         normalize(llr, FTX_LDPC_N);
         for (int k = 0; k < FTX_LDPC_N; ++k) llr[k] *= 3.5f;
-        if (try_ldpc(llr, iters, NULL, NULL, msg, NULL)) return 1;
+        if (try_one(llr, iters, msg)) return 1;
         if (osd && qs_osd_recover(llr, 1, msg)) return 2;
     }
     return try_pilot_phase(d, iters, osd, msg);
