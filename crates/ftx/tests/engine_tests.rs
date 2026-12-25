@@ -1147,3 +1147,42 @@ fn auto_run_and_manual_do_not_consult_the_hunt_goal_lookup() {
     assert_eq!(manual.plan().unwrap().call.as_deref(), Some("K1ABC"));
     assert!(manual.is_one_shot());
 }
+
+/// Works `call` (heard at -4) from its CQ in `slot` to the log.
+fn work(e: &mut QSOEngine, c: &EngineContext, slot: i64, call: &str) -> Vec<QSORecord> {
+    e.process(slot, &[ds(slot, &format!("CQ {call}"), -4)], true, c, at(slot));
+    assert_eq!(e.target().map(|t| t.call.as_str()), Some(call), "calling {call}");
+    e.process(slot + 1, &[], false, c, at(slot + 1));
+    e.process(slot + 2, &[ds(slot + 2, &format!("KD0TST <{call}> -08"), -4)], true, c, at(slot + 2));
+    e.process(slot + 3, &[], false, c, at(slot + 3));
+    let ev = e.process(slot + 4, &[d(slot + 4, &format!("KD0TST <{call}> RR73"))], true, c, at(slot + 4));
+    e.process(slot + 5, &[], false, c, at(slot + 5));
+    logged(&ev)
+}
+
+// ARRL's W1AW is on the air from many states at once: each is a station of its own.
+#[test]
+fn w1aw_from_two_states_is_two_stations() {
+    let c = ctx();
+    let mut e = engine(OpMode::Hunt);
+    for (slot, call) in [(100, "W1AW/7OR"), (106, "W1AW/4SC"), (112, "W1AW/KP4")] {
+        let l = work(&mut e, &c, slot, call);
+        assert_eq!(l.iter().map(|q| q.call.as_str()).collect::<Vec<_>>(), [call], "logged");
+    }
+}
+
+#[test]
+fn another_states_w1aw_does_not_answer_for_ours() {
+    let c = ctx();
+    let mut e = engine(OpMode::Hunt);
+    e.process(100, &[d(100, "CQ W1AW/7OR")], true, &c, at(100));
+    e.process(101, &[], false, &c, at(101));
+    // South Carolina working someone else doesn't make Oregon busy.
+    let ev = e.process(102, &[d(102, "K1ABC <W1AW/4SC> -05")], true, &c, at(102));
+    assert!(!gave_up(&ev, "W1AW/7OR"));
+    assert_eq!(e.target().map(|t| t.call.as_str()), Some("W1AW/7OR"));
+    // Oregon itself doing so does.
+    e.process(103, &[], false, &c, at(103));
+    let ev = e.process(104, &[d(104, "K1ABC <W1AW/7OR> -05")], true, &c, at(104));
+    assert!(gave_up(&ev, "W1AW/7OR"));
+}

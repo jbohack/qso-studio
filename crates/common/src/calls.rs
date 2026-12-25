@@ -68,6 +68,29 @@ impl Calls {
         best.to_string()
     }
 
+    /// Where a clean call says it is: the part with a digit beside its own call (7OR of W1AW/7OR,
+    /// VE3 of VE3/K1ABC). Empty for K1ABC and K1ABC/P.
+    fn place_of_clean(c: &str) -> &str {
+        if !c.contains('/') {
+            return "";
+        }
+        let base = Self::base_of_clean(c);
+        c.split('/').find(|p| *p != base && p.bytes().any(|b| b.is_ascii_digit())).unwrap_or("")
+    }
+
+    /// What tells one station from another: its base call and the place it signs, if any.
+    /// W1AW/7OR and W1AW/4SC are on the air at once; K1ABC and K1ABC/P are one station.
+    pub fn station(s: &str) -> String {
+        let c = Self::clean(s);
+        let base = Self::base_of_clean(&c);
+        match Self::place_of_clean(&c) {
+            "" => base,
+            place => format!("{base}/{place}"),
+        }
+    }
+
+    /// The same station: equal base calls, unless each signs a different place (W1AW/7OR,
+    /// W1AW/4SC). One without a place matches any: some messages leave it out.
     pub fn same(a: &str, b: &str) -> bool {
         let x = Self::clean(a);
         let y = Self::clean(b);
@@ -84,7 +107,8 @@ impl Calls {
         if !x.contains('/') && !y.contains('/') {
             return false;
         }
-        Self::base_of_clean(&x) == Self::base_of_clean(&y)
+        let (p, q) = (Self::place_of_clean(&x), Self::place_of_clean(&y));
+        Self::base_of_clean(&x) == Self::base_of_clean(&y) && (p.is_empty() || q.is_empty() || p == q)
     }
 
     pub fn is_callsign(s: &str) -> bool {
@@ -218,6 +242,16 @@ mod tests {
         assert_eq!(Calls::base("VE3/K1ABC/P"), "K1ABC");
         assert!(Calls::same("K1ABC/P", "k1abc"));
         assert!(!Calls::same("K1ABC", "K1ABD"));
+        for (a, b, same) in [
+            ("W1AW/7OR", "W1AW/4SC", false), ("W1AW/7OR", "W1AW/KP4", false), ("W1AW/6", "W1AW/7", false),
+            ("W1AW/7OR", "<W1AW/7OR>", true), ("W1AW/7OR", "W1AW", true), ("W1AW/7OR/P", "W1AW/7OR", true),
+            ("VE3/K1ABC", "K1ABC/VE3", true), ("K1ABC/P", "K1ABC/QRP", true), ("K1ABC/P", "K1ABC/7", true),
+        ] {
+            assert_eq!((Calls::same(a, b), Calls::same(b, a)), (same, same), "{a} {b}");
+        }
+        assert_eq!(Calls::station("<W1AW/7OR>"), "W1AW/7OR");
+        assert_eq!(Calls::station("VE3/K1ABC/P"), "K1ABC/VE3");
+        assert_eq!(Calls::station("K1ABC/P"), "K1ABC");
         assert!(!Calls::same("<...>", "<...>"));
         assert!(!Calls::same("<...>", "K1ABC"));
         assert!(Calls::same("<K1ABC>", "K1ABC"));

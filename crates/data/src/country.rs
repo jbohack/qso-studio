@@ -47,7 +47,8 @@ const TOO_BIG: [&str; 60] = [
 const IGNORED: [&str; 7] = ["P", "M", "QRP", "R", "A", "LH", "B"];
 
 /// The US state a call names after its own: "Oregon" for W1AW/7OR (call area, then state). Only
-/// after a US call, and only with the digit: K1ABC/VA is Canada, K1ABC/OH Finland.
+/// after a US call, and only with the digit: K1ABC/VA is Canada, K1ABC/OH Finland. Area 6 is
+/// California alone, so W1AW/6 names it too.
 pub fn us_state(call: &str) -> Option<&'static str> {
     state_suffix(&Calls::clean(call)).map(|(_, name)| name)
 }
@@ -60,7 +61,7 @@ fn state_suffix(call: &str) -> Option<(&str, &'static str)> {
         return None;
     }
     rest.split('/').find_map(|part| {
-        let code = part.strip_prefix(|c: char| c.is_ascii_digit())?;
+        let code = if part == "6" { "CA" } else { part.strip_prefix(|c: char| c.is_ascii_digit())? };
         crate::region::us_state_name(code).map(|name| (code, name))
     })
 }
@@ -471,6 +472,25 @@ mod tests {
             assert_eq!(name(&f, call).as_deref(), Some("United States"), "{call}");
             assert_eq!(f.entity(call).unwrap().continent, "NA", "{call}");
             assert_eq!(us_state(call), Some(state), "{call}");
+        }
+        // The calls of ARRL's America250 schedule (December 2026), and of its other possessions.
+        let listed = "4AL 7AZ 5AR 6 0CO 1CT 3DE 4FL 4GA 7ID 9IL 9IN 0IA 0KS 4KY 5LA 1ME 3MD 1MA 8MI 0MN 5MS 0MO 7MT 0NE \
+                      7NV 1NH 2NJ 5NM 2NY 4NC 0ND 8OH 5OK 7OR 3PA 1RI 4SC 0SD 4TN 5TX 7UT 1VT 4VA 7WA 8WV 9WI 7WY";
+        assert_eq!(listed.split_whitespace().count(), 48);
+        for suffix in listed.split_whitespace() {
+            let call = format!("W1AW/{suffix}");
+            assert_eq!(name(&f, &call).as_deref(), Some("United States"), "{call}");
+            assert!(us_state(&call).is_some(), "{call}");
+        }
+        assert_eq!(us_state("W1AW/6"), Some("California"));
+        for (suffix, country) in [
+            ("KL7", "Alaska"), ("KH6", "Hawaii"), ("KP4", "Puerto Rico"), ("KH2", "Guam"), ("KP2", "US Virgin Islands"),
+            ("KH0", "Mariana Islands"), ("KH8", "American Samoa"), ("KG4", "Guantanamo Bay"),
+        ] {
+            assert_eq!(name(&f, &format!("W1AW/{suffix}")).as_deref(), Some(country), "{suffix}");
+        }
+        for area in 0..=9 {
+            assert_eq!(name(&f, &format!("W1AW/{area}")).as_deref(), Some("United States"), "{area}");
         }
         // Every state, whatever the digit. Alaska, Hawaii and Puerto Rico are DXCC entities of their own.
         for (code, state) in crate::region::US_STATES {

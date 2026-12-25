@@ -413,6 +413,18 @@ struct Abandoned {
     rounds: i64,
 }
 
+/// Maps kept by `Calls::station`.
+trait ByStation<V> {
+    /// The entry of `call`, or of the same station signed with or without its place.
+    fn of(&self, call: &str) -> Option<&V>;
+}
+
+impl<V> ByStation<V> for HashMap<String, V> {
+    fn of(&self, call: &str) -> Option<&V> {
+        self.get(&Calls::station(call)).or_else(|| self.iter().find(|(k, _)| Calls::same(k, call)).map(|(_, v)| v))
+    }
+}
+
 /// The QSO sequencer: decides, once a period, what (if anything) to transmit in the next one.
 /// Pure logic (no clock, audio or radio), so it can be tested by feeding it decodes.
 #[derive(Debug, Clone)]
@@ -548,12 +560,12 @@ impl QSOEngine {
     /// Decoded without a-priori help in the last 30 minutes (an AP decode of a call never heard
     /// that way is usually false: the decoder assumed part of it).
     fn heard_unaided(&self, call: &str, now: f64) -> bool {
-        self.heard_at.get(&Calls::base(call)).is_some_and(|t| now - t <= 1800.0)
+        self.heard_at.of(call).is_some_and(|t| now - t <= 1800.0)
     }
 
     pub fn is_fox(&self, call: &str, now: f64) -> bool {
         self.foxes
-            .get(&Calls::base(call))
+            .of(call)
             .map(|t| now - t < 3600.0)
             .unwrap_or(false)
     }
@@ -843,14 +855,14 @@ impl QSOEngine {
         self.plan = None;
         for d in decodes.iter().filter(|d| d.ap == 0) {
             if let Some(cq) = CqInfo::parse(&d.message) {
-                self.heard_at.insert(Calls::base(&cq.call), now);
+                self.heard_at.insert(Calls::station(&cq.call), now);
             }
             let parts = Self::directed(&d.message);
             for m in &parts {
-                self.heard_at.insert(Calls::base(&m.from), now);
+                self.heard_at.insert(Calls::station(&m.from), now);
             }
             if parts.len() == 2 {
-                self.foxes.insert(Calls::base(&parts[0].from), now);
+                self.foxes.insert(Calls::station(&parts[0].from), now);
             }
         }
         if self.foxes.len() > 200 {
@@ -1093,10 +1105,10 @@ impl QSOEngine {
         if let Some(t) = self.target.clone() {
             if next & 1 != t.parity && t.tries >= self.limit_for(&t, ctx.mode) {
                 if t.step == Step::Report || t.step == Step::RogerReport {
-                    let k = Calls::base(&t.call);
+                    let k = Calls::station(&t.call);
                     let prev = self
                         .abandoned
-                        .get(&k)
+                        .of(&t.call)
                         .and_then(|a| {
                             if now - a.at < 300.0 {
                                 Some(a.rounds)
@@ -1181,7 +1193,7 @@ impl QSOEngine {
                     };
                     if self
                         .abandoned
-                        .get(&Calls::base(&r.call))
+                        .of(&r.call)
                         .map(|a| now - a.at < 300.0)
                         == Some(true)
                         && r.step != Step::Rr73
@@ -1491,7 +1503,7 @@ impl QSOEngine {
             t.rcvd = Report::received(r);
             t.step = Step::RogerReport; // they sent a report: R + ours (Tx3)
         } else if let (Some(r), Some((at, record))) =
-            (m.roger_report(), self.recent.get(&Calls::base(&m.from)))
+            (m.roger_report(), self.recent.of(&m.from))
         {
             if now - at < 180.0 {
                 t = Target::new(
@@ -1512,7 +1524,7 @@ impl QSOEngine {
         } else {
             return None; // sign-offs and R-reports from nowhere
         }
-        if let Some(a) = self.abandoned.get(&Calls::base(&m.from)) {
+        if let Some(a) = self.abandoned.of(&m.from) {
             if now - a.at < 300.0 && t.step != Step::Rr73 {
                 // same QSO, resumed
                 if a.rounds >= 2 {
@@ -1623,7 +1635,7 @@ impl QSOEngine {
     }
 
     fn log_record(&mut self, t: &Target, ctx: &EngineContext, now: f64) -> Option<QSORecord> {
-        if let Some((at, record)) = self.recent.get(&Calls::base(&t.call)) {
+        if let Some((at, record)) = self.recent.of(&t.call) {
             if record.band == ctx.band && record.mode == ctx.mode && now - at < 180.0 {
                 return None; // already logged
             }
@@ -1644,7 +1656,7 @@ impl QSOEngine {
         };
         self.last_finished = Some((t.call.clone(), now, rec.clone()));
         self.recent.retain(|_, (at, _)| now - *at < 180.0);
-        self.recent.insert(Calls::base(&t.call), (now, rec.clone()));
+        self.recent.insert(Calls::station(&t.call), (now, rec.clone()));
         self.last_qso = Some(rec.clone());
         self.skip_until.insert(t.call.clone(), now + 10.0 * 60.0);
         Some(rec)
