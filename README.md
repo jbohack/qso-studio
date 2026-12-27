@@ -14,7 +14,9 @@ SSTV pictures, JS8 messages and WSPR beacons.
 [![CI](https://github.com/jbohack/qso-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/jbohack/qso-studio/actions/workflows/ci.yml)
 [![License GPL v3 or later](https://img.shields.io/badge/license-GPLv3%2B-blue)](LICENSE)
 
-![QSO Studio Dashboard showing a simulated FT4 contact, live map, waterfall and ranked CQs](docs/dashboard.png)
+![QSO Studio Dashboard showing a simulated FT8 contact, live map, waterfall and ranked CQs](docs/dashboard.png)
+
+*Simulated station data.*
 
 ## Features
 
