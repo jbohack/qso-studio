@@ -174,7 +174,7 @@ QSO Studio is free. If it's useful to you, you can support its development on
 
 ## License
 
-Copyright © 2026 jbohack and the QSO Studio contributors.
+Copyright © 2026 jbohack, Graphite, and the QSO Studio contributors.
 
 QSO Studio is free software: you can redistribute it and/or modify it under the terms of the
 [GNU General Public License](LICENSE), version 3 or (at your option) any later version. It comes
