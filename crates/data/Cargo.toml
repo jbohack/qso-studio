@@ -4,6 +4,7 @@ description = "Data services: countries (cty.dat), regions, LoTW uploads, log st
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 qso-common = { path = "../common" }

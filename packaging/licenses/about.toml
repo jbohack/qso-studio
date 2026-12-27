@@ -1,0 +1,13 @@
+# Which licenses the Rust libraries may use. See docs/development.md, "Third-party notices".
+accepted = [
+    "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC",
+    "Zlib", "0BSD", "MPL-2.0", "Unicode-3.0", "CDLA-Permissive-2.0", "GPL-3.0-or-later",
+]
+targets = [
+    "x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu",
+    "aarch64-apple-darwin", "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }

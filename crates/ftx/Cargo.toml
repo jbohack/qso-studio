@@ -4,6 +4,7 @@ description = "FT8/FT4: the C engine (Sources/FTX), WSJT-X's jt9, and the QSO se
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 qso-common = { path = "../common" }

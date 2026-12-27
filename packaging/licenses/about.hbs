@@ -1,0 +1,122 @@
+THIRD-PARTY NOTICES FOR QSO STUDIO
+
+QSO Studio is free software under the GNU General Public License, version 3 or (at your option)
+any later version. See LICENSE.txt. Source code: https://github.com/jbohack/qso-studio
+
+It includes or builds on the work below, which keeps its own copyright and license. ft8_lib,
+Leaflet and TrustedQSL's configuration file have license files of their own beside this one.
+
+================================================================================
+WSJT-X (GPL-3.0-or-later)
+https://wsjt.sourceforge.io
+
+Parts of the decoders, code tables and protocol details follow WSJT-X's source code.
+
+The algorithms, source code, look-and-feel of WSJT-X and related programs, and protocol
+specifications for the modes FSK441, FST4, FST4W, FT4, FT8, JT4, JT6M, JT9, JT44, JT65, JTMS,
+Q65, QRA64, ISCAT, and MSK144 are Copyright (C) 2001-2021 by one or more of the following
+authors: Joseph Taylor, K1JT; Bill Somerville, G4WJS; Steven Franke, K9AN; Nico Palermo,
+IV3NWV; Greg Beam, KI7MT; Michael Black, W9MDB; Edson Pereira, PY2SDR; Philip Karn, KA9Q; and
+other members of the WSJT Development Group.
+
+================================================================================
+JS8Call (GPL-3.0-or-later)
+https://github.com/js8call/js8call
+
+Copyright (C) 2018 Jordan Sherer, KN4CRD, (C) 2025 Allan Bazinet, W6BAZ, and contributors.
+The JS8 modem, message coding, tables and word list are written from its source.
+
+================================================================================
+KISS FFT (BSD-3-Clause)
+https://github.com/mborgerding/kissfft
+
+Copyright (c) 2003-2010 Mark Borgerding. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+may be used to endorse or promote products derived from this software without
+specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
+USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+Microsoft Edge WebView2 loader (Windows only)
+https://aka.ms/webview
+
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * The name of Microsoft Corporation, or the names of its contributors
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+macOS Security framework bindings (Apache-2.0)
+
+  security-framework 3.7.0  https://github.com/kornelski/rust-security-framework
+  security-framework-sys 2.17.0  https://github.com/kornelski/rust-security-framework
+
+Both use the Apache License 2.0 reproduced below.
+
+================================================================================
+RUST LIBRARIES
+
+The following inventory is generated by cargo-about.
+Where a library's package has no license file, the standard text of its license is shown.
+The windows, windows-* and windows_* libraries are Copyright (c) Microsoft Corporation.
+
+{{#each overview}}
+  {{{name}}} ({{{id}}}): {{{count}}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

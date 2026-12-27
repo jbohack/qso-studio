@@ -24,6 +24,7 @@ Darwin)
     sed "s/VERSION/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
     cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
     cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+    cp Resources/THIRD-PARTY-LICENSES.txt "$APP/Contents/Resources/"
     cp Sources/FTX/LICENSE-ft8_lib.txt Resources/web/vendor/LICENSE-leaflet.txt "$APP/Contents/Resources/"
     cp Resources/tqsl/LICENSE.txt "$APP/Contents/Resources/LICENSE-tqsl.txt"
     codesign --force --deep --sign - "$APP"
@@ -38,6 +39,7 @@ Linux)
     cp packaging/linux/INSTALL.txt Sources/FTX/LICENSE-ft8_lib.txt Resources/web/vendor/LICENSE-leaflet.txt "$D/"
     cp Resources/tqsl/LICENSE.txt "$D/LICENSE-tqsl.txt"
     cp LICENSE "$D/LICENSE.txt"
+    cp Resources/THIRD-PARTY-LICENSES.txt "$D/"
     tar -C dist -czf "$D.tar.gz" "$(basename "$D")"
     ;;
 MINGW*|MSYS*|CYGWIN*)
@@ -47,6 +49,7 @@ MINGW*|MSYS*|CYGWIN*)
     cp packaging/windows/README.txt Sources/FTX/LICENSE-ft8_lib.txt Resources/web/vendor/LICENSE-leaflet.txt "$D/"
     cp Resources/tqsl/LICENSE.txt "$D/LICENSE-tqsl.txt"
     cp LICENSE "$D/LICENSE.txt"
+    cp Resources/THIRD-PARTY-LICENSES.txt "$D/"
     (cd dist && 7z a -tzip "$(basename "$D").zip" "$(basename "$D")" >/dev/null)
     if [[ -n "${QSO_STUDIO_ISCC:-}" ]]; then
         if [[ "$ARCH" != x86_64 ]]; then

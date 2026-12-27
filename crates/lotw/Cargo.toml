@@ -4,6 +4,7 @@ description = "Logbook of the World without TQSL: callsign certificates, station
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 qso-common = { path = "../common" }

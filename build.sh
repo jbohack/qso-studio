@@ -29,6 +29,7 @@ cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp Sources/FTX/LICENSE-ft8_lib.txt Resources/web/vendor/LICENSE-leaflet.txt "$APP/Contents/Resources/"
 cp Resources/tqsl/LICENSE.txt "$APP/Contents/Resources/LICENSE-tqsl.txt"
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+cp Resources/THIRD-PARTY-LICENSES.txt "$APP/Contents/Resources/"
 # The page, the icons and cty.dat are built into the program.
 # WSJT-X's decoder (jt9, GPLv3) and its FFTW libraries, bundled so decoding is exactly WSJT-X's and
 # doesn't need WSJT-X installed. From WSJT-X if it's here, else from the installed QSO Studio.
