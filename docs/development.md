@@ -218,15 +218,23 @@ It stops its own test process when finished. It does not exercise physical audio
 ## Third-party notices
 
 `Resources/THIRD-PARTY-LICENSES.txt` goes into every package. It lists WSJT-X, JS8Call, KISS FFT, the
-WebView2 loader and the Rust libraries. Regenerate it after changing `Cargo.lock`, and before a release:
+WebView2 loader and the Rust libraries. Regenerate it after changing `Cargo.lock` and before a release.
+Use Python 3.11 or later and the pinned version of cargo-about from the repository root.
 
 ```sh
 cargo install cargo-about --version 0.9.3 --locked --features cli
-cargo about generate --locked --workspace -c packaging/licenses/about.toml packaging/licenses/about.hbs -o Resources/THIRD-PARTY-LICENSES.txt
+python packaging/licenses/generate.py
 ```
 
-The command fails if a library uses a license missing from `about.toml`. Check that it is compatible with
-the GPL before adding it. Edit the other notices in `about.hbs`.
+The script fetches the locked crates, generates notices from their local files and checks each target
+in [about.toml](../packaging/licenses/about.toml) against `cargo tree` before writing the file.
+Run `python packaging/licenses/generate.py --check` to check the existing file for missing crates and
+whitespace errors without cargo-about.
+
+Review any new license for GPL compatibility before adding it to the accepted list.
+Edit hand-maintained notices in [about.hbs](../packaging/licenses/about.hbs). These include the two
+macOS Security framework crates that cargo-about 0.9.3 misses. When updating them, verify their
+versions and license files against the locked crates.
 
 ## Layout
 
