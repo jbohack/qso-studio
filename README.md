@@ -65,8 +65,9 @@ The downloads aren't signed by Apple or Microsoft, so the first launch may be bl
 - **Optional:** [LoTW uploads](docs/logging.md#lotw) need your LoTW callsign certificate. WSJT-X adds its
   [`jt9` decoder](docs/decoding.md#decoding). Some radios need Hamlib, which WSJT-X includes.
 
-**Tested radios:** QSO Studio has been tested with a Yaesu FT-991A, and with an FX-4CR running F5BUD
-firmware 2.19 over USB. Support for other radios follows their published commands or Hamlib.
+**Tested radios:** Yaesu FT-991A, Xiegu G7250, and FX-4CR running F5BUD firmware 2.19 over USB.
+QSO Studio should also work with many other radios, through its built-in drivers or
+[Hamlib](docs/radios.md#radios), but they haven't been tested.
 [Reports](https://github.com/jbohack/qso-studio/issues) from other radios are welcome.
 
 ### First launch
