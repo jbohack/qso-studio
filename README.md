@@ -79,7 +79,9 @@ firmware 2.19 over USB. Support for other radios follows their published command
    in Windows so you can tell them apart.
 4. Select the band and FT8 or FT4. Look for signals on the waterfall and decoded messages
    in **Band Activity**. Check **Activity** for connection or audio errors.
-5. Review **Settings › LoTW** and the [radio safeguards](docs/radios.md#radio-and-safety). When you're
+5. **LoTW uploads are on by default.** To prevent automatic uploads, turn off **Upload each QSO to
+   LoTW as it's logged** in **Settings › LoTW** before operating.
+6. Review the [radio safeguards](docs/radios.md#radio-and-safety). When you're
    ready, choose [Manual](docs/operating.md#manual) to pick a station or [Automatic](docs/operating.md#automatic) to run a strategy.
 
 > [!IMPORTANT]
@@ -126,7 +128,9 @@ Decoding, operating and logging work offline. These features contact other servi
 | OpenStreetMap Nominatim | A new grid square needs a state or region name | The grid square's coordinates |
 | PSK Reporter | See [Pages](docs/operating.md#pages) | Your call sign |
 | NOAA and HamQSL | Space weather | No station details |
-| LoTW | You turn on uploads or sync confirmations | Your signed contacts, or your LoTW login |
+| LoTW uploads | [Automatic uploads](docs/logging.md#lotw) are on by default. You can also upload the whole log manually. | Signed contacts once a certificate and station location are available |
+| LoTW confirmations | [Manual sync](docs/logging.md#confirmations-and-awards) or optional six-hour sync | Your LoTW username, password and confirmation date filter |
+| LoTW checks for QRZ Logbook | [Manual checks](docs/logging.md#qrz-logbook) or optional hourly checks | Your saved LoTW username and password, station call sign and last import time go to LoTW |
 | ARRL's list of LoTW users | Weekly | No station details |
 | WSPRnet and WSPR.live | You choose to upload spots or look up reports | See [WSPR](docs/modes.md#wspr) |
 | POTA and SOTA feeds, DXVerify | You refresh the feeds or press **Verify** | See [Operating](docs/operating.md#pota-and-sota) and [Super Hound](docs/modes.md#super-hound) |

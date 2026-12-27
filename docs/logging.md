@@ -6,6 +6,10 @@ Signing and uploading contacts, and tracking confirmations and awards.
 
 ## LoTW
 
+**Automatic uploads are on by default.** To disable them, turn off **Upload each QSO to
+LoTW as it's logged** in **Settings › LoTW** before logging a contact.
+QSO Studio can use an existing TQSL station location and certificate on first launch.
+
 With uploads enabled, QSO Studio signs each logged contact with your LoTW callsign
 certificate and uploads it. If the internet or LoTW is unavailable, uploads are queued,
 survive restarts and are retried every 5 minutes. Contacts waiting for a certificate's
