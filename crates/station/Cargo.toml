@@ -4,6 +4,7 @@ description = "QSO Studio's station: settings, sequencing, decoding, transmittin
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 qso-common = { path = "../common" }

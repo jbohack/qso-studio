@@ -60,6 +60,6 @@ visible, including inside segmented controls.
 | `--control-gap` | 8 px | 8 px |
 
 These heights are minimums for buttons. Let long labels wrap and stack groups
-on narrow screens. Check a [dry run](../README.md#dry-run) at 320 and 390 px
+on narrow screens. Check a [dry run](development.md#dry-run) at 320 and 390 px
 wide, near the 900 px desktop breakpoint and at the default 1280 × 820 window.
 Include a disabled Start, an active session, long paths and keyboard navigation.

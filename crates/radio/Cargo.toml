@@ -4,6 +4,7 @@ description = "Radio control (CAT): Yaesu, Kenwood / Elecraft / Flex, FX-4CR, Ic
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 qso-common = { path = "../common" }

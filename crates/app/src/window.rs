@@ -92,7 +92,7 @@ fn mac_menu(proxy: tao::event_loop::EventLoopProxy<UserEvent>) -> Option<muda::M
                 Some(muda::AboutMetadata {
                     name: Some("QSO Studio".into()),
                     version: Some(env!("CARGO_PKG_VERSION").into()),
-                    copyright: Some("Copyright © 2026 jbohack. Free software under the GNU GPL, version 3 or later.".into()),
+                    copyright: Some("Copyright © 2026 jbohack and contributors. Free software under the GNU GPL, version 3 or later.".into()),
                     ..Default::default()
                 }),
             ),
