@@ -49,23 +49,21 @@ impl Calls {
         s.to_uppercase().trim_matches(|c| c == '<' || c == '>').to_string()
     }
 
-    /// Base callsign (drops /P, VE3/ etc.): the longest "/"-separated part.
+    /// Base callsign (drops /P, VE3/ etc.): the longest "/"-separated part shaped like a call.
     pub fn base(s: &str) -> String {
         Self::base_of_clean(&Self::clean(s))
     }
 
     fn base_of_clean(c: &str) -> String {
-        if !c.contains('/') {
-            return c.to_string();
-        }
-        // The longest part; the last of equal lengths wins.
-        let mut best = "";
-        for p in c.split('/') {
-            if p.chars().count() >= best.chars().count() {
-                best = p;
-            }
-        }
-        best.to_string()
+        // The last of equal lengths wins (VP2V/K1AB).
+        c.split('/').max_by_key(|p| (Self::is_whole(p), p.len())).unwrap_or(c).to_string()
+    }
+
+    /// Whether a part of a clean call is a call by itself: letters after its number, and a letter
+    /// before (K1ABC, W9A, 9A1AA). VE3, 7OR, QRP and ANT aren't.
+    pub fn is_whole(part: &str) -> bool {
+        let number = part.trim_end_matches(|c: char| c.is_ascii_uppercase());
+        number.len() < part.len() && number.bytes().any(|b| b.is_ascii_uppercase())
     }
 
     /// Where a clean call says it is: the part with a digit beside its own call (7OR of W1AW/7OR,
@@ -240,12 +238,19 @@ mod tests {
     fn calls() {
         assert_eq!(Calls::clean("<k1abc>"), "K1ABC");
         assert_eq!(Calls::base("VE3/K1ABC/P"), "K1ABC");
+        // By shape before length.
+        for call in ["W9A/KH6", "KH6/W9A", "W9A/7OR", "W9A/ANT", "W9A/MOBILE", "W9A/125", "W9A"] {
+            assert_eq!(Calls::base(call), "W9A", "{call}");
+        }
+        assert_eq!(Calls::base("VP2V/K1AB"), "K1AB");
+        assert_eq!(Calls::base("TM2026/P"), "TM2026");
         assert!(Calls::same("K1ABC/P", "k1abc"));
         assert!(!Calls::same("K1ABC", "K1ABD"));
         for (a, b, same) in [
             ("W1AW/7OR", "W1AW/4SC", false), ("W1AW/7OR", "W1AW/KP4", false), ("W1AW/6", "W1AW/7", false),
             ("W1AW/7OR", "<W1AW/7OR>", true), ("W1AW/7OR", "W1AW", true), ("W1AW/7OR/P", "W1AW/7OR", true),
             ("VE3/K1ABC", "K1ABC/VE3", true), ("K1ABC/P", "K1ABC/QRP", true), ("K1ABC/P", "K1ABC/7", true),
+            ("W9A/7OR", "W9A", true), ("W9A/7OR", "W9A/4SC", false), ("W9A/7OR", "W9B/7OR", false),
         ] {
             assert_eq!((Calls::same(a, b), Calls::same(b, a)), (same, same), "{a} {b}");
         }
