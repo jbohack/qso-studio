@@ -67,7 +67,7 @@ impl<'a> Window<'a> {
         self.fallback += usize::from(p.fallback);
         self.truncated += usize::from(p.truncated);
         for fact in facts {
-            let heard = self.heard.entry(Calls::base(&fact.call)).or_insert(Heard {
+            let heard = self.heard.entry(Calls::station(&fact.call)).or_insert(Heard {
                 latest: fact,
                 at: p.at(),
                 snr: Vec::new(),
