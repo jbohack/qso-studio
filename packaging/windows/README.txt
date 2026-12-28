@@ -27,5 +27,6 @@ run both at once with the radio connected: only one program can own the radio's 
 
 License: QSO Studio is free software under the GNU General Public License, version 3 or later
 (LICENSE.txt), with no warranty. ft8_lib (LICENSE-ft8_lib.txt), Leaflet (LICENSE-leaflet.txt)
-and TrustedQSL's configuration (LICENSE-tqsl.txt) keep their own licenses. The JS8 modem and its
-word list come from JS8Call (GPL-3.0).
+and TrustedQSL's configuration (LICENSE-tqsl.txt) keep their own licenses. Notices for
+WSJT-X, JS8Call, KISS FFT and the Rust libraries are in THIRD-PARTY-LICENSES.txt.
+Source code: https://github.com/jbohack/qso-studio

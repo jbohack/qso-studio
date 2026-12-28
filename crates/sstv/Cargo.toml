@@ -4,6 +4,7 @@ description = "SSTV receive: VIS detection, slant-corrected decoding of the comm
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 png = "0.18"

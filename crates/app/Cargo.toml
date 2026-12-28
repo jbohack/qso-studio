@@ -4,6 +4,7 @@ description = "QSO Studio: FT8/FT4 with your radio on CAT, for Windows, macOS an
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 default-run = "qso-studio"
 
 [[bin]]
