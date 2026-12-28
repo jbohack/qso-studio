@@ -25,6 +25,8 @@ pub struct CountryFile {
     centers: HashMap<String, Coord>,
     /// Each entity's own prefix in cty.dat (EA, UA9, S5), by name.
     own_prefixes: HashMap<String, String>,
+    /// Where the calls listed whole say a place is, if it's no listed prefix (`learn_places`).
+    places: HashMap<String, Entity>,
     prefixes: HashMap<String, Entity>,
     max_prefix: usize,
     loaded_from: Option<PathBuf>,
@@ -247,6 +249,7 @@ impl CountryFile {
                 self.exact.insert(call, e);
             }
         }
+        self.learn_places();
         !self.prefixes.is_empty()
     }
 
@@ -312,6 +315,29 @@ impl CountryFile {
         self.exact.get(call).cloned().or_else(|| self.work_out(call))
     }
 
+    /// KC4ABC is a US call, but KC4/K1ABC is in Antarctica. cty.dat has no prefix for that, but the
+    /// calls it lists whole tell: such a place is where nine in ten of them are, given three or more.
+    fn learn_places(&mut self) {
+        let mut seen = HashMap::<&str, Vec<&Entity>>::new();
+        for (call, entity) in &self.exact {
+            if let Some((place, _)) = call.split_once('/') {
+                if !self.prefixes.contains_key(place) && !Calls::is_whole(place) && self.is_place(place) {
+                    seen.entry(place).or_default().push(entity);
+                }
+            }
+        }
+        let mut places = HashMap::new();
+        for (place, mut found) in seen {
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            let entity = found[found.len() / 2]; // the majority's, if there is one
+            let same = found.iter().filter(|e| e.name == entity.name).count();
+            if found.len() >= 3 && same * 10 >= found.len() * 9 {
+                places.insert(place.to_owned(), entity.clone());
+            }
+        }
+        self.places = places;
+    }
+
     /// The entity of a call that cty.dat doesn't list whole.
     fn work_out(&self, call: &str) -> Option<Entity> {
         let mut parts: Vec<&str> = call.split('/').filter(|p| !p.is_empty()).collect();
@@ -329,7 +355,7 @@ impl CountryFile {
         let letters = |p: &str| p.bytes().all(|b| b.is_ascii_uppercase());
         before.iter().filter(|p| letters(p) || self.is_place(p))
             .chain(after.iter().filter(|p| self.is_place(p)))
-            .find_map(|p| self.by_prefix(p))
+            .find_map(|p| self.places.get(*p).cloned().or_else(|| self.by_prefix(p)))
             .or_else(|| self.call_area(own, after))
             .or_else(|| self.by_prefix(own))
     }
@@ -549,6 +575,30 @@ mod tests {
         for call in ["W1AW/7OR/MM", "K1ABC/AM", "VE3/K1ABC/MM"] {
             assert_eq!(name(&f, call), None, "{call}");
         }
+    }
+
+    #[test]
+    fn places_only_the_listed_calls_tell() {
+        let f = repo_cty();
+        for (call, country) in [
+            ("KC4/K1ABC", "Antarctica"), ("K1ABC/KC4", "Antarctica"), ("IA0/DL1ABC", "Antarctica"), ("R2/DL1ABC", "Kaliningrad"),
+            // Not of the calls that start that way.
+            ("KC4ABC", "United States"), ("KC4ABC/P", "United States"), ("R2ABC", "European Russia"), ("W4/K1ABC", "United States"),
+        ] {
+            assert_eq!(name(&f, call).as_deref(), Some(country), "{call}");
+        }
+        // Two calls aren't enough, nor are two of three.
+        let found = |antarctica: &str, canada: &str| {
+            let text = format!(
+                "United States: 05: 08: NA: 0.0: 0.0: 5.0: K:\n K;\n\
+                 Antarctica: 13: 74: SA: 0.0: 0.0: 0.0: CE9:\n CE9,{antarctica};\n\
+                 Canada: 05: 09: NA: 0.0: 0.0: 5.0: VE:\n VE,{canada};\n"
+            );
+            name(&CountryFile::from_text(&text), "KC4/K1ABC")
+        };
+        assert_eq!(found("=KC4/K1A,=KC4/K1B,=KC4/K1C", "VA").as_deref(), Some("Antarctica"));
+        assert_eq!(found("=KC4/K1A,=KC4/K1B", "VA").as_deref(), Some("United States"));
+        assert_eq!(found("=KC4/K1A,=KC4/K1B", "=KC4/K1C").as_deref(), Some("United States"));
     }
 
     /// cty.dat lists thousands of portable calls whole, most because a prefix match gets them wrong.
