@@ -153,7 +153,8 @@ async function act(action, value = null, confirm = null, report = toast) {
   const timer = setTimeout(() => ctl.abort(), ["awardDownload", "awardSync"].includes(action) ? 420000
     : action === "catalogImport" ? 35000 : action.startsWith("lotw") ? 30000 : 8000);
   try {
-    const r = await fetch("/api/action", {
+    // A .tq6 file can be larger than other actions may send, so it has its own address.
+    const r = await fetch(action === "lotwImportTq6" ? "/api/lotw-certificate" : "/api/action", {
       method: "POST", cache: "no-store", signal: ctl.signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action, value: value == null ? null : String(value) }),
@@ -4471,8 +4472,9 @@ async function confirmHistoryClear(history) {
 // ---- Settings › LoTW: signing, certificates and station locations ----
 // The page rebuilds every few seconds, so what's half typed here lives in lotwUi, not in the DOM.
 
-const LOTW_BODY_LIMIT = 16000;   // the server refuses action bodies over 16 KB
-const LOTW_FILE_LIMIT = 11 * 1024;
+const LOTW_BODY_LIMIT = 16000;   // the server refuses action bodies over 16 KB, but for a .tq6
+const LOTW_P12_LIMIT = 11 * 1024;
+const LOTW_TQ6_LIMIT = 1024 * 1024;   // the same as the server's (TQ6_LIMIT)
 const lotwUi = { panel: null, form: { password: "", keyPassword: "", file: "", data: "", error: "" }, loc: null, note: null, focus: null, last: null };
 const lotwTitle = (s) => String(s || "").toLowerCase().replace(/(^|[\s(/-])([a-z])/g, (m, a, b) => a + b.toUpperCase())
   .replace(/ (Of|And|The|De|Da|Du|Des)(?= )/g, (m) => m.toLowerCase());
@@ -4523,16 +4525,19 @@ function lotwReadFile(file) {
   });
 }
 /** A file picker that keeps the file's contents in lotwUi.form (checked for size first). */
-function lotwFilePicker(label, accept, key) {
+function lotwFilePicker(p12, key) {
+  const label = p12 ? "Choose .p12 file" : "Choose .tq6 file", accept = p12 ? ".p12,.pfx" : ".tq6,.tq5";
   const input = h("input", { type: "file", accept, id: "lotwFile", class: "visually-hidden-file", "aria-describedby": "lotwFileName",
     onchange: async (e) => {
       const file = e.target.files[0];
       if (!file) return;
       const f = lotwUi.form;
       f.error = "";
-      if (file.size > LOTW_FILE_LIMIT) {
+      if (file.size > (p12 ? LOTW_P12_LIMIT : LOTW_TQ6_LIMIT)) {
         f.file = ""; f.data = "";
-        f.error = `${file.name} is ${(file.size / 1024).toFixed(0)} KB. A LoTW certificate file is normally 3–8 KB, and QSO Studio takes at most ${LOTW_FILE_LIMIT / 1024} KB here. Check it's the right file.`;
+        f.error = `${file.name} is ${Math.ceil(file.size / 1024)} KB. ` + (p12
+          ? `A .p12 certificate backup is normally 3–8 KB, and QSO Studio takes at most ${LOTW_P12_LIMIT / 1024} KB. Check it's the right file.`
+          : `QSO Studio takes .tq6 files up to 1 MB (${LOTW_TQ6_LIMIT / 1024} KB). They're normally 3–8 KB, or larger when they include TQSL configuration data. Check it's the right file.`);
       } else {
         try { f.data = await lotwReadFile(file); f.file = file.name; }
         catch (err) { f.file = ""; f.data = ""; f.error = err.message; }
@@ -4612,8 +4617,8 @@ function lotwImportPanel(kind) {
     if (!f.data) { f.error = `Choose a ${p12 ? ".p12" : ".tq6"} file first`; lotwRefresh(); return; }
     const action = p12 ? "lotwImportP12" : "lotwImportTq6";
     const value = p12 ? { data: f.data, password: f.password, keyPassword: f.keyPassword } : { data: f.data };
-    if (lotwBodyTooBig(action, value)) {
-      f.error = "That file is too big for QSO Studio to take here. A LoTW certificate file is normally 3–8 KB. Check it's the right file."; lotwRefresh(); return;
+    if (p12 && lotwBodyTooBig(action, value)) {
+      f.error = "The .p12 file and its passwords are too large to send together (16 KB at most). A .p12 certificate backup is normally 3–8 KB. Check it's the right file."; lotwRefresh(); return;
     }
     const ok = await lotwDo(action, value, { panelError: true });
     if (ok) { f.password = f.keyPassword = f.data = ""; document.activeElement?.blur(); lotwClose(p12 ? "import-p12" : "import-tq6"); }
@@ -4622,7 +4627,7 @@ function lotwImportPanel(kind) {
     h("div", { class: "lotw-hint", text: p12
       ? "A .p12 file is a backup of your certificate and its key, from TQSL (Save callsign certificate) or an earlier QSO Studio backup."
       : "A .tq6 file is the certificate ARRL sent you. It needs the request made in TQSL: import from TQSL first so QSO Studio has the key waiting." }),
-    h("div", { class: "lotw-field" }, lotwFilePicker(p12 ? "Choose .p12 file" : "Choose .tq6 file", p12 ? ".p12,.pfx" : ".tq6,.tq5", "pick-file")),
+    h("div", { class: "lotw-field" }, lotwFilePicker(p12, "pick-file")),
     p12 ? lotwField("lotwP12pw", "Password of the .p12 file", lotwPassword("p12pw", f.password, (v) => { f.password = v; }, "off"), /password/i.test(f.error) ? f.error : "") : null,
     p12 ? lotwField("lotwKeyPw", "Password to protect the key here (optional)", lotwPassword("keypw", f.keyPassword, (v) => { f.keyPassword = v; }, "new-password"), "",
       "Leave it empty to keep the key unprotected, like TQSL does. QSO Studio will then sign without asking.") : null,

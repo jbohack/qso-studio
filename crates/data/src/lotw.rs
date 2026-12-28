@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use qso_lotw::location::StationLocation as LotwLocation;
+pub use qso_lotw::TQ6_LIMIT;
 use qso_lotw::batch::{Disposition, Item};
 use qso_lotw::native::{Index, Native};
 use qso_lotw::upload::Outcome;

@@ -478,7 +478,8 @@ impl WebServer {
                 let from = scanned.saturating_sub(3);
                 if let Some(end) = find(&buf[from..], b"\r\n\r\n").map(|i| from + i) {
                     let (mut r, length) = read_head(&buf[..end]);
-                    // Only this computer may send a picture larger than other requests.
+                    // Only this computer may send a picture or certificate larger than other
+                    // requests.
                     if !local && length > BODY_LIMIT {
                         r.too_large = true;
                     }
@@ -508,7 +509,7 @@ impl WebServer {
         if req.method.is_empty() {
             self.send(&mut s, "400 Bad Request", "text/plain", b"Bad request\n", false, "no-store", None);
         } else if req.too_large {
-            let (kind, body) = too_large(&req.path);
+            let (kind, body) = too_large(&req.path, local);
             self.send(&mut s, "413 Content Too Large", kind, &body, false, "no-store", None);
         } else {
             self.respond(&mut s, &req);
@@ -574,7 +575,7 @@ impl WebServer {
                 Some(body) => self.send(s, "200 OK", "application/json", &body, false, "no-store", None),
                 None => self.send(s, "404 Not Found", "text/plain", b"Not found\n", false, "no-store", None),
             }
-        } else if m == "POST" && r.path == "/api/action" {
+        } else if m == "POST" && (r.path == "/api/action" || r.path == CERTIFICATE_PATH) {
             if !from_own_page(r) {
                 let out = serde_json::json!({"ok": false, "message": "Not from this page"}).to_string();
                 self.send(s, "403 Forbidden", "application/json", out.as_bytes(), false, "no-store", None);
@@ -585,6 +586,8 @@ impl WebServer {
             // The page sends every value as a string or null. Anything else is refused rather than
             // read as no value, which means "off" or "stop" to several controls.
             let res = match json.get("value").filter(|v| !v.is_null()) {
+                // The larger body is for this one action.
+                _ if r.path == CERTIFICATE_PATH && action != CERTIFICATE_ACTION => ActionResult::fail("Only a LoTW certificate can be sent here."),
                 Some(v) if !v.is_string() => ActionResult::fail("Send the action value as a string or null."),
                 v => self.handler.perform(action, v.and_then(|v| v.as_str()), local),
             };
@@ -657,26 +660,33 @@ fn unescape(s: &str) -> String {
     percent_encoding::percent_decode_str(&plus).decode_utf8_lossy().into_owned()
 }
 
-/// The most a request body may hold, but a picture to send.
+/// The most a request body may hold, but a picture to send or a LoTW certificate.
 const BODY_LIMIT: usize = 16_384;
 /// Where the page sends a picture for SSTV, and the most it may hold (a PNG of the largest mode,
 /// 800 × 616, is well under this).
 const PICTURE_PATH: &str = "/api/sstv-picture";
 const PICTURE_LIMIT: usize = 4 << 20;
+/// Where the page sends ARRL's certificate file (.tq6): the same JSON as /api/action, for this
+/// action only. The largest file fits, in base64, with room for the JSON around it. The importer
+/// checks the file's own size.
+const CERTIFICATE_PATH: &str = "/api/lotw-certificate";
+const CERTIFICATE_ACTION: &str = "lotwImportTq6";
+const CERTIFICATE_LIMIT: usize = qso_data::lotw::TQ6_LIMIT.div_ceil(3) * 4 + 1024;
 
-/// The answer to a body over 16 kB. Actions answer in JSON like every other action reply, so
-/// the page can show the message (a large certificate file, for instance).
-fn too_large(path: &str) -> (&'static str, Vec<u8>) {
-    if path == "/api/action" {
-        let out = serde_json::json!({"ok": false, "message": "That's too large to send (16 KB at most)."});
-        ("application/json", out.to_string().into_bytes())
-    } else {
-        ("text/plain", b"Too large\n".to_vec())
-    }
+/// The answer to a body over its limit. Actions answer in JSON like every other action reply, so
+/// the page can show the message.
+fn too_large(path: &str, local: bool) -> (&'static str, Vec<u8>) {
+    let message = match path {
+        "/api/action" => "That's too large to send (16 KB at most).",
+        CERTIFICATE_PATH if !local => "Load certificates on the station computer.",
+        CERTIFICATE_PATH => "That file is too large. A LoTW certificate file (.tq6) can be up to 1 MB.",
+        _ => return ("text/plain", b"Too large\n".to_vec()),
+    };
+    ("application/json", serde_json::json!({"ok": false, "message": message}).to_string().into_bytes())
 }
 
 /// A complete request (head and, per Content-Length, body), or None if more is needed. A
-/// malformed one comes back with no method; one with a body over 16 kB, as `too_large`.
+/// malformed one comes back with no method; one with a body over its limit, as `too_large`.
 pub fn parse(buf: &[u8]) -> Option<Request> {
     let end = find(buf, b"\r\n\r\n")?;
     let (mut r, length) = read_head(&buf[..end]);
@@ -719,7 +729,12 @@ fn read_head(head: &[u8]) -> (Request, usize) {
     }
     r.method = method;
     r.path = path;
-    let limit = if r.method == "POST" && r.path == PICTURE_PATH { PICTURE_LIMIT } else { BODY_LIMIT };
+    let limit = match (r.method.as_str(), r.path.as_str()) {
+        ("POST", PICTURE_PATH) => PICTURE_LIMIT,
+        // Another site's page doesn't get to send a large body, only to be refused.
+        ("POST", CERTIFICATE_PATH) if from_own_page(&r) => CERTIFICATE_LIMIT,
+        _ => BODY_LIMIT,
+    };
     if length as u64 > limit as u64 {
         r.too_large = true;
         return (r, 0);
@@ -860,7 +875,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_picture_to_send_may_be_larger_than_16_kb() {
+    fn only_a_picture_or_certificate_may_be_larger_than_16_kb() {
         let head = |method: &str, path: &str, len: usize| format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: image/png\r\nContent-Length: {len}\r\n\r\n");
         // A picture's body is awaited; anything else that large is refused at once.
@@ -880,6 +895,81 @@ mod tests {
         let mut cross = req;
         cross.headers.insert("origin".into(), "http://example.com".into());
         assert!(!from_own_upload(&cross));
+
+        // A certificate's body is awaited up to its limit, from this server's own page only.
+        let cert = |method: &str, len: usize, kind: &str, origin: &str| {
+            parse(format!("{method} {CERTIFICATE_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: {origin}\r\nContent-Type: {kind}\r\nContent-Length: {len}\r\n\r\n").as_bytes())
+        };
+        let (json, own) = ("application/json", "http://127.0.0.1");
+        assert!(cert("POST", CERTIFICATE_LIMIT, json, own).is_none());
+        for (method, len, kind, origin) in [
+            ("POST", CERTIFICATE_LIMIT + 1, json, own),
+            ("GET", CERTIFICATE_LIMIT, json, own),
+            ("POST", CERTIFICATE_LIMIT, "text/plain", own),
+            ("POST", CERTIFICATE_LIMIT, json, "http://example.com"),
+        ] {
+            assert!(cert(method, len, kind, origin).unwrap().too_large, "{method} {len} {kind} {origin}");
+        }
+    }
+
+    #[test]
+    fn a_certificate_file_of_1_mb_gets_through() {
+        struct Import(Mutex<Vec<(String, usize)>>);
+        impl Handler for Import {
+            fn api(&self, _: &str, _: &HashMap<String, String>, _: bool) -> Option<Vec<u8>> {
+                None
+            }
+            fn perform(&self, action: &str, value: Option<&str>, local: bool) -> ActionResult {
+                assert!(local);
+                let v: serde_json::Value = serde_json::from_str(value.unwrap()).unwrap();
+                self.0.lock().unwrap().push((action.into(), v["data"].as_str().unwrap().len()));
+                ActionResult::ok()
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let import = Arc::new(Import(Mutex::new(Vec::new())));
+        let server = WebServer::new(address.port(), true, import.clone());
+        // Sent as the page does, while the server reads.
+        let post = |path: &str, action: &str, origin: &str, size: usize| {
+            let data = qso_lotw::cert::pem_body(&vec![0xff; size]).replace('\n', "");
+            let value = serde_json::json!({"data": data}).to_string();
+            let body = serde_json::json!({"action": action, "value": value}).to_string();
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let client = std::thread::spawn(move || {
+                let mut client = TcpStream::connect(address).unwrap();
+                client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                client.write_all(request.as_bytes()).unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).unwrap();
+                response
+            });
+            server.connection(listener.accept().unwrap().0);
+            client.join().unwrap()
+        };
+        let own = format!("http://{address}");
+        assert!(post(CERTIFICATE_PATH, CERTIFICATE_ACTION, &own, qso_data::lotw::TQ6_LIMIT).starts_with("HTTP/1.1 200 "));
+        assert_eq!(*import.0.lock().unwrap(), [(CERTIFICATE_ACTION.to_string(), qso_data::lotw::TQ6_LIMIT.div_ceil(3) * 4)]);
+        // No other action gets the larger body, and no other site's page reaches this one.
+        let other = post(CERTIFICATE_PATH, "lotwImportP12", &own, 100_000);
+        assert!(other.starts_with("HTTP/1.1 403 ") && other.contains("Only a LoTW certificate"), "{other}");
+        assert!(post(CERTIFICATE_PATH, CERTIFICATE_ACTION, "http://example.com", 1000).starts_with("HTTP/1.1 403 "));
+        assert_eq!(import.0.lock().unwrap().len(), 1);
+
+        // Over the limit: refused from the head alone, with a message the page can show.
+        let head = |path: &str, len: usize| {
+            let request = format!("POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n");
+            let response = exchange(&server, &listener, request.as_bytes());
+            assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+            let v: serde_json::Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(v["ok"], false);
+            v["message"].as_str().unwrap().to_string()
+        };
+        assert!(head(CERTIFICATE_PATH, CERTIFICATE_LIMIT + 1).contains("up to 1 MB"));
+        assert!(head("/api/action", BODY_LIMIT + 1).contains("16 KB at most"));
     }
 
     #[test]
@@ -888,12 +978,14 @@ mod tests {
         let raw = format!("POST /api/action HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         let req = parse(raw.as_bytes()).unwrap();
         assert!(req.too_large);
-        let (kind, out) = too_large(&req.path);
+        let (kind, out) = too_large(&req.path, true);
         assert_eq!(kind, "application/json");
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["ok"], false);
         assert!(v["message"].as_str().unwrap().contains("too large"));
-        assert_eq!(too_large("/other").0, "text/plain");
+        assert_eq!(too_large("/other", true).0, "text/plain");
+        let (kind, out) = too_large(CERTIFICATE_PATH, false);
+        assert!(kind == "application/json" && String::from_utf8(out).unwrap().contains("station computer"));
     }
 
     #[test]

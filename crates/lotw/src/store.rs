@@ -302,7 +302,11 @@ impl Store {
     }
 
     /// Loads ARRL's signed certificate (.tq6) for a request made here (or a key already held).
+    /// Only the certificates are read: a copy of TQSL's configuration in the file is ignored.
     pub fn import_tq6(&mut self, data: &[u8]) -> Result<ImportReport, String> {
+        if data.len() > crate::TQ6_LIMIT {
+            return Err(format!("The .tq6 file is larger than {} MB. Check it's the right file", crate::TQ6_LIMIT >> 20));
+        }
         let doc = crate::xml::parse(data).map_err(|e| format!("Couldn't read the .tq6 file ({e})"))?;
         let certs = doc.child("tqsldata").and_then(|d| d.child("tqslcerts")).ok_or("Not a LoTW certificate file (.tq6)")?;
         let pems = |name: &str| certs.all(name).flat_map(|e| Cert::all_from_pem(&e.text)).collect::<Vec<_>>();
@@ -671,5 +675,41 @@ mod tests {
         assert_eq!(r.added, ["K1ABC (4242)"]);
         assert!(s.pending().is_empty());
         assert_eq!(s.key_state("4242"), "ready");
+    }
+
+    #[test]
+    fn tq6_may_carry_a_large_tqsl_configuration() {
+        let read = |f: &str| std::fs::read_to_string(fixtures().join(f)).unwrap();
+        let (user, root) = (read("user.pem"), read("root.pem"));
+        // Made-up lookup tables, varied enough not to compress away.
+        let mut seed = 1u32;
+        let places: String = (0..12_000)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                format!("<place id=\"{i}\" zone=\"{}\">Sample {seed:08x}</place>", seed % 40)
+            })
+            .collect();
+        let tq6 = |padding: usize| {
+            format!(
+                "<tqsldata><tqslcerts><rootcert>{root}</rootcert><usercert>{user}</usercert></tqslcerts>\
+                 <tqslconfig><places>{places}</places>{}</tqslconfig></tqsldata>",
+                " ".repeat(padding)
+            )
+        };
+        let plain = tq6(0);
+        let gz = crate::gabbi::gzip(plain.as_bytes());
+        assert!(plain.len() > 487 << 10 && gz.len() > 70 << 10, "{} bytes, {} compressed", plain.len(), gz.len());
+        // As large as a file may be, and one byte more.
+        let largest = tq6(crate::TQ6_LIMIT - plain.len());
+        assert_eq!(largest.len(), crate::TQ6_LIMIT);
+        for (name, file) in [("tq6-config", gz.as_slice()), ("tq6-largest", largest.as_bytes())] {
+            let mut s = Store::open(&temp(name)).unwrap();
+            s.add_pending(new_pending("K1ABC", 291, read("key-plain.pem"), BTreeMap::new())).unwrap();
+            assert_eq!(s.import_tq6(file).unwrap().added, ["K1ABC (4242)"], "{name}");
+            assert_eq!(s.key_state("4242"), "ready", "{name}");
+        }
+        let mut s = Store::open(&temp("tq6-over")).unwrap();
+        let over = tq6(crate::TQ6_LIMIT - plain.len() + 1);
+        assert!(s.import_tq6(over.as_bytes()).unwrap_err().contains("larger than 1 MB"));
     }
 }

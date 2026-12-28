@@ -21,7 +21,7 @@ location in Settings, or select **Retry now**. The activity log shows LoTW's rea
 
 - **Certificates.** **Import from TQSL** copies your callsign certificates, their keys
   and your station locations from TQSL. You can also import a `.p12` backup (**Save the
-  callsign certificate** in TQSL) or load ARRL's `.tq6` for a request made in TQSL.
+  callsign certificate** in TQSL) or load ARRL's `.tq6` (up to 1 MB) for a request made in TQSL.
   QSO Studio keeps its own copies, readable only by your user account. A key
   protected by a password asks for it once each time QSO Studio starts. The password
   is never saved. **Back up** saves a `.p12` file TQSL can import. Settings warns
