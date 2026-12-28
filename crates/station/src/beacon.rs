@@ -36,15 +36,26 @@ struct Limits {
     tick_ms: u64,
 }
 
-fn limits() -> Limits {
-    // GitHub's macOS VMs can pause a whole process for tenths of a second, which the simulated
-    // transmissions in the tests would report as late PTT. Never relaxed outside those tests.
-    #[cfg(test)]
+#[cfg(test)]
+static CI_LIMITS: OnceLock<Limits> = OnceLock::new();
+
+/// Only the isolated station controls test sends SSTV and JS8 in real time. GitHub's macOS
+/// runners can pause its entire process for tenths of a second, including the PTT thread.
+#[cfg(test)]
+pub(crate) fn allow_ci_stalls() {
     if simulate() && std::env::var_os("CI").is_some() {
-        return Limits { key_late: 1.5, clock: 1.5, tick_ms: 5_000 };
+        CI_LIMITS.get_or_init(|| Limits { key_late: 1.5, clock: 1.5, tick_ms: 5_000 });
     }
-    Limits { key_late: MAX_KEY_LATE, clock: CLOCK_TOLERANCE, tick_ms: TICK_TIMEOUT }
 }
+
+fn limits() -> &'static Limits {
+    #[cfg(test)]
+    if let Some(limits) = CI_LIMITS.get() {
+        return limits;
+    }
+    &Limits { key_late: MAX_KEY_LATE, clock: CLOCK_TOLERANCE, tick_ms: TICK_TIMEOUT }
+}
+
 pub(crate) const ARMED: u8 = 0;
 pub(crate) const KEYED: u8 = 1;
 pub(crate) const RELEASING: u8 = 2;
@@ -382,8 +393,15 @@ pub(crate) fn arm(
     if !dry && !tx.play_complete(samples, play_at, permit.clone()) {
         return Err(if wspr { "The audio output refused the WSPR frame." } else { "The audio output refused the transmission." });
     }
-    let until_key = key_at - qso_common::now();
-    let ticket = match radio.plan_beacon_key(dial, Duration::from_secs_f64(until_key.max(0.0))) {
+    let until_key = Duration::from_secs_f64((key_at - qso_common::now()).max(0.0));
+    // Keep the simulated ticket valid for the same extra time as the test's PTT deadline.
+    #[cfg(test)]
+    let until_key = if radio.simulated() {
+        until_key + Duration::from_secs_f64(limits().key_late - MAX_KEY_LATE)
+    } else {
+        until_key
+    };
+    let ticket = match radio.plan_beacon_key(dial, until_key) {
         Some(ticket) => ticket,
         None => {
             tx.stop();

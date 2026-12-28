@@ -5105,6 +5105,7 @@ mod tests {
         exercise_scout(&api);
         exercise_retired_ft2_controls(&api);
         exercise_sstv(&api);
+        crate::beacon::allow_ci_stalls();
         exercise_sstv_send(&api);
         exercise_js8(&api);
         exercise_js8_automatic(&api);
@@ -6223,9 +6224,13 @@ mod tests {
             assert!(station.qsos.is_empty());
         }
 
-        for interlock in ["dial", "reconnect", "sleep", "swr", "disconnect", "stop", "privacy"] {
+        for interlock in ["clock", "dial", "reconnect", "sleep", "swr", "disconnect", "stop", "privacy"] {
             start();
             match interlock {
+                "clock" => {
+                    // Simulated WSPR must still reject UTC jumps on CI.
+                    api.inner.lock().unwrap().beacon_tick(qso_common::now() - 1.0);
+                }
                 "dial" => {
                     let mut station = api.inner.lock().unwrap();
                     station.radio.set_dial(dial + 1);

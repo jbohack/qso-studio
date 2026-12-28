@@ -1079,8 +1079,7 @@ impl Radio {
         let id = io.check_id;
         let expires = Instant::now() + until_key + Duration::from_millis(100);
         if self.simulated() {
-            // No radio was read, so nothing goes stale: the station's own limit on late keying applies.
-            io.checked = Some((dial, 0, expires + Duration::from_secs(2)));
+            io.checked = Some((dial, 0, expires));
         } else {
             io.schedule(until_key.saturating_sub(Duration::from_millis(650)), Task::CheckTx {
                 id, dial, shift: 0, expires, exact: false, beacon: true,
