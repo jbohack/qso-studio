@@ -1186,3 +1186,17 @@ fn another_states_w1aw_does_not_answer_for_ours() {
     let ev = e.process(104, &[d(104, "K1ABC <W1AW/7OR> -05")], true, &c, at(104));
     assert!(gave_up(&ev, "W1AW/7OR"));
 }
+
+// Without its place a call can match several of them: the one heard last counts.
+#[test]
+fn a_call_without_its_place_is_the_station_heard_last() {
+    let c = ctx();
+    let mut e = engine(OpMode::Hunt);
+    let fox = |slot, area| d(slot, &format!("DL1XYZ RR73; JA1XYZ <K1ABC/{area}> -08"));
+    e.process(100, &(0..9).map(|area| fox(100, area)).collect::<Vec<_>>(), true, &c, at(100));
+    e.process(400, &[fox(400, 9)], true, &c, at(400));
+    // Over an hour later only the last is still a Fox.
+    assert!(!e.is_fox("K1ABC/3", at(402)));
+    assert!(e.is_fox("K1ABC/9", at(402)));
+    assert!(e.is_fox("K1ABC", at(402)));
+}

@@ -415,13 +415,39 @@ struct Abandoned {
 
 /// Maps kept by `Calls::station`.
 trait ByStation<V> {
-    /// The entry of `call`, or of the same station signed with or without its place.
+    /// The entry of `call`, or the latest of the same station signed with or without its place.
     fn of(&self, call: &str) -> Option<&V>;
 }
 
-impl<V> ByStation<V> for HashMap<String, V> {
+impl<V: Timed> ByStation<V> for HashMap<String, V> {
     fn of(&self, call: &str) -> Option<&V> {
-        self.get(&Calls::station(call)).or_else(|| self.iter().find(|(k, _)| Calls::same(k, call)).map(|(_, v)| v))
+        self.get(&Calls::station(call)).or_else(|| {
+            let same = self.iter().filter(|(k, _)| Calls::same(k, call)).map(|(_, v)| v);
+            same.max_by(|a, b| a.time().total_cmp(&b.time()))
+        })
+    }
+}
+
+/// An entry of such a map, and when it was made.
+trait Timed {
+    fn time(&self) -> f64;
+}
+
+impl Timed for f64 {
+    fn time(&self) -> f64 {
+        *self
+    }
+}
+
+impl Timed for (f64, QSORecord) {
+    fn time(&self) -> f64 {
+        self.0
+    }
+}
+
+impl Timed for Abandoned {
+    fn time(&self) -> f64 {
+        self.at
     }
 }
 
