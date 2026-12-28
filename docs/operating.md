@@ -327,4 +327,5 @@ grid square and kept in `regions.json`. Only the grid square's coordinates are s
 A portable call is placed where it says it is: at a prefix in front of the call (`VP2E/K1ABC`),
 or one with a digit behind it (`K1ABC/VE3`). A digit alone is a call area of the station's own
 country, so `EA1ABC/8` is in the Canary Islands. A US call can add its state: `W1AW/7OR` is in
-Oregon. It and `W1AW/4SC` count as two stations.
+Oregon. It and `W1AW/4SC` count as two stations. Letters alone behind a call aren't read as a
+prefix: `K1ABC/VA` is in Virginia, not Canada.
