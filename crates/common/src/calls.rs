@@ -2,6 +2,13 @@
 
 pub struct Calls;
 
+#[derive(PartialEq)]
+enum Place<'a> {
+    // Letters alone can mean different places on opposite sides of the call.
+    Prefix(&'a str),
+    Suffix(&'a str),
+}
+
 impl Calls {
     /// The call sign filter as typed: upper case, letters, digits and "/" only.
     pub fn filter_key(typed: &str) -> String {
@@ -51,12 +58,12 @@ impl Calls {
 
     /// Base callsign (drops /P, VE3/ etc.): the longest "/"-separated part shaped like a call.
     pub fn base(s: &str) -> String {
-        Self::base_of_clean(&Self::clean(s))
+        Self::base_of_clean(&Self::clean(s)).to_owned()
     }
 
-    fn base_of_clean(c: &str) -> String {
+    fn base_of_clean(c: &str) -> &str {
         // The last of equal lengths wins (VP2V/K1AB).
-        c.split('/').max_by_key(|p| (Self::is_whole(p), p.len())).unwrap_or(c).to_string()
+        c.split('/').max_by_key(|p| (Self::is_whole(p), p.len())).unwrap_or(c)
     }
 
     /// Whether a part of a clean call is a call by itself: letters after its number, and a letter
@@ -66,24 +73,49 @@ impl Calls {
         number.len() < part.len() && number.bytes().any(|b| b.is_ascii_uppercase())
     }
 
-    /// Where a clean call says it is: the part with a digit beside its own call (7OR of W1AW/7OR,
-    /// VE3 of VE3/K1ABC). Empty for K1ABC and K1ABC/P.
-    fn place_of_clean(c: &str) -> &str {
-        if !c.contains('/') {
-            return "";
+    /// US-issued base calls, including those of Alaska, Hawaii and the territories.
+    pub fn is_american(call: &str) -> bool {
+        matches!(call.as_bytes(), [b'K' | b'N' | b'W', ..] | [b'A', b'A'..=b'L', ..])
+    }
+
+    /// A state signed after a US call, with or without its area digit.
+    pub fn state_suffix<'a>(base: &str, part: &'a str) -> Option<(&'a str, &'static str)> {
+        if !Self::is_american(base) {
+            return None;
         }
-        let base = Self::base_of_clean(c);
-        c.split('/').find(|p| *p != base && p.bytes().any(|b| b.is_ascii_digit())).unwrap_or("")
+        let code = if part == "6" { "CA" } else { part.strip_prefix(|c: char| c.is_ascii_digit()).unwrap_or(part) };
+        crate::geo::us_state_name(code).map(|name| (code, name))
+    }
+
+    fn place_of_clean<'a>(c: &'a str, base: &str) -> Option<Place<'a>> {
+        let mut before = true;
+        for part in c.split('/').filter(|p| !p.is_empty()) {
+            if part == base {
+                before = false;
+            } else if part.bytes().any(|b| b.is_ascii_digit()) {
+                // VE3/K1ABC and K1ABC/VE3 have the same station key.
+                return Some(Place::Suffix(part));
+            } else if before {
+                return Some(Place::Prefix(part));
+            } else if Self::state_suffix(base, part).is_some() {
+                return Some(Place::Suffix(part));
+            }
+        }
+        None
     }
 
     /// What tells one station from another: its base call and the place it signs, if any.
     /// W1AW/7OR and W1AW/4SC are on the air at once; K1ABC and K1ABC/P are one station.
     pub fn station(s: &str) -> String {
         let c = Self::clean(s);
+        if !c.contains('/') {
+            return c;
+        }
         let base = Self::base_of_clean(&c);
-        match Self::place_of_clean(&c) {
-            "" => base,
-            place => format!("{base}/{place}"),
+        match Self::place_of_clean(&c, base) {
+            None => base.to_owned(),
+            Some(Place::Prefix(place)) => format!("{place}/{base}"),
+            Some(Place::Suffix(place)) => format!("{base}/{place}"),
         }
     }
 
@@ -105,8 +137,12 @@ impl Calls {
         if !x.contains('/') && !y.contains('/') {
             return false;
         }
-        let (p, q) = (Self::place_of_clean(&x), Self::place_of_clean(&y));
-        Self::base_of_clean(&x) == Self::base_of_clean(&y) && (p.is_empty() || q.is_empty() || p == q)
+        let base = Self::base_of_clean(&x);
+        if base != Self::base_of_clean(&y) {
+            return false;
+        }
+        let (p, q) = (Self::place_of_clean(&x, base), Self::place_of_clean(&y, base));
+        p.is_none() || q.is_none() || p == q
     }
 
     pub fn is_callsign(s: &str) -> bool {
@@ -233,6 +269,24 @@ impl CqInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_places_distinguish_stations_even_without_a_digit() {
+        for (a, b) in [
+            ("K1ABC/OR", "K1ABC/SC"),
+            ("K1ABC/HI", "K1ABC/7OR"),
+            ("F/K1ABC", "LA/K1ABC"),
+            ("OH/K1ABC", "K1ABC/OH"),
+        ] {
+            assert!(!Calls::same(a, b), "{a} {b}");
+            assert_ne!(Calls::station(a), Calls::station(b));
+        }
+        assert!(Calls::same("K1ABC/OR/P", "<K1ABC/OR>"));
+        assert!(Calls::same("K1ABC/P", "K1ABC/OR"));
+        assert!(Calls::same("K1ABC", "F/K1ABC"));
+        assert_eq!(Calls::station("K1ABC/OR/P"), "K1ABC/OR");
+        assert_eq!(Calls::station("F/K1ABC/P"), "F/K1ABC");
+    }
 
     #[test]
     fn calls() {

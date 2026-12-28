@@ -1592,8 +1592,14 @@ impl Inner {
     /// from its grid. None until looked up.
     pub fn region(&self, call: &str, urgent: bool) -> Option<String> {
         if let Some(state) = qso_data::country::us_state(call) {
-            // Not "Alaska · Alaska".
-            return self.cty.entity(call).is_none_or(|e| e.name != state).then(|| state.to_string());
+            // The full call can have a more specific listing or a foreign operating prefix.
+            let country = self.cty.entity(call)?;
+            if country.name == state {
+                return None;
+            }
+            if country.name == "United States" {
+                return Some(state.to_string());
+            }
         }
         if simulate() {
             return None;
@@ -7239,6 +7245,9 @@ mod tests {
         }
         {
             let mut me = api.inner.lock().unwrap();
+            // A foreign operating prefix or maritime operation overrides the home state's label.
+            assert_eq!(me.region("VE3/K1ABC/OR", false), None);
+            assert_eq!(me.region("K1ABC/OR/MM", false), None);
             let decodes = ["CQ W1AW/7OR", "CQ W1AW/7AK", "CQ 7O1ABC"].map(|message| heard(&me, message));
             me.ingest(&decodes);
         }

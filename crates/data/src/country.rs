@@ -50,28 +50,16 @@ const TOO_BIG: [&str; 60] = [
 /// The US state a call names behind its own: "Oregon" for W1AW/7OR (call area, then state) or
 /// W1AW/OR. Area 6 is California alone, so W1AW/6 and W6/DL1ABC name it too.
 pub fn us_state(call: &str) -> Option<&'static str> {
-    let call = Calls::clean(call);
-    if call.contains('/') && call.split('/').any(|p| matches!(p, "K6" | "N6" | "W6")) {
-        return crate::region::us_state_name("CA");
-    }
-    let own = Calls::base(&call);
-    let (_, after) = call.split_once(&own)?;
-    after.split('/').find_map(|p| state(&own, p)).map(|(_, name)| name)
-}
-
-/// The code and name of the state that `part` names, behind the station's `own` call.
-fn state<'a>(own: &str, part: &'a str) -> Option<(&'a str, &'static str)> {
-    if !is_american(own) {
+    if !call.contains('/') {
         return None;
     }
-    let code = if part == "6" { "CA" } else { part.strip_prefix(|c: char| c.is_ascii_digit()).unwrap_or(part) };
-    crate::region::us_state_name(code).map(|name| (code, name))
-}
-
-/// Whether the US issues calls like this one: K, N, W and AA to AL, those of Alaska, Hawaii, Puerto
-/// Rico and the rest included.
-fn is_american(call: &str) -> bool {
-    matches!(call.as_bytes(), [b'K' | b'N' | b'W', ..] | [b'A', b'A'..=b'L', ..])
+    let call = Calls::clean(call);
+    if call.split('/').any(|p| matches!(p, "K6" | "N6" | "W6")) {
+        return qso_common::geo::us_state_name("CA");
+    }
+    let own = Calls::base(&call);
+    call.split('/').skip_while(|p| *p != own).skip(1)
+        .find_map(|p| Calls::state_suffix(&own, p)).map(|(_, name)| name)
 }
 
 fn is_newline(c: char) -> bool {
@@ -370,23 +358,31 @@ impl CountryFile {
     /// The entity of the call area or US state signed behind a call: EA1ABC/8 is in EA8, the Canary
     /// Islands. A US call's areas are the mainland's, so KP2ABC/4 isn't in KP4.
     fn call_area(&self, own: &str, after: &[&str]) -> Option<Entity> {
-        let area = after.iter().map(|p| p.trim_end_matches(|c: char| c.is_ascii_uppercase()))
-            .find(|a| matches!(a.as_bytes(), [b'0'..=b'9']));
-        if is_american(own) {
-            let prefix = match after.iter().find_map(|p| state(own, p)) {
+        if Calls::is_american(own) {
+            let prefix = match after.iter().find_map(|p| Calls::state_suffix(own, p)) {
                 // Entities of their own.
                 Some(("AK", _)) => "KL",
                 Some(("HI", _)) => "KH6",
                 Some(("PR", _)) => "KP4",
                 Some(_) => "K",
-                None => area.map(|_| "K")?,
+                // A US area can also carry an event suffix.
+                None if after.iter().any(|p| matches!(
+                    p.trim_end_matches(|c: char| c.is_ascii_uppercase()).as_bytes(), [b'0'..=b'9']
+                )) => "K",
+                None => return None,
             };
             return self.by_prefix(prefix);
         }
+        let area = after.iter().find(|p| matches!(p.as_bytes(), [b'0'..=b'9']))?;
         let prefix = self.own_prefixes.get(&self.by_prefix(own)?.name)?;
-        // The 9 of UA9 is a call area; the 5 of S5 is part of the country's prefix.
-        let country = if prefix.len() > 2 { prefix.trim_end_matches(|c: char| c.is_ascii_digit()) } else { prefix };
-        self.by_prefix(&format!("{country}{}", area?))
+        // Replace an area and its island designator together (VK9L to VK1).
+        // Keep two-character national prefixes such as S5 intact.
+        let country = match prefix.as_bytes() {
+            [b'A'..=b'Z', b'A'..=b'Z', b'0'..=b'9', ..] if self.prefixes.contains_key(&prefix[..2]) => &prefix[..2],
+            _ if prefix.len() > 2 => prefix.trim_end_matches(|c: char| c.is_ascii_digit()),
+            _ => prefix,
+        };
+        self.by_prefix(&format!("{country}{area}"))
     }
 
     /// The entity of a call or prefix without a "/".
@@ -526,7 +522,7 @@ mod tests {
             assert_eq!(us_state(call), Some(state), "{call}");
         }
         // Every state, with any digit or none. Alaska, Hawaii and Puerto Rico are DXCC entities of their own.
-        for (code, state) in crate::region::US_STATES {
+        for (code, state) in qso_common::geo::US_STATES {
             let country = if matches!(code, "AK" | "HI" | "PR") { state } else { "United States" };
             for area in ["", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
                 let call = format!("K1ABC/{area}{code}");
@@ -540,6 +536,16 @@ mod tests {
         // Calling CQ DX, it isn't DX for a US station.
         assert!(!cq_is_for(&f, "K1ABC", "DX", "W1AW/7OR"));
         assert!(cq_is_for(&f, "DL1ABC", "DX", "W1AW/7OR"));
+    }
+
+    #[test]
+    fn numeric_area_replaces_the_home_area_only_for_a_single_digit() {
+        let f = repo_cty();
+        let area = |home, suffix| f.call_area(home, &[suffix]).map(|e| e.name);
+        assert_eq!(area("EA", "8").as_deref(), Some("Canary Islands"));
+        assert_eq!(area("EA", "8XX"), None);
+        assert_eq!(area("VK9L", "1").as_deref(), Some("Australia"));
+        assert_eq!(area("CE0Y", "3").as_deref(), Some("Chile"));
     }
 
     #[test]

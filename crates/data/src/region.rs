@@ -4,7 +4,7 @@
 //! 1.3 seconds (its usage policy allows one a second), sending only the point's coordinates.
 
 use crate::util::{http_get, HttpError};
-use qso_common::{paths, Coord, Locator, Maidenhead};
+use qso_common::{geo::US_STATES, paths, Coord, Locator, Maidenhead};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -332,25 +332,6 @@ fn full_name(area: &str, country: &str) -> String {
     };
     table.iter().find(|(k, _)| *k == area).map(|(_, v)| v.to_string()).unwrap_or_else(|| area.to_string())
 }
-
-/// "Oregon" for "OR".
-pub(crate) fn us_state_name(code: &str) -> Option<&'static str> {
-    US_STATES.iter().find(|(k, _)| *k == code).map(|(_, name)| *name)
-}
-
-/// With the District of Columbia and Puerto Rico.
-pub(crate) const US_STATES: [(&str, &str); 52] = [
-    ("AL", "Alabama"), ("AK", "Alaska"), ("AZ", "Arizona"), ("AR", "Arkansas"), ("CA", "California"), ("CO", "Colorado"),
-    ("CT", "Connecticut"), ("DE", "Delaware"), ("DC", "District of Columbia"), ("FL", "Florida"), ("GA", "Georgia"),
-    ("HI", "Hawaii"), ("ID", "Idaho"), ("IL", "Illinois"), ("IN", "Indiana"), ("IA", "Iowa"), ("KS", "Kansas"),
-    ("KY", "Kentucky"), ("LA", "Louisiana"), ("ME", "Maine"), ("MD", "Maryland"), ("MA", "Massachusetts"),
-    ("MI", "Michigan"), ("MN", "Minnesota"), ("MS", "Mississippi"), ("MO", "Missouri"), ("MT", "Montana"),
-    ("NE", "Nebraska"), ("NV", "Nevada"), ("NH", "New Hampshire"), ("NJ", "New Jersey"), ("NM", "New Mexico"),
-    ("NY", "New York"), ("NC", "North Carolina"), ("ND", "North Dakota"), ("OH", "Ohio"), ("OK", "Oklahoma"),
-    ("OR", "Oregon"), ("PA", "Pennsylvania"), ("RI", "Rhode Island"), ("SC", "South Carolina"), ("SD", "South Dakota"),
-    ("TN", "Tennessee"), ("TX", "Texas"), ("UT", "Utah"), ("VT", "Vermont"), ("VA", "Virginia"), ("WA", "Washington"),
-    ("WV", "West Virginia"), ("WI", "Wisconsin"), ("WY", "Wyoming"), ("PR", "Puerto Rico"),
-];
 
 const PROVINCES: [(&str, &str); 13] = [
     ("AB", "Alberta"), ("BC", "British Columbia"), ("MB", "Manitoba"), ("NB", "New Brunswick"),
