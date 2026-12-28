@@ -4472,7 +4472,7 @@ async function confirmHistoryClear(history) {
 // ---- Settings › LoTW: signing, certificates and station locations ----
 // The page rebuilds every few seconds, so what's half typed here lives in lotwUi, not in the DOM.
 
-const LOTW_BODY_LIMIT = 16000;   // the server refuses action bodies over 16 KB, but for a .tq6
+const LOTW_BODY_LIMIT = 16 * 1024;   // /api/action (BODY_LIMIT in web.rs)
 const LOTW_P12_LIMIT = 11 * 1024;
 const LOTW_TQ6_LIMIT = 1024 * 1024;   // the same as the server's (TQ6_LIMIT)
 const lotwUi = { panel: null, form: { password: "", keyPassword: "", file: "", data: "", error: "" }, loc: null, note: null, focus: null, last: null };

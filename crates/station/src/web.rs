@@ -731,8 +731,8 @@ fn read_head(head: &[u8]) -> (Request, usize) {
     r.path = path;
     let limit = match (r.method.as_str(), r.path.as_str()) {
         ("POST", PICTURE_PATH) => PICTURE_LIMIT,
-        // Another site's page doesn't get to send a large body, only to be refused.
-        ("POST", CERTIFICATE_PATH) if from_own_page(&r) => CERTIFICATE_LIMIT,
+        // Check the Host before waiting for a large body, even when the Origin matches it.
+        ("POST", CERTIFICATE_PATH) if from_own_page(&r) && host_allowed(&r) => CERTIFICATE_LIMIT,
         _ => BODY_LIMIT,
     };
     if length as u64 > limit as u64 {
@@ -910,6 +910,17 @@ mod tests {
         ] {
             assert!(cert(method, len, kind, origin).unwrap().too_large, "{method} {len} {kind} {origin}");
         }
+    }
+
+    #[test]
+    fn a_large_certificate_requires_an_allowed_host_before_reading_the_body() {
+        // An Origin can match the Host even when neither names the station.
+        let head = format!(
+            "POST {CERTIFICATE_PATH} HTTP/1.1\r\nHost: other.invalid\r\nOrigin: http://other.invalid\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            BODY_LIMIT + 1
+        );
+        assert!(parse(head.as_bytes()).is_some_and(|r| r.too_large));
     }
 
     #[test]
