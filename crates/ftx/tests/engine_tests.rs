@@ -1147,3 +1147,106 @@ fn auto_run_and_manual_do_not_consult_the_hunt_goal_lookup() {
     assert_eq!(manual.plan().unwrap().call.as_deref(), Some("K1ABC"));
     assert!(manual.is_one_shot());
 }
+
+/// Works `call` (heard at -4) from its CQ in `slot` to the log.
+fn work(e: &mut QSOEngine, c: &EngineContext, slot: i64, call: &str) -> Vec<QSORecord> {
+    let at = |s| T0 + c.mode.start_of_slot(s);
+    let heard = |s, msg: &str| Decode::new(s, c.mode, -4, 0.1, 1200, msg, c.dial_hz);
+    e.process(slot, &[heard(slot, &format!("CQ {call}"))], true, c, at(slot));
+    assert_eq!(e.target().map(|t| t.call.as_str()), Some(call), "calling {call}");
+    e.process(slot + 1, &[], false, c, at(slot + 1));
+    e.process(slot + 2, &[heard(slot + 2, &format!("KD0TST <{call}> -08"))], true, c, at(slot + 2));
+    e.process(slot + 3, &[], false, c, at(slot + 3));
+    let ev = e.process(slot + 4, &[heard(slot + 4, &format!("KD0TST <{call}> RR73"))], true, c, at(slot + 4));
+    e.process(slot + 5, &[], false, c, at(slot + 5));
+    logged(&ev)
+}
+
+// ARRL's W1AW is on the air from many states at once: each is a station of its own.
+#[test]
+fn w1aw_from_two_states_is_two_stations() {
+    let c = ctx();
+    let mut e = engine(OpMode::Hunt);
+    for (slot, call) in [(100, "W1AW/7OR"), (106, "W1AW/4SC"), (112, "W1AW/KP4")] {
+        let l = work(&mut e, &c, slot, call);
+        assert_eq!(l.iter().map(|q| q.call.as_str()).collect::<Vec<_>>(), [call], "logged");
+    }
+}
+
+#[test]
+fn another_states_w1aw_does_not_answer_for_ours() {
+    let c = ctx();
+    let mut e = engine(OpMode::Hunt);
+    e.process(100, &[d(100, "CQ W1AW/7OR")], true, &c, at(100));
+    e.process(101, &[], false, &c, at(101));
+    // South Carolina working someone else doesn't make Oregon busy.
+    let ev = e.process(102, &[d(102, "K1ABC <W1AW/4SC> -05")], true, &c, at(102));
+    assert!(!gave_up(&ev, "W1AW/7OR"));
+    assert_eq!(e.target().map(|t| t.call.as_str()), Some("W1AW/7OR"));
+    // Oregon itself doing so does.
+    e.process(103, &[], false, &c, at(103));
+    let ev = e.process(104, &[d(104, "K1ABC <W1AW/7OR> -05")], true, &c, at(104));
+    assert!(gave_up(&ev, "W1AW/7OR"));
+}
+
+#[test]
+fn two_unnumbered_states_are_logged_separately() {
+    let c = ctx();
+    let mut e = engine(OpMode::Hunt);
+    for (slot, call) in [(100, "K1ABC/OR"), (106, "K1ABC/SC")] {
+        assert_eq!(work(&mut e, &c, slot, call).len(), 1, "{call}");
+    }
+}
+
+#[test]
+fn a_newer_portable_contact_on_another_band_does_not_hide_a_duplicate() {
+    let mut e = engine(OpMode::Hunt);
+    // Twelve FT4 slots keep both contacts inside the three-minute duplicate window.
+    let first = EngineContext::new("40m", 7_047_500, FtxMode::Ft4, 1500);
+    let other = EngineContext::new("20m", 14_080_000, FtxMode::Ft4, 1500);
+    assert_eq!(work(&mut e, &first, 100, "K1ABC/7").len(), 1);
+    assert_eq!(work(&mut e, &other, 106, "K1ABC/4").len(), 1);
+    assert!(work(&mut e, &first, 112, "K1ABC").is_empty());
+}
+
+#[test]
+fn a_repeat_report_only_finishes_a_contact_on_its_band_and_mode() {
+    for other in [
+        EngineContext::new("20m", 14_074_000, FtxMode::Ft8, 1500),
+        EngineContext::new("40m", 7_047_500, FtxMode::Ft4, 1500),
+    ] {
+        let mut e = engine(OpMode::Hunt);
+        assert_eq!(work(&mut e, &ctx(), 100, "K1ABC/7").len(), 1);
+        let repeat = Decode::new(106, other.mode, -4, 0.1, 1200, "KD0TST K1ABC R-08", other.dial_hz);
+        let events = e.process(106, &[repeat], true, &other, at(106));
+        assert!(logged(&events).is_empty());
+        assert!(e.plan().is_none());
+    }
+}
+
+#[test]
+fn an_expired_exact_fox_entry_does_not_mask_a_fresh_match() {
+    let c = ctx();
+    for (old, new) in [("K1ABC", "K1ABC/7"), ("K1ABC/7", "K1ABC")] {
+        let mut e = engine(OpMode::Hunt);
+        for (slot, call) in [(100, old), (400, new)] {
+            let fox = d(slot, &format!("KD0TST RR73; KD0TST/P <{call}> -08"));
+            e.process(slot, &[fox], true, &c, at(slot));
+        }
+        assert!(e.is_fox(old, at(402)), "{old} after {new}");
+    }
+}
+
+// Without its place a call can match several of them: the one heard last counts.
+#[test]
+fn a_call_without_its_place_is_the_station_heard_last() {
+    let c = ctx();
+    let mut e = engine(OpMode::Hunt);
+    let fox = |slot, area| d(slot, &format!("DL1XYZ RR73; JA1XYZ <K1ABC/{area}> -08"));
+    e.process(100, &(0..9).map(|area| fox(100, area)).collect::<Vec<_>>(), true, &c, at(100));
+    e.process(400, &[fox(400, 9)], true, &c, at(400));
+    // Over an hour later only the last is still a Fox.
+    assert!(!e.is_fox("K1ABC/3", at(402)));
+    assert!(e.is_fox("K1ABC/9", at(402)));
+    assert!(e.is_fox("K1ABC", at(402)));
+}

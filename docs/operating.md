@@ -323,3 +323,14 @@ The map uses grids heard in `ALL.TXT` and can fall back to country locations for
 countries. Grids spanning a border can show both regions, such as Maryland / Pennsylvania.
 Names come from [OpenStreetMap](https://www.openstreetmap.org)'s Nominatim, looked up once per
 grid square and kept in `regions.json`. Only the grid square's coordinates are sent.
+
+A portable call is placed where it says it is: at a prefix in front of the call (`VP2E/K1ABC`),
+or one with a digit behind it (`K1ABC/VE3`). A digit alone is a call area of the station's own
+country, so `EA1ABC/8` is in the Canary Islands. A US call can add its state: `W1AW/7OR` is in
+Oregon. It and `W1AW/4SC` count as two stations. Letters alone behind a call aren't read as a
+prefix. For example, `K1ABC/VA` and `K1ABC/OH` count separately, even without area digits.
+The order matters. `OH/K1ABC` is in Finland and `K1ABC/OH` is in Ohio. A message that
+omits the place can still match a portable station during an exchange.
+
+QSO Studio looks up the country again when it reads your log. Corrected portable calls
+can change your worked-country total without changing any saved contacts.
