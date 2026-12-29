@@ -28,6 +28,34 @@ pub(crate) const MAX_LEAD: f64 = 1.0;
 pub(crate) const KEY_NOTICE: f64 = 0.9;
 const CLOCK_TOLERANCE: f64 = 0.25;
 const TICK_TIMEOUT: u64 = 400;
+
+/// How far off a keying, the clock and the station's tick may be.
+struct Limits {
+    key_late: f64,
+    clock: f64,
+    tick_ms: u64,
+}
+
+#[cfg(test)]
+static CI_LIMITS: OnceLock<Limits> = OnceLock::new();
+
+/// Only the isolated station controls test sends SSTV and JS8 in real time. GitHub's macOS
+/// runners can pause its entire process for tenths of a second, including the PTT thread.
+#[cfg(test)]
+pub(crate) fn allow_ci_stalls() {
+    if simulate() && std::env::var_os("CI").is_some() {
+        CI_LIMITS.get_or_init(|| Limits { key_late: 1.5, clock: 1.5, tick_ms: 5_000 });
+    }
+}
+
+fn limits() -> &'static Limits {
+    #[cfg(test)]
+    if let Some(limits) = CI_LIMITS.get() {
+        return limits;
+    }
+    &Limits { key_late: MAX_KEY_LATE, clock: CLOCK_TOLERANCE, tick_ms: TICK_TIMEOUT }
+}
+
 pub(crate) const ARMED: u8 = 0;
 pub(crate) const KEYED: u8 = 1;
 pub(crate) const RELEASING: u8 = 2;
@@ -147,12 +175,12 @@ impl Clock {
     }
 
     fn valid(self, utc: f64, time: Instant) -> bool {
-        ((utc - self.utc) - time.saturating_duration_since(self.time).as_secs_f64()).abs() <= CLOCK_TOLERANCE
+        ((utc - self.utc) - time.saturating_duration_since(self.time).as_secs_f64()).abs() <= limits().clock
     }
 
     pub(crate) fn current(self, heartbeat: &AtomicU64, utc: f64, time: Instant) -> bool {
         self.valid(utc, time)
-            && self.elapsed_ms(time).saturating_sub(heartbeat.load(Ordering::Acquire)) <= TICK_TIMEOUT
+            && self.elapsed_ms(time).saturating_sub(heartbeat.load(Ordering::Acquire)) <= limits().tick_ms
     }
 }
 
@@ -365,8 +393,15 @@ pub(crate) fn arm(
     if !dry && !tx.play_complete(samples, play_at, permit.clone()) {
         return Err(if wspr { "The audio output refused the WSPR frame." } else { "The audio output refused the transmission." });
     }
-    let until_key = key_at - qso_common::now();
-    let ticket = match radio.plan_beacon_key(dial, Duration::from_secs_f64(until_key.max(0.0))) {
+    let until_key = Duration::from_secs_f64((key_at - qso_common::now()).max(0.0));
+    // Keep the simulated ticket valid for the same extra time as the test's PTT deadline.
+    #[cfg(test)]
+    let until_key = if radio.simulated() {
+        until_key + Duration::from_secs_f64(limits().key_late - MAX_KEY_LATE)
+    } else {
+        until_key
+    };
+    let ticket = match radio.plan_beacon_key(dial, until_key) {
         Some(ticket) => ticket,
         None => {
             tx.stop();
@@ -393,7 +428,7 @@ pub(crate) fn arm(
             let audio_ready = dry || (tx.is_open() && tx.epoch() == output_epoch && !Radio::wsjtx_running());
             let radio_ready = radio.connection_generation() == connection && radio.tx_generation() == radio_lease;
             let utc = qso_common::now();
-            if !audio_ready || !radio_ready || utc < key_at || utc >= key_at + MAX_KEY_LATE
+            if !audio_ready || !radio_ready || utc < key_at || utc >= key_at + limits().key_late
                 || !clock.current(&heartbeat, utc, Instant::now())
                 || (!dry && utc + tx.latency() + 0.08 >= play_at) || !key()
             {

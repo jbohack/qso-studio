@@ -568,7 +568,7 @@ impl Scout {
                     let call = cq.as_ref().map(|cq| cq.call.clone()).or_else(|| QSOEngine::directed(&d.message).into_iter().next().map(|d| d.from));
                     if let Some(call) = call.map(|c| Calls::clean(&c)).filter(|c| Calls::is_callsign(c)) {
                         let details = classify(d, &call);
-                        let key = Calls::base(&call);
+                        let key = Calls::station(&call);
                         if cq.is_some_and(|cq| cq.directed.is_none()) {
                             leg.cqs.insert(key.clone());
                         }
@@ -864,6 +864,17 @@ mod tests {
         assert_eq!(f.scout.snapshot(&goal)["recommendedBand"], "40m");
         assert_eq!(f.scout.snapshot(&None)["rankingStale"], true);
         assert!(f.scout.snapshot(&None)["recommendedBand"].is_null());
+    }
+
+    #[test]
+    fn a_call_signed_from_two_states_is_two_stations() {
+        let mut f = Fixture::new();
+        f.start_listening();
+        let token = f.scout.token(1, f.mode).unwrap();
+        let cq = |text| Decode::new(3, f.mode, -5, 0.0, 1250, text, TARGET_HZ);
+        let d = [cq("CQ W1AW/7OR"), cq("CQ W1AW/4SC"), cq("CQ K1ABC FN42"), cq("CQ K1ABC/P FN42")];
+        assert!(f.scout.period(token, 3, f.mode, Some(&d), &None, |_, _| Heard::default()));
+        assert_eq!(f.scout.snapshot(&None)["legs"][0]["calls"], 3);
     }
 
     #[test]

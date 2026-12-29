@@ -24,7 +24,7 @@ SSTV pictures, JS8 messages and WSPR beacons.
 |---|---|
 | **Dashboard** | Follow the current contact, map, waterfall, spectrum and ranked CQs in one window. |
 | **Live map** | See who's calling you, today's contacts and lines between stations working each other. Toggle the lines with **QSOs**. Choose **Clean**, **Detailed** or **Political** (coloured countries with their names, and US, Canadian and Australian state and province lines) in the map legend. |
-| **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. |
+| **Station selection** | Prioritize new countries, bands and grids. Automatic selection skips stations already worked on the same band that UTC day. [Portable calls](docs/operating.md#state-and-region-names) that sign different places count separately. |
 | **Decoding** | Select Native, WSJT-X, JTDX CE or Hybrid for FT8 and FT4. FT2 uses Native. |
 | **Experimental modes** | [FT2](docs/modes.md#ft2-operating), [Super Hound](docs/modes.md#super-hound) and [WSPR monitoring and beacon](docs/modes.md#wspr) use native codecs. |
 | **SSTV** | [Receive and send slow-scan TV pictures](docs/modes.md#sstv) on the SSTV calling frequencies, with a gallery of both. |

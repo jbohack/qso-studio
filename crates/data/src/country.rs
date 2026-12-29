@@ -23,6 +23,10 @@ pub struct CountryFile {
     exact: HashMap<String, Entity>,
     /// Each entity's location in cty.dat (latitude, longitude east), by name.
     centers: HashMap<String, Coord>,
+    /// Each entity's own prefix in cty.dat (EA, UA9, S5), by name.
+    own_prefixes: HashMap<String, String>,
+    /// Where the calls listed whole say a place is, if it's no listed prefix (`learn_places`).
+    places: HashMap<String, Entity>,
     prefixes: HashMap<String, Entity>,
     max_prefix: usize,
     loaded_from: Option<PathBuf>,
@@ -43,8 +47,20 @@ const TOO_BIG: [&str; 60] = [
     "Turkmenistan", "Uzbekistan", "Papua New Guinea", "New Zealand", "Finland", "Vietnam",
 ];
 
-/// Suffixes that say how, not where: K1ABC/P, K1ABC/QRP…
-const IGNORED: [&str; 7] = ["P", "M", "QRP", "R", "A", "LH", "B"];
+/// The US state a call names behind its own: "Oregon" for W1AW/7OR (call area, then state) or
+/// W1AW/OR. Area 6 is California alone, so W1AW/6 and W6/DL1ABC name it too.
+pub fn us_state(call: &str) -> Option<&'static str> {
+    if !call.contains('/') {
+        return None;
+    }
+    let call = Calls::clean(call);
+    if call.split('/').any(|p| matches!(p, "K6" | "N6" | "W6")) {
+        return qso_common::geo::us_state_name("CA");
+    }
+    let own = Calls::base(&call);
+    call.split('/').skip_while(|p| *p != own).skip(1)
+        .find_map(|p| Calls::state_suffix(&own, p)).map(|(_, name)| name)
+}
 
 fn is_newline(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}')
@@ -179,6 +195,7 @@ impl CountryFile {
                     if let Some(code) = by_prefix.get(f[7]) {
                         self.dxcc_names.insert(*code, f[0].to_owned());
                     }
+                    self.own_prefixes.insert(f[0].to_owned(), f[7].to_owned());
                     self.add(f[7], Entity { name: f[0].to_string(), continent: f[3].to_string() });
                 }
                 pending.clear();
@@ -217,6 +234,7 @@ impl CountryFile {
                 self.exact.insert(call, e);
             }
         }
+        self.learn_places();
         !self.prefixes.is_empty()
     }
 
@@ -264,7 +282,7 @@ impl CountryFile {
         self.prefixes.get(&word.to_uppercase()).cloned()
     }
 
-    /// The entity of a callsign, handling portable forms (K1ABC/P, VP2E/K1ABC, K1ABC/KH6).
+    /// The entity of a callsign, handling portable forms (K1ABC/P, VP2E/K1ABC, K1ABC/KH6, W1AW/7OR).
     pub fn entity(&self, raw: &str) -> Option<Entity> {
         if let Some(hit) = self.cache.lock().unwrap().get(raw) {
             return hit.clone();
@@ -279,40 +297,103 @@ impl CountryFile {
     }
 
     fn look_up(&self, call: &str) -> Option<Entity> {
+        self.exact.get(call).cloned().or_else(|| self.work_out(call))
+    }
+
+    /// KC4ABC is a US call, but KC4/K1ABC is in Antarctica. cty.dat has no prefix for that, but the
+    /// calls it lists whole tell: such a place is where nine in ten of them are, given three or more.
+    fn learn_places(&mut self) {
+        let mut seen = HashMap::<&str, Vec<&Entity>>::new();
+        for (call, entity) in &self.exact {
+            if let Some((place, _)) = call.split_once('/') {
+                if !self.prefixes.contains_key(place) && !Calls::is_whole(place) && self.is_place(place) {
+                    seen.entry(place).or_default().push(entity);
+                }
+            }
+        }
+        let mut places = HashMap::new();
+        for (place, mut found) in seen {
+            found.sort_by(|a, b| a.name.cmp(&b.name));
+            let entity = found[found.len() / 2]; // the majority's, if there is one
+            let same = found.iter().filter(|e| e.name == entity.name).count();
+            if found.len() >= 3 && same * 10 >= found.len() * 9 {
+                places.insert(place.to_owned(), entity.clone());
+            }
+        }
+        self.places = places;
+    }
+
+    /// The entity of a call that cty.dat doesn't list whole.
+    fn work_out(&self, call: &str) -> Option<Entity> {
+        let mut parts: Vec<&str> = call.split('/').filter(|p| !p.is_empty()).collect();
+        // The station's own call: the longest part shaped like one (the first of equal lengths), not
+        // counting a prefix that is (VP2V).
+        let at = (0..parts.len()).rev().max_by_key(|&i| {
+            (Calls::is_whole(parts[i]) && !self.prefixes.contains_key(parts[i]), parts[i].len())
+        })?;
+        let own = parts.remove(at);
+        let (before, after) = parts.split_at(at);
+        if after.contains(&"MM") || after.contains(&"AM") {
+            return None; // maritime / aeronautical
+        }
+        // Only in front of the call are letters alone a place: F/K1ABC, MM/K1ABC.
+        let letters = |p: &str| p.bytes().all(|b| b.is_ascii_uppercase());
+        before.iter().filter(|p| letters(p) || self.is_place(p))
+            .chain(after.iter().filter(|p| self.is_place(p)))
+            .find_map(|p| self.places.get(*p).cloned().or_else(|| self.by_prefix(p)))
+            .or_else(|| self.call_area(own, after))
+            .or_else(|| self.by_prefix(own))
+    }
+
+    /// Whether a part beside a call is a country's prefix: one with its call area (VE3, WA7, C6A) or
+    /// one listed with a digit of its own (7O, 3DA). 7OR, 4SC, 13 and URN6 aren't, whatever prefix
+    /// they start with, nor are letters alone: K1ABC/OH is in Ohio, not Finland.
+    fn is_place(&self, part: &str) -> bool {
+        let listed = |p: &str| self.prefixes.contains_key(p);
+        let number = part.trim_end_matches(|c: char| c.is_ascii_uppercase());
+        let letters = number.trim_end_matches(|c: char| c.is_ascii_digit());
+        !number.is_empty() && listed(part) || !letters.is_empty() && (letters.len() < 3 || listed(letters))
+    }
+
+    /// The entity of the call area or US state signed behind a call: EA1ABC/8 is in EA8, the Canary
+    /// Islands. A US call's areas are the mainland's, so KP2ABC/4 isn't in KP4.
+    fn call_area(&self, own: &str, after: &[&str]) -> Option<Entity> {
+        if Calls::is_american(own) {
+            let prefix = match after.iter().find_map(|p| Calls::state_suffix(own, p)) {
+                // Entities of their own.
+                Some(("AK", _)) => "KL",
+                Some(("HI", _)) => "KH6",
+                Some(("PR", _)) => "KP4",
+                Some(_) => "K",
+                // A US area can also carry an event suffix.
+                None if after.iter().any(|p| matches!(
+                    p.trim_end_matches(|c: char| c.is_ascii_uppercase()).as_bytes(), [b'0'..=b'9']
+                )) => "K",
+                None => return None,
+            };
+            return self.by_prefix(prefix);
+        }
+        let area = after.iter().find(|p| matches!(p.as_bytes(), [b'0'..=b'9']))?;
+        let prefix = self.own_prefixes.get(&self.by_prefix(own)?.name)?;
+        // Replace an area and its island designator together (VK9L to VK1).
+        // Keep two-character national prefixes such as S5 intact.
+        let country = match prefix.as_bytes() {
+            [b'A'..=b'Z', b'A'..=b'Z', b'0'..=b'9', ..] if self.prefixes.contains_key(&prefix[..2]) => &prefix[..2],
+            _ if prefix.len() > 2 => prefix.trim_end_matches(|c: char| c.is_ascii_digit()),
+            _ => prefix,
+        };
+        self.by_prefix(&format!("{country}{area}"))
+    }
+
+    /// The entity of a call or prefix without a "/".
+    fn by_prefix(&self, call: &str) -> Option<Entity> {
         if let Some(e) = self.exact.get(call) {
             return Some(e.clone());
         }
-        let parts: Vec<&str> = call.split('/').filter(|p| !p.is_empty()).collect();
-        if parts.contains(&"MM") || parts.contains(&"AM") {
-            return None; // maritime / aeronautical
-        }
-        let kept: Vec<&str> = parts
-            .iter()
-            .copied()
-            .filter(|p| !IGNORED.contains(p) && !(p.chars().count() == 1 && p.chars().all(char::is_numeric)))
-            .collect();
-        let base: &str = if kept.len() >= 2 {
-            // the prefix part (the first of the shortest)
-            let mut b = kept[0];
-            for p in &kept[1..] {
-                if p.chars().count() < b.chars().count() {
-                    b = p;
-                }
-            }
-            if let Some(e) = self.prefixes.get(b) {
-                return Some(e.clone());
-            }
-            b
-        } else {
-            kept.first().copied().unwrap_or(call)
-        };
-        if let Some(e) = self.exact.get(base) {
-            return Some(e.clone());
-        }
-        let len = base.chars().count();
+        let len = call.chars().count();
         let mut n = len.min(self.max_prefix);
         while n > 0 {
-            let p = crate::util::prefix(base, n);
+            let p = crate::util::prefix(call, n);
             n -= 1;
             // KG4 + two letters is Guantanamo Bay; any other KG4 call is a US one (cty.dat can't say so).
             if p == "KG4" && len > 3 && len != 5 {
@@ -424,6 +505,111 @@ mod tests {
         assert!(f.approximate_location("K1ABC").is_none()); // too big
         let m = f.approximate_location("3A2ABC").unwrap(); // Monaco
         assert!((m.lat - 43.73).abs() < 1e-9 && (m.lon - 7.40).abs() < 1e-9);
+    }
+
+    #[test]
+    fn us_state_suffixes() {
+        let f = repo_cty();
+        // By their first letters these are Yemen, Haiti, West Malaysia, Sri Lanka… or nowhere at all.
+        for (call, state) in [
+            ("W1AW/7OR", "Oregon"), ("W1AW/4VA", "Virginia"), ("W1AW/9WI", "Wisconsin"), ("W1AW/4SC", "South Carolina"),
+            ("W1AW/1VT", "Vermont"), ("N0CALL/3DC", "District of Columbia"), ("AA1ABC/8MI", "Michigan"), ("W9A/7OR", "Oregon"),
+            ("<W1AW/7OR>", "Oregon"), ("w1aw/7or", "Oregon"), ("W1AW/7OR/P", "Oregon"), ("KH6ABC/6CA", "California"),
+            ("W1AW/6", "California"), ("KH6ABC/6", "California"), ("W6/DL1ABC", "California"), ("DL1ABC/W6", "California"),
+        ] {
+            assert_eq!(name(&f, call).as_deref(), Some("United States"), "{call}");
+            assert_eq!(f.entity(call).unwrap().continent, "NA", "{call}");
+            assert_eq!(us_state(call), Some(state), "{call}");
+        }
+        // Every state, with any digit or none. Alaska, Hawaii and Puerto Rico are DXCC entities of their own.
+        for (code, state) in qso_common::geo::US_STATES {
+            let country = if matches!(code, "AK" | "HI" | "PR") { state } else { "United States" };
+            for area in ["", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+                let call = format!("K1ABC/{area}{code}");
+                assert_eq!((name(&f, &call).as_deref(), us_state(&call)), (Some(country), Some(state)), "{call}");
+            }
+        }
+        // Only a US call names a US state, and only with a state's letters.
+        for call in ["DL1ABC/7OR", "DL1ABC/OR", "W1AW/7XX", "W1AW/7", "W1AW/KH6", "W1AW", "JA1ABC/6", "7OR/W1AW", "LA/K1ABC", "W6"] {
+            assert_eq!(us_state(call), None, "{call}");
+        }
+        // Calling CQ DX, it isn't DX for a US station.
+        assert!(!cq_is_for(&f, "K1ABC", "DX", "W1AW/7OR"));
+        assert!(cq_is_for(&f, "DL1ABC", "DX", "W1AW/7OR"));
+    }
+
+    #[test]
+    fn numeric_area_replaces_the_home_area_only_for_a_single_digit() {
+        let f = repo_cty();
+        let area = |home, suffix| f.call_area(home, &[suffix]).map(|e| e.name);
+        assert_eq!(area("EA", "8").as_deref(), Some("Canary Islands"));
+        assert_eq!(area("EA", "8XX"), None);
+        assert_eq!(area("VK9L", "1").as_deref(), Some("Australia"));
+        assert_eq!(area("CE0Y", "3").as_deref(), Some("Chile"));
+    }
+
+    #[test]
+    fn portable_calls() {
+        let f = repo_cty();
+        for (call, country) in [
+            // In front of the call any prefix is the place, even one that means something else behind it.
+            ("F/K1ABC", "France"), ("VP2V/W1AW", "British Virgin Islands"), ("7O1/K1ABC", "Yemen"), ("W4/DL1ABC", "United States"),
+            ("M/K1ABC", "England"), ("MM/K1ABC/P", "Scotland"), ("LA/K1ABC", "Norway"), ("KH6/W9A", "Hawaii"),
+            // Behind it, one with a digit.
+            ("K1ABC/7O", "Yemen"), ("K1ABC/6Y", "Jamaica"), ("K1ABC/3DA", "Kingdom of Eswatini"), ("K1ABC/9M2", "West Malaysia"),
+            ("K1ABC/VE3", "Canada"), ("K1ABC/C6A", "Bahamas"), ("DL1ABC/WA7", "United States"), ("K1ABC/BY1XX", "China"),
+            ("W1AW/VP2V", "British Virgin Islands"), ("W9A/KH6", "Hawaii"), ("W1AW/KL7", "Alaska"), ("W1AW/KP4", "Puerto Rico"),
+            ("W1AW/KP2", "US Virgin Islands"), ("W1AW/KH0", "Mariana Islands"), ("W1AW/KH2", "Guam"), ("W1AW/KH8", "American Samoa"),
+            // What only starts like a prefix isn't one.
+            ("DL1ABC/7OR", "Fed. Rep. of Germany"), ("7OR/W1AW", "United States"), ("K1ABC/URN6", "United States"),
+            ("K1ABC/4VAX", "United States"), ("JA1ABC/13", "Japan"), ("LU1ABC/D", "Argentina"), ("K1ABC/E", "United States"),
+            ("K1ABC/QRP", "United States"), ("K1ABC/MI", "United States"), ("K1ABC/VA", "United States"),
+            ("K1ABC/DL", "United States"), ("DL1ABC/M", "Fed. Rep. of Germany"), ("OH2ABC/LA", "Finland"),
+            // A digit is a call area of the station's own country: EA8, UA9, OH0… of a US call, the mainland's.
+            ("EA1ABC/8", "Canary Islands"), ("EA8ABC/5", "Spain"), ("UA3ABC/9", "Asiatic Russia"), ("R9ABC/3", "European Russia"),
+            ("OH2ABC/0", "Aland Islands"), ("JA1ABC/8", "Japan"), ("S51ABC/3", "Slovenia"), ("G3ABC/4", "England"),
+            ("K1ABC/0", "United States"), ("KP2ABC/4", "United States"), ("KL7ABC/9/P", "United States"),
+            ("KH6ABC/0N", "United States"),
+        ] {
+            assert_eq!(name(&f, call).as_deref(), Some(country), "{call}");
+        }
+        for call in ["W1AW/7OR/MM", "K1ABC/AM", "VE3/K1ABC/MM"] {
+            assert_eq!(name(&f, call), None, "{call}");
+        }
+    }
+
+    #[test]
+    fn places_only_the_listed_calls_tell() {
+        let f = repo_cty();
+        for (call, country) in [
+            ("KC4/K1ABC", "Antarctica"), ("K1ABC/KC4", "Antarctica"), ("IA0/DL1ABC", "Antarctica"), ("R2/DL1ABC", "Kaliningrad"),
+            // Not of the calls that start that way.
+            ("KC4ABC", "United States"), ("KC4ABC/P", "United States"), ("R2ABC", "European Russia"), ("W4/K1ABC", "United States"),
+        ] {
+            assert_eq!(name(&f, call).as_deref(), Some(country), "{call}");
+        }
+        // Two calls aren't enough, nor are two of three.
+        let found = |antarctica: &str, canada: &str| {
+            let text = format!(
+                "United States: 05: 08: NA: 0.0: 0.0: 5.0: K:\n K;\n\
+                 Antarctica: 13: 74: SA: 0.0: 0.0: 0.0: CE9:\n CE9,{antarctica};\n\
+                 Canada: 05: 09: NA: 0.0: 0.0: 5.0: VE:\n VE,{canada};\n"
+            );
+            name(&CountryFile::from_text(&text), "KC4/K1ABC")
+        };
+        assert_eq!(found("=KC4/K1A,=KC4/K1B,=KC4/K1C", "VA").as_deref(), Some("Antarctica"));
+        assert_eq!(found("=KC4/K1A,=KC4/K1B", "VA").as_deref(), Some("United States"));
+        assert_eq!(found("=KC4/K1A,=KC4/K1B", "=KC4/K1C").as_deref(), Some("United States"));
+    }
+
+    /// cty.dat lists thousands of portable calls whole, most because a prefix match gets them wrong.
+    /// The rule finds 9 in 10 by itself; their longest prefix alone finds 3.
+    #[test]
+    fn portable_calls_agree_with_the_listed_ones() {
+        let f = repo_cty();
+        let listed: Vec<_> = f.exact.iter().filter(|(call, _)| call.contains('/')).collect();
+        let right = listed.iter().filter(|(call, e)| f.work_out(call).is_some_and(|x| x.name == e.name)).count();
+        assert!(listed.len() > 5_000 && right * 100 > listed.len() * 90, "{right} of {}", listed.len());
     }
 
     #[test]

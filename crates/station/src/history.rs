@@ -114,8 +114,8 @@ impl Period {
                 if !Calls::is_callsign(&call) || Calls::same(&p.scope.call, &call) {
                     continue;
                 }
-                let base = Calls::base(&call);
-                let f = facts.entry(base).or_insert_with(|| StationFact {
+                let station = Calls::station(&call);
+                let f = facts.entry(station).or_insert_with(|| StationFact {
                     country: cty.entity(&call).map_or_else(String::new, |e| e.name),
                     call,
                     grid: None,

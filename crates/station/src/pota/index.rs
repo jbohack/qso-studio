@@ -158,7 +158,7 @@ impl SummitProgress {
             );
             return false;
         };
-        let identity = qso.identity.clone().unwrap_or_else(|| Calls::base(&qso.contact.call));
+        let identity = qso.identity.clone().unwrap_or_else(|| Calls::station(&qso.contact.call));
         if !self.qsos.insert(qso.credit(qso.partner_summit.as_deref().unwrap_or(""), &identity)) {
             self.review.warn(qso.contact.warning("Excluded from SOTA export as a duplicate"));
             return false;
@@ -694,6 +694,28 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("V2,K1ABC/P,,14/11/2026,2359,14.081500MHz,DATA,K8ABC,W6/SC-001,"));
+    }
+
+    #[test]
+    fn a_call_signed_from_two_states_is_two_stations_for_sota() {
+        let mut index = Index::default();
+        for (call, time) in [
+            ("W1AW/7OR", "150000"),
+            ("W1AW/4SC", "150100"),
+            ("W1AW/7OR", "150200"),
+            ("K4ABC", "150300"),
+            ("K4ABC/P", "150400"),
+        ] {
+            index.insert(&qso(call, "20m", time), "20261115");
+        }
+        let day = SummitDay {
+            date: "20261114".into(),
+            summit: "W1/HA-001".into(),
+        };
+        let summit = index.summits["K1ABC/P"][&day].view(&day);
+        assert_eq!(summit["qsos"], 3);
+        assert_eq!(summit["stations"], 3);
+        assert_eq!(summit["warningCount"], 2); // the two duplicates
     }
 
     #[test]

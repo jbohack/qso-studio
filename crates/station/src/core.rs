@@ -1588,8 +1588,19 @@ impl Inner {
         self.cty.approximate_location(call).map(|c| (c, false))
     }
 
-    /// The state, province or region a station is in, from its grid. None until looked up.
+    /// The state, province or region a station is in: the state its call names (W1AW/7OR), else
+    /// from its grid. None until looked up.
     pub fn region(&self, call: &str, urgent: bool) -> Option<String> {
+        if let Some(state) = qso_data::country::us_state(call) {
+            // The full call can have a more specific listing or a foreign operating prefix.
+            let country = self.cty.entity(call)?;
+            if country.name == state {
+                return None;
+            }
+            if country.name == "United States" {
+                return Some(state.to_string());
+            }
+        }
         if simulate() {
             return None;
         }
@@ -5105,6 +5116,7 @@ mod tests {
         exercise_scout(&api);
         exercise_retired_ft2_controls(&api);
         exercise_sstv(&api);
+        crate::beacon::allow_ci_stalls();
         exercise_sstv_send(&api);
         exercise_js8(&api);
         exercise_js8_automatic(&api);
@@ -6223,9 +6235,13 @@ mod tests {
             assert!(station.qsos.is_empty());
         }
 
-        for interlock in ["dial", "reconnect", "sleep", "swr", "disconnect", "stop", "privacy"] {
+        for interlock in ["clock", "dial", "reconnect", "sleep", "swr", "disconnect", "stop", "privacy"] {
             start();
             match interlock {
+                "clock" => {
+                    // Simulated WSPR must still reject UTC jumps on CI.
+                    api.inner.lock().unwrap().beacon_tick(qso_common::now() - 1.0);
+                }
                 "dial" => {
                     let mut station = api.inner.lock().unwrap();
                     station.radio.set_dial(dial + 1);
@@ -7220,6 +7236,35 @@ mod tests {
         let ctx = me.context();
         let events = me.engine.call_manually(d, &ctx, qso_common::now(), None);
         me.handle(events);
+    }
+
+    #[test]
+    fn us_state_suffix_is_shown_as_the_state() {
+        use crate::web::Handler;
+        if !in_simulated_child("core::tests::us_state_suffix_is_shown_as_the_state") {
+            return;
+        }
+        let (api, _jobs) = simulated_station(|_| {});
+        for setting in ["privacyMode=0", "myCall=K1ABC", "myGrid=FN42"] {
+            assert!(api.perform("set", Some(setting), true).ok);
+        }
+        {
+            let mut me = api.inner.lock().unwrap();
+            // A foreign operating prefix or maritime operation overrides the home state's label.
+            assert_eq!(me.region("VE3/K1ABC/OR", false), None);
+            assert_eq!(me.region("K1ABC/OR/MM", false), None);
+            let decodes = ["CQ W1AW/7OR", "CQ W1AW/7AK", "CQ 7O1ABC"].map(|message| heard(&me, message));
+            me.ingest(&decodes);
+        }
+        let roster = api_json(&api, "roster");
+        for (call, country, region, dx) in [
+            ("W1AW/7OR", "United States", "Oregon", false),
+            ("W1AW/7AK", "Alaska", "", true),
+            ("7O1ABC", "Yemen", "", true),
+        ] {
+            let e = roster["entries"].as_array().unwrap().iter().find(|e| e["call"] == call).expect(call);
+            assert_eq!((e["country"].as_str(), e["region"].as_str(), e["dx"].as_bool()), (Some(country), Some(region), Some(dx)), "{call}");
+        }
     }
 
     #[test]

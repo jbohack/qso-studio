@@ -257,6 +257,26 @@ fn duplicate_and_ap_messages_do_not_inflate_sender_count() {
 }
 
 #[test]
+fn a_call_signed_from_several_states_is_several_stations() {
+    let mode = FtxMode::Ft8;
+    let heard: &[&str] = &[
+        "CQ W1AW/7OR",
+        "CQ W1AW/KH6",
+        "CQ W1AW/4SC",
+        "CQ W1AW/9WI",
+        "CQ DL1XYZ JO62",
+        "JA7ABC DL1XYZ/P -04",
+    ];
+    let periods: Vec<_> = (1..=4)
+        .map(|i| period(NOW - f64::from(i) * 15.0, mode, Ok(heard)))
+        .collect();
+    assert_eq!(periods[0].result.as_ref().unwrap().len(), 5);
+    let result = request(NOW, mode, periods, None).json();
+    // Hawaii and Germany have one station each: too few for an opening.
+    assert_eq!(result["openings"], json!([{"name":"United States", "calls":3, "currentCqs":3}]));
+}
+
+#[test]
 fn shards_deduplicate_across_restarts_and_clear_atomically() {
     let path = dir("restart");
     let mode = FtxMode::Ft4;
