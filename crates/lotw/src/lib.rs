@@ -22,6 +22,10 @@ mod xml;
 use std::io::Read;
 use std::path::PathBuf;
 
+/// The largest .tq6 file taken, as it is on disk. ARRL's certificate alone is a few KB, but the
+/// file can also carry a copy of TQSL's configuration (about 70 KB in all, compressed).
+pub const TQ6_LIMIT: usize = 1 << 20;
+
 /// Undoes gzip compression when the data starts with gzip's magic number.
 pub(crate) fn gunzip_if_needed(bytes: &[u8]) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
     if bytes.starts_with(&[0x1f, 0x8b]) {

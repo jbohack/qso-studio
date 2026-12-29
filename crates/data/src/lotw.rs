@@ -13,9 +13,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use qso_lotw::location::StationLocation as LotwLocation;
+pub use qso_lotw::TQ6_LIMIT;
 use qso_lotw::batch::{Disposition, Item};
 use qso_lotw::native::{Index, Native};
 use qso_lotw::upload::Outcome;
+
+/// Settings sends the backup and both passwords together in a normal action.
+const P12_LIMIT: usize = 11 * 1024;
 
 /// A QSO waiting to go to LoTW: its call (for messages), its ADIF record, and when it was logged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -494,6 +498,9 @@ impl LoTW {
             }
             "lotwImportP12" => {
                 let data = bytes("data")?;
+                if data.len() > P12_LIMIT {
+                    return Err(format!("The .p12 file is larger than {} KB. Check it's the right file", P12_LIMIT / 1024));
+                }
                 change(&mut |n| n.import_p12(&data, &password, &key_password))
             }
             "lotwImportTq6" => {
@@ -1602,6 +1609,22 @@ mod tests {
         settle(&l);
         assert!(!l.busy());
         assert!(reports.lock().unwrap().last().unwrap().contains("signing stopped unexpectedly"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn p12_import_checks_the_decoded_file_size() {
+        use base64::Engine;
+        let dir = temp("p12-limit");
+        let lotw = LoTW::new(&dir);
+        let import = |size| {
+            let data = base64::engine::general_purpose::STANDARD.encode(vec![0u8; size]);
+            let value = serde_json::json!({"data": data, "password": "", "keyPassword": ""}).to_string();
+            lotw.perform("lotwImportP12", Some(&value)).unwrap_err()
+        };
+        // Both files have the same base64 length. Only the first should reach the archive reader.
+        assert!(import(11 * 1024).contains("Couldn't read the .p12 file"));
+        assert!(import(11 * 1024 + 1).contains("larger than 11 KB"));
         let _ = fs::remove_dir_all(dir);
     }
 
